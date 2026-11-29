@@ -396,6 +396,30 @@ async fn run_inner(
     let expected = u64::from(cfg.topology.databases_per_server.value)
         * u64::from(cfg.topology.tables_per_database.value);
     for (_, s) in &servers {
+        if cfg.topology.dialect == crate::topology::Dialect::Postgres {
+            let c = crate::pgfixture::admin_client(&cfg, s).await?;
+            crate::pgfixture::ensure_cdc_role(&cfg, &c).await?;
+            environment
+                .postgres
+                .insert(s.name.clone(), crate::pgfixture::settings(&c).await?);
+            let tables = crate::pgfixture::count_tables(
+                &c,
+                &cfg.topology.database_prefix,
+            )
+            .await?;
+            fixture_tables.insert(s.name.clone(), tables);
+            if tables < expected {
+                let msg = format!(
+                    "server {} has {tables} fixture tables, expected {expected}",
+                    s.name
+                );
+                if cfg.class == crate::config::RunClass::Qualification {
+                    bail!("{msg}: build the fixture first");
+                }
+                eprintln!("warning: {msg}");
+            }
+            continue;
+        }
         fixture::ensure_cdc_user(&cfg, s).await?;
         let pool = fixture::admin_pool(&cfg, s, 1)?;
         let mut conn = pool.get_conn().await?;
@@ -1467,6 +1491,8 @@ async fn sampler(
     let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
     let http = reqwest::Client::new();
     let mut conns: HashMap<String, mysql_async::Conn> = HashMap::new();
+    let mut pg_conns: HashMap<String, tokio_postgres::Client> = HashMap::new();
+    let postgres = cfg.topology.dialect == crate::topology::Dialect::Postgres;
     let store = match &cfg.measure.state_store_dsn {
         Some(dsn) => {
             let (client, conn) =
@@ -1494,7 +1520,38 @@ async fn sampler(
             measure::read_process(Path::new("/proc"), cg.as_deref(), pid)
         });
         let mut connections = HashMap::new();
+        let mut slots = BTreeMap::new();
         for (_, s) in &servers {
+            if postgres {
+                if !pg_conns.contains_key(&s.name)
+                    && let Ok(c) = crate::pgfixture::admin_client(&cfg, s).await
+                {
+                    pg_conns.insert(s.name.clone(), c);
+                }
+                if let Some(c) = pg_conns.get(&s.name) {
+                    match measure::postgres_connections(
+                        c,
+                        &cfg.measure.cdc_users,
+                    )
+                    .await
+                    {
+                        Ok(n) => {
+                            connections.insert(s.name.clone(), n);
+                        }
+                        Err(_) => {
+                            pg_conns.remove(&s.name);
+                        }
+                    }
+                }
+                if let Some(c) = pg_conns.get(&s.name)
+                    && let Ok(Some(slot)) =
+                        measure::postgres_slot(c, &deltaforge::slot_name(s))
+                            .await
+                {
+                    slots.insert(s.name.clone(), slot);
+                }
+                continue;
+            }
             if !conns.contains_key(&s.name)
                 && let Ok(pool) = fixture::admin_pool(&cfg, s, 1)
                 && let Ok(c) = pool.get_conn().await
@@ -1575,6 +1632,9 @@ async fn sampler(
             "scrape_ms": scrape_ms,
         });
         let mut line = line;
+        if postgres {
+            line["slots"] = json!(slots);
+        }
         let (offered, committed) = rate_counters(&ctxs);
         line["offered_ops"] = json!(offered);
         line["committed_ops"] = json!(committed);

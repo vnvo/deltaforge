@@ -169,6 +169,30 @@ configuration. `{server}`, `{pipeline}` and `{pid}` are substituted.
 An action whose hook or proxy is missing is recorded as **not run** in the
 result, never silently skipped.
 
+## PostgreSQL topology
+
+`topology.dialect: postgres` runs the fixture and the traffic scenarios F0,
+F1, D1 and D2 against a PostgreSQL source. A server is one database
+(`topology.postgres_database`, default `fleet`) whose schemas
+(`cust_00000`, ...) play the customer databases, with the MySQL fixture's
+table templates in PostgreSQL types.
+
+- **Fixture:** resumable like MySQL's (`harness_meta.fixture` in that
+  database); every table has `REPLICA IDENTITY FULL`, so a delete carries
+  its version for the ledger. The fixture also creates the server's
+  publication `df_pub_<server>` (`FOR TABLE` every fixture table, built in
+  chunks of 1,000) and registers it with the product's immutable-publication
+  contract, and the CDC role (login, replication, read grants). A registered
+  publication cannot change, so a PostgreSQL fixture never grows.
+- **Pipeline:** a PostgreSQL source over that database, the publication and
+  the slot `df_slot_<server>`, with the same `cust_*.*` pattern and sink.
+- **Samples:** connections from `pg_stat_activity`, and every interval the
+  slot: active, its walsender's pid, `wal_status`, WAL retained from its
+  restart LSN and not yet confirmed.
+- **Refused on PostgreSQL** (validation): other scenarios, DDL migrations,
+  onboarding, tablespaces and the redo budget, the neighbour workload, and
+  proof-trace collection (it reads MySQL binary logs).
+
 ## Neighbour workload
 
 An optional `neighbour:` section adds load the pipelines do not capture, on a
@@ -209,6 +233,12 @@ Each result records these:
 
   ```bash
   cargo test -p fleet-harness --test harness_smoke -- --include-ignored --test-threads=1
+  ```
+- The harness on a PostgreSQL topology (Docker: PostgreSQL 17, Kafka,
+  DeltaForge in-process):
+
+  ```bash
+  cargo test -p fleet-harness --test postgres_smoke -- --include-ignored --test-threads=1
   ```
 - Neighbour workload against MySQL 8.4 (Docker):
 

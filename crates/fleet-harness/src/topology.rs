@@ -103,6 +103,35 @@ impl Naming {
     }
 }
 
+/// The SQL dialect of the fleet's servers.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Dialect {
+    #[default]
+    Mysql,
+    Postgres,
+}
+
+impl Dialect {
+    /// `container.table` quoted: a MySQL database or a PostgreSQL schema.
+    pub fn quote(self, container: &str, table: &str) -> String {
+        match self {
+            Dialect::Mysql => format!("`{container}`.`{table}`"),
+            Dialect::Postgres => format!("\"{container}\".\"{table}\""),
+        }
+    }
+
+    /// One quoted identifier.
+    pub fn ident(self, name: &str) -> String {
+        match self {
+            Dialect::Mysql => format!("`{name}`"),
+            Dialect::Postgres => format!("\"{name}\""),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnKind {
     Int,
@@ -137,6 +166,20 @@ impl ColumnKind {
             ColumnKind::Text => "TEXT NULL",
             ColumnKind::Json => "JSON NULL",
             ColumnKind::Datetime => "DATETIME(6) NULL",
+        }
+    }
+
+    /// The same kind as a PostgreSQL column type.
+    pub fn sql_postgres(self) -> &'static str {
+        match self {
+            ColumnKind::Int => "INT NULL",
+            ColumnKind::BigInt => "BIGINT NULL",
+            ColumnKind::Decimal => "DECIMAL(14,2) NULL",
+            ColumnKind::Double => "DOUBLE PRECISION NULL",
+            ColumnKind::Varchar => "VARCHAR(64) NULL",
+            ColumnKind::Text => "TEXT NULL",
+            ColumnKind::Json => "JSON NULL",
+            ColumnKind::Datetime => "TIMESTAMP(6) NULL",
         }
     }
 
@@ -228,13 +271,68 @@ impl Template {
     }
 }
 
+impl Template {
+    /// The PostgreSQL statements for the table in `schema`, in order:
+    /// `CREATE TABLE IF NOT EXISTS`, one `CREATE INDEX IF NOT EXISTS` per
+    /// secondary index (named `<table>_ix_<column>`: index names are unique
+    /// within a schema), and `REPLICA IDENTITY FULL`, so an update or delete
+    /// carries the whole old row (its `version` included) as MySQL's row
+    /// images do.
+    pub fn create_sql_postgres(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Vec<String> {
+        let d = Dialect::Postgres;
+        let name = d.quote(schema, table);
+        let mut cols = vec![
+            "\"id\" BIGINT NOT NULL".to_string(),
+            "\"version\" BIGINT NOT NULL".to_string(),
+            "\"committed_at\" TIMESTAMP(6) NOT NULL".to_string(),
+            "\"payload\" VARCHAR(4096) NULL".to_string(),
+        ];
+        cols.extend(
+            self.columns
+                .iter()
+                .map(|(c, k)| format!("{} {}", d.ident(c), k.sql_postgres())),
+        );
+        cols.push("PRIMARY KEY (\"id\")".into());
+        let mut stmts = vec![format!(
+            "CREATE TABLE IF NOT EXISTS {name} ({})",
+            cols.join(", ")
+        )];
+        stmts.extend(self.indexed.iter().map(|c| {
+            format!(
+                "CREATE INDEX IF NOT EXISTS {} ON {name} ({})",
+                d.ident(&format!("{table}_ix_{c}")),
+                d.ident(c)
+            )
+        }));
+        stmts.push(format!("ALTER TABLE {name} REPLICA IDENTITY FULL"));
+        stmts
+    }
+}
+
 /// The column a migration statement adds, and its `ALTER TABLE`.
 pub fn migration_column(generation: u32, statement: u32) -> String {
     format!("m{generation:04}_{statement:02}")
 }
 
 pub fn migration_sql(database: &str, table: &str, column: &str) -> String {
-    format!("ALTER TABLE `{database}`.`{table}` ADD COLUMN `{column}` INT NULL")
+    migration_sql_for(Dialect::Mysql, database, table, column)
+}
+
+pub fn migration_sql_for(
+    d: Dialect,
+    container: &str,
+    table: &str,
+    column: &str,
+) -> String {
+    format!(
+        "ALTER TABLE {} ADD COLUMN {} INT NULL",
+        d.quote(container, table),
+        d.ident(column)
+    )
 }
 
 /// The template a migration statement alters in each database.
@@ -299,5 +397,60 @@ mod tests {
             })
             .collect();
         assert_eq!(kinds.len(), ColumnKind::ALL.len(), "every kind appears");
+    }
+
+    /// The PostgreSQL form of a template: the same columns in PostgreSQL
+    /// types, secondary indexes as their own statements with names unique in
+    /// the schema, and full row images so a delete carries its version.
+    #[test]
+    fn postgres_tables_have_their_indexes_and_full_row_images() {
+        let t = (0..200)
+            .map(|i| Template::generate(1, i))
+            .find(|t| t.indexed.len() == 2)
+            .expect("a template with two indexes");
+        let stmts = t.create_sql_postgres("cust_00001", "t005");
+        assert_eq!(stmts.len(), 4, "table, two indexes, replica identity");
+        let create = &stmts[0];
+        assert!(create.starts_with(
+            "CREATE TABLE IF NOT EXISTS \"cust_00001\".\"t005\" (\"id\" BIGINT NOT NULL, \
+             \"version\" BIGINT NOT NULL, \"committed_at\" TIMESTAMP(6) NOT NULL, \
+             \"payload\" VARCHAR(4096) NULL"
+        ));
+        assert!(create.ends_with(", PRIMARY KEY (\"id\"))"));
+        assert!(!create.contains('`') && !create.contains("ENGINE"));
+        for (c, k) in &t.columns {
+            assert!(create.contains(&format!("\"{c}\" {}", k.sql_postgres())));
+        }
+        for (stmt, c) in stmts[1..3].iter().zip(&t.indexed) {
+            assert_eq!(
+                stmt,
+                &format!(
+                    "CREATE INDEX IF NOT EXISTS \"t005_ix_{c}\" ON \"cust_00001\".\"t005\" (\"{c}\")"
+                )
+            );
+        }
+        assert_eq!(
+            stmts[3],
+            "ALTER TABLE \"cust_00001\".\"t005\" REPLICA IDENTITY FULL"
+        );
+        assert_eq!(ColumnKind::Double.sql_postgres(), "DOUBLE PRECISION NULL");
+        assert_eq!(ColumnKind::Datetime.sql_postgres(), "TIMESTAMP(6) NULL");
+        assert_eq!(
+            Dialect::Postgres.quote("cust_00001", "t005"),
+            "\"cust_00001\".\"t005\""
+        );
+        assert_eq!(
+            Dialect::Mysql.quote("cust_00001", "t005"),
+            "`cust_00001`.`t005`"
+        );
+        assert_eq!(
+            migration_sql_for(
+                Dialect::Postgres,
+                "cust_00001",
+                "t005",
+                "m0001_00"
+            ),
+            "ALTER TABLE \"cust_00001\".\"t005\" ADD COLUMN \"m0001_00\" INT NULL"
+        );
     }
 }

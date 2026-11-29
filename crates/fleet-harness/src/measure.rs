@@ -205,6 +205,46 @@ pub async fn mysql_connections(
         .sum())
 }
 
+/// Connections of `users` on one PostgreSQL server (every database).
+pub async fn postgres_connections(
+    c: &tokio_postgres::Client,
+    users: &[String],
+) -> Result<u64> {
+    let n: i64 = c
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE usename = ANY($1)",
+            &[&users],
+        )
+        .await?
+        .get(0);
+    Ok(n as u64)
+}
+
+/// A logical replication slot as the source sees it: whether a walsender
+/// holds it (and its pid, in the server's process namespace), its WAL
+/// status, and how much WAL it retains (from its restart LSN) and has not
+/// had confirmed (from its confirmed-flush LSN), in bytes.
+pub async fn postgres_slot(
+    c: &tokio_postgres::Client,
+    slot: &str,
+) -> Result<Option<serde_json::Value>> {
+    let row = c
+        .query_opt(
+            "SELECT active, active_pid, wal_status,              pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::float8,              pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::float8              FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot],
+        )
+        .await?;
+    Ok(row.map(|r| {
+        serde_json::json!({
+            "active": r.get::<_, bool>(0),
+            "walsender_pid": r.get::<_, Option<i32>>(1),
+            "wal_status": r.get::<_, Option<String>>(2),
+            "retained_bytes": r.get::<_, Option<f64>>(3),
+            "unconfirmed_bytes": r.get::<_, Option<f64>>(4),
+        })
+    }))
+}
+
 /// State-store size: the database and each DeltaForge relation.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct StoreSize {
