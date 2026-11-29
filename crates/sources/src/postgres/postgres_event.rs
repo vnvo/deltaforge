@@ -196,13 +196,7 @@ pub(super) async fn root_cause_of_ended_stream(
     ctx: &RunCtx,
     err: SourceError,
 ) -> SourceError {
-    use deltaforge_core::incident::{EvidenceKey, ReasonCode};
-    let ended = err.draft().is_some_and(|d| {
-        d.reason_code == ReasonCode::PgCatalogVisibilityUnproven
-            && d.evidence.text_of(EvidenceKey::ReasonClass)
-                == Some("slot_not_held_by_stream")
-    });
-    if !ended {
+    if !is_ended_stream(&err) {
         return err;
     }
     let mut client = ctx.repl_client.lock().await;
@@ -231,6 +225,17 @@ pub(super) async fn root_cause_of_ended_stream(
             _ => return err,
         }
     }
+}
+
+/// A catalog proof's `slot_not_held_by_stream`: the stream's own session no
+/// longer holds its slot (see [`root_cause_of_ended_stream`]).
+pub(super) fn is_ended_stream(err: &SourceError) -> bool {
+    use deltaforge_core::incident::{EvidenceKey, ReasonCode};
+    err.draft().is_some_and(|d| {
+        d.reason_code == ReasonCode::PgCatalogVisibilityUnproven
+            && d.evidence.text_of(EvidenceKey::ReasonClass)
+                == Some("slot_not_held_by_stream")
+    })
 }
 
 /// Dispatch a replication event to appropriate handler.
@@ -490,24 +495,22 @@ async fn handle_pgoutput_message(
     }
 }
 
-/// Handle relation (table metadata) message.
-///
-/// Two drift paths, both signalling `LoopControl::SchemaDrift` before any row
-/// under the changed schema is decoded:
-/// - **In-stream**: the table was already mapped this run and its definition
-///   changed (an ALTER while streaming) - compared against the in-memory map, no
-///   catalog fetch.
-/// - **First resolution (lazy restart detection)**: the first Relation for a
-///   table this run is verified against the durably persisted schema, catching a
-///   change made while the source was down (and re-detecting a previously
-///   Halt-failed drift). A catalog fetch happens only for this active table, and
-///   only when the Relation payload cannot settle the comparison on its own.
-async fn handle_relation(
-    ctx: &mut RunCtx,
-    payload: &[u8],
-) -> Result<(), LoopControl> {
+/// A Relation message's content.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedRelation {
+    pub relation_id: u32,
+    pub schema: String,
+    pub table: String,
+    pub replica_identity: char,
+    /// `None` when the message ends before its column count.
+    pub columns: Option<Vec<RelationColumn>>,
+}
+
+/// Parse a Relation message's payload (after its type byte); `None` when it
+/// is too short to name a relation.
+pub(crate) fn parse_relation(payload: &[u8]) -> Option<ParsedRelation> {
     if payload.len() < 8 {
-        return Ok(());
+        return None;
     }
 
     let relation_id =
@@ -524,37 +527,14 @@ async fn handle_relation(
     };
     offset += 1;
 
-    if replica_identity != 'f' {
-        warn!(
-            schema = %schema, table = %table, identity = %replica_identity,
-            "table does not have REPLICA IDENTITY FULL - before images will be incomplete"
-        );
-        // Revalidated on every Relation message (stream start, DDL,
-        // reconnect, failover): a pipeline that needs complete rows stops
-        // before this table's next row if a TOAST-capable column could go
-        // unsent.
-        if ctx.complete_rows && ctx.allow.matches(&schema, &table) {
-            let columns = ctx
-                .catalog
-                .toastable_columns(relation_id)
-                .await
-                .map_err(LoopControl::Fail)?;
-            if !columns.is_empty() {
-                return Err(LoopControl::Fail(super::postgres_toast::refusal(
-                    &ctx.source_id,
-                    &[super::postgres_toast::Incomplete {
-                        schema: schema.to_string(),
-                        table: table.to_string(),
-                        identity: replica_identity.to_string(),
-                        columns,
-                    }],
-                )));
-            }
-        }
-    }
-
     if offset + 2 > payload.len() {
-        return Ok(());
+        return Some(ParsedRelation {
+            relation_id,
+            schema,
+            table,
+            replica_identity,
+            columns: None,
+        });
     }
     let col_count =
         u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
@@ -597,6 +577,75 @@ async fn handle_relation(
             flags,
         });
     }
+
+    Some(ParsedRelation {
+        relation_id,
+        schema,
+        table,
+        replica_identity,
+        columns: Some(columns),
+    })
+}
+
+/// Handle relation (table metadata) message.
+///
+/// Two drift paths, both signalling `LoopControl::SchemaDrift` before any row
+/// under the changed schema is decoded:
+/// - **In-stream**: the table was already mapped this run and its definition
+///   changed (an ALTER while streaming) - compared against the in-memory map, no
+///   catalog fetch.
+/// - **First resolution (lazy restart detection)**: the first Relation for a
+///   table this run is verified against the durably persisted schema, catching a
+///   change made while the source was down (and re-detecting a previously
+///   Halt-failed drift). A catalog fetch happens only for this active table, and
+///   only when the Relation payload cannot settle the comparison on its own.
+async fn handle_relation(
+    ctx: &mut RunCtx,
+    payload: &[u8],
+) -> Result<(), LoopControl> {
+    let Some(ParsedRelation {
+        relation_id,
+        schema,
+        table,
+        replica_identity,
+        columns,
+    }) = parse_relation(payload)
+    else {
+        return Ok(());
+    };
+
+    if replica_identity != 'f' {
+        warn!(
+            schema = %schema, table = %table, identity = %replica_identity,
+            "table does not have REPLICA IDENTITY FULL - before images will be incomplete"
+        );
+        // Revalidated on every Relation message (stream start, DDL,
+        // reconnect, failover): a pipeline that needs complete rows stops
+        // before this table's next row if a TOAST-capable column could go
+        // unsent.
+        if ctx.complete_rows && ctx.allow.matches(&schema, &table) {
+            let columns = ctx
+                .catalog
+                .toastable_columns(relation_id)
+                .await
+                .map_err(LoopControl::Fail)?;
+            if !columns.is_empty() {
+                return Err(LoopControl::Fail(super::postgres_toast::refusal(
+                    &ctx.source_id,
+                    &[super::postgres_toast::Incomplete {
+                        schema: schema.to_string(),
+                        table: table.to_string(),
+                        identity: replica_identity.to_string(),
+                        columns,
+                    }],
+                )));
+            }
+        }
+    }
+
+    let Some(columns) = columns else {
+        return Ok(());
+    };
 
     // The physical projection of this Relation; its content (everything but
     // the OID) is what drift compares.
@@ -676,15 +725,24 @@ async fn handle_relation(
             })
         })?;
         let scope = ctx.schema.current_scope().map_err(LoopControl::Fail)?;
-        let outcome = postgres_relation_binding::first_resolution(
-            ctx.schema.registry(),
-            &ctx.registry_backend,
-            &scope.key(&schema, &table),
-            &projection,
-            &event,
-        )
-        .await
-        .map_err(LoopControl::Fail)?;
+        // Decided already by this Relation's activation window.
+        let prepared = ctx
+            .prepared
+            .get(&relation_id)
+            .filter(|p| p.projection == projection)
+            .map(|p| p.first.clone());
+        let outcome = match prepared {
+            Some(first) => first,
+            None => postgres_relation_binding::first_resolution(
+                ctx.schema.registry(),
+                &ctx.registry_backend,
+                &scope.key(&schema, &table),
+                &projection,
+                &event,
+            )
+            .await
+            .map_err(LoopControl::Fail)?,
+        };
         match outcome {
             FirstResolution::Drift(detail) => {
                 info!(
@@ -757,39 +815,53 @@ async fn catalog_on_relation(
             ))
         })?;
     let key = (schema.clone(), table.clone());
-    if let Some(captured) = ctx.catalog_digests.get(&key) {
-        let cc::Read::Found { attributes, .. } = cc::stamp(
-            &mut ctx.catalog,
-            &ctx.source_id,
-            &token,
-            target,
-            &schema,
-            &table,
-        )
-        .await?
-        else {
-            // Dropped since (retained WAL): nothing to capture, the rows
-            // decode from their Relation.
-            return Ok(());
-        };
-        if captured == &attributes.digest() {
-            return Ok(());
+    // Captured, and its annotation committed, by this Relation's activation
+    // window.
+    let prepared = ctx
+        .prepared
+        .get(&relation_id)
+        .filter(|p| p.projection == relation.projection)
+        .map(|p| (p.capture.clone(), p.annotated));
+    let annotated = prepared.as_ref().map(|(_, ok)| *ok);
+    let read = match prepared {
+        Some((read, _)) => read,
+        None => {
+            if let Some(captured) = ctx.catalog_digests.get(&key) {
+                let cc::Read::Found { attributes, .. } = cc::stamp(
+                    &mut ctx.catalog,
+                    &ctx.source_id,
+                    &token,
+                    target,
+                    &schema,
+                    &table,
+                )
+                .await?
+                else {
+                    // Dropped since (retained WAL): nothing to capture, the
+                    // rows decode from their Relation.
+                    return Ok(());
+                };
+                if captured == &attributes.digest() {
+                    return Ok(());
+                }
+            }
+            cc::capture(
+                &mut ctx.catalog,
+                &ctx.source_id,
+                &token,
+                target,
+                &schema,
+                &table,
+            )
+            .await?
         }
-    }
+    };
     // A table dropped since (retained WAL) is `Missing` here too (its lock
     // finds no table): nothing to capture.
     let cc::Read::Found {
         attributes,
         captured_lsn,
-    } = cc::capture(
-        &mut ctx.catalog,
-        &ctx.source_id,
-        &token,
-        target,
-        &schema,
-        &table,
-    )
-    .await?
+    } = read
     else {
         return Ok(());
     };
@@ -812,15 +884,25 @@ async fn catalog_on_relation(
         Arc::clone(&ctx.registry_backend),
         &ctx.pipeline,
     );
-    match cc::record_annotation(
-        &ctx.registry_backend,
-        &scope.key(&schema, &table),
-        &binding_digest,
-        &attributes,
-        captured_lsn,
-    )
-    .await
-    {
+    let recorded = if let Some(ok) = annotated {
+        if ok {
+            Ok(true)
+        } else {
+            Err(anyhow::anyhow!(
+                "the activation window's annotation batch failed"
+            ))
+        }
+    } else {
+        cc::record_annotation(
+            &ctx.registry_backend,
+            &scope.key(&schema, &table),
+            &binding_digest,
+            &attributes,
+            captured_lsn,
+        )
+        .await
+    };
+    match recorded {
         Ok(_) => {
             let component = deltaforge_core::incident::Component::Source {
                 id: ctx.source_id.clone(),
@@ -895,6 +977,17 @@ pub(super) async fn resolve_event_schema(
     relation_id: u32,
 ) -> SourceResult<ResolvedEventSchema> {
     let scope = ctx.schema.current_scope()?;
+    // Admitted by this Relation's activation window: version and binding are
+    // durable already.
+    if let Some(p) = ctx.prepared.remove(&relation_id)
+        && let Some(r) = ctx.relation_map.get_mut(&relation_id)
+        && r.resolved.is_none()
+        && r.projection == p.projection
+        && p.resolved.scope_generation == scope.generation()
+    {
+        r.resolved = Some(p.resolved.clone());
+        return Ok(p.resolved);
+    }
     let relation = ctx.relation_map.get(&relation_id).ok_or_else(|| {
         SourceError::Other(anyhow::anyhow!(
             "rows for relation {relation_id} without its Relation message"

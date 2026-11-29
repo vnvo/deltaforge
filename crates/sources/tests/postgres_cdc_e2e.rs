@@ -5041,7 +5041,10 @@ mod event_schema_identity {
 
         async fn sql(&self, stmts: &[&str]) -> Result<()> {
             for s in stmts {
-                self.client.batch_execute(s).await?;
+                self.client
+                    .batch_execute(s)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{s}: {e:?}"))?;
             }
             Ok(())
         }
@@ -5389,12 +5392,30 @@ mod event_schema_identity {
         Ok(())
     }
 
+    /// Activation windows off while it lives, on again when dropped (a
+    /// failed assertion included).
+    struct WindowsOff;
+
+    impl WindowsOff {
+        fn new() -> Self {
+            sources::catalog_probe::set_activation_windows(false);
+            Self
+        }
+    }
+
+    impl Drop for WindowsOff {
+        fn drop(&mut self) {
+            sources::catalog_probe::set_activation_windows(true);
+        }
+    }
+
     /// P8: a crash between registering the version and appending its binding
-    /// converges on the next run: the same version, one binding, the row
-    /// delivered.
+    /// (the per-table path) converges on the next run: the same version, one
+    /// binding, the row delivered.
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn the_binding_state_machine_converges_after_a_crash() -> Result<()> {
+        let _off = WindowsOff::new();
         let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
         let backend: storage::ArcStorageBackend = fault.clone();
         let es = Es::over("escrash", &[ORDERS], backend).await?;
@@ -5422,6 +5443,43 @@ mod event_schema_identity {
         assert_eq!(b.len(), 1);
         assert_eq!(b[0]["fingerprint"], f.as_str());
 
+        es.done().await;
+        Ok(())
+    }
+
+    /// In an activation window the version and the binding commit together:
+    /// a failed binding write leaves neither, nothing is delivered, and the
+    /// next run converges on one version and one binding.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_failed_window_commit_writes_nothing_and_converges() -> Result<()>
+    {
+        let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
+        let backend: storage::ArcStorageBackend = fault.clone();
+        let es = Es::over("eswincrash", &[ORDERS], backend).await?;
+        fault.fail_writes_to.lock().unwrap().push(BINDING_NS.into());
+        let (ev, ended) = es
+            .run(
+                OnSchemaDrift::Halt,
+                &["INSERT INTO orders VALUES (1, 'a')"],
+                1,
+            )
+            .await;
+        assert!(ended.is_err(), "the failed window stops the source");
+        assert!(!ev.iter().any(|e| has_id(e, 1)), "nothing delivered");
+        assert!(
+            es.versions().await?.is_empty(),
+            "no version without its binding"
+        );
+        assert!(es.bindings().await?.is_empty());
+        fault.fail_writes_to.lock().unwrap().clear();
+        let (ev, ended) = es.run(OnSchemaDrift::Halt, &[], 1).await;
+        assert!(ended.is_ok(), "{ended:?}");
+        let f = row(&ev, 1).schema_version.clone().unwrap();
+        assert_eq!(es.versions().await?.len(), 1);
+        let b = es.bindings().await?;
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0]["fingerprint"], f.as_str());
         es.done().await;
         Ok(())
     }
@@ -5538,11 +5596,12 @@ mod event_schema_identity {
             policy: OnSchemaDrift,
             phases: &[(&[&str], i32)],
         ) -> (Vec<Event>, std::result::Result<(), anyhow::Error>) {
-            let src = configured_source(
+            let src = configured_source_over(
                 &self.id,
                 &self.db,
                 &format!("slot_{}", self.id),
                 &format!("pub_{}", self.id),
+                self.tables.clone(),
                 policy,
                 self.registry.clone(),
                 self.backend.clone(),
@@ -5690,9 +5749,10 @@ mod event_schema_identity {
         Ok(())
     }
 
-    /// A first sight is one locked capture and no stamp (the stamp only
-    /// decides whether to capture, and a table not seen this run always is),
-    /// and the run looks its annotation incidents up once, not per table.
+    /// A first sight is captured without a stamp (the stamp only decides
+    /// whether to capture, and a table not seen this run always is), in its
+    /// activation window's batch, and the run looks its annotation incidents
+    /// up once, not per table.
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_first_sight_captures_without_a_stamp() -> Result<()> {
@@ -5724,8 +5784,13 @@ mod event_schema_identity {
         }
         assert_eq!(
             sources::catalog_probe::counts(),
-            (0, 3),
-            "(stamps, captures) of three first sights"
+            (0, 0),
+            "(stamps, single captures) of three first sights"
+        );
+        assert_eq!(
+            sources::catalog_probe::batch_captures().1,
+            3,
+            "every first sight in a window's batched capture"
         );
         assert_eq!(
             sources::catalog_probe::incident_lookups(),
@@ -5755,7 +5820,11 @@ mod event_schema_identity {
         assert!(ended.is_ok(), "{ended:?}");
         assert!(ev.iter().any(|e| has_id(e, 1000)));
         let (stamps, captures) = sources::catalog_probe::counts();
-        assert_eq!(captures, 1, "one locked capture for 301 transactions");
+        assert_eq!(
+            captures + sources::catalog_probe::batch_captures().1,
+            1,
+            "one locked capture (its first sight's window) for 301 transactions"
+        );
         assert!(
             (0..=2).contains(&stamps),
             "one stamp per re-sent Relation (stats re-sends; the first sight \
@@ -5821,6 +5890,196 @@ mod event_schema_identity {
             schema,
             table,
         ))
+    }
+
+    impl Es {
+        async fn key_of(&self, table: &str) -> Result<SchemaKey> {
+            schema_key(&self.client, &self.id, "public", table).await
+        }
+
+        async fn stream_of(&self, ns: &str, table: &str) -> Result<Vec<Value>> {
+            Ok(self
+                .backend
+                .log_list(ns, &self.key_of(table).await?.backend_key())
+                .await?
+                .into_iter()
+                .map(|(_, b)| serde_json::from_slice(&b).unwrap())
+                .collect())
+        }
+
+        /// A table's durable records without what differs between two
+        /// databases or two runs (OIDs and the digests over them, capture
+        /// positions and times): versions, bindings, annotations.
+        async fn records_of(&self, table: &str) -> Result<Value> {
+            let versions: Vec<Value> = self
+                .registry
+                .history_page(&self.key_of(table).await?, None, 1000)
+                .await?
+                .versions
+                .into_iter()
+                .map(|v| serde_json::json!([v.version, v.hash, v.schema_json]))
+                .collect();
+            let strip = |mut v: Value, keys: &[&str]| {
+                for k in keys {
+                    v.as_object_mut().unwrap().remove(*k);
+                }
+                v
+            };
+            let bindings: Vec<Value> = self
+                .stream_of(BINDING_NS, table)
+                .await?
+                .into_iter()
+                .map(|b| strip(b, &["oid", "digest"]))
+                .collect();
+            let annotations: Vec<Value> = self
+                .stream_of(ANNOTATION_NS, table)
+                .await?
+                .into_iter()
+                .map(|a| {
+                    strip(a, &["binding_digest", "captured_lsn", "captured_at"])
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "versions": versions,
+                "bindings": bindings,
+                "annotations": annotations,
+            }))
+        }
+    }
+
+    fn tables_ddl(n: usize) -> Vec<String> {
+        (1..=n)
+            .map(|i| {
+                format!(
+                    "CREATE TABLE w{i} (id INT PRIMARY KEY, sku VARCHAR(64))"
+                )
+            })
+            .collect()
+    }
+
+    fn ids(events: &[Event]) -> Vec<i64> {
+        events
+            .iter()
+            .filter_map(|e| e.after.as_ref())
+            .filter_map(|a| {
+                test_common::row_view(a).get("id").and_then(|v| v.as_i64())
+            })
+            .collect()
+    }
+
+    /// A burst of first sights is one activation window: one batched
+    /// capture for every table, no capture or stamp of its own, and every
+    /// row delivered in order with its version and binding durable.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn first_sights_share_one_window() -> Result<()> {
+        let ddl = tables_ddl(20);
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let es = Es::new("eswin", &ddl).await?.with_tables(&["public.w*"]);
+        let txn = format!(
+            "BEGIN; {} COMMIT",
+            (1..=20)
+                .map(|i| format!("INSERT INTO w{i} VALUES ({i}, 'x');"))
+                .collect::<String>()
+        );
+        sources::catalog_probe::reset();
+        let (ev, ended) = es.run(OnSchemaDrift::Halt, &[&txn], 20).await;
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ids(&ev), (1..=20).collect::<Vec<i64>>(), "in order");
+        assert!(ev.iter().all(|e| e.schema_version.is_some()));
+        assert_eq!(sources::catalog_probe::windows(), (1, 20));
+        assert_eq!(sources::catalog_probe::batch_captures(), (1, 20));
+        assert_eq!(sources::catalog_probe::counts(), (0, 0));
+        for i in [1, 20] {
+            let t = format!("w{i}");
+            assert_eq!(es.stream_of(BINDING_NS, &t).await?.len(), 1, "{t}");
+            assert_eq!(es.stream_of(ANNOTATION_NS, &t).await?.len(), 1, "{t}");
+        }
+        es.done().await;
+        Ok(())
+    }
+
+    /// The window decides and writes exactly what the per-table path does
+    /// for the same stream: same versions, bindings and annotations, same
+    /// events. Then a restart (every table a first sight again, with its
+    /// records present) writes nothing new either way.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_window_writes_what_tables_write_one_at_a_time() -> Result<()> {
+        let ddl = tables_ddl(5);
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let writes: Vec<String> = (1..=5)
+            .map(|i| format!("INSERT INTO w{i} VALUES ({i}, 'x')"))
+            .chain(["UPDATE w2 SET sku = 'y' WHERE id = 2".to_string()])
+            .collect();
+        let writes: Vec<&str> = writes.iter().map(String::as_str).collect();
+        let again = ["INSERT INTO w3 VALUES (30, 'z')"];
+        let mut outcome = Vec::new();
+        for (name, on) in [("eswinoff", false), ("eswinon", true)] {
+            let es = Es::new(name, &ddl).await?.with_tables(&["public.w*"]);
+            let off = (!on).then(WindowsOff::new);
+            sources::catalog_probe::reset();
+            let (ev, ended) = es.run(OnSchemaDrift::Halt, &writes, 5).await;
+            let (ev2, ended2) = es.run(OnSchemaDrift::Halt, &again, 30).await;
+            drop(off);
+            assert!(ended.is_ok() && ended2.is_ok(), "{ended:?} {ended2:?}");
+            let windows = sources::catalog_probe::windows().0;
+            assert_eq!(windows > 0, on, "windows {windows}");
+            let events: Vec<Value> = ev
+                .iter()
+                .chain(&ev2)
+                .map(|e| {
+                    serde_json::json!([
+                        e.source.table,
+                        e.after.as_ref().map(test_common::row_view),
+                        e.schema_version,
+                    ])
+                })
+                .collect();
+            let mut records = Vec::new();
+            for i in 1..=5 {
+                records.push(es.records_of(&format!("w{i}")).await?);
+            }
+            outcome.push((events, records));
+            es.done().await;
+        }
+        assert_eq!(outcome[0].0, outcome[1].0, "events");
+        assert_eq!(outcome[0].1, outcome[1].1, "records");
+        Ok(())
+    }
+
+    /// A window spans transactions and keeps them in order around a known
+    /// table's rows: the known table is not part of it, the new ones are.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_window_spans_transactions_in_order() -> Result<()> {
+        let mut ddl = tables_ddl(2);
+        ddl.push(ORDERS.to_string());
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let es = Es::new("eswintx", &ddl).await?.with_tables(&["public.*"]);
+        sources::catalog_probe::reset();
+        let (ev, ended) = es
+            .run_phases(
+                OnSchemaDrift::Halt,
+                &[
+                    (&["INSERT INTO orders VALUES (100, 'a')"], 100),
+                    (
+                        &[
+                            "BEGIN; INSERT INTO w1 VALUES (1, 'x'); COMMIT; \
+                             BEGIN; INSERT INTO orders VALUES (101, 'b'); COMMIT; \
+                             BEGIN; INSERT INTO w2 VALUES (2, 'x'); COMMIT",
+                        ],
+                        2,
+                    ),
+                ],
+            )
+            .await;
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ids(&ev), [100, 1, 101, 2]);
+        // `orders` alone, then `w1` and `w2` together.
+        assert_eq!(sources::catalog_probe::windows(), (2, 3));
+        es.done().await;
+        Ok(())
     }
 }
 

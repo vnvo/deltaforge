@@ -3,11 +3,27 @@
 //! catalog work beyond one stamp per Relation). Always compiled, like
 //! [`crate::stream_probe`]; one relaxed atomic add per read.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static WINDOWS_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Turn PostgreSQL activation windows off (`false`) or on again, process
+/// wide: a comparison seam for tests and measurements. On by default.
+pub fn set_activation_windows(on: bool) {
+    WINDOWS_OFF.store(!on, Ordering::Relaxed);
+}
+
+pub(crate) fn activation_windows_enabled() -> bool {
+    !WINDOWS_OFF.load(Ordering::Relaxed)
+}
 
 static STAMPS: AtomicU64 = AtomicU64::new(0);
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
 static INCIDENT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static BATCH_CAPTURES: AtomicU64 = AtomicU64::new(0);
+static BATCH_TABLES: AtomicU64 = AtomicU64::new(0);
+static WINDOWS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_TABLES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_stamp() {
     STAMPS.fetch_add(1, Ordering::Relaxed);
@@ -15,6 +31,34 @@ pub(crate) fn record_stamp() {
 
 pub(crate) fn record_capture() {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_batch_capture(tables: usize) {
+    BATCH_CAPTURES.fetch_add(1, Ordering::Relaxed);
+    BATCH_TABLES.fetch_add(tables as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn record_window(admitted: usize) {
+    WINDOWS.fetch_add(1, Ordering::Relaxed);
+    WINDOW_TABLES.fetch_add(admitted as u64, Ordering::Relaxed);
+}
+
+/// `(batched captures, tables they read)` since start or the last
+/// [`reset`].
+pub fn batch_captures() -> (u64, u64) {
+    (
+        BATCH_CAPTURES.load(Ordering::Relaxed),
+        BATCH_TABLES.load(Ordering::Relaxed),
+    )
+}
+
+/// `(activation windows decided, tables they admitted)` since start or the
+/// last [`reset`].
+pub fn windows() -> (u64, u64) {
+    (
+        WINDOWS.load(Ordering::Relaxed),
+        WINDOW_TABLES.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn record_incident_lookup() {
@@ -40,4 +84,8 @@ pub fn reset() {
     STAMPS.store(0, Ordering::Relaxed);
     CAPTURES.store(0, Ordering::Relaxed);
     INCIDENT_LOOKUPS.store(0, Ordering::Relaxed);
+    BATCH_CAPTURES.store(0, Ordering::Relaxed);
+    BATCH_TABLES.store(0, Ordering::Relaxed);
+    WINDOWS.store(0, Ordering::Relaxed);
+    WINDOW_TABLES.store(0, Ordering::Relaxed);
 }

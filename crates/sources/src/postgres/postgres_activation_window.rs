@@ -1,0 +1,1063 @@
+//! The activation window: a burst of newly seen tables is captured and
+//! admitted together.
+//!
+//! The first Relation of a table not yet mapped this run is a first sight:
+//! its first resolution, locked catalog capture, annotation, registration
+//! and binding are each their own catalog or state-store round trips, and
+//! each stalls the stream. Before dispatching such a Relation, the window
+//! reads further events into a bounded lookahead queue, without dispatching
+//! them or moving anything the WAL feedback is computed from, and collects
+//! every newly seen table whose rows follow. It closes at the first of: its
+//! time, event or byte bound, [`WINDOW_TABLES`] tables, a keepalive the
+//! server asks to be answered, a message it does not reason about (Truncate, Type,
+//! Origin, a logical message), or a second Relation of a window table or a
+//! changed Relation of a known one.
+//!
+//! The window's tables are then decided exactly as their own dispatch would
+//! decide them, from one batched read: first resolution, capture (one
+//! locked transaction for all of them, [`cc::capture_batch`]), registry
+//! version, binding and annotation. Their writes go in one atomic state
+//! store batch. Only after it commits, each table's decision is kept as its
+//! prepared outcome (`RunCtx::prepared`), and the queue is dispatched in
+//! order through the per-table path, which takes a prepared outcome in
+//! place of its own reads and writes: output, order and checkpoints are
+//! unchanged.
+//!
+//! A table whose outcome would stop or change the stream (drift, a column
+//! the source refuses, an incomplete-row refusal) is not decided by the
+//! window, and neither is any table after it: their rows take the per-table
+//! path, so the stop happens where it happens without a window and nothing
+//! after it is written. A failed capture or batch fails the window closed:
+//! nothing of it is dispatched, and the stream stops as a failed per-table
+//! capture or write would stop it.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use deltaforge_core::{SourceError, SourceResult};
+use pgwire_replication::{Lsn, ReplicationEvent};
+use schema_registry::SourceSchema as _;
+use storage::adapters::schema_registry::V1_NS;
+use storage::adapters::{RegistrationPlanning, RegistrationRequest, SchemaKey};
+use storage::{
+    AtomicBatch, BatchOp, BatchRead, BatchReadResult, CommitResult,
+    Precondition, commit_atomic_counted,
+};
+use tracing::debug;
+
+use super::RunCtx;
+use super::postgres_catalog_capture as cc;
+use super::postgres_errors::LoopControl;
+use super::postgres_event::{
+    ParsedRelation, dispatch_event, parse_relation, read_next_event,
+};
+use super::postgres_event_schema::{
+    PgEventSchema, RelationBinding, RelationProjection,
+};
+use super::postgres_relation_binding::{
+    BINDING_NS, FirstResolution, ResolvedEventSchema, first_resolution_from,
+    parse_binding,
+};
+
+/// How long a window reads ahead after its first Relation.
+pub(crate) const WINDOW_MS: u64 = 50;
+/// At most this many events queued by one window.
+pub(crate) const WINDOW_EVENTS: usize = 10_000;
+/// At most this many bytes of events queued by one window.
+pub(crate) const WINDOW_BYTES: usize = 32 * 1024 * 1024;
+/// At most this many new tables in one window (and under its capture's
+/// locks at once).
+pub(crate) const WINDOW_TABLES: usize = 200;
+/// Conflicting or repaired attempts of a window's admission before it fails
+/// closed.
+const ADMIT_ATTEMPTS: usize = 4;
+/// Retries of a batch whose outcome a storage error left unknown.
+const COMMIT_RETRIES: usize = 3;
+
+/// An event read ahead, waiting for its dispatch.
+pub(crate) struct Queued {
+    pub event: ReplicationEvent,
+    /// Whether its dispatch may open a window: false for an event a window
+    /// has already considered.
+    pub may_open: bool,
+}
+
+/// What ended a lookahead read, returned once the queue is dispatched.
+pub(crate) enum Deferred {
+    /// The stream ended.
+    Ended,
+    Control(LoopControl),
+}
+
+/// A window table's decision, taken by its own dispatch in place of its
+/// reads and writes.
+#[derive(Debug, Clone)]
+pub(crate) struct Prepared {
+    /// The Relation it was decided for.
+    pub projection: RelationProjection,
+    pub first: FirstResolution,
+    /// The table's capture.
+    pub capture: cc::Read,
+    /// Whether its annotation is recorded (committed, or current already);
+    /// otherwise its dispatch reports it as an annotation failure.
+    pub annotated: bool,
+    /// Its version and binding, durable.
+    pub resolved: ResolvedEventSchema,
+}
+
+/// Dispatch `event`; a first sight that `may_open` opens a window first, and
+/// the event is then dispatched from the queue.
+pub(super) async fn dispatch(
+    ctx: &mut RunCtx,
+    event: ReplicationEvent,
+    may_open: bool,
+) -> Result<(), LoopControl> {
+    if may_open && let Some(head) = first_sight(ctx, &event) {
+        return open(ctx, event, head).await;
+    }
+    dispatch_event(ctx, event).await
+}
+
+/// The Relation of a table this run has not mapped, inside a transaction,
+/// when windows apply.
+fn first_sight(
+    ctx: &RunCtx,
+    event: &ReplicationEvent,
+) -> Option<ParsedRelation> {
+    if !crate::catalog_probe::activation_windows_enabled()
+        || ctx.current_final_lsn.is_none()
+    {
+        return None;
+    }
+    let ReplicationEvent::XLogData { data, .. } = event else {
+        return None;
+    };
+    if data.first() != Some(&b'R') {
+        return None;
+    }
+    let r = parse_relation(&data[1..])?;
+    r.columns.as_ref()?;
+    if ctx.relation_map.contains_key(&r.relation_id)
+        || !ctx.allow.matches(&r.schema, &r.table)
+    {
+        return None;
+    }
+    // One atomic batch needs the registry and the bindings in one store.
+    if !std::sync::Arc::ptr_eq(
+        ctx.schema.registry().backend(),
+        &ctx.registry_backend,
+    ) {
+        return None;
+    }
+    Some(r)
+}
+
+/// A newly seen table of a window.
+struct Candidate {
+    relation: ParsedRelation,
+    projection: RelationProjection,
+    /// Its transaction's final position: the catalog must be read at or past
+    /// it.
+    target: Lsn,
+    /// Whether a row of it is in the window.
+    rows: bool,
+}
+
+#[derive(Default)]
+struct Window {
+    candidates: Vec<Candidate>,
+    by_id: HashMap<u32, usize>,
+    names: HashSet<(String, String)>,
+}
+
+impl Window {
+    fn add(&mut self, relation: ParsedRelation, target: Lsn) {
+        let columns = relation.columns.as_deref().unwrap_or_default();
+        let projection = RelationProjection::of(
+            relation.relation_id,
+            relation.replica_identity,
+            columns,
+        );
+        self.by_id
+            .insert(relation.relation_id, self.candidates.len());
+        self.names
+            .insert((relation.schema.clone(), relation.table.clone()));
+        self.candidates.push(Candidate {
+            relation,
+            projection,
+            target,
+            rows: false,
+        });
+    }
+}
+
+enum Step {
+    Continue,
+    Close(&'static str),
+}
+
+/// Whether `event` closes the window, updating it with what `event` adds.
+fn classify(
+    ctx: &RunCtx,
+    w: &mut Window,
+    event: &ReplicationEvent,
+    final_lsn: &mut Option<Lsn>,
+) -> Step {
+    classify_in(
+        &|id| ctx.relation_map.get(&id).map(|r| r.projection.clone()),
+        &|s, t| ctx.allow.matches(s, t),
+        w,
+        event,
+        final_lsn,
+    )
+}
+
+/// [`classify`] over the run's mapped relations (`known`) and its table
+/// filter (`allowed`).
+fn classify_in(
+    known: &dyn Fn(u32) -> Option<RelationProjection>,
+    allowed: &dyn Fn(&str, &str) -> bool,
+    w: &mut Window,
+    event: &ReplicationEvent,
+    final_lsn: &mut Option<Lsn>,
+) -> Step {
+    match event {
+        ReplicationEvent::Begin { final_lsn: f, .. } => {
+            *final_lsn = Some(*f);
+            Step::Continue
+        }
+        ReplicationEvent::Commit { .. } => Step::Continue,
+        // One the server asks to be answered closes the window, so that it
+        // is answered at once; the others only report the server's position.
+        ReplicationEvent::KeepAlive {
+            reply_requested: true,
+            ..
+        } => Step::Close("keepalive"),
+        ReplicationEvent::KeepAlive { .. } => Step::Continue,
+        ReplicationEvent::Message { .. } => Step::Close("message"),
+        ReplicationEvent::StoppedAt { .. } => Step::Close("stopped"),
+        ReplicationEvent::XLogData { data, .. } => match data.first() {
+            Some(b'R') => {
+                let Some(r) = parse_relation(&data[1..]) else {
+                    return Step::Continue;
+                };
+                if w.by_id.contains_key(&r.relation_id) {
+                    return Step::Close("relation_again");
+                }
+                if let Some(known) = known(r.relation_id) {
+                    let columns = r.columns.as_deref().unwrap_or_default();
+                    let p = RelationProjection::of(
+                        r.relation_id,
+                        r.replica_identity,
+                        columns,
+                    );
+                    return if p == known {
+                        Step::Continue
+                    } else {
+                        Step::Close("drift")
+                    };
+                }
+                if !allowed(&r.schema, &r.table) {
+                    return Step::Continue;
+                }
+                if r.columns.is_none() {
+                    return Step::Close("short_relation");
+                }
+                if w.names.contains(&(r.schema.clone(), r.table.clone())) {
+                    return Step::Close("same_name");
+                }
+                if w.candidates.len() >= WINDOW_TABLES {
+                    return Step::Close("tables");
+                }
+                let Some(target) = *final_lsn else {
+                    return Step::Close("outside_transaction");
+                };
+                w.add(r, target);
+                Step::Continue
+            }
+            Some(b'I' | b'U' | b'D') => {
+                if data.len() >= 5 {
+                    let id = u32::from_be_bytes([
+                        data[1], data[2], data[3], data[4],
+                    ]);
+                    if let Some(i) = w.by_id.get(&id) {
+                        w.candidates[*i].rows = true;
+                    }
+                }
+                Step::Continue
+            }
+            Some(b'T') => Step::Close("truncate"),
+            Some(b'Y') => Step::Close("type"),
+            Some(b'O') => Step::Close("origin"),
+            Some(b'M') => Step::Close("message"),
+            _ => Step::Continue,
+        },
+    }
+}
+
+fn event_bytes(event: &ReplicationEvent) -> usize {
+    match event {
+        ReplicationEvent::XLogData { data, .. } => data.len(),
+        ReplicationEvent::Message {
+            content, prefix, ..
+        } => content.len() + prefix.len(),
+        _ => 0,
+    }
+}
+
+/// Form the window from `head`, queue it, decide and admit its tables.
+async fn open(
+    ctx: &mut RunCtx,
+    head_event: ReplicationEvent,
+    head: ParsedRelation,
+) -> Result<(), LoopControl> {
+    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(WINDOW_MS);
+    let mut final_lsn = ctx
+        .current_final_lsn
+        .as_deref()
+        .and_then(|l| Lsn::parse(l).ok());
+    let mut w = Window::default();
+    w.add(head, final_lsn.unwrap_or(Lsn(0)));
+    let mut bytes = event_bytes(&head_event);
+    let mut queue = VecDeque::new();
+    queue.push_back(Queued {
+        event: head_event,
+        may_open: false,
+    });
+    let closed_by = loop {
+        if queue.len() >= WINDOW_EVENTS {
+            break "events";
+        }
+        if bytes >= WINDOW_BYTES {
+            break "bytes";
+        }
+        let event = match ctx.lookahead.pop_front() {
+            Some(q) => q.event,
+            None => {
+                if ctx.deferred.is_some() {
+                    break "ended";
+                }
+                match tokio::time::timeout_at(deadline, read_next_event(ctx))
+                    .await
+                {
+                    Err(_) => break "time",
+                    Ok(Ok(Some(e))) => e,
+                    Ok(Ok(None)) => {
+                        ctx.deferred = Some(Deferred::Ended);
+                        break "ended";
+                    }
+                    Ok(Err(c)) => {
+                        ctx.deferred = Some(Deferred::Control(c));
+                        break "read_error";
+                    }
+                }
+            }
+        };
+        bytes += event_bytes(&event);
+        match classify(ctx, &mut w, &event, &mut final_lsn) {
+            Step::Continue => queue.push_back(Queued {
+                event,
+                may_open: false,
+            }),
+            Step::Close(why) => {
+                queue.push_back(Queued {
+                    event,
+                    may_open: true,
+                });
+                break why;
+            }
+        }
+    };
+    let events = queue.len();
+    queue.extend(std::mem::take(&mut ctx.lookahead));
+    ctx.lookahead = queue;
+    let admitted = match admit(ctx, &w).await {
+        Ok(n) => n,
+        Err(e) => {
+            // Nothing of the window is dispatched.
+            ctx.lookahead.clear();
+            // A capture refused because the stream's session ended reports
+            // why it ended, which the read ahead kept.
+            if super::postgres_event::is_ended_stream(&e)
+                && matches!(
+                    ctx.deferred,
+                    Some(Deferred::Control(LoopControl::Fail(_)))
+                )
+                && let Some(Deferred::Control(c)) = ctx.deferred.take()
+            {
+                return Err(c);
+            }
+            return Err(LoopControl::Fail(e));
+        }
+    };
+    crate::catalog_probe::record_window(admitted);
+    debug!(
+        source_id = %ctx.source_id,
+        tables = w.candidates.len(),
+        admitted,
+        events,
+        bytes,
+        closed_by,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "activation window admitted"
+    );
+    Ok(())
+}
+
+/// One window table being decided.
+struct Decided<'a> {
+    candidate: &'a Candidate,
+    key: SchemaKey,
+    event: PgEventSchema,
+    fingerprint: String,
+    first: FirstResolution,
+    /// The binding stream's head when read.
+    binding_head: u64,
+    /// The annotation stream's latest entry, head and length when read.
+    annotation_latest: Option<Vec<u8>>,
+    annotation_head: u64,
+    annotation_len: u64,
+}
+
+enum Attempt {
+    Admitted(usize),
+    Again(String),
+}
+
+/// Decide and admit the window's tables: how many were admitted.
+async fn admit(ctx: &mut RunCtx, w: &Window) -> SourceResult<usize> {
+    let mut why = String::new();
+    for attempt in 1..=ADMIT_ATTEMPTS {
+        match admit_once(ctx, w).await? {
+            Attempt::Admitted(n) => return Ok(n),
+            Attempt::Again(w) => {
+                debug!(source_id = %ctx.source_id, attempt, why = %w, "activation window: deciding again");
+                why = w;
+            }
+        }
+    }
+    Err(SourceError::Other(anyhow::anyhow!(
+        "activation window: the admission of {} tables conflicted \
+         {ADMIT_ATTEMPTS} times (last: {why}); nothing was written",
+        w.candidates.len()
+    )))
+}
+
+fn latest(r: &BatchReadResult) -> SourceResult<Option<(u64, Vec<u8>)>> {
+    match r {
+        BatchReadResult::Latest(v) => Ok(v.clone()),
+        other => Err(SourceError::Other(anyhow::anyhow!(
+            "activation window: unexpected read {other:?}"
+        ))),
+    }
+}
+
+fn head(r: &BatchReadResult) -> SourceResult<u64> {
+    match r {
+        BatchReadResult::Head(h) => Ok(*h),
+        other => Err(SourceError::Other(anyhow::anyhow!(
+            "activation window: unexpected read {other:?}"
+        ))),
+    }
+}
+
+fn len(r: &BatchReadResult) -> SourceResult<u64> {
+    match r {
+        BatchReadResult::Len(n) => Ok(*n),
+        other => Err(SourceError::Other(anyhow::anyhow!(
+            "activation window: unexpected read {other:?}"
+        ))),
+    }
+}
+
+fn other(e: anyhow::Error) -> SourceError {
+    SourceError::Other(e)
+}
+
+/// A failed admission commit; a binding stored under the same digest with
+/// other bytes is corruption, reported as `bind` reports it.
+fn commit_error(e: anyhow::Error) -> SourceError {
+    let conflict = e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<storage::LogError>(),
+            Some(storage::LogError::CaptureIdentityConflict { .. })
+        )
+    });
+    if conflict {
+        return SourceError::Schema {
+            details: format!(
+                "a relation binding of the activation window conflicts with \
+                 the stored binding of the same digest: {e:#}"
+            )
+            .into(),
+        };
+    }
+    SourceError::Other(e.context("commit the activation window"))
+}
+
+async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
+    let scope = ctx.schema.current_scope()?;
+    // Tables with rows in the window, up to the first whose own dispatch
+    // could refuse it before its first resolution.
+    let mut chosen = Vec::new();
+    for c in w.candidates.iter().filter(|c| c.rows) {
+        if ctx.complete_rows && c.relation.replica_identity != 'f' {
+            break;
+        }
+        let columns = c.relation.columns.as_deref().unwrap_or_default();
+        let Ok(event) =
+            PgEventSchema::from_relation(c.relation.replica_identity, columns)
+        else {
+            break;
+        };
+        chosen.push((
+            c,
+            scope.key(&c.relation.schema, &c.relation.table),
+            event,
+        ));
+    }
+    if chosen.is_empty() {
+        return Ok(Attempt::Admitted(0));
+    }
+    // One read: each table's binding, registry stream and annotations.
+    const READS: usize = 6;
+    let mut reads = Vec::with_capacity(chosen.len() * READS);
+    for (_, key, _) in &chosen {
+        let bkey = key.backend_key();
+        reads.extend([
+            BatchRead::LogLatest {
+                ns: BINDING_NS.into(),
+                key: bkey.clone(),
+            },
+            BatchRead::LogHead {
+                ns: BINDING_NS.into(),
+                key: bkey.clone(),
+            },
+            BatchRead::LogHead {
+                ns: V1_NS.into(),
+                key: bkey.clone(),
+            },
+            BatchRead::LogLatest {
+                ns: cc::ANNOTATION_NS.into(),
+                key: bkey.clone(),
+            },
+            BatchRead::LogHead {
+                ns: cc::ANNOTATION_NS.into(),
+                key: bkey.clone(),
+            },
+            BatchRead::LogLen {
+                ns: cc::ANNOTATION_NS.into(),
+                key: bkey,
+            },
+        ]);
+    }
+    let got = ctx
+        .registry_backend
+        .read_batch(&reads)
+        .await
+        .map_err(other)?;
+    if got.len() != reads.len() {
+        return Err(other(anyhow::anyhow!(
+            "activation window: short batch read"
+        )));
+    }
+    // First resolutions, in order, up to the first drift.
+    let registry = std::sync::Arc::clone(ctx.schema.registry());
+    let mut decided: Vec<Decided<'_>> = Vec::with_capacity(chosen.len());
+    for ((c, key, event), r) in chosen.into_iter().zip(got.chunks(READS)) {
+        let binding = latest(&r[0])?
+            .map(|(_, b)| parse_binding(&key, &b))
+            .transpose()?;
+        let no_history = Some(head(&r[2])? == 0);
+        let first = first_resolution_from(
+            &registry,
+            &key,
+            &c.projection,
+            &event,
+            binding,
+            no_history,
+        )
+        .await?;
+        if matches!(first, FirstResolution::Drift(_)) {
+            break;
+        }
+        decided.push(Decided {
+            candidate: c,
+            fingerprint: event.fingerprint(),
+            key,
+            event,
+            first,
+            binding_head: head(&r[1])?,
+            annotation_latest: latest(&r[3])?.map(|(_, b)| b),
+            annotation_head: head(&r[4])?,
+            annotation_len: len(&r[5])?,
+        });
+    }
+    if decided.is_empty() {
+        return Ok(Attempt::Admitted(0));
+    }
+    // One locked capture of every decided table, at the latest target.
+    let token = ctx
+        .stream_token
+        .read()
+        .expect("not poisoned")
+        .clone()
+        .ok_or_else(|| {
+            crate::incident_drafts::catalog_visibility_unproven(
+                &ctx.source_id,
+                "-",
+                "-",
+                "no_stream_token",
+            )
+        })?;
+    let target = decided
+        .iter()
+        .map(|d| d.candidate.target)
+        .max()
+        .unwrap_or(Lsn(0));
+    let names: Vec<(String, String)> = decided
+        .iter()
+        .map(|d| {
+            (
+                d.candidate.relation.schema.clone(),
+                d.candidate.relation.table.clone(),
+            )
+        })
+        .collect();
+    let captures = cc::capture_batch(
+        &mut ctx.catalog,
+        &ctx.source_id,
+        &token,
+        target,
+        &names,
+    )
+    .await?;
+    // Up to the first table the source refuses (its dispatch refuses it).
+    let mut admitted: Vec<(Decided<'_>, cc::Read)> = Vec::new();
+    for (d, read) in decided.into_iter().zip(captures) {
+        if let cc::Read::Found { attributes, .. } = &read
+            && !attributes.generated_columns().is_empty()
+        {
+            break;
+        }
+        admitted.push((d, read));
+    }
+    if admitted.is_empty() {
+        return Ok(Attempt::Admitted(0));
+    }
+    // Registrations, as `register_with_checkpoint` numbers them.
+    let reqs = admitted
+        .iter()
+        .map(|(d, _)| {
+            Ok(RegistrationRequest {
+                key: d.key.clone(),
+                hash: d.fingerprint.clone(),
+                schema_json: serde_json::to_value(&d.event)
+                    .map_err(|e| other(e.into()))?,
+                checkpoint: None,
+            })
+        })
+        .collect::<SourceResult<Vec<_>>>()?;
+    let (preconditions, regs) = match registry
+        .plan_registrations(&reqs, chrono::Utc::now())
+        .await
+        .map_err(other)?
+    {
+        RegistrationPlanning::Planned {
+            preconditions,
+            registrations,
+        } => (preconditions, registrations),
+        RegistrationPlanning::NeedsRepair(broken) => {
+            for k in &broken {
+                registry.repair_key(k).await.map_err(other)?;
+            }
+            return Ok(Attempt::Again(format!(
+                "{} registry keys repaired",
+                broken.len()
+            )));
+        }
+    };
+    // A version registered before: read back and verified, as `bind` does.
+    let existing: Vec<(SchemaKey, i32)> = regs
+        .iter()
+        .filter(|r| r.entry_op.is_none())
+        .map(|r| (r.key.clone(), r.version))
+        .collect();
+    let mut stored = registry
+        .get_versions(&existing)
+        .await
+        .map_err(other)?
+        .into_iter();
+    let mut batch = AtomicBatch {
+        preconditions,
+        ops: Vec::new(),
+    };
+    // Per table: its entry op (new version) or its stored sequence.
+    let mut sequences: Vec<Result<usize, u64>> = Vec::with_capacity(regs.len());
+    let mut bindings = Vec::with_capacity(regs.len());
+    // The annotations: their own batch after the admission, best effort as
+    // per table (a failure degrades, rows are unaffected).
+    let mut notes = AtomicBatch {
+        preconditions: Vec::new(),
+        ops: Vec::new(),
+    };
+    let mut retain = Vec::new();
+    for (reg, (d, read)) in regs.iter().zip(&admitted) {
+        let base = batch.push_group(reg.ops.clone());
+        sequences.push(match reg.entry_op {
+            Some(e) => Ok(base + e),
+            None => {
+                let v = stored.next().flatten().ok_or_else(|| {
+                    SourceError::Schema {
+                        details: format!(
+                            "schema registry: version {} of {}.{} is missing \
+                             though its hash is indexed",
+                            reg.version, d.key.db, d.key.table
+                        )
+                        .into(),
+                    }
+                })?;
+                if v.hash != d.fingerprint {
+                    return Err(SourceError::Schema {
+                        details: format!(
+                            "schema registry: version {} of {}.{} has \
+                             fingerprint {} instead of {}",
+                            reg.version,
+                            d.key.db,
+                            d.key.table,
+                            v.hash,
+                            d.fingerprint
+                        )
+                        .into(),
+                    });
+                }
+                Err(v.sequence)
+            }
+        });
+        let bkey = d.key.backend_key();
+        let binding = RelationBinding::new(
+            &d.candidate.projection,
+            reg.version,
+            &d.fingerprint,
+        );
+        batch.preconditions.push(Precondition::LogHead {
+            ns: BINDING_NS.into(),
+            key: bkey.clone(),
+            seq: d.binding_head,
+        });
+        batch.ops.push(BatchOp::LogAppendIdempotent {
+            ns: BINDING_NS.into(),
+            key: bkey.clone(),
+            capture_id: binding.digest.clone(),
+            value: serde_json::to_vec(&binding).map_err(|e| other(e.into()))?,
+        });
+        if let cc::Read::Found {
+            attributes,
+            captured_lsn,
+        } = read
+        {
+            let binding_digest = d.candidate.projection.digest();
+            let current = match &d.annotation_latest {
+                Some(b) => cc::annotation_is_current(
+                    b,
+                    &binding_digest,
+                    &attributes.digest(),
+                )
+                .map_err(other)?,
+                None => false,
+            };
+            if !current {
+                let record = cc::annotation_record(
+                    &binding_digest,
+                    attributes,
+                    *captured_lsn,
+                );
+                notes.preconditions.push(Precondition::LogHead {
+                    ns: cc::ANNOTATION_NS.into(),
+                    key: bkey.clone(),
+                    seq: d.annotation_head,
+                });
+                notes.ops.push(BatchOp::LogAppendIfAbsent {
+                    ns: cc::ANNOTATION_NS.into(),
+                    key: bkey.clone(),
+                    capture_id: format!(
+                        "annotation/{binding_digest}/{captured_lsn}/{}",
+                        record.content_digest
+                    ),
+                    value: serde_json::to_vec(&record)
+                        .map_err(|e| other(e.into()))?,
+                });
+                if d.annotation_len + 1 > cc::ANNOTATIONS_KEPT {
+                    retain.push(bkey);
+                }
+            }
+        }
+        bindings.push(binding);
+    }
+    let mut applies = 0;
+    let seqs = match commit_atomic_counted(
+        ctx.registry_backend.as_ref(),
+        &batch,
+        COMMIT_RETRIES,
+        &mut applies,
+    )
+    .await
+    .map_err(commit_error)?
+    {
+        CommitResult::Committed(seqs) => seqs,
+        CommitResult::Conflict(why) => return Ok(Attempt::Again(why)),
+    };
+    let annotated = notes.ops.is_empty()
+        || match commit_atomic_counted(
+            ctx.registry_backend.as_ref(),
+            &notes,
+            COMMIT_RETRIES,
+            &mut applies,
+        )
+        .await
+        {
+            Ok(CommitResult::Committed(_)) => true,
+            Ok(CommitResult::Conflict(why)) => {
+                tracing::warn!(source_id = %ctx.source_id, why, "activation window: annotations not recorded; rows unaffected");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(source_id = %ctx.source_id, error = %e, "activation window: annotations not recorded; rows unaffected");
+                false
+            }
+        };
+    if annotated {
+        for stream in &retain {
+            cc::retain_annotations(&ctx.registry_backend, stream).await;
+        }
+    }
+    let n = admitted.len();
+    for (((reg, (d, read)), seq), binding) in
+        regs.iter().zip(admitted).zip(sequences).zip(bindings)
+    {
+        let sequence = match seq {
+            Ok(op) => {
+                let s = seqs.get(op).copied().flatten().ok_or_else(|| {
+                    other(anyhow::anyhow!(
+                        "activation window: no sequence for a committed entry"
+                    ))
+                })?;
+                registry.admit_committed(reg, s);
+                s
+            }
+            Err(s) => s,
+        };
+        ctx.prepared.insert(
+            d.candidate.relation.relation_id,
+            Prepared {
+                projection: d.candidate.projection.clone(),
+                first: d.first,
+                capture: read,
+                annotated,
+                resolved: ResolvedEventSchema {
+                    fingerprint: d.fingerprint.into(),
+                    sequence,
+                    version: reg.version,
+                    digest: binding.digest,
+                    scope_generation: scope.generation(),
+                },
+            },
+        );
+    }
+    Ok(Attempt::Admitted(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn relation_payload(
+        id: u32,
+        schema: &str,
+        table: &str,
+        identity: u8,
+    ) -> Vec<u8> {
+        let mut p = vec![b'R'];
+        p.extend(id.to_be_bytes());
+        p.extend(schema.as_bytes());
+        p.push(0);
+        p.extend(table.as_bytes());
+        p.push(0);
+        p.push(identity);
+        p.extend(1u16.to_be_bytes());
+        p.push(1);
+        p.extend(b"id");
+        p.push(0);
+        p.extend(23u32.to_be_bytes());
+        p.extend((-1i32).to_be_bytes());
+        p
+    }
+
+    fn xlog(data: Vec<u8>) -> ReplicationEvent {
+        ReplicationEvent::XLogData {
+            wal_start: Lsn(0),
+            wal_end: Lsn(0),
+            server_time_micros: 0,
+            data: Bytes::from(data),
+        }
+    }
+
+    fn insert(id: u32) -> ReplicationEvent {
+        let mut p = vec![b'I'];
+        p.extend(id.to_be_bytes());
+        p.push(b'N');
+        xlog(p)
+    }
+
+    fn window_with(
+        ctx_known: &HashMap<u32, RelationProjection>,
+        events: &[ReplicationEvent],
+    ) -> (Window, Vec<&'static str>) {
+        let mut w = Window::default();
+        let mut f = Some(Lsn(10));
+        let mut closes = Vec::new();
+        for e in events {
+            if let Step::Close(why) =
+                classify_with(ctx_known, &mut w, e, &mut f)
+            {
+                closes.push(why);
+            }
+        }
+        (w, closes)
+    }
+
+    /// `classify` without a run: known relations by projection, every table
+    /// allowed.
+    fn classify_with(
+        known: &HashMap<u32, RelationProjection>,
+        w: &mut Window,
+        event: &ReplicationEvent,
+        final_lsn: &mut Option<Lsn>,
+    ) -> Step {
+        classify_in(
+            &|id| known.get(&id).cloned(),
+            &|_, _| true,
+            w,
+            event,
+            final_lsn,
+        )
+    }
+
+    #[test]
+    fn new_tables_with_rows_join_the_window_in_order() {
+        let known = HashMap::new();
+        let (w, closes) = window_with(
+            &known,
+            &[
+                xlog(relation_payload(1, "s", "a", b'f')),
+                insert(1),
+                ReplicationEvent::Commit {
+                    lsn: Lsn(10),
+                    end_lsn: Lsn(11),
+                    commit_time_micros: 0,
+                },
+                ReplicationEvent::Begin {
+                    final_lsn: Lsn(20),
+                    xid: 2,
+                    commit_time_micros: 0,
+                },
+                xlog(relation_payload(2, "s", "b", b'f')),
+                insert(2),
+                xlog(relation_payload(3, "s", "c", b'f')),
+            ],
+        );
+        assert!(closes.is_empty(), "{closes:?}");
+        let got: Vec<(&str, Lsn, bool)> = w
+            .candidates
+            .iter()
+            .map(|c| (c.relation.table.as_str(), c.target, c.rows))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", Lsn(10), true),
+                ("b", Lsn(20), true),
+                ("c", Lsn(20), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_window_closes_before_what_it_does_not_reason_about() {
+        let known = HashMap::from([(9, RelationProjection::of(9, 'f', &[]))]);
+        let cases: Vec<(ReplicationEvent, &str)> = vec![
+            (xlog(vec![b'T', 0, 0, 0, 1]), "truncate"),
+            (xlog(vec![b'Y', 0, 0, 0, 1]), "type"),
+            (xlog(vec![b'O']), "origin"),
+            (
+                ReplicationEvent::KeepAlive {
+                    wal_end: Lsn(1),
+                    reply_requested: true,
+                    server_time_micros: 0,
+                },
+                "keepalive",
+            ),
+            (xlog(relation_payload(1, "s", "a", b'f')), "relation_again"),
+            (xlog(relation_payload(7, "s", "a", b'f')), "same_name"),
+            (xlog(relation_payload(9, "s", "k", b'f')), "drift"),
+        ];
+        for (event, why) in cases {
+            let (_, closes) = window_with(
+                &known,
+                &[xlog(relation_payload(1, "s", "a", b'f')), event],
+            );
+            assert_eq!(closes, [why]);
+        }
+    }
+
+    #[test]
+    fn a_keepalive_without_a_reply_request_does_not_close() {
+        let known = HashMap::new();
+        let (w, closes) = window_with(
+            &known,
+            &[
+                xlog(relation_payload(1, "s", "a", b'f')),
+                ReplicationEvent::KeepAlive {
+                    wal_end: Lsn(1),
+                    reply_requested: false,
+                    server_time_micros: 0,
+                },
+                xlog(relation_payload(2, "s", "b", b'f')),
+            ],
+        );
+        assert!(closes.is_empty(), "{closes:?}");
+        assert_eq!(w.candidates.len(), 2);
+    }
+
+    #[test]
+    fn an_identical_resend_of_a_known_relation_does_not_close() {
+        let p =
+            parse_relation(&relation_payload(9, "s", "k", b'f')[1..]).unwrap();
+        let known = HashMap::from([(
+            9,
+            RelationProjection::of(9, 'f', p.columns.as_deref().unwrap()),
+        )]);
+        let (w, closes) = window_with(
+            &known,
+            &[
+                xlog(relation_payload(1, "s", "a", b'f')),
+                xlog(relation_payload(9, "s", "k", b'f')),
+            ],
+        );
+        assert!(closes.is_empty(), "{closes:?}");
+        assert_eq!(w.candidates.len(), 1);
+    }
+
+    #[test]
+    fn the_window_closes_at_its_table_bound() {
+        let known = HashMap::new();
+        let events: Vec<ReplicationEvent> = (0..=WINDOW_TABLES as u32)
+            .map(|i| xlog(relation_payload(i + 1, "s", &format!("t{i}"), b'f')))
+            .collect();
+        let (w, closes) = window_with(&known, &events);
+        assert_eq!(closes, ["tables"]);
+        assert_eq!(w.candidates.len(), WINDOW_TABLES);
+    }
+}

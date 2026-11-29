@@ -216,6 +216,102 @@ LEFT JOIN pg_catalog.pg_replication_slots s ON s.slot_name = $1
 LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = s.active_pid
 "#;
 
+/// [`PROOF_SQL`] for many tables in ONE statement (one snapshot): the
+/// shared facts on every row, then per requested table, in request order,
+/// its ordinal, whether it exists and the same canonical inputs.
+/// `$1` slot, `$2` schemas, `$3` tables.
+const PROOF_BATCH_SQL: &str = r#"
+WITH req AS (
+    SELECT r.schema_name, r.table_name, r.ord
+    FROM unnest($2::text[], $3::text[]) WITH ORDINALITY
+        AS r (schema_name, table_name, ord)
+), rel AS (
+    SELECT req.ord, c.oid, c.relreplident::text AS relreplident
+    FROM req
+    JOIN pg_catalog.pg_namespace n ON n.nspname = req.schema_name
+    JOIN pg_catalog.pg_class c
+        ON c.relnamespace = n.oid AND c.relname = req.table_name
+), cols AS (
+    SELECT rel.ord, pg_catalog.json_agg(pg_catalog.json_build_object(
+        'name', a.attname,
+        'not_null', a.attnotnull,
+        'default', pg_catalog.pg_get_expr(d.adbin, d.adrelid),
+        'identity', NULLIF(a.attidentity::text, ''),
+        'generated', NULLIF(a.attgenerated::text, ''),
+        'type_text', pg_catalog.format_type(a.atttypid, a.atttypmod),
+        'type_schema', tn.nspname,
+        'type_name', t.typname,
+        'domain_not_null', CASE WHEN t.typtype = 'd' THEN t.typnotnull END
+    ) ORDER BY a.attnum)::text AS columns
+    FROM rel
+    JOIN pg_catalog.pg_attribute a
+        ON a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
+    JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+    JOIN pg_catalog.pg_namespace tn ON tn.oid = t.typnamespace
+    LEFT JOIN pg_catalog.pg_attrdef d
+        ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+    GROUP BY rel.ord
+), pk AS (
+    SELECT rel.ord, pg_catalog.json_agg(a.attname
+        ORDER BY pg_catalog.array_position(i.indkey::int2[], a.attnum))::text
+        AS pk
+    FROM rel
+    JOIN pg_catalog.pg_index i ON i.indrelid = rel.oid AND i.indisprimary
+    JOIN pg_catalog.pg_attribute a
+        ON a.attrelid = rel.oid AND a.attnum = ANY (i.indkey)
+    GROUP BY rel.ord
+), ri AS (
+    SELECT rel.ord, ic.relname::text AS relname
+    FROM rel
+    JOIN pg_catalog.pg_index i ON i.indrelid = rel.oid AND i.indisreplident
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+), facts AS (
+    SELECT
+        pg_catalog.pg_is_in_recovery() AS in_recovery,
+        (SELECT system_identifier::text FROM pg_catalog.pg_control_system())
+            AS system_identifier,
+        (SELECT oid::int8 FROM pg_catalog.pg_database
+         WHERE datname = pg_catalog.current_database()) AS database_oid,
+        s.active_pid,
+        a.backend_start::text AS backend_start,
+        a.application_name,
+        a.datid::int8 AS datid,
+        CASE WHEN pg_catalog.pg_is_in_recovery() THEN NULL
+             ELSE pg_catalog.pg_current_wal_lsn()::text END AS current_lsn
+    FROM (SELECT 1) one
+    LEFT JOIN pg_catalog.pg_replication_slots s ON s.slot_name = $1
+    LEFT JOIN pg_catalog.pg_stat_activity a ON a.pid = s.active_pid
+)
+SELECT
+    f.in_recovery, f.system_identifier, f.database_oid, f.active_pid,
+    f.backend_start, f.application_name, f.datid, f.current_lsn,
+    req.ord,
+    rel.oid IS NOT NULL,
+    coalesce(cols.columns, '[]'),
+    coalesce(pk.pk, '[]'),
+    rel.relreplident,
+    ri.relname
+FROM facts f
+CROSS JOIN req
+LEFT JOIN rel ON rel.ord = req.ord
+LEFT JOIN cols ON cols.ord = req.ord
+LEFT JOIN pk ON pk.ord = req.ord
+LEFT JOIN ri ON ri.ord = req.ord
+ORDER BY req.ord
+"#;
+
+/// Which of the requested tables exist (by request position), read before
+/// a batched capture's transaction so that its lock names only tables that
+/// can be locked. `$1` schemas, `$2` tables.
+const EXISTING_SQL: &str = r#"
+SELECT (r.ord - 1)::int8
+FROM unnest($1::text[], $2::text[]) WITH ORDINALITY
+    AS r (schema_name, table_name, ord)
+WHERE pg_catalog.to_regclass(
+    pg_catalog.quote_ident(r.schema_name) || '.'
+        || pg_catalog.quote_ident(r.table_name)) IS NOT NULL
+"#;
+
 /// The catalog session of a stream: one connection, reconnected after an
 /// error. Every read on it carries its own proof.
 pub(crate) struct CatalogSession {
@@ -311,7 +407,23 @@ async fn proven_read(
         .query_one(PROOF_SQL, &[&token.slot, &schema, &table])
         .await
         .map_err(|e| query_error("proof", e))?;
-    let facts = ProofFacts {
+    let facts = facts_of(&row);
+    if let Err(class) = check_proof(&facts, token, target) {
+        return Ok(Err(class));
+    }
+    if row.get::<_, i64>(8) == 0 {
+        return Ok(Ok(Read::Missing));
+    }
+    Ok(Ok(Read::Found {
+        attributes: attributes_of(&row, 9)?,
+        captured_lsn: facts.current_lsn,
+    }))
+}
+
+/// The shared proof facts, columns 0 to 7 of [`PROOF_SQL`] and
+/// [`PROOF_BATCH_SQL`].
+fn facts_of(row: &tokio_postgres::Row) -> ProofFacts {
+    ProofFacts {
         in_recovery: row.get(0),
         system_identifier: row
             .get::<_, Option<String>>(1)
@@ -326,32 +438,31 @@ async fn proven_read(
             .get::<_, Option<String>>(7)
             .and_then(|l| Lsn::parse(&l).ok())
             .unwrap_or(Lsn(0)),
-    };
-    if let Err(class) = check_proof(&facts, token, target) {
-        return Ok(Err(class));
     }
-    if row.get::<_, i64>(8) == 0 {
-        return Ok(Ok(Read::Missing));
-    }
+}
+
+/// A found table's canonical inputs: columns, primary key, replica identity
+/// and its index, from column `at` on.
+fn attributes_of(
+    row: &tokio_postgres::Row,
+    at: usize,
+) -> SourceResult<CatalogAttributes> {
     let columns: Vec<AnnotationColumn> = serde_json::from_str(
-        &row.get::<_, Option<String>>(9).unwrap_or_default(),
+        &row.get::<_, Option<String>>(at).unwrap_or_default(),
     )
     .map_err(|e| SourceError::Other(e.into()))?;
     let primary_key: Vec<String> = serde_json::from_str(
-        &row.get::<_, Option<String>>(10).unwrap_or_default(),
+        &row.get::<_, Option<String>>(at + 1).unwrap_or_default(),
     )
     .map_err(|e| SourceError::Other(e.into()))?;
-    Ok(Ok(Read::Found {
-        attributes: CatalogAttributes {
-            columns,
-            primary_key,
-            replica_identity: row
-                .get::<_, Option<String>>(11)
-                .unwrap_or_default(),
-            replica_identity_index: row.get(12),
-        },
-        captured_lsn: facts.current_lsn,
-    }))
+    Ok(CatalogAttributes {
+        columns,
+        primary_key,
+        replica_identity: row
+            .get::<_, Option<String>>(at + 2)
+            .unwrap_or_default(),
+        replica_identity_index: row.get(at + 3),
+    })
 }
 
 /// The stamp: one proven statement. A failed proof or an unreachable
@@ -511,12 +622,12 @@ async fn capture_steps(
         return Err(query_error("lock", e));
     }
     #[cfg(test)]
-    capture_hook::after(table, 0).await;
+    capture_hook::after(&token.slot, table, 0).await;
     // The first query takes the snapshot, after the lock.
     match proven_read(client, token, target, schema, table).await {
         Ok(Ok(read)) => {
             #[cfg(test)]
-            capture_hook::after(table, 1).await;
+            capture_hook::after(&token.slot, table, 1).await;
             client
                 .batch_execute("COMMIT")
                 .await
@@ -534,43 +645,245 @@ async fn capture_steps(
     }
 }
 
-/// Append an annotation unless the table's latest one has the same binding
-/// and content; keep the latest [`ANNOTATIONS_KEPT`]. Returns whether one was
-/// appended.
-pub(crate) async fn record_annotation(
-    backend: &ArcStorageBackend,
-    key: &SchemaKey,
+/// The test hook key of a batched capture's steps (see [`capture_hook`]).
+#[cfg(test)]
+pub(crate) const BATCH_HOOK: &str = "\0batch";
+
+/// The locked coherent capture of many tables at once (an activation
+/// window, `postgres_activation_window`): one REPEATABLE READ READ ONLY
+/// transaction takes every existing table's ACCESS SHARE lock (sorted by
+/// schema and table, so two batches never wait on each other in a cycle),
+/// then reads every table with [`PROOF_BATCH_SQL`] as its first query. The
+/// proof holds for every table when it holds once at `target`, the latest
+/// position of the batch's tables: its facts are the stream's, not a
+/// table's.
+///
+/// A table that does not exist is `Missing`, as in [`capture`]. A table
+/// dropped between the existence read and the lock, or created in between
+/// (found unlocked), spends an attempt. Bounds and outcomes are
+/// [`capture`]'s, for the batch as a whole: never a capture per table.
+pub(crate) async fn capture_batch(
+    session: &mut CatalogSession,
+    source_id: &str,
+    token: &StreamToken,
+    target: Lsn,
+    tables: &[(String, String)],
+) -> SourceResult<Vec<Read>> {
+    crate::catalog_probe::record_batch_capture(tables.len());
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut last = None;
+    let deadline = Instant::now() + PROOF_WAIT;
+    let mut attempt = 0;
+    while attempt < CAPTURE_ATTEMPTS {
+        let class = match capture_batch_once(session, token, target, tables)
+            .await
+        {
+            Ok(Ok(r)) => return Ok(r),
+            Ok(Err(class)) => class,
+            Err(SourceError::Connect { .. }) => "catalog_unreachable",
+            Err(e) => {
+                attempt += 1;
+                warn!(source_id, tables = tables.len(), attempt, error = %e, "batched catalog capture failed");
+                session.reset();
+                last = Some(e);
+                continue;
+            }
+        };
+        session.reset();
+        if Instant::now() >= deadline {
+            return Err(crate::incident_drafts::catalog_visibility_unproven(
+                source_id,
+                &token.slot,
+                &target.to_string(),
+                class,
+            ));
+        }
+        tokio::time::sleep(PROOF_RETRY).await;
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+async fn capture_batch_once(
+    session: &mut CatalogSession,
+    token: &StreamToken,
+    target: Lsn,
+    tables: &[(String, String)],
+) -> SourceResult<Result<Vec<Read>, &'static str>> {
+    let client = session.client().await?;
+    let schemas: Vec<&str> = tables.iter().map(|(s, _)| s.as_str()).collect();
+    let names: Vec<&str> = tables.iter().map(|(_, t)| t.as_str()).collect();
+    let existing: Vec<usize> = client
+        .query(EXISTING_SQL, &[&schemas, &names])
+        .await
+        .map_err(|e| query_error("existence", e))?
+        .iter()
+        .map(|r| r.get::<_, i64>(0) as usize)
+        .collect();
+    let mut locked: Vec<&(String, String)> =
+        existing.iter().filter_map(|i| tables.get(*i)).collect();
+    locked.sort();
+    locked.dedup();
+    let mut cancel = CancelOnDrop(Some(client.cancel_token()));
+    let mut begin = format!(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
+         SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'; \
+         SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"
+    );
+    if !locked.is_empty() {
+        let list = locked
+            .iter()
+            .map(|(s, t)| format!("{}.{}", quote_ident(s), quote_ident(t)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        begin.push_str(&format!(
+            "; LOCK TABLE ONLY {list} IN ACCESS SHARE MODE"
+        ));
+    }
+    let r = capture_batch_steps(
+        client, &begin, token, target, tables, &schemas, &names, &existing,
+    )
+    .await;
+    if r.is_ok() {
+        cancel.0 = None;
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn capture_batch_steps(
+    client: &tokio_postgres::Client,
+    begin: &str,
+    token: &StreamToken,
+    target: Lsn,
+    tables: &[(String, String)],
+    schemas: &[&str],
+    names: &[&str],
+    existing: &[usize],
+) -> SourceResult<Result<Vec<Read>, &'static str>> {
+    if let Err(e) = client.batch_execute(begin).await {
+        let _ = client.batch_execute("ROLLBACK").await;
+        // A table dropped since the existence read: an attempt.
+        return Err(query_error("lock", e));
+    }
+    #[cfg(test)]
+    capture_hook::after(&token.slot, BATCH_HOOK, 0).await;
+    let rows = match client
+        .query(PROOF_BATCH_SQL, &[&token.slot, &schemas, &names])
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(query_error("proof", e));
+        }
+    };
+    let outcome = batch_reads(&rows, token, target, tables.len(), existing);
+    match outcome {
+        Ok(Ok(reads)) => {
+            #[cfg(test)]
+            capture_hook::after(&token.slot, BATCH_HOOK, 1).await;
+            client
+                .batch_execute("COMMIT")
+                .await
+                .map_err(|e| query_error("commit", e))?;
+            Ok(Ok(reads))
+        }
+        other => {
+            let _ = client.batch_execute("ROLLBACK").await;
+            other
+        }
+    }
+}
+
+/// The reads of a [`PROOF_BATCH_SQL`] answer: the proof checked once, then
+/// one read per requested table in request order.
+fn batch_reads(
+    rows: &[tokio_postgres::Row],
+    token: &StreamToken,
+    target: Lsn,
+    requested: usize,
+    existing: &[usize],
+) -> SourceResult<Result<Vec<Read>, &'static str>> {
+    let Some(first) = rows.first() else {
+        return Err(SourceError::Other(anyhow::anyhow!(
+            "catalog batch proof: no row"
+        )));
+    };
+    let facts = facts_of(first);
+    if let Err(class) = check_proof(&facts, token, target) {
+        return Ok(Err(class));
+    }
+    if rows.len() != requested {
+        return Err(SourceError::Other(anyhow::anyhow!(
+            "catalog batch proof: {} rows for {requested} tables",
+            rows.len()
+        )));
+    }
+    let mut reads = Vec::with_capacity(requested);
+    for (i, row) in rows.iter().enumerate() {
+        if row.get::<_, i64>(8) != i as i64 + 1 {
+            return Err(SourceError::Other(anyhow::anyhow!(
+                "catalog batch proof: rows out of order"
+            )));
+        }
+        if !row.get::<_, bool>(9) {
+            reads.push(Read::Missing);
+            continue;
+        }
+        if !existing.contains(&i) {
+            // Created after the existence read, so not locked: an attempt.
+            return Err(SourceError::Other(anyhow::anyhow!(
+                "catalog batch capture: a table appeared during the capture"
+            )));
+        }
+        reads.push(Read::Found {
+            attributes: attributes_of(row, 10)?,
+            captured_lsn: facts.current_lsn,
+        });
+    }
+    Ok(Ok(reads))
+}
+
+/// Whether the stored annotation `latest` already records this binding
+/// and content (nothing to append).
+pub(crate) fn annotation_is_current(
+    latest: &[u8],
+    binding_digest: &str,
+    content_digest: &str,
+) -> anyhow::Result<bool> {
+    let latest: AnnotationRecord = serde_json::from_slice(latest)?;
+    Ok(latest.binding_digest == binding_digest
+        && latest.content_digest == content_digest)
+}
+
+/// The annotation record of one capture, as stored.
+pub(crate) fn annotation_record(
     binding_digest: &str,
     attributes: &CatalogAttributes,
     captured_lsn: Lsn,
-) -> anyhow::Result<bool> {
-    let stream = key.backend_key();
-    let content_digest = attributes.digest();
-    if let Some((_, bytes)) = backend.log_latest(ANNOTATION_NS, &stream).await?
-    {
-        let latest: AnnotationRecord = serde_json::from_slice(&bytes)?;
-        if latest.binding_digest == binding_digest
-            && latest.content_digest == content_digest
-        {
-            return Ok(false);
-        }
-    }
-    let record = AnnotationRecord {
+) -> AnnotationRecord {
+    AnnotationRecord {
         binding_digest: binding_digest.to_string(),
         captured_lsn: captured_lsn.to_string(),
         captured_at: chrono::Utc::now().to_rfc3339(),
         provenance: "catalog_at_capture".into(),
-        content_digest,
+        content_digest: attributes.digest(),
         attributes: attributes.clone(),
-    };
-    backend
-        .log_append(ANNOTATION_NS, &stream, &serde_json::to_vec(&record)?)
-        .await?;
-    // Retention: a failure leaves extra records, retried at the next append.
+    }
+}
+
+/// Keep a table's latest [`ANNOTATIONS_KEPT`] annotations. A failure leaves
+/// extra records, retried at the next append.
+pub(crate) async fn retain_annotations(
+    backend: &ArcStorageBackend,
+    stream: &str,
+) {
     if let Err(e) = backend
         .log_truncate(
             ANNOTATION_NS,
-            &stream,
+            stream,
             LogTruncateRequest {
                 older_than_ms: None,
                 pin_seq: u64::MAX,
@@ -582,11 +895,34 @@ pub(crate) async fn record_annotation(
     {
         warn!(error = %e, "annotation retention failed; retried at the next append");
     }
+}
+
+/// Append an annotation unless the table's latest one has the same binding
+/// and content; keep the latest [`ANNOTATIONS_KEPT`]. Returns whether one was
+/// appended.
+pub(crate) async fn record_annotation(
+    backend: &ArcStorageBackend,
+    key: &SchemaKey,
+    binding_digest: &str,
+    attributes: &CatalogAttributes,
+    captured_lsn: Lsn,
+) -> anyhow::Result<bool> {
+    let stream = key.backend_key();
+    if let Some((_, bytes)) = backend.log_latest(ANNOTATION_NS, &stream).await?
+        && annotation_is_current(&bytes, binding_digest, &attributes.digest())?
+    {
+        return Ok(false);
+    }
+    let record = annotation_record(binding_digest, attributes, captured_lsn);
+    backend
+        .log_append(ANNOTATION_NS, &stream, &serde_json::to_vec(&record)?)
+        .await?;
+    retain_annotations(backend, &stream).await;
     Ok(true)
 }
 
 /// Test hook between the capture's statements (after the lock: 0; after the
-/// proven read, before COMMIT: 1), keyed by table.
+/// proven read, before COMMIT: 1), keyed by slot and table.
 #[cfg(test)]
 pub(crate) mod capture_hook {
     use std::collections::HashMap;
@@ -603,16 +939,22 @@ pub(crate) mod capture_hook {
         HOOKS.get_or_init(Default::default)
     }
 
-    pub(crate) fn set(table: &str, hook: Hook) {
-        hooks().lock().unwrap().insert(table.to_string(), hook);
+    // Scoped by slot so concurrent tests on one server never run each
+    // other's hooks.
+    fn key(slot: &str, table: &str) -> String {
+        format!("{slot}\0{table}")
     }
 
-    pub(crate) fn clear(table: &str) {
-        hooks().lock().unwrap().remove(table);
+    pub(crate) fn set(slot: &str, table: &str, hook: Hook) {
+        hooks().lock().unwrap().insert(key(slot, table), hook);
     }
 
-    pub(crate) async fn after(table: &str, step: u8) {
-        let hook = hooks().lock().unwrap().get(table).cloned();
+    pub(crate) fn clear(slot: &str, table: &str) {
+        hooks().lock().unwrap().remove(&key(slot, table));
+    }
+
+    pub(crate) async fn after(slot: &str, table: &str, step: u8) {
+        let hook = hooks().lock().unwrap().get(&key(slot, table)).cloned();
         if let Some(h) = hook {
             h(step).await;
         }
@@ -780,7 +1122,17 @@ mod live {
                     "database system is ready",
                 ))
                 .with_env_var("POSTGRES_PASSWORD", "pw")
-                .with_cmd(vec!["postgres", "-c", "wal_level=logical"])
+                // Every fixture keeps a slot and a walsender; allow one per
+                // test with headroom.
+                .with_cmd(vec![
+                    "postgres",
+                    "-c",
+                    "wal_level=logical",
+                    "-c",
+                    "max_replication_slots=32",
+                    "-c",
+                    "max_wal_senders=32",
+                ])
                 .gate_owned()
                 .start()
                 .await
@@ -988,6 +1340,7 @@ mod live {
             let (slot2, other) = (slot.clone(), Arc::new(other));
             let observer = Arc::new(observer);
             capture_hook::set(
+                &fx.token.slot,
                 "t",
                 Arc::new(move |s| {
                     let (slot, other, observer, ddl) = (
@@ -1024,7 +1377,7 @@ mod live {
                 }),
             );
             let before = names(&fx.capture("t").await.unwrap());
-            capture_hook::clear("t");
+            capture_hook::clear(&fx.token.slot, "t");
             assert!(
                 !before.contains(&format!("c{step}")),
                 "step {step}: {before:?}"
@@ -1076,6 +1429,7 @@ mod live {
         let other = Arc::new(fx.other().await);
         let o = other.clone();
         capture_hook::set(
+            &fx.token.slot,
             "t",
             Arc::new(move |s| {
                 let o = o.clone();
@@ -1103,7 +1457,7 @@ mod live {
             }),
         );
         let r = fx.capture("t").await;
-        capture_hook::clear("t");
+        capture_hook::clear(&fx.token.slot, "t");
         assert_eq!(names(&r.unwrap()), ["id", "v"]);
     }
 
@@ -1126,6 +1480,7 @@ mod live {
         let done = Arc::new(AtomicU32::new(0));
         let (k, d) = (killer.clone(), done.clone());
         capture_hook::set(
+            &fx.token.slot,
             "t",
             Arc::new(move |s| {
                 let (k, d) = (k.clone(), d.clone());
@@ -1144,7 +1499,7 @@ mod live {
             }),
         );
         let r = fx.capture("t").await;
-        capture_hook::clear("t");
+        capture_hook::clear(&fx.token.slot, "t");
         assert_eq!(names(&r.unwrap()), ["id", "v"]);
         assert!(done.load(Ordering::SeqCst) >= 2, "a second attempt ran");
     }
@@ -1209,5 +1564,157 @@ mod live {
         let r = stamp(&mut fx.session, "src", &token, far, "public", "t").await;
         let msg = format!("{:#}", r.unwrap_err());
         assert!(msg.contains("behind_target"), "{msg}");
+    }
+
+    fn tables(names: &[&str]) -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|t| ("public".to_string(), t.to_string()))
+            .collect()
+    }
+
+    /// One batched capture reads, per table, exactly what a capture of that
+    /// table alone reads (a missing table is `Missing`), at one position.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_batched_capture_reads_what_single_captures_read() {
+        let mut fx = Fx::new("cc_batch").await;
+        let single: Vec<Read> = vec![
+            fx.capture("u").await.unwrap(),
+            fx.capture("gone").await.unwrap(),
+            fx.capture("t").await.unwrap(),
+        ];
+        let (token, target) = (fx.token.clone(), fx.lsn().await);
+        let batch = capture_batch(
+            &mut fx.session,
+            "src",
+            &token,
+            target,
+            &tables(&["u", "gone", "t"]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch.len(), 3);
+        let attrs = |r: &Read| match r {
+            Read::Found { attributes, .. } => Some(attributes.clone()),
+            Read::Missing => None,
+        };
+        for (b, s) in batch.iter().zip(&single) {
+            assert_eq!(attrs(b), attrs(s));
+        }
+        assert_eq!(batch[1], Read::Missing);
+        let lsns: Vec<Lsn> = batch
+            .iter()
+            .filter_map(|r| match r {
+                Read::Found { captured_lsn, .. } => Some(*captured_lsn),
+                Read::Missing => None,
+            })
+            .collect();
+        assert!(
+            lsns.iter().all(|l| *l == lsns[0] && *l >= target),
+            "{lsns:?}"
+        );
+    }
+
+    /// The batch holds every table's ACCESS SHARE lock before its read, and
+    /// releases them all at its end.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_batched_capture_locks_every_table() {
+        let mut fx = Fx::new("cc_batch_lock").await;
+        let observer = Arc::new(fx.other().await);
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let (o, s) = (observer.clone(), seen.clone());
+        capture_hook::set(
+            &fx.token.slot,
+            BATCH_HOOK,
+            Arc::new(move |step| {
+                let (o, s) = (o.clone(), s.clone());
+                Box::pin(async move {
+                    if step != 0 {
+                        return;
+                    }
+                    let n: i64 = o
+                        .query_one(
+                            "SELECT count(*) FROM pg_locks l JOIN pg_class c \
+                             ON c.oid = l.relation WHERE c.relname IN ('t', 'u') \
+                             AND l.mode = 'AccessShareLock' AND l.granted \
+                             AND l.pid <> pg_backend_pid()",
+                            &[],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    *s.lock().unwrap() = Some(n);
+                })
+            }),
+        );
+        let (token, target) = (fx.token.clone(), fx.lsn().await);
+        let r = capture_batch(
+            &mut fx.session,
+            "src",
+            &token,
+            target,
+            &tables(&["u", "t"]),
+        )
+        .await;
+        capture_hook::clear(&fx.token.slot, BATCH_HOOK);
+        assert_eq!(r.unwrap().len(), 2);
+        assert_eq!(*seen.lock().unwrap(), Some(2), "both tables locked");
+        let left: i64 = observer
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c \
+                 ON c.oid = l.relation WHERE c.relname IN ('t', 'u') \
+                 AND l.pid <> pg_backend_pid()",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 0, "released at the end");
+    }
+
+    /// A lock the batch cannot take within its timeout fails the whole batch
+    /// closed: no table is read alone instead.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_batched_capture_fails_closed_on_a_lock_timeout() {
+        let mut fx = Fx::new("cc_batch_fail").await;
+        let holder = fx.other().await;
+        holder
+            .batch_execute("BEGIN; LOCK TABLE u IN ACCESS EXCLUSIVE MODE")
+            .await
+            .unwrap();
+        let (token, target) = (fx.token.clone(), fx.lsn().await);
+        let r = capture_batch(
+            &mut fx.session,
+            "src",
+            &token,
+            target,
+            &tables(&["t", "u"]),
+        )
+        .await;
+        assert!(r.is_err(), "{r:?}");
+        holder.batch_execute("ROLLBACK").await.unwrap();
+    }
+
+    /// The batch refuses another walsender's nonce like a single capture.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_batched_capture_refuses_a_stale_nonce() {
+        let mut fx = Fx::new("cc_batch_proof").await;
+        let mut stale = fx.token.clone();
+        stale.walsender.application_name = "deltaforge:stale".into();
+        let target = fx.lsn().await;
+        let r = capture_batch(
+            &mut fx.session,
+            "src",
+            &stale,
+            target,
+            &tables(&["t"]),
+        )
+        .await;
+        let msg = format!("{:#}", r.unwrap_err());
+        assert!(msg.contains("walsender_nonce_mismatch"), "{msg}");
     }
 }

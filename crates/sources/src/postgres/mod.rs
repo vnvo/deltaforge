@@ -53,6 +53,7 @@ use postgres_slot_owner::prepare_snapshot_slot_anchor;
 pub mod postgres_object;
 pub mod postgres_publication;
 
+mod postgres_activation_window;
 mod postgres_builtin_types;
 mod postgres_catalog_capture;
 pub mod postgres_decode;
@@ -428,6 +429,15 @@ pub(crate) struct RunCtx {
     /// run's own raises and resolves (one pipeline instance owns them).
     pub(crate) open_annotation_incidents:
         Option<std::collections::HashSet<String>>,
+    /// Events an activation window read ahead, dispatched in order before
+    /// the stream is read again (`postgres_activation_window`).
+    pub(crate) lookahead:
+        std::collections::VecDeque<postgres_activation_window::Queued>,
+    /// What ended a window's read ahead, returned once its queue is
+    /// dispatched.
+    pub(crate) deferred: Option<postgres_activation_window::Deferred>,
+    /// Window tables' decisions, by relation, taken by their dispatch.
+    pub(crate) prepared: HashMap<u32, postgres_activation_window::Prepared>,
 }
 
 impl RunCtx {
@@ -1830,6 +1840,9 @@ impl PostgresSource {
             ),
             catalog_digests: HashMap::new(),
             open_annotation_incidents: None,
+            lookahead: Default::default(),
+            deferred: None,
+            prepared: HashMap::new(),
         };
         ctx.refresh_stamp();
 
@@ -1956,7 +1969,9 @@ impl PostgresSource {
             // and apply the Stage-B swap only at a whole-transaction boundary.
             if let Some(rt) = rotation.as_mut() {
                 rt.drive_preflight(&ctx);
-                if ctx.current_tx_id.is_none() {
+                // Never while a window's queue waits: the replacement stream
+                // would send its events again.
+                if ctx.current_tx_id.is_none() && ctx.lookahead.is_empty() {
                     // A CloseUncertain/FailedClosed outcome returns an error from
                     // this block (gate 6). After join, `loop_result?` re-propagates
                     // it before the teardown checkpoint put, so the checkpoint never
@@ -1991,14 +2006,27 @@ impl PostgresSource {
             // The read future is dropped when the rotation or feedback arm fires; both
             // are cancellation-safe (the mpsc receiver keeps any buffered event and the
             // client lock is released), so the next iteration simply reads again.
-            let event_result = match rotation.as_mut() {
+            // An activation window's queue first, in order; then what ended
+            // its read ahead.
+            let event_result = if let Some(q) = ctx.lookahead.pop_front() {
+                postgres_activation_window::dispatch(&mut ctx, q.event, q.may_open)
+                    .await
+            } else if let Some(d) = ctx.deferred.take() {
+                match d {
+                    postgres_activation_window::Deferred::Ended => {
+                        info!(source_id = %self.id, "replication stream ended");
+                        break;
+                    }
+                    postgres_activation_window::Deferred::Control(c) => Err(c),
+                }
+            } else { match rotation.as_mut() {
                 // Idle-source wakeup: race the read against rotation activity so a
                 // rotation applies even when no events are flowing.
                 Some(rt) => {
                     tokio::select! {
                         r = read_next_event(&ctx) => match r {
                             Ok(Some(event)) => {
-                                dispatch_event(&mut ctx, event).await
+                                postgres_activation_window::dispatch(&mut ctx, event, true).await
                             }
                             Ok(None) => {
                                 info!(source_id = %self.id, "replication stream ended");
@@ -2014,7 +2042,7 @@ impl PostgresSource {
                     tokio::select! {
                         r = read_next_event(&ctx) => match r {
                             Ok(Some(event)) => {
-                                dispatch_event(&mut ctx, event).await
+                                postgres_activation_window::dispatch(&mut ctx, event, true).await
                             }
                             Ok(None) => {
                                 info!(source_id = %self.id, "replication stream ended");
@@ -2025,7 +2053,7 @@ impl PostgresSource {
                         _ = wal_feedback.wait_due() => continue,
                     }
                 }
-            };
+            } };
 
             match event_result {
                 Ok(()) => {}
@@ -2065,6 +2093,11 @@ impl PostgresSource {
                         .await;
                 }
                 Err(LoopControl::Reconnect) => {
+                    // The new stream sends everything after the last commit
+                    // again, Relations included.
+                    ctx.lookahead.clear();
+                    ctx.deferred = None;
+                    ctx.prepared.clear();
                     let delay = ctx.retry.next_backoff();
                     warn!(
                         source_id = %self.id,
