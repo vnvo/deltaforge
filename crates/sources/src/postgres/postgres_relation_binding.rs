@@ -124,12 +124,7 @@ pub(crate) async fn latest_binding(
     else {
         return Ok(None);
     };
-    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
-        corrupt(format!(
-            "relation binding of {}.{} is unreadable: {e}",
-            key.db, key.table
-        ))
-    })
+    parse_binding(key, &bytes).map(Some)
 }
 
 /// Outcome of a table's first Relation in a run, compared with what is
@@ -155,7 +150,36 @@ pub(crate) async fn first_resolution(
     projection: &RelationProjection,
     event: &PgEventSchema,
 ) -> SourceResult<FirstResolution> {
-    if let Some(b) = latest_binding(backend, key).await? {
+    let binding = latest_binding(backend, key).await?;
+    first_resolution_from(registry, key, projection, event, binding, None).await
+}
+
+/// A binding's stored bytes, parsed.
+pub(crate) fn parse_binding(
+    key: &SchemaKey,
+    bytes: &[u8],
+) -> SourceResult<RelationBinding> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        corrupt(format!(
+            "relation binding of {}.{} is unreadable: {e}",
+            key.db, key.table
+        ))
+    })
+}
+
+/// [`first_resolution`] from the table's latest binding as already read
+/// (an activation window reads every table's in one batch). `no_history`
+/// is `Some(true)` when the same read found the registry stream empty, so
+/// the registry is not read again.
+pub(crate) async fn first_resolution_from(
+    registry: &DurableSchemaRegistry,
+    key: &SchemaKey,
+    projection: &RelationProjection,
+    event: &PgEventSchema,
+    binding: Option<RelationBinding>,
+    no_history: Option<bool>,
+) -> SourceResult<FirstResolution> {
+    if let Some(b) = binding {
         let Some(previous) = b.projection() else {
             return Err(corrupt(format!(
                 "relation binding of {}.{} has an invalid replica identity",
@@ -175,6 +199,9 @@ pub(crate) async fn first_resolution(
                 describe(projection)
             ))
         });
+    }
+    if no_history == Some(true) {
+        return Ok(FirstResolution::NoDrift);
     }
     let Some(latest) =
         registry.get_latest(key).await.map_err(SourceError::Other)?
