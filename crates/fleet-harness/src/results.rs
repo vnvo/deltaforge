@@ -29,6 +29,9 @@ pub struct Environment {
     pub memory_bytes: Option<u64>,
     /// MySQL settings per server (design R11).
     pub mysql: BTreeMap<String, BTreeMap<String, String>>,
+    /// PostgreSQL settings per server (a PostgreSQL topology).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub postgres: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Environment {
@@ -56,6 +59,7 @@ impl Environment {
                 })
                 .map(|kb| kb * 1024),
             mysql: BTreeMap::new(),
+            postgres: BTreeMap::new(),
         }
     }
 }

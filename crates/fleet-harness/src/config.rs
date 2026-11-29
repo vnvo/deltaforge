@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use crate::topology::Dialect;
+
 /// Where a value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,6 +276,18 @@ pub struct Topology {
     /// per database, far less disk per empty table).
     #[serde(default)]
     pub tablespace: TablespaceLayout,
+    /// The servers' engine: `mysql` (the default) or `postgres`. On
+    /// PostgreSQL a server is one database (`postgres_database`) whose
+    /// schemas play the customer databases.
+    #[serde(default)]
+    pub dialect: Dialect,
+    /// The PostgreSQL database holding the fixture's schemas.
+    #[serde(default = "default_pg_database")]
+    pub postgres_database: String,
+}
+
+fn default_pg_database() -> String {
+    "fleet".into()
 }
 
 #[derive(
@@ -695,6 +709,75 @@ impl RunConfig {
         if let Some(n) = &self.neighbour {
             n.validate(&self.topology.database_prefix)?;
         }
+        if self.topology.dialect == Dialect::Postgres {
+            self.validate_postgres()?;
+        }
+        Ok(())
+    }
+
+    /// What the harness runs on PostgreSQL today: the fixture and the
+    /// traffic scenarios F0, F1, D1 and D2. Anything else is refused rather
+    /// than run with MySQL-only steps.
+    fn validate_postgres(&self) -> Result<()> {
+        let t = &self.topology;
+        let plain = |s: &str| {
+            !s.is_empty()
+                && s.chars().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'
+                })
+                && !s.starts_with(|c: char| c.is_ascii_digit())
+        };
+        if !plain(&t.postgres_database) {
+            bail!(
+                "topology.postgres_database must be a plain lower-case identifier, got {:?}",
+                t.postgres_database
+            );
+        }
+        if t.tablespace != TablespaceLayout::FilePerTable {
+            bail!("topology.tablespace is MySQL-only (PostgreSQL topology)");
+        }
+        if t.redo_log_capacity_max_bytes.is_some() {
+            bail!(
+                "topology.redo_log_capacity_max_bytes is MySQL-only (PostgreSQL topology)"
+            );
+        }
+        if !matches!(self.run.scenario.as_str(), "F0" | "F1" | "D1" | "D2") {
+            bail!(
+                "scenario {} is not supported on a PostgreSQL topology (F0, F1, D1, D2 are)",
+                self.run.scenario
+            );
+        }
+        if self
+            .ddl
+            .migration_statements
+            .as_ref()
+            .is_some_and(|p| p.value > 0)
+            || self
+                .ddl
+                .single_customer_ddl_per_hour
+                .as_ref()
+                .is_some_and(|p| p.value > 0.0)
+        {
+            bail!(
+                "ddl migrations are not supported on a PostgreSQL topology yet"
+            );
+        }
+        let l = &self.lifecycle;
+        if l.onboard_per_hour.as_ref().is_some_and(|p| p.value > 0.0)
+            || l.offboard_per_hour.as_ref().is_some_and(|p| p.value > 0.0)
+        {
+            bail!(
+                "lifecycle onboarding/offboarding is not supported on a PostgreSQL topology (the publication is fixed)"
+            );
+        }
+        if self.neighbour.is_some() {
+            bail!("the neighbour workload is not ported to PostgreSQL yet");
+        }
+        if self.deltaforge.proof_trace.is_some() {
+            bail!(
+                "deltaforge.proof_trace collection reads MySQL binary logs; unset it on a PostgreSQL topology"
+            );
+        }
         Ok(())
     }
 
@@ -833,6 +916,68 @@ pub(crate) mod tests {
         assert!(cfg.proof_trace_required());
         cfg.deltaforge.proof_trace = None;
         assert!(!cfg.proof_trace_required(), "nothing requested");
+    }
+
+    /// A PostgreSQL topology parses with its database, and is refused with
+    /// what the harness does not support on PostgreSQL yet, instead of
+    /// running MySQL-only steps against it.
+    #[test]
+    fn a_postgres_topology_refuses_what_is_mysql_only() {
+        let mut cfg: RunConfig = serde_yaml::from_str(EXAMPLE).unwrap();
+        assert_eq!(cfg.topology.dialect, Dialect::Mysql, "MySQL by default");
+        let pg: Topology = serde_yaml::from_str(
+            "{dialect: postgres, postgres_database: fleet, servers: [{name: p1, host: 127.0.0.1, port: 5432}], \
+             admin_user: postgres, admin_password: pw, databases_per_server: 2, tables_per_database: 5}",
+        )
+        .unwrap();
+        assert_eq!(pg.postgres_database, "fleet");
+        cfg.topology = pg;
+        cfg.run.scenario = "F0".into();
+        cfg.ddl = Ddl::default();
+        cfg.lifecycle = Lifecycle::default();
+        cfg.deltaforge.proof_trace = None;
+        cfg.validate().unwrap();
+        let bad = |f: &dyn Fn(&mut RunConfig)| {
+            let mut c = cfg.clone();
+            f(&mut c);
+            c.validate().unwrap_err().to_string()
+        };
+        assert!(
+            bad(&|c| c.topology.tablespace =
+                TablespaceLayout::GeneralPerDatabase)
+            .contains("tablespace")
+        );
+        assert!(
+            bad(&|c| c.topology.redo_log_capacity_max_bytes = Some(1))
+                .contains("redo")
+        );
+        assert!(bad(&|c| c.run.scenario = "S7".into()).contains("S7"));
+        assert!(
+            bad(&|c| c.deltaforge.proof_trace =
+                Some(TraceSource::File { path: "x".into() }))
+            .contains("proof_trace")
+        );
+        assert!(
+            bad(&|c| c.ddl.migration_statements = Some(Param::owner(1)))
+                .contains("migration")
+        );
+        assert!(
+            bad(&|c| c.lifecycle.onboard_per_hour = Some(Param::owner(1.0)))
+                .contains("lifecycle")
+        );
+        assert!(
+            bad(&|c| c.topology.postgres_database = "a-b".into())
+                .contains("postgres_database")
+        );
+        for ok in ["F0", "F1", "D1", "D2"] {
+            let mut c = cfg.clone();
+            c.run.scenario = ok.into();
+            if ok == "F1" {
+                c.traffic.rate_steps = Some(vec![10.0]);
+                c.traffic.peak_fraction = Param::owner(0.0);
+            }
+            c.validate().unwrap_or_else(|e| panic!("{ok}: {e:#}"));
+        }
     }
 
     /// A neighbour section parses and is checked: it must stay outside the

@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use fleet_harness::config::{RunClass, RunConfig};
 use fleet_harness::run::{RunOptions, sweep};
-use fleet_harness::{deltaforge, fixture, store, topology};
+use fleet_harness::topology::Dialect;
+use fleet_harness::{deltaforge, fixture, pgfixture, store, topology};
 
 #[derive(Parser)]
 #[command(about = "Single-instance MySQL fleet qualification harness")]
@@ -126,9 +127,19 @@ async fn main() -> Result<()> {
             let n = servers.unwrap_or(cfg.topology.servers.len());
             let build = async {
                 for s in &cfg.topology.servers[..n] {
-                    let r = fixture::build(&cfg, s, concurrency, true, grow)
-                        .await
-                        .with_context(|| format!("fixture on {}", s.name))?;
+                    let r = match cfg.topology.dialect {
+                        Dialect::Mysql => {
+                            fixture::build(&cfg, s, concurrency, true, grow).await
+                        }
+                        Dialect::Postgres => {
+                            anyhow::ensure!(
+                                !grow,
+                                "--grow: a PostgreSQL fixture's registered publication cannot change"
+                            );
+                            pgfixture::build(&cfg, s, concurrency, true).await
+                        }
+                    }
+                    .with_context(|| format!("fixture on {}", s.name))?;
                     println!("{}", serde_json::to_string(&r)?);
                 }
                 anyhow::Ok(())

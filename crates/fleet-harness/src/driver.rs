@@ -31,6 +31,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder};
+
+use crate::topology::Dialect;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::Serialize;
@@ -178,6 +180,9 @@ pub struct ServerCtx {
     pub index: u16,
     pub server: Server,
     pub opts: Opts,
+    /// The servers' engine, and on PostgreSQL the writers' connection string.
+    pub dialect: Dialect,
+    pub pg_dsn: String,
     pub naming: Naming,
     pub templates: Arc<Vec<Template>>,
     /// Where onboarded databases put their tables, as the fixture does.
@@ -220,6 +225,15 @@ impl ServerCtx {
             index,
             server: server.clone(),
             opts,
+            dialect: t.dialect,
+            pg_dsn: format!(
+                "host={} port={} user={} password={} dbname={}",
+                server.host,
+                server.port,
+                t.admin_user,
+                t.admin_password,
+                t.postgres_database
+            ),
             naming: Naming {
                 database_prefix: t.database_prefix.clone(),
             },
@@ -384,8 +398,19 @@ struct RowWrite<'a> {
     extra: Option<(&'a str, i64)>,
 }
 
-/// The INSERT of a full row of template `t`.
+/// The INSERT of a full row of template `t` (MySQL).
 fn insert_sql(
+    db: &str,
+    table: &str,
+    t: &Template,
+    row: &RowWrite<'_>,
+) -> String {
+    insert_sql_for(Dialect::Mysql, db, table, t, row)
+}
+
+/// The INSERT of a full row of template `t` in dialect `d`.
+fn insert_sql_for(
+    d: Dialect,
     db: &str,
     table: &str,
     t: &Template,
@@ -398,9 +423,9 @@ fn insert_sql(
         payload,
         extra,
     } = *row;
-    let mut cols = vec!["`id`", "`version`", "`committed_at`", "`payload`"]
+    let mut cols = ["id", "version", "committed_at", "payload"]
         .into_iter()
-        .map(String::from)
+        .map(|c| d.ident(c))
         .collect::<Vec<_>>();
     let mut vals = vec![
         id.to_string(),
@@ -409,18 +434,139 @@ fn insert_sql(
         format!("'{payload}'"),
     ];
     for (c, k) in &t.columns {
-        cols.push(format!("`{c}`"));
+        cols.push(d.ident(c));
         vals.push(k.literal(version));
     }
     if let Some((c, v)) = extra {
-        cols.push(format!("`{c}`"));
+        cols.push(d.ident(c));
         vals.push(v.to_string());
     }
     format!(
-        "INSERT INTO `{db}`.`{table}` ({}) VALUES ({})",
+        "INSERT INTO {} ({}) VALUES ({})",
+        d.quote(db, table),
         cols.join(", "),
         vals.join(", ")
     )
+}
+
+/// The version stamp of an update (and of the update before a delete).
+fn stamp_sql(
+    d: Dialect,
+    db: &str,
+    table: &str,
+    id: u64,
+    version: u64,
+    at: i64,
+) -> String {
+    format!(
+        "UPDATE {} SET {} = {version}, {} = '{}' WHERE {} = {id}",
+        d.quote(db, table),
+        d.ident("version"),
+        d.ident("committed_at"),
+        sql_time(at),
+        d.ident("id")
+    )
+}
+
+fn delete_sql(d: Dialect, db: &str, table: &str, id: u64) -> String {
+    format!(
+        "DELETE FROM {} WHERE {} = {id}",
+        d.quote(db, table),
+        d.ident("id")
+    )
+}
+
+/// The read-back of a row's version (reconciliation).
+fn version_sql(d: Dialect, db: &str, table: &str, id: u64) -> String {
+    format!(
+        "SELECT {} FROM {} WHERE {} = {id}",
+        d.ident("version"),
+        d.quote(db, table),
+        d.ident("id")
+    )
+}
+
+/// One transaction of `statements`, as one round trip.
+fn transaction(d: Dialect, statements: &[String]) -> String {
+    let begin = match d {
+        Dialect::Mysql => "START TRANSACTION",
+        Dialect::Postgres => "BEGIN",
+    };
+    format!("{begin}; {}; COMMIT", statements.join("; "))
+}
+
+/// A writer's connection: MySQL or PostgreSQL.
+pub enum DbConn {
+    Mysql(Conn),
+    Postgres(tokio_postgres::Client),
+}
+
+impl DbConn {
+    pub async fn connect(ctx: &ServerCtx) -> Result<DbConn> {
+        match ctx.dialect {
+            Dialect::Mysql => {
+                Ok(DbConn::Mysql(Conn::new(ctx.opts.clone()).await?))
+            }
+            Dialect::Postgres => {
+                let (c, conn) =
+                    tokio_postgres::connect(&ctx.pg_dsn, tokio_postgres::NoTls)
+                        .await?;
+                tokio::spawn(conn);
+                Ok(DbConn::Postgres(c))
+            }
+        }
+    }
+
+    fn dialect(&self) -> Dialect {
+        match self {
+            DbConn::Mysql(_) => Dialect::Mysql,
+            DbConn::Postgres(_) => Dialect::Postgres,
+        }
+    }
+
+    /// Run `statements` as one transaction in one round trip.
+    async fn transaction(&mut self, statements: &[String]) -> Result<()> {
+        let sql = transaction(self.dialect(), statements);
+        match self {
+            DbConn::Mysql(c) => c.query_drop(sql).await?,
+            DbConn::Postgres(c) => c.batch_execute(&sql).await?,
+        }
+        Ok(())
+    }
+
+    async fn rollback(&mut self) {
+        match self {
+            DbConn::Mysql(c) => {
+                c.query_drop("ROLLBACK").await.ok();
+            }
+            DbConn::Postgres(c) => {
+                c.batch_execute("ROLLBACK").await.ok();
+            }
+        }
+    }
+
+    /// The row's version, `None` when the row does not exist.
+    async fn version(
+        &mut self,
+        db: &str,
+        table: &str,
+        id: u64,
+    ) -> Result<Option<u64>> {
+        let q = version_sql(self.dialect(), db, table, id);
+        Ok(match self {
+            DbConn::Mysql(c) => c.query_first::<u64, _>(q).await?,
+            DbConn::Postgres(c) => c
+                .query_opt(&q, &[])
+                .await?
+                .map(|r| r.get::<_, i64>(0) as u64),
+        })
+    }
+
+    async fn close(self) {
+        if let DbConn::Mysql(c) = self {
+            c.disconnect().await.ok();
+        }
+    }
 }
 
 /// Rows of this run in one table: ids `[lo, hi)` below the run's id base.
@@ -459,9 +605,10 @@ pub async fn writer(
     let mut poisoned: HashSet<TableRef> = HashSet::new();
     let mut out = Writer::create(&ledger)?;
     let mut uncertain = Writer::create(&ledger.with_extension("uncertain"))?;
-    let mut conn = Conn::new(ctx.opts.clone())
+    let mut conn = DbConn::connect(&ctx)
         .await
         .with_context(|| format!("writer connection to {}", ctx.server.name))?;
+    let dialect = ctx.dialect;
     let started = Instant::now();
     let mut next_at = Instant::now();
     // Whether this writer owns an active table, by window and poisoned count.
@@ -567,7 +714,8 @@ pub async fn writer(
                     range.hi += 1;
                     (
                         id,
-                        vec![insert_sql(
+                        vec![insert_sql_for(
+                            dialect,
                             &db,
                             &tname,
                             template,
@@ -583,13 +731,7 @@ pub async fn writer(
                 }
                 Op::Update => {
                     let id = base + rng.random_range(range.lo..range.hi);
-                    (
-                        id,
-                        vec![format!(
-                            "UPDATE `{db}`.`{tname}` SET `version` = {version}, `committed_at` = '{}' WHERE `id` = {id}",
-                            sql_time(at)
-                        )],
-                    )
+                    (id, vec![stamp_sql(dialect, &db, &tname, id, version, at)])
                 }
                 Op::Delete => {
                     let id = base + range.lo;
@@ -597,13 +739,8 @@ pub async fn writer(
                     (
                         id,
                         vec![
-                            format!(
-                                "UPDATE `{db}`.`{tname}` SET `version` = {version}, `committed_at` = '{}' WHERE `id` = {id}",
-                                sql_time(at)
-                            ),
-                            format!(
-                                "DELETE FROM `{db}`.`{tname}` WHERE `id` = {id}"
-                            ),
+                            stamp_sql(dialect, &db, &tname, id, version, at),
+                            delete_sql(dialect, &db, &tname, id),
                         ],
                     )
                 }
@@ -638,8 +775,7 @@ pub async fn writer(
             });
             kinds.push(op);
         }
-        let txn = format!("START TRANSACTION; {}; COMMIT", sql.join("; "));
-        match conn.query_drop(txn).await {
+        match conn.transaction(&sql).await {
             Ok(()) => {
                 for r in &records {
                     out.append(r)?;
@@ -720,7 +856,7 @@ pub async fn writer(
             }
         }
     }
-    conn.disconnect().await.ok();
+    conn.close().await;
     uncertain.finish()?;
     out.finish()
 }
@@ -777,21 +913,17 @@ fn decide(states: &[(Option<Option<u64>>, Option<u64>)]) -> Option<bool> {
 /// the connection until it succeeds or the run stops.
 async fn reconcile(
     ctx: &ServerCtx,
-    conn: &mut Conn,
+    conn: &mut DbConn,
     planned: &[Planned],
     stop: &mut watch::Receiver<bool>,
 ) -> Option<bool> {
-    conn.query_drop("ROLLBACK").await.ok();
+    conn.rollback().await;
     let expectations = committed_states(planned);
     loop {
         let mut states = Vec::with_capacity(expectations.len());
         let mut failed = false;
         for (p, expect) in &expectations {
-            let q = format!(
-                "SELECT `version` FROM `{}`.`{}` WHERE `id` = {}",
-                p.db, p.table, p.row.id
-            );
-            match conn.query_first::<u64, _>(q).await {
+            match conn.version(&p.db, &p.table, p.row.id).await {
                 Ok(actual) => states.push((*expect, actual)),
                 Err(_) => {
                     failed = true;
@@ -809,7 +941,7 @@ async fn reconcile(
             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
             _ = stop.changed() => return None,
         }
-        if let Ok(c) = Conn::new(ctx.opts.clone()).await {
+        if let Ok(c) = DbConn::connect(ctx).await {
             *conn = c;
         }
     }
@@ -1291,6 +1423,57 @@ mod tests {
         assert_eq!(sql.matches('`').count() / 2, 2 + 4 + t.columns.len() + 1);
         assert!(sql.contains("`m0001_00`") && sql.ends_with("42)"));
         assert!(sql.contains("'1970-01-01 00:00:00.000000'"));
+    }
+
+    /// The PostgreSQL statements of each operation: the same columns and
+    /// values as MySQL's, with PostgreSQL quoting.
+    #[test]
+    fn postgres_statements_quote_for_postgres() {
+        let t = Template::generate(1, 3);
+        let row = RowWrite {
+            id: 5,
+            version: 9,
+            at: 0,
+            payload: "p",
+            extra: None,
+        };
+        let pg =
+            insert_sql_for(Dialect::Postgres, "cust_00001", "t003", &t, &row);
+        let my = insert_sql("cust_00001", "t003", &t, &row);
+        assert!(pg.starts_with(
+            "INSERT INTO \"cust_00001\".\"t003\" (\"id\", \"version\""
+        ));
+        assert!(!pg.contains('`'));
+        assert_eq!(
+            pg,
+            my.replace('`', "\""),
+            "the same statement, quoted differently"
+        );
+        assert_eq!(
+            stamp_sql(Dialect::Postgres, "cust_00001", "t003", 5, 9, 0),
+            "UPDATE \"cust_00001\".\"t003\" SET \"version\" = 9, \"committed_at\" = \
+             '1970-01-01 00:00:00.000000' WHERE \"id\" = 5"
+        );
+        assert_eq!(
+            delete_sql(Dialect::Postgres, "cust_00001", "t003", 5),
+            "DELETE FROM \"cust_00001\".\"t003\" WHERE \"id\" = 5"
+        );
+        assert_eq!(
+            version_sql(Dialect::Postgres, "cust_00001", "t003", 5),
+            "SELECT \"version\" FROM \"cust_00001\".\"t003\" WHERE \"id\" = 5"
+        );
+        assert_eq!(
+            stamp_sql(Dialect::Mysql, "d", "t", 1, 2, 0),
+            "UPDATE `d`.`t` SET `version` = 2, `committed_at` = '1970-01-01 00:00:00.000000' WHERE `id` = 1"
+        );
+        assert_eq!(
+            transaction(Dialect::Postgres, &["A".into(), "B".into()]),
+            "BEGIN; A; B; COMMIT"
+        );
+        assert_eq!(
+            transaction(Dialect::Mysql, &["A".into()]),
+            "START TRANSACTION; A; COMMIT"
+        );
     }
 
     #[test]

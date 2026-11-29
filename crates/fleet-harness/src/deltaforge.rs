@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::config::{KeyConfig, RunConfig, Server};
-use crate::topology::Naming;
+use crate::topology::{Dialect, Naming};
 
 pub fn pipeline_name(cfg: &RunConfig, server: &Server) -> String {
     format!("{}-{}", cfg.deltaforge.pipeline_prefix, server.name)
@@ -19,6 +19,22 @@ pub fn pipeline_name(cfg: &RunConfig, server: &Server) -> String {
 
 pub fn topic(cfg: &RunConfig, server: &Server) -> String {
     format!("{}.{}", cfg.deltaforge.topic_prefix, server.name)
+}
+
+/// The server's name as a PostgreSQL identifier part (`-` becomes `_`).
+fn pg_part(server: &Server) -> String {
+    server.name.replace('-', "_").to_ascii_lowercase()
+}
+
+/// The PostgreSQL publication of a server's fixture (every fixture table,
+/// registered).
+pub fn publication_name(server: &Server) -> String {
+    format!("df_pub_{}", pg_part(server))
+}
+
+/// The logical replication slot of a server's pipeline.
+pub fn slot_name(server: &Server) -> String {
+    format!("df_slot_{}", pg_part(server))
 }
 
 /// The pipeline spec (JSON, as the REST API takes it) for one server.
@@ -39,16 +55,29 @@ pub fn render_spec(
     if let KeyConfig::Template { template } = &d.key {
         sink["key"] = json!(template);
     }
+    let source = match cfg.topology.dialect {
+        Dialect::Mysql => json!({"type": "mysql", "config": {
+            "id": format!("src-{}", server.name),
+            "dsn": format!("mysql://{}:{}@{host}:{port}/", d.cdc_user, d.cdc_password),
+            "tables": [naming.table_pattern()],
+        }}),
+        Dialect::Postgres => json!({"type": "postgres", "config": {
+            "id": format!("src-{}", server.name),
+            "dsn": format!(
+                "postgresql://{}:{}@{host}:{port}/{}",
+                d.cdc_user, d.cdc_password, cfg.topology.postgres_database
+            ),
+            "publication": publication_name(server),
+            "slot": slot_name(server),
+            "tables": [naming.table_pattern()],
+        }}),
+    };
     let mut spec = json!({
         "apiVersion": "deltaforge/v1",
         "kind": "Pipeline",
         "metadata": {"name": pipeline_name(cfg, server), "tenant": d.tenant},
         "spec": {
-            "source": {"type": "mysql", "config": {
-                "id": format!("src-{}", server.name),
-                "dsn": format!("mysql://{}:{}@{host}:{port}/", d.cdc_user, d.cdc_password),
-                "tables": [naming.table_pattern()],
-            }},
+            "source": source,
             "processors": [],
             "sinks": [{"type": "kafka", "config": sink}],
         }
@@ -299,6 +328,35 @@ pub(crate) mod tests {
         assert_eq!(sink["topic"], "fleet.c01");
         assert_eq!(sink["key"], "${after.id}");
         assert_eq!(sink["envelope"]["type"], "native");
+    }
+
+    /// On a PostgreSQL topology the source is a PostgreSQL source over the
+    /// topology's database, with the server's publication and slot, and the
+    /// same schema pattern, sink and overrides.
+    #[test]
+    fn a_postgres_spec_names_its_database_publication_and_slot() {
+        let mut cfg: RunConfig = serde_yaml::from_str(EXAMPLE).unwrap();
+        cfg.topology.dialect = crate::topology::Dialect::Postgres;
+        cfg.topology.servers[0].name = "pg-a1".into();
+        cfg.topology.servers[0].port = 5432;
+        let naming = Naming {
+            database_prefix: "cust_".into(),
+        };
+        let server = &cfg.topology.servers[0];
+        let spec = render_spec(&cfg, server, &naming).unwrap();
+        let source = &spec["spec"]["source"];
+        assert_eq!(source["type"], "postgres");
+        let src = &source["config"];
+        assert_eq!(src["id"], "src-pg-a1");
+        assert_eq!(src["dsn"], "postgresql://df:df@127.0.0.1:5432/fleet");
+        assert_eq!(src["publication"], "df_pub_pg_a1");
+        assert_eq!(src["slot"], "df_slot_pg_a1");
+        assert_eq!(src["tables"][0], "cust_*.*");
+        assert_eq!(publication_name(server), "df_pub_pg_a1");
+        assert_eq!(slot_name(server), "df_slot_pg_a1");
+        let sink = &spec["spec"]["sinks"][0]["config"];
+        assert_eq!(sink["topic"], "fleet.pg-a1");
+        assert_eq!(sink["key"], "${after.id}");
     }
 
     #[test]

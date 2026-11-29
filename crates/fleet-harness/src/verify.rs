@@ -100,11 +100,14 @@ pub fn decode_value(naming: &Naming, server: u16, v: Value) -> Result<Event> {
     let source = v
         .get("source")
         .ok_or_else(|| anyhow!("event without source"))?;
+    // The customer database: a MySQL database (`db`), or a PostgreSQL
+    // schema (`schema`; `db` is then the PostgreSQL database).
+    let container = source
+        .get("schema")
+        .and_then(Value::as_str)
+        .or_else(|| source.get("db").and_then(Value::as_str));
     let (Some(db), Some(table)) = (
-        source
-            .get("db")
-            .and_then(Value::as_str)
-            .and_then(|d| naming.parse_database(d)),
+        container.and_then(|d| naming.parse_database(d)),
         source
             .get("table")
             .and_then(Value::as_str)
@@ -419,6 +422,44 @@ mod tests {
             &dir.join("c.bin"),
         )
         .unwrap()
+    }
+
+    /// A PostgreSQL event names the customer database in `source.schema`
+    /// (`source.db` is the PostgreSQL database): it decodes to the same row
+    /// as the MySQL event for that table; an event outside the fixture's
+    /// schemas is not a row.
+    #[test]
+    fn a_postgres_event_names_its_customer_database_by_schema() {
+        let pg = |op: &str, schema: &str, image: Value| {
+            let (before, after) = if op == "d" {
+                (image, Value::Null)
+            } else {
+                (Value::Null, image)
+            };
+            serde_json::to_vec(&json!({
+                "before": before, "after": after, "op": op, "ts_ms": 1,
+                "source": {"db": "fleet", "schema": schema, "table": "t003", "connector": "postgresql"}
+            }))
+            .unwrap()
+        };
+        for op in ["c", "u", "d"] {
+            let img = json!({"id": 7, "version": 3, "committed_at": "2026-10-08T10:00:00.000001"});
+            assert_eq!(
+                decode(&naming(), 1, &pg(op, "cust_00002", img.clone()))
+                    .unwrap(),
+                decode(&naming(), 1, &event(op, img)).unwrap(),
+                "{op}"
+            );
+        }
+        assert_eq!(
+            decode(
+                &naming(),
+                1,
+                &pg("c", "oltp", json!({"id": 1, "version": 1}))
+            )
+            .unwrap(),
+            Event::Other
+        );
     }
 
     #[test]
