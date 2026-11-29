@@ -20,6 +20,7 @@
 //! Annotations describe the catalog at `captured_lsn`, never the rows of any
 //! event schema version, and are never referenced by events.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use pgwire_replication::Lsn;
@@ -317,11 +318,39 @@ WHERE pg_catalog.to_regclass(
 pub(crate) struct CatalogSession {
     dsn: crate::credentials::ProtectedDsn,
     client: Option<tokio_postgres::Client>,
+    /// The proof statements, prepared once per connection: planned by the
+    /// server once, not on every read.
+    statements: HashMap<&'static str, tokio_postgres::Statement>,
 }
 
 impl CatalogSession {
     pub(crate) fn new(dsn: crate::credentials::ProtectedDsn) -> Self {
-        Self { dsn, client: None }
+        Self {
+            dsn,
+            client: None,
+            statements: HashMap::new(),
+        }
+    }
+
+    /// `sql` prepared on the current connection (prepared now if needed,
+    /// never inside a capture's transaction: callers ask before `BEGIN`).
+    async fn statement(
+        &mut self,
+        sql: &'static str,
+    ) -> SourceResult<tokio_postgres::Statement> {
+        self.client().await?;
+        if let Some(st) = self.statements.get(sql) {
+            return Ok(st.clone());
+        }
+        let st = self
+            .client
+            .as_ref()
+            .expect("connected")
+            .prepare(sql)
+            .await
+            .map_err(|e| query_error("prepare", e))?;
+        self.statements.insert(sql, st.clone());
+        Ok(st)
     }
 
     async fn client(&mut self) -> SourceResult<&tokio_postgres::Client> {
@@ -335,6 +364,7 @@ impl CatalogSession {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
+            self.statements.clear();
             self.client = Some(client);
         }
         Ok(self.client.as_ref().expect("connected"))
@@ -419,13 +449,14 @@ fn query_error(what: &str, e: tokio_postgres::Error) -> SourceError {
 /// Run [`PROOF_SQL`] once; `Ok(Err(class))` when the proof does not hold.
 async fn proven_read(
     client: &tokio_postgres::Client,
+    statement: &tokio_postgres::Statement,
     token: &StreamToken,
     target: Lsn,
     schema: &str,
     table: &str,
 ) -> SourceResult<Result<Read, &'static str>> {
     let row = client
-        .query_one(PROOF_SQL, &[&token.slot, &schema, &table])
+        .query_one(statement, &[&token.slot, &schema, &table])
         .await
         .map_err(|e| query_error("proof", e))?;
     let facts = facts_of(&row);
@@ -502,23 +533,77 @@ pub(crate) async fn stamp(
     crate::stream_probe::in_catalog_capture().await;
     let deadline = Instant::now() + PROOF_WAIT;
     loop {
-        let class = match session.client().await {
-            Ok(client) => {
-                match proven_read(client, token, target, schema, table).await {
-                    Ok(Ok(read)) => return Ok(read),
-                    // Reconnect: the endpoint may route elsewhere by now.
-                    Ok(Err(class)) => {
-                        session.reset();
-                        class
-                    }
-                    Err(SourceError::Connect { .. }) => {
-                        session.reset();
-                        "catalog_unreachable"
-                    }
-                    Err(e) => return Err(e),
+        let class =
+            match stamp_once(session, token, target, schema, table).await {
+                Ok(Ok(read)) => return Ok(read),
+                // Reconnect: the endpoint may route elsewhere by now.
+                Ok(Err(class)) => {
+                    session.reset();
+                    class
                 }
+                Err(SourceError::Connect { .. }) => {
+                    session.reset();
+                    "catalog_unreachable"
+                }
+                Err(e) => return Err(e),
+            };
+        if Instant::now() >= deadline {
+            return Err(crate::incident_drafts::catalog_visibility_unproven(
+                source_id,
+                &token.slot,
+                &target.to_string(),
+                class,
+            ));
+        }
+        debug!(source_id, class, "catalog proof not yet holding; retrying");
+        tokio::time::sleep(PROOF_RETRY).await;
+    }
+}
+
+async fn stamp_once(
+    session: &mut CatalogSession,
+    token: &StreamToken,
+    target: Lsn,
+    schema: &str,
+    table: &str,
+) -> SourceResult<Result<Read, &'static str>> {
+    let statement = session.statement(PROOF_SQL).await?;
+    let client = session.client().await?;
+    proven_read(client, &statement, token, target, schema, table).await
+}
+
+/// The stamp of many tables at once (an activation window's re-sent
+/// Relations of known tables): one proven [`PROOF_BATCH_SQL`] statement,
+/// no lock, as [`stamp`] reads one table without a lock. The proof holds
+/// for every table when it holds once at `target`, the latest position of
+/// the batch's tables. Bounds and outcomes are [`stamp`]'s, for the batch
+/// as a whole.
+pub(crate) async fn stamp_batch(
+    session: &mut CatalogSession,
+    source_id: &str,
+    token: &StreamToken,
+    target: Lsn,
+    tables: &[(String, String)],
+) -> SourceResult<Vec<Read>> {
+    crate::catalog_probe::record_batch_stamp(tables.len());
+    crate::stream_probe::in_catalog_capture().await;
+    if tables.is_empty() {
+        return Ok(Vec::new());
+    }
+    let deadline = Instant::now() + PROOF_WAIT;
+    loop {
+        let class = match stamp_batch_once(session, token, target, tables).await
+        {
+            Ok(Ok(reads)) => return Ok(reads),
+            Ok(Err(class)) => {
+                session.reset();
+                class
             }
-            Err(_) => "catalog_unreachable",
+            Err(SourceError::Connect { .. }) => {
+                session.reset();
+                "catalog_unreachable"
+            }
+            Err(e) => return Err(e),
         };
         if Instant::now() >= deadline {
             return Err(crate::incident_drafts::catalog_visibility_unproven(
@@ -531,6 +616,25 @@ pub(crate) async fn stamp(
         debug!(source_id, class, "catalog proof not yet holding; retrying");
         tokio::time::sleep(PROOF_RETRY).await;
     }
+}
+
+async fn stamp_batch_once(
+    session: &mut CatalogSession,
+    token: &StreamToken,
+    target: Lsn,
+    tables: &[(String, String)],
+) -> SourceResult<Result<Vec<Read>, &'static str>> {
+    let statement = session.statement(PROOF_BATCH_SQL).await?;
+    let client = session.client().await?;
+    let schemas: Vec<&str> = tables.iter().map(|(s, _)| s.as_str()).collect();
+    let names: Vec<&str> = tables.iter().map(|(_, t)| t.as_str()).collect();
+    let rows = client
+        .query(&statement, &[&token.slot, &schemas, &names])
+        .await
+        .map_err(|e| query_error("proof", e))?;
+    // Nothing is locked, so every table may be found.
+    let all: Vec<usize> = (0..tables.len()).collect();
+    batch_reads(&rows, token, target, tables.len(), &all)
 }
 
 fn quote_ident(s: &str) -> String {
@@ -592,6 +696,7 @@ async fn capture_once(
     schema: &str,
     table: &str,
 ) -> SourceResult<Result<Read, &'static str>> {
+    let statement = session.statement(PROOF_SQL).await?;
     let client = session.client().await?;
     // Dropping this future (cancellation) while the server still waits for
     // the lock or runs the read sends a cancel request, so the backend
@@ -605,7 +710,9 @@ async fn capture_once(
         quote_ident(schema),
         quote_ident(table)
     );
-    let r = capture_steps(client, &begin, token, target, schema, table).await;
+    let r =
+        capture_steps(client, &statement, &begin, token, target, schema, table)
+            .await;
     if r.is_ok() {
         cancel.0 = None;
     }
@@ -629,6 +736,7 @@ impl Drop for CancelOnDrop {
 
 async fn capture_steps(
     client: &tokio_postgres::Client,
+    statement: &tokio_postgres::Statement,
     begin: &str,
     token: &StreamToken,
     target: Lsn,
@@ -647,7 +755,7 @@ async fn capture_steps(
     #[cfg(test)]
     capture_hook::after(&token.slot, table, 0).await;
     // The first query takes the snapshot, after the lock.
-    match proven_read(client, token, target, schema, table).await {
+    match proven_read(client, statement, token, target, schema, table).await {
         Ok(Ok(read)) => {
             #[cfg(test)]
             capture_hook::after(&token.slot, table, 1).await;
@@ -735,6 +843,7 @@ async fn capture_batch_once(
     target: Lsn,
     tables: &[(String, String)],
 ) -> SourceResult<Result<Vec<Read>, &'static str>> {
+    let statement = session.statement(PROOF_BATCH_SQL).await?;
     let client = session.client().await?;
     let schemas: Vec<&str> = tables.iter().map(|(s, _)| s.as_str()).collect();
     let names: Vec<&str> = tables.iter().map(|(_, t)| t.as_str()).collect();
@@ -766,7 +875,8 @@ async fn capture_batch_once(
         ));
     }
     let r = capture_batch_steps(
-        client, &begin, token, target, tables, &schemas, &names, &existing,
+        client, &statement, &begin, token, target, tables, &schemas, &names,
+        &existing,
     )
     .await;
     if r.is_ok() {
@@ -778,6 +888,7 @@ async fn capture_batch_once(
 #[allow(clippy::too_many_arguments)]
 async fn capture_batch_steps(
     client: &tokio_postgres::Client,
+    statement: &tokio_postgres::Statement,
     begin: &str,
     token: &StreamToken,
     target: Lsn,
@@ -794,7 +905,7 @@ async fn capture_batch_steps(
     #[cfg(test)]
     capture_hook::after(&token.slot, BATCH_HOOK, 0).await;
     let rows = match client
-        .query(PROOF_BATCH_SQL, &[&token.slot, &schemas, &names])
+        .query(statement, &[&token.slot, &schemas, &names])
         .await
     {
         Ok(rows) => rows,

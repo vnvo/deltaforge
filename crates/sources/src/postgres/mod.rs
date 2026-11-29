@@ -438,6 +438,11 @@ pub(crate) struct RunCtx {
     pub(crate) deferred: Option<postgres_activation_window::Deferred>,
     /// Window tables' decisions, by relation, taken by their dispatch.
     pub(crate) prepared: HashMap<u32, postgres_activation_window::Prepared>,
+    /// Re-sent Relations of known tables that a window's batched stamp
+    /// proved unchanged since their last capture, by relation and the
+    /// Relation proved: each takes the place of its dispatch's stamp, once.
+    pub(crate) restamped:
+        HashMap<u32, postgres_event_schema::RelationProjection>,
 }
 
 impl RunCtx {
@@ -1843,6 +1848,7 @@ impl PostgresSource {
             lookahead: Default::default(),
             deferred: None,
             prepared: HashMap::new(),
+            restamped: HashMap::new(),
         };
         ctx.refresh_stamp();
 
@@ -2105,6 +2111,7 @@ impl PostgresSource {
                     ctx.lookahead.clear();
                     ctx.deferred = None;
                     ctx.prepared.clear();
+                    ctx.restamped.clear();
                     let delay = ctx.retry.next_backoff();
                     warn!(
                         source_id = %self.id,

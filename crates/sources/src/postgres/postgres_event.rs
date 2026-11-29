@@ -884,9 +884,17 @@ async fn catalog_on_relation(
         .filter(|p| p.projection == relation.projection)
         .map(|p| (p.capture.clone(), p.annotated));
     let annotated = prepared.as_ref().map(|(_, ok)| *ok);
+    // Proved unchanged by this Relation's activation window.
+    let restamped = ctx
+        .restamped
+        .remove(&relation_id)
+        .is_some_and(|p| p == relation.projection);
     let read = match prepared {
         Some((read, _)) => read,
         None => {
+            if restamped && ctx.catalog_digests.contains_key(&key) {
+                return Ok(());
+            }
             if let Some(captured) = ctx.catalog_digests.get(&key) {
                 let cc::Read::Found { attributes, .. } = cc::stamp(
                     &mut ctx.catalog,
