@@ -227,6 +227,67 @@ pub(super) async fn root_cause_of_ended_stream(
     }
 }
 
+/// A fatal error of the event loop, or the reconnect it stands for. A
+/// catalog proof that failed because the stream itself ended (the server
+/// restarting: `catalog_unreachable`; the walsender gone:
+/// `slot_not_held_by_stream`) is not a routing condition: nothing from the
+/// unproven session was used and the new stream sends everything after the
+/// last commit again, Relations included, so the source reconnects. It
+/// stays fatal while the stream still runs (the endpoint does not reach the
+/// stream's node), when another session now holds the slot (retrying could
+/// never stream), and when the ended stream left its own root cause (see
+/// [`root_cause_of_ended_stream`]).
+pub(super) async fn fail_or_reconnect(
+    ctx: &mut RunCtx,
+    err: SourceError,
+) -> LoopControl {
+    use deltaforge_core::incident::{EvidenceKey, ReasonCode};
+    let err = root_cause_of_ended_stream(ctx, err).await;
+    let fact = err.draft().and_then(|d| {
+        let class = d.evidence.text_of(EvidenceKey::ReasonClass)?;
+        let slot = d.evidence.text_of(EvidenceKey::Slot)?;
+        (d.reason_code == ReasonCode::PgCatalogVisibilityUnproven
+            && matches!(
+                class,
+                "catalog_unreachable" | "slot_not_held_by_stream"
+            ))
+        .then(|| (class.to_string(), slot.to_string()))
+    });
+    let Some((class, slot)) = fact else {
+        return LoopControl::Fail(err);
+    };
+    if ctx.repl_client.lock().await.is_running() {
+        return LoopControl::Fail(err);
+    }
+    if class == "slot_not_held_by_stream" {
+        // The stream's own walsender is gone, so any holder is another
+        // session. An unreadable catalog cannot tell: reconnect, whose
+        // start fails on a held slot by itself.
+        if let Ok(Some(pid)) = ctx.catalog.slot_holder(&slot).await {
+            warn!(
+                source_id = %ctx.source_id,
+                slot = %slot,
+                holder_pid = pid,
+                "the stream ended and another session holds its slot"
+            );
+            return LoopControl::Fail(err);
+        }
+    }
+    info!(
+        source_id = %ctx.source_id,
+        class = %class,
+        "a catalog proof failed because the stream ended: reconnecting"
+    );
+    metrics::counter!(
+        "deltaforge_pg_dead_stream_reconnects_total",
+        "pipeline" => ctx.pipeline.clone(),
+        "source" => ctx.source_id.clone(),
+        "class" => class,
+    )
+    .increment(1);
+    LoopControl::Reconnect
+}
+
 /// A catalog proof's `slot_not_held_by_stream`: the stream's own session no
 /// longer holds its slot (see [`root_cause_of_ended_stream`]).
 pub(super) fn is_ended_stream(err: &SourceError) -> bool {

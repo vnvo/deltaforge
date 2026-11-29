@@ -344,6 +344,27 @@ impl CatalogSession {
         self.client = None;
     }
 
+    /// The pid of the session holding `slot`, if any (`None` also when the
+    /// slot is gone): one read, no proof (it decides nothing that is used).
+    pub(crate) async fn slot_holder(
+        &mut self,
+        slot: &str,
+    ) -> SourceResult<Option<i32>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT active_pid FROM pg_catalog.pg_replication_slots \
+                 WHERE slot_name = $1",
+                &[&slot],
+            )
+            .await
+            .map_err(|e| SourceError::Connect {
+                details: format!("catalog session: {e}").into(),
+            })?;
+        Ok(row.and_then(|r| r.get::<_, Option<i32>>(0)))
+    }
+
     /// The TOAST-capable columns of a relation (see `postgres_toast`).
     pub(crate) async fn toastable_columns(
         &mut self,
@@ -478,6 +499,7 @@ pub(crate) async fn stamp(
     table: &str,
 ) -> SourceResult<Read> {
     crate::catalog_probe::record_stamp();
+    crate::stream_probe::in_catalog_capture().await;
     let deadline = Instant::now() + PROOF_WAIT;
     loop {
         let class = match session.client().await {
@@ -527,6 +549,7 @@ pub(crate) async fn capture(
     table: &str,
 ) -> SourceResult<Read> {
     crate::catalog_probe::record_capture();
+    crate::stream_probe::in_catalog_capture().await;
     let mut last = None;
     let deadline = Instant::now() + PROOF_WAIT;
     let mut attempt = 0;
@@ -670,6 +693,7 @@ pub(crate) async fn capture_batch(
     tables: &[(String, String)],
 ) -> SourceResult<Vec<Read>> {
     crate::catalog_probe::record_batch_capture(tables.len());
+    crate::stream_probe::in_catalog_capture().await;
     if tables.is_empty() {
         return Ok(Vec::new());
     }

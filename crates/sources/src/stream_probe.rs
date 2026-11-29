@@ -66,6 +66,34 @@ pub(crate) async fn after_slot_proof() {
     }
 }
 
+/// One armed hold at the start of a PostgreSQL catalog capture or stamp:
+/// `(reached, release)`.
+static IN_CATALOG_CAPTURE: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> =
+    Mutex::new(None);
+
+/// Arm a one-shot hold in the real first-sight path: the next PostgreSQL
+/// catalog capture (per table or batched) or stamp notifies `reached` before
+/// its first statement, then waits for `release`. Test seam: lets a test
+/// end the stream or the server while a capture is in flight.
+pub fn hold_in_catalog_capture() -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *IN_CATALOG_CAPTURE.lock().expect("catalog capture hold") =
+        Some(gate.clone());
+    gate
+}
+
+/// The hold point; a no-op unless a test armed it.
+pub(crate) async fn in_catalog_capture() {
+    let gate = IN_CATALOG_CAPTURE
+        .lock()
+        .expect("catalog capture hold")
+        .take();
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Start-up capture boundary (`docs/design/startup-capture-boundary.md`): a
 // hold just before a source fixes its boundary, and a failure just after the
