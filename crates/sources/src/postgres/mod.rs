@@ -2055,6 +2055,13 @@ impl PostgresSource {
                 }
             } };
 
+            // A catalog failure caused by the stream's own end reconnects.
+            let event_result = match event_result {
+                Err(LoopControl::Fail(e)) => {
+                    Err(postgres_event::fail_or_reconnect(&mut ctx, e).await)
+                }
+                other => other,
+            };
             match event_result {
                 Ok(()) => {}
                 Err(LoopControl::ReloadSchema { schema, table }) => {
@@ -2202,8 +2209,6 @@ impl PostgresSource {
                     break;
                 }
                 Err(LoopControl::Fail(e)) => {
-                    let e = postgres_event::root_cause_of_ended_stream(&ctx, e)
-                        .await;
                     error!(source_id = %self.id, error = %e, "unrecoverable error");
                     return Err(e);
                 }

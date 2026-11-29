@@ -6081,6 +6081,272 @@ mod event_schema_identity {
         es.done().await;
         Ok(())
     }
+
+    /// How a test ends the stream or the server while a first sight's
+    /// catalog capture is held.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        /// The database refuses connections and DeltaForge's sessions on it
+        /// end (a server restart, as the source sees it), for longer than
+        /// the proof bound.
+        Unreachable,
+        /// Only the walsender ends; the server stays up.
+        WalsenderKilled,
+        /// Only the catalog session ends and the database refuses new ones,
+        /// for longer than the proof bound; the stream stays up.
+        CatalogOnly,
+        /// The walsender ends and another consumer takes the slot.
+        SlotTaken,
+    }
+
+    /// Longer than the catalog proof's bound (30 s outside unit tests).
+    const PAST_PROOF_WAIT: Duration = Duration::from_secs(35);
+
+    impl Es {
+        async fn end_backends(&self, backend_type: &str) -> Result<()> {
+            self.client
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                     WHERE datname = $1 AND usename = $2 AND backend_type = $3",
+                    &[&self.db, &PG_CDC_USER, &backend_type],
+                )
+                .await?;
+            Ok(())
+        }
+
+        /// From another database: a session cannot refuse its own.
+        async fn allow_connections(&self, allow: bool) -> Result<()> {
+            let (other, conn) = tokio_postgres::connect(
+                &pg_admin_dsn("postgres").await,
+                tokio_postgres::NoTls,
+            )
+            .await?;
+            tokio::spawn(conn);
+            other
+                .batch_execute(&format!(
+                    "ALTER DATABASE {} WITH ALLOW_CONNECTIONS {allow}",
+                    self.db
+                ))
+                .await?;
+            Ok(())
+        }
+
+        async fn slot_free(&self) -> Result<bool> {
+            Ok(self
+                .client
+                .query_one(
+                    "SELECT active_pid IS NULL FROM pg_replication_slots \
+                     WHERE slot_name = $1",
+                    &[&format!("slot_{}", self.id)],
+                )
+                .await?
+                .get(0))
+        }
+
+        /// Run the source, write row 1 (a first sight), apply `fault` while
+        /// the first sight's catalog capture is held, release it, and
+        /// collect for `collect` (until row 1 arrives). Returns the events,
+        /// how the source ended, and the streams it opened.
+        async fn run_through(
+            &self,
+            fault: Fault,
+            collect: Duration,
+        ) -> (Vec<Event>, std::result::Result<(), anyhow::Error>, u64) {
+            let src = configured_source_over(
+                &self.id,
+                &self.db,
+                &format!("slot_{}", self.id),
+                &format!("pub_{}", self.id),
+                self.tables.clone(),
+                OnSchemaDrift::Halt,
+                self.registry.clone(),
+                self.backend.clone(),
+            )
+            .await;
+            let (tx, mut rx) =
+                test_common::acked_channel(&src, &self.ckpt, &src.id, 128);
+            sources::stream_probe::reset_streams_opened();
+            let (reached, release) =
+                sources::stream_probe::hold_in_catalog_capture();
+            let h = src.run(tx, self.ckpt.clone()).await;
+            sleep(Duration::from_secs(3)).await;
+            self.sql(&["INSERT INTO orders VALUES (1, 'a')"])
+                .await
+                .unwrap();
+            timeout(Duration::from_secs(20), reached.notified())
+                .await
+                .expect("the first sight's capture is reached");
+            let mut taker = None;
+            match fault {
+                Fault::Unreachable => {
+                    self.allow_connections(false).await.unwrap();
+                    self.end_backends("walsender").await.unwrap();
+                    self.end_backends("client backend").await.unwrap();
+                }
+                Fault::WalsenderKilled => {
+                    self.end_backends("walsender").await.unwrap();
+                }
+                Fault::CatalogOnly => {
+                    self.allow_connections(false).await.unwrap();
+                    self.end_backends("client backend").await.unwrap();
+                }
+                Fault::SlotTaken => {
+                    self.end_backends("walsender").await.unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !self.slot_free().await.unwrap() {
+                        assert!(Instant::now() < deadline, "the slot is freed");
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    let cfg = pgwire_replication::ReplicationConfig::new(
+                        "127.0.0.1",
+                        PG_CDC_USER,
+                        test_common::PG_CDC_PASS,
+                        &self.db,
+                        format!("slot_{}", self.id),
+                        format!("pub_{}", self.id),
+                    )
+                    .with_port(pg_port().await)
+                    .with_tls(pgwire_replication::TlsConfig::disabled());
+                    let other =
+                        pgwire_replication::ReplicationClient::connect(cfg)
+                            .await
+                            .expect("another consumer streams");
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while self.slot_free().await.unwrap() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "the other consumer holds the slot"
+                        );
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    taker = Some(other);
+                }
+            }
+            release.notify_one();
+            if matches!(fault, Fault::Unreachable | Fault::CatalogOnly) {
+                sleep(PAST_PROOF_WAIT).await;
+                self.allow_connections(true).await.unwrap();
+            }
+            let mut events = collect_until(&mut rx, collect, |e| {
+                e.iter().any(|x| has_id(x, 1))
+            })
+            .await;
+            events.extend(
+                drain_items(&mut rx, Duration::from_millis(500))
+                    .await
+                    .into_iter()
+                    .filter_map(|i| match i {
+                        SourceItem::Event(e) => Some(*e),
+                        _ => None,
+                    }),
+            );
+            let opened = sources::stream_probe::streams_opened();
+            h.stop();
+            let ended = h.join().await.map(|_| ());
+            if let Some(mut other) = taker {
+                let _ = other.shutdown().await;
+            }
+            (events, ended, opened)
+        }
+    }
+
+    /// The stream's own end (the server restarting, the walsender killed)
+    /// while a first sight's capture is in flight is not a catalog
+    /// incident: the source reconnects and delivers the row.
+    async fn a_dead_stream_during_first_sight_reconnects(
+        id: &str,
+        fault: Fault,
+    ) -> Result<()> {
+        let es = Es::new(id, &[ORDERS]).await?;
+        let (ev, ended, opened) =
+            es.run_through(fault, Duration::from_secs(120)).await;
+        es.allow_connections(true).await?;
+        assert!(ended.is_ok(), "{fault:?}: {ended:?}");
+        assert!(ev.iter().any(|e| has_id(e, 1)), "{fault:?}: row delivered");
+        assert!(opened >= 2, "{fault:?}: reconnected ({opened} streams)");
+        es.done().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_server_restart_during_a_window_capture_reconnects() -> Result<()>
+    {
+        a_dead_stream_during_first_sight_reconnects(
+            "esdeadsrvw",
+            Fault::Unreachable,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_server_restart_during_a_table_capture_reconnects() -> Result<()>
+    {
+        let _off = WindowsOff::new();
+        a_dead_stream_during_first_sight_reconnects(
+            "esdeadsrvt",
+            Fault::Unreachable,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_killed_walsender_during_a_window_capture_reconnects()
+    -> Result<()> {
+        a_dead_stream_during_first_sight_reconnects(
+            "esdeadwsw",
+            Fault::WalsenderKilled,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_killed_walsender_during_a_table_capture_reconnects() -> Result<()>
+    {
+        let _off = WindowsOff::new();
+        a_dead_stream_during_first_sight_reconnects(
+            "esdeadwst",
+            Fault::WalsenderKilled,
+        )
+        .await
+    }
+
+    /// With the stream alive, a catalog that cannot be reached stays the
+    /// incident: the endpoint does not reach the stream's node.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn an_unreachable_catalog_on_a_live_stream_fails_closed() -> Result<()>
+    {
+        let es = Es::new("esdeadcat", &[ORDERS]).await?;
+        let (ev, ended, _) = es
+            .run_through(Fault::CatalogOnly, Duration::from_secs(5))
+            .await;
+        es.allow_connections(true).await?;
+        let msg = format!("{:#}", ended.expect_err("fails closed"));
+        assert!(msg.contains("catalog_unreachable"), "{msg}");
+        assert!(!ev.iter().any(|e| has_id(e, 1)));
+        es.done().await;
+        Ok(())
+    }
+
+    /// A slot another consumer took after the stream ended stays the
+    /// incident: retrying could never stream.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_slot_taken_by_another_consumer_fails_closed() -> Result<()> {
+        let es = Es::new("esdeadtaken", &[ORDERS]).await?;
+        let (ev, ended, _) = es
+            .run_through(Fault::SlotTaken, Duration::from_secs(45))
+            .await;
+        let msg = format!("{:#}", ended.expect_err("fails closed"));
+        assert!(msg.contains("slot_not_held_by_stream"), "{msg}");
+        assert!(!ev.iter().any(|e| has_id(e, 1)));
+        es.done().await;
+        Ok(())
+    }
 }
 
 /// The sink checkpoints cannot be initialized at the start position: the
