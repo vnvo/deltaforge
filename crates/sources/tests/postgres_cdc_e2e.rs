@@ -284,15 +284,34 @@ async fn configured_source(
     registry: Arc<storage::DurableSchemaRegistry>,
     backend: storage::ArcStorageBackend,
 ) -> PostgresSource {
-    let mut src = make_source(
+    configured_source_over(
         id,
         db,
         slot,
         publication,
         vec!["public.orders".into()],
-        AllowList::default(),
+        drift,
+        registry,
+        backend,
     )
-    .await;
+    .await
+}
+
+/// [`configured_source`] over `tables` instead of `public.orders`.
+#[allow(clippy::too_many_arguments)]
+async fn configured_source_over(
+    id: &str,
+    db: &str,
+    slot: &str,
+    publication: &str,
+    tables: Vec<String>,
+    drift: deltaforge_config::OnSchemaDrift,
+    registry: Arc<storage::DurableSchemaRegistry>,
+    backend: storage::ArcStorageBackend,
+) -> PostgresSource {
+    let mut src =
+        make_source(id, db, slot, publication, tables, AllowList::default())
+            .await;
     src.on_schema_drift = drift;
     src.snapshot_cfg = deltaforge_config::SnapshotCfg {
         mode: deltaforge_config::SnapshotMode::Never,
@@ -4958,6 +4977,8 @@ mod event_schema_identity {
         registry: Arc<storage::DurableSchemaRegistry>,
         backend: storage::ArcStorageBackend,
         ckpt: Arc<dyn CheckpointStore>,
+        /// The source's table patterns (`public.orders` unless a test asks).
+        tables: Vec<String>,
     }
 
     impl Es {
@@ -4996,7 +5017,14 @@ mod event_schema_identity {
                     .await?,
                 backend,
                 ckpt: Arc::new(MemCheckpointStore::new()?),
+                tables: vec!["public.orders".into()],
             })
+        }
+
+        /// Capture `tables` instead of `public.orders`.
+        fn with_tables(mut self, tables: &[&str]) -> Self {
+            self.tables = tables.iter().map(|t| t.to_string()).collect();
+            self
         }
 
         /// Drop the slot, the publication and the database (slots are a
@@ -5046,11 +5074,12 @@ mod event_schema_identity {
             writes: &[&str],
             until: i32,
         ) -> (Vec<Event>, std::result::Result<(), anyhow::Error>) {
-            let src = configured_source(
+            let src = configured_source_over(
                 &self.id,
                 &self.db,
                 &format!("slot_{}", self.id),
                 &format!("pub_{}", self.id),
+                self.tables.clone(),
                 policy,
                 registry,
                 backend,
@@ -5661,6 +5690,52 @@ mod event_schema_identity {
         Ok(())
     }
 
+    /// A first sight is one locked capture and no stamp (the stamp only
+    /// decides whether to capture, and a table not seen this run always is),
+    /// and the run looks its annotation incidents up once, not per table.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_first_sight_captures_without_a_stamp() -> Result<()> {
+        let es = Es::new(
+            "esfirst",
+            &[
+                ORDERS,
+                "CREATE TABLE items (id INT PRIMARY KEY, sku VARCHAR(64))",
+                "CREATE TABLE notes (id INT PRIMARY KEY, sku VARCHAR(64))",
+            ],
+        )
+        .await?
+        .with_tables(&["public.*"]);
+        sources::catalog_probe::reset();
+        let (ev, ended) = es
+            .run(
+                OnSchemaDrift::Halt,
+                &[
+                    "INSERT INTO orders VALUES (1, 'a')",
+                    "INSERT INTO items VALUES (2, 'b')",
+                    "INSERT INTO notes VALUES (3, 'c')",
+                ],
+                3,
+            )
+            .await;
+        assert!(ended.is_ok(), "{ended:?}");
+        for id in 1..=3 {
+            assert!(ev.iter().any(|e| has_id(e, id)), "row {id}");
+        }
+        assert_eq!(
+            sources::catalog_probe::counts(),
+            (0, 3),
+            "(stamps, captures) of three first sights"
+        );
+        assert_eq!(
+            sources::catalog_probe::incident_lookups(),
+            1,
+            "one incident lookup for the run, none per table"
+        );
+        es.done().await;
+        Ok(())
+    }
+
     /// P10: steady DML costs no catalog work: one stamp per Relation and one
     /// locked capture; stats-only re-sends (ANALYZE, VACUUM) cost a stamp,
     /// never a capture.
@@ -5682,8 +5757,9 @@ mod event_schema_identity {
         let (stamps, captures) = sources::catalog_probe::counts();
         assert_eq!(captures, 1, "one locked capture for 301 transactions");
         assert!(
-            (1..=3).contains(&stamps),
-            "one stamp per Relation (first, plus stats re-sends): {stamps}"
+            (0..=2).contains(&stamps),
+            "one stamp per re-sent Relation (stats re-sends; the first sight \
+             captures without one): {stamps}"
         );
         es.done().await;
         Ok(())

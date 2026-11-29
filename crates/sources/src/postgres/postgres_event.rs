@@ -721,8 +721,10 @@ async fn handle_relation(
     Ok(())
 }
 
-/// One proven stamp per Relation; a locked capture only when the stamp's
-/// canonical inputs changed since the table's last capture this run.
+/// A table seen for the first time this run is captured at once (a locked
+/// capture is what its stamp would decide). Later, one proven stamp per
+/// Relation, and a locked capture only when the stamp's canonical inputs
+/// changed since the table's last capture this run.
 async fn catalog_on_relation(
     ctx: &mut RunCtx,
     relation_id: u32,
@@ -755,23 +757,27 @@ async fn catalog_on_relation(
             ))
         })?;
     let key = (schema.clone(), table.clone());
-    let cc::Read::Found { attributes, .. } = cc::stamp(
-        &mut ctx.catalog,
-        &ctx.source_id,
-        &token,
-        target,
-        &schema,
-        &table,
-    )
-    .await?
-    else {
-        // Dropped since (retained WAL): nothing to capture, the rows decode
-        // from their Relation.
-        return Ok(());
-    };
-    if ctx.catalog_digests.get(&key) == Some(&attributes.digest()) {
-        return Ok(());
+    if let Some(captured) = ctx.catalog_digests.get(&key) {
+        let cc::Read::Found { attributes, .. } = cc::stamp(
+            &mut ctx.catalog,
+            &ctx.source_id,
+            &token,
+            target,
+            &schema,
+            &table,
+        )
+        .await?
+        else {
+            // Dropped since (retained WAL): nothing to capture, the rows
+            // decode from their Relation.
+            return Ok(());
+        };
+        if captured == &attributes.digest() {
+            return Ok(());
+        }
     }
+    // A table dropped since (retained WAL) is `Missing` here too (its lock
+    // finds no table): nothing to capture.
     let cc::Read::Found {
         attributes,
         captured_lsn,
@@ -819,16 +825,44 @@ async fn catalog_on_relation(
             let component = deltaforge_core::incident::Component::Source {
                 id: ctx.source_id.clone(),
             };
-            let _ = incidents
-                .resolve_matching(
-                    deltaforge_core::incident::ReasonCode::PgAnnotationUnavailable,
-                    &component,
-                    Some(&deltaforge_core::incident::scope_key(
-                        &component, &qualified,
-                    )),
-                    storage::adapters::incidents::ANNOTATION_RECORDED,
-                )
-                .await;
+            let scope =
+                deltaforge_core::incident::scope_key(&component, &qualified);
+            if ctx.open_annotation_incidents.is_none() {
+                // Once per run: the open ones, from any earlier run.
+                crate::catalog_probe::record_incident_lookup();
+                ctx.open_annotation_incidents = incidents.list().await.ok().map(|all| {
+                    all.into_iter()
+                        .filter(|r| {
+                            !r.status.is_resolved()
+                                && r.reason_code
+                                    == deltaforge_core::incident::ReasonCode::PgAnnotationUnavailable
+                                && r.component == component
+                        })
+                        .filter_map(|r| r.resolve_scope)
+                        .collect()
+                });
+            }
+            // Unknown (the list failed): look up as before.
+            let open = ctx
+                .open_annotation_incidents
+                .as_ref()
+                .is_none_or(|s| s.contains(&scope));
+            if open {
+                crate::catalog_probe::record_incident_lookup();
+                if incidents
+                    .resolve_matching(
+                        deltaforge_core::incident::ReasonCode::PgAnnotationUnavailable,
+                        &component,
+                        Some(&scope),
+                        storage::adapters::incidents::ANNOTATION_RECORDED,
+                    )
+                    .await
+                    .is_ok()
+                    && let Some(s) = ctx.open_annotation_incidents.as_mut()
+                {
+                    s.remove(&scope);
+                }
+            }
         }
         Err(e) => {
             warn!(table = %qualified, error = %e, "annotation not recorded; rows unaffected");
@@ -837,7 +871,16 @@ async fn catalog_on_relation(
                 &qualified,
                 "write_failed",
             );
-            let _ = incidents.raise(&draft, 1).await;
+            if incidents.raise(&draft, 1).await.is_ok()
+                && let Some(s) = ctx.open_annotation_incidents.as_mut()
+            {
+                let component = deltaforge_core::incident::Component::Source {
+                    id: ctx.source_id.clone(),
+                };
+                s.insert(deltaforge_core::incident::scope_key(
+                    &component, &qualified,
+                ));
+            }
         }
     }
     ctx.catalog_digests.insert(key, attributes.digest());
