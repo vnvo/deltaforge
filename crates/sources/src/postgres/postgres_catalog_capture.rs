@@ -622,12 +622,12 @@ async fn capture_steps(
         return Err(query_error("lock", e));
     }
     #[cfg(test)]
-    capture_hook::after(table, 0).await;
+    capture_hook::after(&token.slot, table, 0).await;
     // The first query takes the snapshot, after the lock.
     match proven_read(client, token, target, schema, table).await {
         Ok(Ok(read)) => {
             #[cfg(test)]
-            capture_hook::after(table, 1).await;
+            capture_hook::after(&token.slot, table, 1).await;
             client
                 .batch_execute("COMMIT")
                 .await
@@ -768,7 +768,7 @@ async fn capture_batch_steps(
         return Err(query_error("lock", e));
     }
     #[cfg(test)]
-    capture_hook::after(BATCH_HOOK, 0).await;
+    capture_hook::after(&token.slot, BATCH_HOOK, 0).await;
     let rows = match client
         .query(PROOF_BATCH_SQL, &[&token.slot, &schemas, &names])
         .await
@@ -783,7 +783,7 @@ async fn capture_batch_steps(
     match outcome {
         Ok(Ok(reads)) => {
             #[cfg(test)]
-            capture_hook::after(BATCH_HOOK, 1).await;
+            capture_hook::after(&token.slot, BATCH_HOOK, 1).await;
             client
                 .batch_execute("COMMIT")
                 .await
@@ -922,7 +922,7 @@ pub(crate) async fn record_annotation(
 }
 
 /// Test hook between the capture's statements (after the lock: 0; after the
-/// proven read, before COMMIT: 1), keyed by table.
+/// proven read, before COMMIT: 1), keyed by slot and table.
 #[cfg(test)]
 pub(crate) mod capture_hook {
     use std::collections::HashMap;
@@ -939,16 +939,22 @@ pub(crate) mod capture_hook {
         HOOKS.get_or_init(Default::default)
     }
 
-    pub(crate) fn set(table: &str, hook: Hook) {
-        hooks().lock().unwrap().insert(table.to_string(), hook);
+    // Scoped by slot so concurrent tests on one server never run each
+    // other's hooks.
+    fn key(slot: &str, table: &str) -> String {
+        format!("{slot}\0{table}")
     }
 
-    pub(crate) fn clear(table: &str) {
-        hooks().lock().unwrap().remove(table);
+    pub(crate) fn set(slot: &str, table: &str, hook: Hook) {
+        hooks().lock().unwrap().insert(key(slot, table), hook);
     }
 
-    pub(crate) async fn after(table: &str, step: u8) {
-        let hook = hooks().lock().unwrap().get(table).cloned();
+    pub(crate) fn clear(slot: &str, table: &str) {
+        hooks().lock().unwrap().remove(&key(slot, table));
+    }
+
+    pub(crate) async fn after(slot: &str, table: &str, step: u8) {
+        let hook = hooks().lock().unwrap().get(&key(slot, table)).cloned();
         if let Some(h) = hook {
             h(step).await;
         }
@@ -1116,7 +1122,17 @@ mod live {
                     "database system is ready",
                 ))
                 .with_env_var("POSTGRES_PASSWORD", "pw")
-                .with_cmd(vec!["postgres", "-c", "wal_level=logical"])
+                // Every fixture keeps a slot and a walsender; allow one per
+                // test with headroom.
+                .with_cmd(vec![
+                    "postgres",
+                    "-c",
+                    "wal_level=logical",
+                    "-c",
+                    "max_replication_slots=32",
+                    "-c",
+                    "max_wal_senders=32",
+                ])
                 .gate_owned()
                 .start()
                 .await
@@ -1324,6 +1340,7 @@ mod live {
             let (slot2, other) = (slot.clone(), Arc::new(other));
             let observer = Arc::new(observer);
             capture_hook::set(
+                &fx.token.slot,
                 "t",
                 Arc::new(move |s| {
                     let (slot, other, observer, ddl) = (
@@ -1360,7 +1377,7 @@ mod live {
                 }),
             );
             let before = names(&fx.capture("t").await.unwrap());
-            capture_hook::clear("t");
+            capture_hook::clear(&fx.token.slot, "t");
             assert!(
                 !before.contains(&format!("c{step}")),
                 "step {step}: {before:?}"
@@ -1412,6 +1429,7 @@ mod live {
         let other = Arc::new(fx.other().await);
         let o = other.clone();
         capture_hook::set(
+            &fx.token.slot,
             "t",
             Arc::new(move |s| {
                 let o = o.clone();
@@ -1439,7 +1457,7 @@ mod live {
             }),
         );
         let r = fx.capture("t").await;
-        capture_hook::clear("t");
+        capture_hook::clear(&fx.token.slot, "t");
         assert_eq!(names(&r.unwrap()), ["id", "v"]);
     }
 
@@ -1462,6 +1480,7 @@ mod live {
         let done = Arc::new(AtomicU32::new(0));
         let (k, d) = (killer.clone(), done.clone());
         capture_hook::set(
+            &fx.token.slot,
             "t",
             Arc::new(move |s| {
                 let (k, d) = (k.clone(), d.clone());
@@ -1480,7 +1499,7 @@ mod live {
             }),
         );
         let r = fx.capture("t").await;
-        capture_hook::clear("t");
+        capture_hook::clear(&fx.token.slot, "t");
         assert_eq!(names(&r.unwrap()), ["id", "v"]);
         assert!(done.load(Ordering::SeqCst) >= 2, "a second attempt ran");
     }
@@ -1607,6 +1626,7 @@ mod live {
         let seen = Arc::new(std::sync::Mutex::new(None));
         let (o, s) = (observer.clone(), seen.clone());
         capture_hook::set(
+            &fx.token.slot,
             BATCH_HOOK,
             Arc::new(move |step| {
                 let (o, s) = (o.clone(), s.clone());
@@ -1638,7 +1658,7 @@ mod live {
             &tables(&["u", "t"]),
         )
         .await;
-        capture_hook::clear(BATCH_HOOK);
+        capture_hook::clear(&fx.token.slot, BATCH_HOOK);
         assert_eq!(r.unwrap().len(), 2);
         assert_eq!(*seen.lock().unwrap(), Some(2), "both tables locked");
         let left: i64 = observer
