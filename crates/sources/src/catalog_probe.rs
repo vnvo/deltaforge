@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static STAMPS: AtomicU64 = AtomicU64::new(0);
 static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static INCIDENT_LOOKUPS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_stamp() {
     STAMPS.fetch_add(1, Ordering::Relaxed);
@@ -14,6 +15,16 @@ pub(crate) fn record_stamp() {
 
 pub(crate) fn record_capture() {
     CAPTURES.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_incident_lookup() {
+    INCIDENT_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Incident-store lookups made to resolve annotation incidents, since start
+/// or the last [`reset`].
+pub fn incident_lookups() -> u64 {
+    INCIDENT_LOOKUPS.load(Ordering::Relaxed)
 }
 
 /// `(stamps, captures)` since start or the last [`reset`].
@@ -24,8 +35,9 @@ pub fn counts() -> (u64, u64) {
     )
 }
 
-/// Reset both counters (tests run single-threaded).
+/// Reset every counter (tests run single-threaded).
 pub fn reset() {
     STAMPS.store(0, Ordering::Relaxed);
     CAPTURES.store(0, Ordering::Relaxed);
+    INCIDENT_LOOKUPS.store(0, Ordering::Relaxed);
 }

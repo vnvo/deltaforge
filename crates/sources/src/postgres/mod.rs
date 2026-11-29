@@ -423,6 +423,11 @@ pub(crate) struct RunCtx {
     /// Per table seen this run: the digest of its last captured catalog
     /// inputs (a changed stamp triggers a locked capture).
     pub(crate) catalog_digests: HashMap<(String, String), String>,
+    /// The resolve scopes of this source's open `pg_annotation_unavailable`
+    /// incidents: read once per run on first need, then kept current by the
+    /// run's own raises and resolves (one pipeline instance owns them).
+    pub(crate) open_annotation_incidents:
+        Option<std::collections::HashSet<String>>,
 }
 
 impl RunCtx {
@@ -1824,6 +1829,7 @@ impl PostgresSource {
                 self.dsn.clone(),
             ),
             catalog_digests: HashMap::new(),
+            open_annotation_incidents: None,
         };
         ctx.refresh_stamp();
 
