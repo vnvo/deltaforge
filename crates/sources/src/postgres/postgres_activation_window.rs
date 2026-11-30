@@ -23,6 +23,15 @@
 //! place of its own reads and writes: output, order and checkpoints are
 //! unchanged.
 //!
+//! A re-sent Relation of a table this run has already captured (every
+//! Relation after a reconnect, or after a relcache invalidation) joins the
+//! window too, unless it changed: the window proves all of them in one
+//! unlocked batched stamp ([`cc::stamp_batch`]). A table found unchanged
+//! since its last capture (or gone) is kept as restamped
+//! (`RunCtx::restamped`) and its dispatch takes no stamp of its own; any
+//! other takes the per-table path (its stamp, then its capture). The window
+//! writes nothing for them.
+//!
 //! A table whose outcome would stop or change the stream (drift, a column
 //! the source refuses, an incomplete-row refusal) is not decided by the
 //! window, and neither is any table after it: their rows take the per-table
@@ -111,18 +120,24 @@ pub(super) async fn dispatch(
     event: ReplicationEvent,
     may_open: bool,
 ) -> Result<(), LoopControl> {
-    if may_open && let Some(head) = first_sight(ctx, &event) {
+    if may_open && let Some(head) = opener(ctx, &event) {
         return open(ctx, event, head).await;
     }
     dispatch_event(ctx, event).await
 }
 
-/// The Relation of a table this run has not mapped, inside a transaction,
-/// when windows apply.
-fn first_sight(
-    ctx: &RunCtx,
-    event: &ReplicationEvent,
-) -> Option<ParsedRelation> {
+/// The Relation that opens a window.
+enum Head {
+    /// Of a table this run has not mapped.
+    First(ParsedRelation),
+    /// An identical re-send of a table this run has captured.
+    Resend(ParsedRelation),
+}
+
+/// The Relation of a table this run has not mapped, or an identical
+/// re-send of one it has captured, inside a transaction, when windows
+/// apply.
+fn opener(ctx: &RunCtx, event: &ReplicationEvent) -> Option<Head> {
     if !crate::catalog_probe::activation_windows_enabled()
         || ctx.current_final_lsn.is_none()
     {
@@ -135,11 +150,21 @@ fn first_sight(
         return None;
     }
     let r = parse_relation(&data[1..])?;
-    r.columns.as_ref()?;
-    if ctx.relation_map.contains_key(&r.relation_id)
-        || !ctx.allow.matches(&r.schema, &r.table)
-    {
+    let columns = r.columns.as_ref()?;
+    if !ctx.allow.matches(&r.schema, &r.table) {
         return None;
+    }
+    if let Some(known) = ctx.relation_map.get(&r.relation_id) {
+        let same = known.projection
+            == RelationProjection::of(
+                r.relation_id,
+                r.replica_identity,
+                columns,
+            );
+        let captured = ctx
+            .catalog_digests
+            .contains_key(&(r.schema.clone(), r.table.clone()));
+        return (same && captured).then_some(Head::Resend(r));
     }
     // One atomic batch needs the registry and the bindings in one store.
     if !std::sync::Arc::ptr_eq(
@@ -148,7 +173,7 @@ fn first_sight(
     ) {
         return None;
     }
-    Some(r)
+    Some(Head::First(r))
 }
 
 /// A newly seen table of a window.
@@ -162,14 +187,45 @@ struct Candidate {
     rows: bool,
 }
 
+/// A re-sent Relation of a captured table in a window.
+struct Resend {
+    relation_id: u32,
+    schema: String,
+    table: String,
+    projection: RelationProjection,
+    target: Lsn,
+}
+
 #[derive(Default)]
 struct Window {
     candidates: Vec<Candidate>,
     by_id: HashMap<u32, usize>,
     names: HashSet<(String, String)>,
+    resends: Vec<Resend>,
+    resend_ids: HashSet<u32>,
 }
 
 impl Window {
+    fn tables(&self) -> usize {
+        self.candidates.len() + self.resends.len()
+    }
+
+    fn add_resend(&mut self, relation: &ParsedRelation, target: Lsn) {
+        let columns = relation.columns.as_deref().unwrap_or_default();
+        self.resend_ids.insert(relation.relation_id);
+        self.resends.push(Resend {
+            relation_id: relation.relation_id,
+            schema: relation.schema.clone(),
+            table: relation.table.clone(),
+            projection: RelationProjection::of(
+                relation.relation_id,
+                relation.replica_identity,
+                columns,
+            ),
+            target,
+        });
+    }
+
     fn add(&mut self, relation: ParsedRelation, target: Lsn) {
         let columns = relation.columns.as_deref().unwrap_or_default();
         let projection = RelationProjection::of(
@@ -205,17 +261,22 @@ fn classify(
     classify_in(
         &|id| ctx.relation_map.get(&id).map(|r| r.projection.clone()),
         &|s, t| ctx.allow.matches(s, t),
+        &|s, t| {
+            ctx.catalog_digests
+                .contains_key(&(s.to_string(), t.to_string()))
+        },
         w,
         event,
         final_lsn,
     )
 }
 
-/// [`classify`] over the run's mapped relations (`known`) and its table
-/// filter (`allowed`).
+/// [`classify`] over the run's mapped relations (`known`), its table
+/// filter (`allowed`) and the tables it has captured (`captured`).
 fn classify_in(
     known: &dyn Fn(u32) -> Option<RelationProjection>,
     allowed: &dyn Fn(&str, &str) -> bool,
+    captured: &dyn Fn(&str, &str) -> bool,
     w: &mut Window,
     event: &ReplicationEvent,
     final_lsn: &mut Option<Lsn>,
@@ -240,7 +301,9 @@ fn classify_in(
                 let Some(r) = parse_relation(&data[1..]) else {
                     return Step::Continue;
                 };
-                if w.by_id.contains_key(&r.relation_id) {
+                if w.by_id.contains_key(&r.relation_id)
+                    || w.resend_ids.contains(&r.relation_id)
+                {
                     return Step::Close("relation_again");
                 }
                 if let Some(known) = known(r.relation_id) {
@@ -250,11 +313,23 @@ fn classify_in(
                         r.replica_identity,
                         columns,
                     );
-                    return if p == known {
-                        Step::Continue
-                    } else {
-                        Step::Close("drift")
+                    if p != known {
+                        return Step::Close("drift");
+                    }
+                    if r.columns.is_none()
+                        || !allowed(&r.schema, &r.table)
+                        || !captured(&r.schema, &r.table)
+                    {
+                        return Step::Continue;
+                    }
+                    if w.tables() >= WINDOW_TABLES {
+                        return Step::Close("tables");
+                    }
+                    let Some(target) = *final_lsn else {
+                        return Step::Close("outside_transaction");
                     };
+                    w.add_resend(&r, target);
+                    return Step::Continue;
                 }
                 if !allowed(&r.schema, &r.table) {
                     return Step::Continue;
@@ -265,7 +340,7 @@ fn classify_in(
                 if w.names.contains(&(r.schema.clone(), r.table.clone())) {
                     return Step::Close("same_name");
                 }
-                if w.candidates.len() >= WINDOW_TABLES {
+                if w.tables() >= WINDOW_TABLES {
                     return Step::Close("tables");
                 }
                 let Some(target) = *final_lsn else {
@@ -308,7 +383,7 @@ fn event_bytes(event: &ReplicationEvent) -> usize {
 async fn open(
     ctx: &mut RunCtx,
     head_event: ReplicationEvent,
-    head: ParsedRelation,
+    head: Head,
 ) -> Result<(), LoopControl> {
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now()
@@ -318,7 +393,10 @@ async fn open(
         .as_deref()
         .and_then(|l| Lsn::parse(l).ok());
     let mut w = Window::default();
-    w.add(head, final_lsn.unwrap_or(Lsn(0)));
+    match head {
+        Head::First(r) => w.add(r, final_lsn.unwrap_or(Lsn(0))),
+        Head::Resend(r) => w.add_resend(&r, final_lsn.unwrap_or(Lsn(0))),
+    }
     let mut bytes = event_bytes(&head_event);
     let mut queue = VecDeque::new();
     queue.push_back(Queued {
@@ -372,7 +450,12 @@ async fn open(
     let events = queue.len();
     queue.extend(std::mem::take(&mut ctx.lookahead));
     ctx.lookahead = queue;
-    let admitted = match admit(ctx, &w).await {
+    // The re-sends first: they write nothing.
+    let decided = match restamp(ctx, &w).await {
+        Ok(()) => admit(ctx, &w).await,
+        Err(e) => Err(e),
+    };
+    let admitted = match decided {
         Ok(n) => n,
         Err(e) => {
             // Nothing of the window is dispatched.
@@ -395,6 +478,7 @@ async fn open(
     debug!(
         source_id = %ctx.source_id,
         tables = w.candidates.len(),
+        resends = w.resends.len(),
         admitted,
         events,
         bytes,
@@ -402,6 +486,54 @@ async fn open(
         elapsed_ms = started.elapsed().as_millis() as u64,
         "activation window admitted"
     );
+    Ok(())
+}
+
+/// Prove the window's re-sent Relations in one batched stamp; each table
+/// found unchanged since its last capture (or gone) is kept as restamped.
+async fn restamp(ctx: &mut RunCtx, w: &Window) -> SourceResult<()> {
+    if w.resends.is_empty() {
+        return Ok(());
+    }
+    let token = ctx
+        .stream_token
+        .read()
+        .expect("not poisoned")
+        .clone()
+        .ok_or_else(|| {
+            crate::incident_drafts::catalog_visibility_unproven(
+                &ctx.source_id,
+                "-",
+                "-",
+                "no_stream_token",
+            )
+        })?;
+    let target = w.resends.iter().map(|r| r.target).max().unwrap_or(Lsn(0));
+    let names: Vec<(String, String)> = w
+        .resends
+        .iter()
+        .map(|r| (r.schema.clone(), r.table.clone()))
+        .collect();
+    let reads = cc::stamp_batch(
+        &mut ctx.catalog,
+        &ctx.source_id,
+        &token,
+        target,
+        &names,
+    )
+    .await?;
+    for (r, read) in w.resends.iter().zip(reads) {
+        let unchanged = match read {
+            cc::Read::Found { attributes, .. } => ctx
+                .catalog_digests
+                .get(&(r.schema.clone(), r.table.clone()))
+                .is_some_and(|d| *d == attributes.digest()),
+            cc::Read::Missing => true,
+        };
+        if unchanged {
+            ctx.restamped.insert(r.relation_id, r.projection.clone());
+        }
+    }
     Ok(())
 }
 
@@ -939,6 +1071,7 @@ mod tests {
         classify_in(
             &|id| known.get(&id).cloned(),
             &|_, _| true,
+            &|_, t| t.starts_with("cap"),
             w,
             event,
             final_lsn,
@@ -1048,6 +1181,67 @@ mod tests {
         );
         assert!(closes.is_empty(), "{closes:?}");
         assert_eq!(w.candidates.len(), 1);
+        assert!(w.resends.is_empty(), "never captured: not re-proved");
+    }
+
+    fn known_of(id: u32, table: &str) -> (u32, RelationProjection) {
+        let p = parse_relation(&relation_payload(id, "s", table, b'f')[1..])
+            .unwrap();
+        (
+            id,
+            RelationProjection::of(id, 'f', p.columns.as_deref().unwrap()),
+        )
+    }
+
+    #[test]
+    fn an_identical_resend_of_a_captured_table_joins_as_a_resend() {
+        let known = HashMap::from([known_of(9, "cap9")]);
+        let (w, closes) = window_with(
+            &known,
+            &[
+                xlog(relation_payload(1, "s", "a", b'f')),
+                xlog(relation_payload(9, "s", "cap9", b'f')),
+            ],
+        );
+        assert!(closes.is_empty(), "{closes:?}");
+        assert_eq!(w.candidates.len(), 1);
+        let got: Vec<(u32, &str, Lsn)> = w
+            .resends
+            .iter()
+            .map(|r| (r.relation_id, r.table.as_str(), r.target))
+            .collect();
+        assert_eq!(got, [(9, "cap9", Lsn(10))]);
+    }
+
+    #[test]
+    fn a_second_resend_of_the_same_relation_closes() {
+        let known = HashMap::from([known_of(9, "cap9")]);
+        let resend = || xlog(relation_payload(9, "s", "cap9", b'f'));
+        let (w, closes) = window_with(
+            &known,
+            &[
+                xlog(relation_payload(1, "s", "a", b'f')),
+                resend(),
+                resend(),
+            ],
+        );
+        assert_eq!(closes, ["relation_again"]);
+        assert_eq!(w.resends.len(), 1);
+    }
+
+    #[test]
+    fn resends_count_toward_the_table_bound() {
+        let known: HashMap<u32, RelationProjection> = (0..WINDOW_TABLES as u32)
+            .map(|i| known_of(1000 + i, &format!("cap{i}")))
+            .collect();
+        let mut events = vec![xlog(relation_payload(1, "s", "a", b'f'))];
+        events.extend((0..WINDOW_TABLES as u32).map(|i| {
+            xlog(relation_payload(1000 + i, "s", &format!("cap{i}"), b'f'))
+        }));
+        let (w, closes) = window_with(&known, &events);
+        assert_eq!(closes, ["tables"]);
+        assert_eq!(w.tables(), WINDOW_TABLES);
+        assert_eq!(w.resends.len(), WINDOW_TABLES - 1);
     }
 
     #[test]

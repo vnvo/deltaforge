@@ -6347,6 +6347,168 @@ mod event_schema_identity {
         es.done().await;
         Ok(())
     }
+
+    impl Es {
+        /// Run the source; `first`'s writes until row `first_until`; end
+        /// the walsender and wait for the next stream; run `between`; reset
+        /// the catalog counters; then `second`'s writes until row
+        /// `second_until`.
+        async fn run_across_reconnect(
+            &self,
+            first: (&[&str], i32),
+            between: &[&str],
+            second: (&[&str], i32),
+        ) -> (Vec<Event>, std::result::Result<(), anyhow::Error>) {
+            let src = configured_source_over(
+                &self.id,
+                &self.db,
+                &format!("slot_{}", self.id),
+                &format!("pub_{}", self.id),
+                self.tables.clone(),
+                OnSchemaDrift::Halt,
+                self.registry.clone(),
+                self.backend.clone(),
+            )
+            .await;
+            let (tx, mut rx) =
+                test_common::acked_channel(&src, &self.ckpt, &src.id, 128);
+            sources::stream_probe::reset_streams_opened();
+            let h = src.run(tx, self.ckpt.clone()).await;
+            sleep(Duration::from_secs(3)).await;
+            self.sql(first.0).await.unwrap();
+            let mut events =
+                collect_until(&mut rx, Duration::from_secs(12), |e| {
+                    e.iter().any(|x| has_id(x, first.1))
+                })
+                .await;
+            let opened = sources::stream_probe::streams_opened();
+            self.end_backends("walsender").await.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while sources::stream_probe::streams_opened() <= opened
+                || self.slot_free().await.unwrap()
+            {
+                assert!(Instant::now() < deadline, "the source reconnects");
+                sleep(Duration::from_millis(100)).await;
+            }
+            self.sql(between).await.unwrap();
+            sources::catalog_probe::reset();
+            self.sql(second.0).await.unwrap();
+            events.extend(
+                collect_until(&mut rx, Duration::from_secs(12), |e| {
+                    e.iter().any(|x| has_id(x, second.1))
+                })
+                .await,
+            );
+            events.extend(
+                drain_items(&mut rx, Duration::from_millis(500))
+                    .await
+                    .into_iter()
+                    .filter_map(|i| match i {
+                        SourceItem::Event(e) => Some(*e),
+                        _ => None,
+                    }),
+            );
+            h.stop();
+            let ended = h.join().await.map(|_| ());
+            (events, ended)
+        }
+    }
+
+    /// Across a reconnect with windows `on` and off: the events, every
+    /// table's records, and the catalog counters of the second phase
+    /// (`(stamps, captures)`, `(batched stamps, tables)`).
+    async fn across_reconnect(
+        id: &str,
+        on: bool,
+        between: &[&str],
+        second: &[&str],
+        second_until: i32,
+    ) -> Result<(Value, Vec<Value>, (u64, u64), (u64, u64))> {
+        let ddl = tables_ddl(5);
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let first: Vec<String> = (1..=5)
+            .map(|i| format!("INSERT INTO w{i} VALUES ({i}, 'x')"))
+            .collect();
+        let first: Vec<&str> = first.iter().map(String::as_str).collect();
+        let es = Es::new(id, &ddl).await?.with_tables(&["public.w*"]);
+        let off = (!on).then(WindowsOff::new);
+        let (ev, ended) = es
+            .run_across_reconnect((&first, 5), between, (second, second_until))
+            .await;
+        let counts = sources::catalog_probe::counts();
+        let batched = sources::catalog_probe::batch_stamps();
+        drop(off);
+        assert!(ended.is_ok(), "{ended:?}");
+        let mut events: Vec<Value> = ev
+            .iter()
+            .map(|e| {
+                serde_json::json!([
+                    e.source.table,
+                    e.after.as_ref().map(test_common::row_view),
+                    e.schema_version,
+                ])
+            })
+            .collect();
+        // At-least-once across the reconnect: compare each row once.
+        events.sort_by_key(|v| v.to_string());
+        events.dedup();
+        let mut records = Vec::new();
+        for i in 1..=5 {
+            records.push(es.records_of(&format!("w{i}")).await?);
+        }
+        es.done().await;
+        Ok((Value::Array(events), records, counts, batched))
+    }
+
+    /// After a reconnect the new stream re-sends the Relations of tables
+    /// this run already knows: the window proves them in one batched read,
+    /// not one stamp each, and writes what the per-table path writes.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_reconnect_re_proves_known_tables_in_one_batch() -> Result<()> {
+        let second: Vec<String> = (1..=5)
+            .map(|i| format!("INSERT INTO w{i} VALUES ({}, 'y')", 10 + i))
+            .collect();
+        let second: Vec<&str> = second.iter().map(String::as_str).collect();
+        let (ev_off, rec_off, counts_off, batched_off) =
+            across_reconnect("esreprooff", false, &[], &second, 15).await?;
+        let (ev_on, rec_on, counts_on, batched_on) =
+            across_reconnect("esreproon", true, &[], &second, 15).await?;
+        assert_eq!(counts_off, (5, 0), "per table: one stamp each");
+        assert_eq!(batched_off, (0, 0));
+        assert_eq!(counts_on, (0, 0), "no single stamp");
+        assert_eq!(batched_on.1, 5, "every re-sent table batched");
+        assert_eq!(ev_on, ev_off, "events");
+        assert_eq!(rec_on, rec_off, "records");
+        Ok(())
+    }
+
+    /// A table whose catalog changed across the reconnect (a default, not
+    /// part of its Relation) is captured again; the others are not.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_table_changed_across_a_reconnect_is_captured_again() -> Result<()>
+    {
+        let between = ["ALTER TABLE w1 ALTER COLUMN sku SET DEFAULT 'q'"];
+        let second = [
+            "INSERT INTO w1 VALUES (11, 'y')",
+            "INSERT INTO w2 VALUES (12, 'y')",
+            "INSERT INTO w3 VALUES (13, 'y')",
+        ];
+        let (ev_off, rec_off, counts_off, _) =
+            across_reconnect("esrechgoff", false, &between, &second, 13)
+                .await?;
+        let (ev_on, rec_on, counts_on, batched_on) =
+            across_reconnect("esrechgon", true, &between, &second, 13).await?;
+        assert_eq!(counts_off, (3, 1));
+        assert_eq!(counts_on, (1, 1), "the changed table alone, per table");
+        assert_eq!(batched_on.1, 3);
+        assert_eq!(ev_on, ev_off, "events");
+        assert_eq!(rec_on, rec_off, "records");
+        let annotations = rec_on[0]["annotations"].as_array().unwrap().len();
+        assert_eq!(annotations, 2, "w1 annotated again: {}", rec_on[0]);
+        Ok(())
+    }
 }
 
 /// The sink checkpoints cannot be initialized at the start position: the

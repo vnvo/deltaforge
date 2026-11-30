@@ -24,6 +24,8 @@ static BATCH_CAPTURES: AtomicU64 = AtomicU64::new(0);
 static BATCH_TABLES: AtomicU64 = AtomicU64::new(0);
 static WINDOWS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_TABLES: AtomicU64 = AtomicU64::new(0);
+static BATCH_STAMPS: AtomicU64 = AtomicU64::new(0);
+static BATCH_STAMP_TABLES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_stamp() {
     STAMPS.fetch_add(1, Ordering::Relaxed);
@@ -36,6 +38,20 @@ pub(crate) fn record_capture() {
 pub(crate) fn record_batch_capture(tables: usize) {
     BATCH_CAPTURES.fetch_add(1, Ordering::Relaxed);
     BATCH_TABLES.fetch_add(tables as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn record_batch_stamp(tables: usize) {
+    BATCH_STAMPS.fetch_add(1, Ordering::Relaxed);
+    BATCH_STAMP_TABLES.fetch_add(tables as u64, Ordering::Relaxed);
+}
+
+/// `(batched stamps, tables they proved)` since start or the last
+/// [`reset`].
+pub fn batch_stamps() -> (u64, u64) {
+    (
+        BATCH_STAMPS.load(Ordering::Relaxed),
+        BATCH_STAMP_TABLES.load(Ordering::Relaxed),
+    )
 }
 
 pub(crate) fn record_window(admitted: usize) {
@@ -88,4 +104,6 @@ pub fn reset() {
     BATCH_TABLES.store(0, Ordering::Relaxed);
     WINDOWS.store(0, Ordering::Relaxed);
     WINDOW_TABLES.store(0, Ordering::Relaxed);
+    BATCH_STAMPS.store(0, Ordering::Relaxed);
+    BATCH_STAMP_TABLES.store(0, Ordering::Relaxed);
 }
