@@ -117,7 +117,7 @@ Protected state is looked for in the store first. Only when the store holds none
   - `metrics` (the per-table cap keeps its own check);
   - MySQL `proofs` bounds; snapshot parallelism, chunk and lock knobs;
   - `snapshot.mode` (it acts only on a first start, and binding-protected snapshot state makes it subject to the binding anyway);
-  - `max_message_bytes`;
+  - `max_message_bytes`, `max_stream_relations`;
   - sink timeouts, roll and flush settings, `encode_workers`;
   - the operational keys of `client_conf`.
 - **Credentials:**

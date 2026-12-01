@@ -391,6 +391,7 @@ async fn pg_source(
 ) -> sources::postgres::PostgresSource {
     sources::postgres::PostgresSource {
         max_message_size: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: test_common::pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
@@ -445,6 +446,8 @@ async fn postgres_tx_intact_and_resume_from_commit() -> Result<()> {
         let mut pipe = RunningPipeline::start(
             sources::postgres::PostgresSource {
                 max_message_size: None,
+                max_stream_relations:
+                    deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
                 backend: backend.clone(),
                 ..pg_source("txc", &db, "slot_txc", "pub_txc").await
             },
@@ -484,6 +487,8 @@ async fn postgres_tx_intact_and_resume_from_commit() -> Result<()> {
     let mut pipe = RunningPipeline::start(
         sources::postgres::PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             backend: backend.clone(),
             ..pg_source("txc", &db, "slot_txc", "pub_txc").await
         },

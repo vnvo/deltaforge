@@ -239,6 +239,7 @@ async fn make_source(
 ) -> PostgresSource {
     PostgresSource {
         max_message_size: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
@@ -1706,6 +1707,8 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
         .await;
         let src = PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             backend: backend.clone(),
             ..src
         };
@@ -1746,6 +1749,8 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
         .await;
         let src = PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             backend: backend.clone(),
             ..src
         };
@@ -4282,6 +4287,7 @@ async fn make_snap_source(
 ) -> PostgresSource {
     PostgresSource {
         max_message_size: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
@@ -6856,6 +6862,236 @@ async fn pg_message_over_the_limit_fails_closed_and_resumes_with_a_raised_limit(
     );
 
     cleanup_repl(&client, "pub_msglimit", "slot_msglimit").await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// `deltaforge_pg_stream_recycles_total` of source `source`, as recorded by
+/// the test's thread-local recorder.
+fn stream_recycles(
+    snapshotter: &metrics_util::debugging::Snapshotter,
+    source: &str,
+) -> u64 {
+    use metrics_util::debugging::DebugValue;
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            key.key().name() == "deltaforge_pg_stream_recycles_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|l| l.key() == "source" && l.value() == source)
+        })
+        .map(|(.., value)| match value {
+            DebugValue::Counter(n) => n,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Every item until `events` data events arrived, then 2 s more (so a
+/// duplicate or a late abort would show).
+async fn items_until(
+    rx: &mut mpsc::Receiver<SourceItem>,
+    events: usize,
+) -> Vec<SourceItem> {
+    let mut items = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = 0;
+    while seen < events && Instant::now() < deadline {
+        if let Ok(Some(item)) =
+            timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            seen += matches!(item, SourceItem::Event(_)) as usize;
+            items.push(item);
+        }
+    }
+    let quiet = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < quiet {
+        if let Ok(Some(item)) =
+            timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            items.push(item);
+        }
+    }
+    items
+}
+
+/// The ids of `items`' data events, sorted (duplicates kept).
+fn event_ids(items: &[SourceItem]) -> Vec<i32> {
+    let mut ids: Vec<i32> = items
+        .iter()
+        .filter_map(|i| match i {
+            SourceItem::Event(e) => e.after.as_ref().and_then(|a| {
+                test_common::row_view(a)
+                    .get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|v| v as i32)
+            }),
+            _ => None,
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// One table per entry of `tables` (`rc_t<i>`), each in the publication,
+/// and a CDC-only source over them with `max_stream_relations` = `bound`.
+async fn recycle_fixture(
+    tag: &str,
+    tables: usize,
+    bound: usize,
+) -> Result<(String, tokio_postgres::Client, PostgresSource)> {
+    let (db, client) = pg_setup(tag).await?;
+    let names: Vec<String> = (0..tables).map(|i| format!("rc_t{i}")).collect();
+    for t in &names {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (id INT PRIMARY KEY, v TEXT); \
+                 GRANT SELECT ON {t} TO {PG_CDC_USER};"
+            ))
+            .await?;
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    create_pub_slot(
+        &client,
+        &format!("pub_{tag}"),
+        &format!("slot_{tag}"),
+        &refs,
+    )
+    .await?;
+    let (registry, backend) = shared_registry().await;
+    let mut src = configured_source_over(
+        tag,
+        &db,
+        &format!("slot_{tag}"),
+        &format!("pub_{tag}"),
+        names.iter().map(|t| format!("public.{t}")).collect(),
+        deltaforge_config::OnSchemaDrift::Adapt,
+        registry,
+        backend,
+    )
+    .await;
+    src.max_stream_relations = bound;
+    Ok((db, client, src))
+}
+
+/// With a bound of 3, seven single-table transactions over seven tables,
+/// each delivered before the next is written, recycle the stream twice
+/// (after the third and the sixth relation), on a new walsender each time,
+/// and every row is delivered exactly once. With no bound (0) the same
+/// writes never recycle and keep one walsender. Written in one burst, an
+/// activation window reads the transactions ahead and the recycle waits for
+/// its queue: fewer recycles, every row still exactly once.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_stream_recycles_at_the_relation_bound() -> Result<()> {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    for (tag, bound, paced) in [
+        ("rcbound", 3, true),
+        ("rcoff", 0, true),
+        ("rcburst", 3, false),
+    ] {
+        let (db, client, src) = recycle_fixture(tag, 7, bound).await?;
+        let (mut rx, handle) = start_source(src).await?;
+        let slot = format!("slot_{tag}");
+        let first = wait_slot_holder(&client, &slot).await?;
+        let mut items = Vec::new();
+        for i in 0..7 {
+            client
+                .execute(
+                    &format!("INSERT INTO rc_t{i} VALUES ({}, 'x')", i + 1),
+                    &[],
+                )
+                .await?;
+            if paced {
+                items.extend(items_until(&mut rx, 1).await);
+            }
+        }
+        if !paced {
+            items = items_until(&mut rx, 7).await;
+        }
+        assert_eq!(event_ids(&items), (1..=7).collect::<Vec<_>>(), "{tag}");
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i, SourceItem::TxAbort { .. })),
+            "{tag}: a recycle never cuts a transaction"
+        );
+        let recycles = stream_recycles(&snapshotter, tag);
+        match (bound, paced) {
+            (0, _) => assert_eq!(recycles, 0, "{tag}"),
+            (_, true) => assert_eq!(recycles, 2, "{tag}"),
+            (_, false) => {
+                assert!((1..=2).contains(&recycles), "{tag}: {recycles}")
+            }
+        }
+        let last = wait_slot_holder(&client, &slot).await?;
+        assert_eq!(
+            first != last,
+            recycles > 0,
+            "{tag}: walsender {first} -> {last}"
+        );
+        handle.stop();
+        handle.join().await.ok();
+        cleanup_repl(&client, &format!("pub_{tag}"), &slot).await;
+        pg_drop_db(&db).await;
+    }
+    Ok(())
+}
+
+/// A transaction over five tables with a bound of 3 is delivered whole on
+/// one stream; the recycle comes after its commit, and the next transaction
+/// arrives on the new stream.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_stream_recycle_waits_for_the_transaction_boundary() -> Result<()> {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let tag = "rctx";
+    let (db, client, src) = recycle_fixture(tag, 5, 3).await?;
+    let (mut rx, handle) = start_source(src).await?;
+    let slot = format!("slot_{tag}");
+    let first = wait_slot_holder(&client, &slot).await?;
+    client
+        .batch_execute(
+            "BEGIN; \
+             INSERT INTO rc_t0 VALUES (1, 'x'); INSERT INTO rc_t1 VALUES (2, 'x'); \
+             INSERT INTO rc_t2 VALUES (3, 'x'); INSERT INTO rc_t3 VALUES (4, 'x'); \
+             INSERT INTO rc_t4 VALUES (5, 'x'); COMMIT;",
+        )
+        .await?;
+    let items = items_until(&mut rx, 5).await;
+    assert_eq!(event_ids(&items), vec![1, 2, 3, 4, 5]);
+    let kinds: Vec<&str> = items
+        .iter()
+        .filter_map(|i| match i {
+            SourceItem::TxBegin { .. } => Some("begin"),
+            SourceItem::TxCommit { .. } => Some("commit"),
+            SourceItem::TxAbort { .. } => Some("abort"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec!["begin", "commit"], "one whole transaction");
+    assert_eq!(stream_recycles(&snapshotter, tag), 1);
+    client
+        .execute("INSERT INTO rc_t0 VALUES (6, 'x')", &[])
+        .await?;
+    let items = items_until(&mut rx, 1).await;
+    assert_eq!(event_ids(&items), vec![6]);
+    assert_ne!(
+        first,
+        wait_slot_holder(&client, &slot).await?,
+        "new walsender"
+    );
+    handle.stop();
+    handle.join().await.ok();
+    cleanup_repl(&client, &format!("pub_{tag}"), &slot).await;
     pg_drop_db(&db).await;
     Ok(())
 }

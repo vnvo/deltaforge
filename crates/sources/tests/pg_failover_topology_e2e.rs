@@ -491,6 +491,7 @@ async fn source_with(
 ) -> PostgresSource {
     let src = PostgresSource {
         max_message_size: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: SOURCE.into(),
         dsn: dsn(proxy.port, DB).into(),
         slot: SLOT.into(),

@@ -374,6 +374,12 @@ impl CatalogSession {
         self.client = None;
     }
 
+    /// Close the session with its stream's recycle: the next read connects
+    /// again, so the backend's per-table caches are released.
+    pub(crate) fn recycle(&mut self) {
+        self.reset();
+    }
+
     /// The pid of the session holding `slot`, if any (`None` also when the
     /// slot is gone): one read, no proof (it decides nothing that is used).
     pub(crate) async fn slot_holder(

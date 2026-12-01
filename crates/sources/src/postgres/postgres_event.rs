@@ -746,6 +746,7 @@ async fn handle_relation(
             decoder,
         },
     );
+    ctx.stream_relations.insert(relation_id);
 
     if !ctx.allow.matches(&schema, &table) {
         return Ok(());

@@ -949,6 +949,7 @@ fn postgres_cfg_with_inline_dsn(
         rotation: None,
         type_mapping: Default::default(),
         max_message_bytes: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
     }
 }
 
@@ -1264,6 +1265,22 @@ fn postgres_max_message_bytes_is_bounded() {
             .unwrap_or_else(|| panic!("{bad} must be refused"));
         assert!(err.to_string().contains("max_message_bytes"), "{err}");
     }
+}
+
+/// `max_stream_relations`: 100,000 when absent; `0` (never recycle) and any
+/// other value as given.
+#[test]
+fn postgres_max_stream_relations_defaults_to_100k() {
+    let parse = |extra: &str| {
+        serde_json::from_str::<deltaforge_config::PostgresSrcCfg>(&format!(
+            r#"{{"id":"pg","dsn":"postgres://h/db","publication":"p","slot":"s","tables":[]{extra}}}"#
+        ))
+        .unwrap()
+        .max_stream_relations
+    };
+    assert_eq!(parse(""), 100_000);
+    assert_eq!(parse(r#","max_stream_relations":0"#), 0);
+    assert_eq!(parse(r#","max_stream_relations":250000"#), 250_000);
 }
 
 /// `proofs` (MySQL): defaults when absent, every bound enforced, unknown

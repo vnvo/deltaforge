@@ -240,6 +240,8 @@ async fn postgres_generation_operations_are_structurally_linear() -> Result<()>
         let counting = Arc::new(CountingBackend::new(inner.clone()));
         let src = sources::postgres::PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             id: id.clone(),
             dsn: pg_admin_dsn(&db).await.into(),
             slot: format!("slot_{id}"),
