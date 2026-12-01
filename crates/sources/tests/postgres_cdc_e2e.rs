@@ -6320,6 +6320,41 @@ mod event_schema_identity {
         .await
     }
 
+    /// A killed walsender ends the in-flight proof's wait at once: the row
+    /// arrives well inside the proof's routing wait (30 s), which cannot
+    /// succeed for a stream that has ended.
+    async fn a_killed_walsender_reconnects_without_the_proof_wait(
+        id: &str,
+    ) -> Result<()> {
+        let es = Es::new(id, &[ORDERS]).await?;
+        let (ev, ended, opened) = es
+            .run_through(Fault::WalsenderKilled, Duration::from_secs(15))
+            .await;
+        assert!(ended.is_ok(), "{ended:?}");
+        assert!(
+            ev.iter().any(|e| has_id(e, 1)),
+            "row delivered within 15 s of the walsender's end"
+        );
+        assert!(opened >= 2, "reconnected ({opened} streams)");
+        es.done().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_killed_walsender_during_a_window_capture_reconnects_promptly()
+    -> Result<()> {
+        a_killed_walsender_reconnects_without_the_proof_wait("esdeadwswp").await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn a_killed_walsender_during_a_table_capture_reconnects_promptly()
+    -> Result<()> {
+        let _off = WindowsOff::new();
+        a_killed_walsender_reconnects_without_the_proof_wait("esdeadwstp").await
+    }
+
     /// With the stream alive, a catalog that cannot be reached stays the
     /// incident: the endpoint does not reach the stream's node.
     #[tokio::test]

@@ -475,6 +475,16 @@ impl RunCtx {
 
 const MAX_STARTUP_BACKOFF_SECS: u64 = 60;
 
+/// Whether the stream in `client` still runs, for the catalog session's
+/// proofs. A client busy elsewhere (its lock taken) counts as running: the
+/// proof then keeps its wait and asks again at its next retry.
+fn stream_alive(
+    client: &Arc<Mutex<ReplicationClient>>,
+) -> postgres_catalog_capture::StreamAlive {
+    let client = Arc::clone(client);
+    Arc::new(move || client.try_lock().map_or(true, |c| c.is_running()))
+}
+
 /// End the current stream for a recycle: a graceful stop (the walsender
 /// ends its stream and releases the slot), bounded, then a wait of up to
 /// `RECYCLE_RELEASE_WAIT` for no session to hold `slot`. Neither is a
@@ -1842,6 +1852,7 @@ impl PostgresSource {
             .await
             .map_err(SourceError::Other)?;
         let backend = Arc::clone(&self.backend);
+        let repl_client = Arc::new(Mutex::new(client));
         let mut ctx = RunCtx {
             source_id: self.id.clone(),
             pipeline: self.pipeline.clone(),
@@ -1882,7 +1893,7 @@ impl PostgresSource {
             change_ordinal: 0,
             system_identifier,
             message_ordinal: 0,
-            repl_client: Arc::new(Mutex::new(client)),
+            repl_client: Arc::clone(&repl_client),
             repl_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             outbox_prefixes: self.outbox_prefixes.clone(),
             identity_store: IdentityStore::new(Arc::clone(&backend)),
@@ -1899,7 +1910,8 @@ impl PostgresSource {
             stamp_members: Arc::from(""),
             catalog: postgres_catalog_capture::CatalogSession::new(
                 self.dsn.clone(),
-            ),
+            )
+            .with_stream_alive(stream_alive(&repl_client)),
             catalog_digests: HashMap::new(),
             open_annotation_incidents: None,
             lookahead: Default::default(),

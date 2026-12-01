@@ -247,10 +247,8 @@ pub(super) async fn fail_or_reconnect(
         let class = d.evidence.text_of(EvidenceKey::ReasonClass)?;
         let slot = d.evidence.text_of(EvidenceKey::Slot)?;
         (d.reason_code == ReasonCode::PgCatalogVisibilityUnproven
-            && matches!(
-                class,
-                "catalog_unreachable" | "slot_not_held_by_stream"
-            ))
+            && super::postgres_catalog_capture::ENDED_STREAM_CLASSES
+                .contains(&class))
         .then(|| (class.to_string(), slot.to_string()))
     });
     let Some((class, slot)) = fact else {
