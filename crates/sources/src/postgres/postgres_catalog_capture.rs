@@ -313,6 +313,14 @@ WHERE pg_catalog.to_regclass(
         || pg_catalog.quote_ident(r.table_name)) IS NOT NULL
 "#;
 
+/// Whether the stream a catalog session proves against still runs.
+pub(crate) type StreamAlive = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The proof failures that the stream's own end turns into a reconnect
+/// (see `postgres_event::fail_or_reconnect`).
+pub(crate) const ENDED_STREAM_CLASSES: [&str; 2] =
+    ["catalog_unreachable", "slot_not_held_by_stream"];
+
 /// The catalog session of a stream: one connection, reconnected after an
 /// error. Every read on it carries its own proof.
 pub(crate) struct CatalogSession {
@@ -321,6 +329,9 @@ pub(crate) struct CatalogSession {
     /// The proof statements, prepared once per connection: planned by the
     /// server once, not on every read.
     statements: HashMap<&'static str, tokio_postgres::Statement>,
+    /// The stream's liveness, when known: a proof's wait ends early once
+    /// the stream has ended (see [`CatalogSession::stream_ended_on`]).
+    stream_alive: Option<StreamAlive>,
 }
 
 impl CatalogSession {
@@ -329,7 +340,24 @@ impl CatalogSession {
             dsn,
             client: None,
             statements: HashMap::new(),
+            stream_alive: None,
         }
+    }
+
+    /// The same session, told whether its stream still runs.
+    pub(crate) fn with_stream_alive(mut self, alive: StreamAlive) -> Self {
+        self.stream_alive = Some(alive);
+        self
+    }
+
+    /// Whether a proof that failed with `class` should stop waiting: the
+    /// stream has ended and `class` is one its end turns into a reconnect.
+    /// No proof can hold for an ended stream's walsender, so the routing
+    /// wait ([`PROOF_WAIT`]) would only delay the reconnect. Other classes
+    /// keep the wait (routing may still be settling after a failover).
+    fn stream_ended_on(&self, class: &str) -> bool {
+        ENDED_STREAM_CLASSES.contains(&class)
+            && self.stream_alive.as_ref().is_some_and(|alive| !alive())
     }
 
     /// `sql` prepared on the current connection (prepared now if needed,
@@ -525,8 +553,9 @@ fn attributes_of(
 
 /// The stamp: one proven statement. A failed proof or an unreachable
 /// catalog session is retried every [`PROOF_RETRY`] for at most
-/// [`PROOF_WAIT`] (routing may be settling after a failover); then it fails
-/// closed with `pg_catalog_visibility_unproven`.
+/// [`PROOF_WAIT`] (routing may be settling after a failover), or until its
+/// stream has ended; then it fails closed with
+/// `pg_catalog_visibility_unproven`.
 pub(crate) async fn stamp(
     session: &mut CatalogSession,
     source_id: &str,
@@ -553,7 +582,7 @@ pub(crate) async fn stamp(
                 }
                 Err(e) => return Err(e),
             };
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || session.stream_ended_on(class) {
             return Err(crate::incident_drafts::catalog_visibility_unproven(
                 source_id,
                 &token.slot,
@@ -611,7 +640,7 @@ pub(crate) async fn stamp_batch(
             }
             Err(e) => return Err(e),
         };
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || session.stream_ended_on(class) {
             return Err(crate::incident_drafts::catalog_visibility_unproven(
                 source_id,
                 &token.slot,
@@ -682,7 +711,7 @@ pub(crate) async fn capture(
             }
         };
         session.reset();
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || session.stream_ended_on(class) {
             return Err(crate::incident_drafts::catalog_visibility_unproven(
                 source_id,
                 &token.slot,
@@ -830,7 +859,7 @@ pub(crate) async fn capture_batch(
             }
         };
         session.reset();
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || session.stream_ended_on(class) {
             return Err(crate::incident_drafts::catalog_visibility_unproven(
                 source_id,
                 &token.slot,
