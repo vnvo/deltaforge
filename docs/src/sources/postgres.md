@@ -212,6 +212,7 @@ Set `spec.source.type` to `postgres` and provide a config object:
 | `tables` | array | Yes | — | Table patterns to capture |
 | `start_position` | string/object | No | — | ⚠️ Parsed but not yet implemented — a new slot always starts at its consistent point (the current WAL LSN when it is created) |
 | `max_message_bytes` | integer | No | 1 GiB | Largest replication message accepted, 1 to 1073741824 bytes (see [Message size limit](#message-size-limit)) |
+| `max_stream_relations` | integer | No | 100000 | Distinct tables one replication stream may carry before the source starts a new one; `0` never recycles (see [Walsender memory bound](#walsender-memory-bound)) |
 
 ### Message size limit
 
@@ -222,6 +223,16 @@ PostgreSQL sends each row change as one replication message, so a single wide ro
 - the evidence is the message's size (`message_bytes`), the limit (`message_limit`) and the source, never the payload.
 
 Raise `max_message_bytes` above the reported size and restart the pipeline: it resumes from the held checkpoint and delivers the whole transaction. The limit bounds one message, not a transaction or total memory.
+
+### Walsender memory bound
+
+PostgreSQL's walsender keeps decoding state for every table its stream has carried, about 9 KB per table, until the stream ends. A long-lived stream over many active tables therefore grows without limit (about 0.9 GB at 100,000 tables, 5 GB at 600,000). On a memory-limited server the out-of-memory killer may pick the walsender, and PostgreSQL then restarts every backend.
+
+`max_stream_relations` bounds it. When the stream has carried that many distinct tables, the source ends it at the next transaction boundary and starts a new one at the end of the last delivered transaction. Nothing is delivered twice and no transaction is split. The new walsender starts empty; each table that changes again is sent and proven again as on any reconnect (batched, about 0.1 ms per table measured), plus about 1 to 2 s for the reconnect itself. The catalog session the source uses for proofs is reopened at the same time.
+
+- Each recycle logs `stream recycled` and counts in `deltaforge_pg_stream_recycles_total`.
+- With more active tables than the bound, the stream recycles every time the bound is reached. Raise it if the server has the memory; lower it on a tight server.
+- The count covers the tables the stream sends. Tables changed on the server but outside the publication add to the walsender's memory too and are not counted.
 
 ### DSN Formats
 

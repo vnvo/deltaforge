@@ -44,6 +44,7 @@ async fn source(
     .await?;
     Ok(sources::postgres::PostgresSource {
         max_message_size: None,
+        max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_admin_dsn(db).await.into(),
         slot: format!("slot_{id}"),

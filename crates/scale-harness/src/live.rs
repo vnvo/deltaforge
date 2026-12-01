@@ -524,6 +524,8 @@ fn source(
     match db.engine {
         Engine::Postgres => Arc::new(sources::postgres::PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             id: SOURCE.into(),
             dsn: pg_dsn(db.port).into(),
             slot: "scale_slot".into(),

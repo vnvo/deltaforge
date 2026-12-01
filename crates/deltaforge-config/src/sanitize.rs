@@ -258,7 +258,7 @@ impl Serialize for SanitizedPgCfg<'_> {
         S: Serializer,
     {
         let c = self.0;
-        let mut st = serializer.serialize_struct("PostgresSrcCfg", 13)?;
+        let mut st = serializer.serialize_struct("PostgresSrcCfg", 14)?;
         st.serialize_field("id", &c.id)?;
         // dsn / dsn_secret / credentials skip when None, matching the config type.
         match redacted(&c.dsn) {
@@ -282,6 +282,7 @@ impl Serialize for SanitizedPgCfg<'_> {
         st.serialize_field("snapshot", &c.snapshot)?;
         st.serialize_field("on_schema_drift", &c.on_schema_drift)?;
         st.serialize_field("type_mapping", &c.type_mapping)?;
+        st.serialize_field("max_stream_relations", &c.max_stream_relations)?;
         st.end()
     }
 }

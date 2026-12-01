@@ -472,6 +472,19 @@ pub struct PostgresSrcCfg {
         deserialize_with = "postgres_max_message_bytes"
     )]
     pub max_message_bytes: Option<usize>,
+    /// Distinct relations one replication stream may carry before the source
+    /// recycles it at the next transaction boundary (`0`: never). PostgreSQL
+    /// keeps per-relation decoding state in the walsender for the stream's
+    /// whole life (about 9 KB per relation); a new stream starts empty.
+    #[serde(default = "default_max_stream_relations")]
+    pub max_stream_relations: usize,
+}
+
+/// The default `max_stream_relations` (about 0.9 GB of walsender memory).
+pub const DEFAULT_MAX_STREAM_RELATIONS: usize = 100_000;
+
+fn default_max_stream_relations() -> usize {
+    DEFAULT_MAX_STREAM_RELATIONS
 }
 
 /// The largest `max_message_bytes` (the replication protocol's own limit).
@@ -873,6 +886,7 @@ impl std::fmt::Debug for PostgresSrcCfg {
             .field("snapshot", &self.snapshot)
             .field("on_schema_drift", &self.on_schema_drift)
             .field("type_mapping", &self.type_mapping)
+            .field("max_stream_relations", &self.max_stream_relations)
             .finish()
     }
 }

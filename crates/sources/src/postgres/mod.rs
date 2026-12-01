@@ -330,6 +330,9 @@ pub struct PostgresSource {
     /// The largest replication message accepted, in bytes (`None`: the
     /// protocol's 1 GiB). A larger one stops the source fail-closed.
     pub max_message_size: Option<usize>,
+    /// Distinct relations one replication stream may carry before it is
+    /// recycled at the next transaction boundary (`0`: never).
+    pub max_stream_relations: usize,
 }
 
 // ============================================================================
@@ -443,6 +446,11 @@ pub(crate) struct RunCtx {
     /// Relation proved: each takes the place of its dispatch's stamp, once.
     pub(crate) restamped:
         HashMap<u32, postgres_event_schema::RelationProjection>,
+    /// The relations the current stream session has sent a Relation for:
+    /// the walsender holds decoding state for each until it exits.
+    pub(crate) stream_relations: std::collections::HashSet<u32>,
+    /// The `repl_epoch` `stream_relations` was counted on.
+    pub(crate) stream_relations_epoch: u64,
 }
 
 impl RunCtx {
@@ -466,6 +474,55 @@ impl RunCtx {
 // ============================================================================
 
 const MAX_STARTUP_BACKOFF_SECS: u64 = 60;
+
+/// End the current stream for a recycle: a graceful stop (the walsender
+/// ends its stream and releases the slot), bounded, then a wait of up to
+/// `RECYCLE_RELEASE_WAIT` for no session to hold `slot`. Neither is a
+/// failure: the reconnect that follows retries on a held slot by itself.
+async fn close_for_recycle(ctx: &mut RunCtx, slot: &str) {
+    {
+        let mut client = ctx.repl_client.lock().await;
+        match tokio::time::timeout(RECYCLE_RELEASE_WAIT, client.shutdown())
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                debug!(source_id = %ctx.source_id, error = %e, "recycle: stream closed with an error")
+            }
+            Err(_) => {
+                warn!(source_id = %ctx.source_id, "recycle: graceful stop timed out, aborting the stream");
+                client.abort();
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + RECYCLE_RELEASE_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        match ctx.catalog.slot_holder(slot).await {
+            Ok(None) => return,
+            Ok(Some(_)) | Err(_) => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+        }
+    }
+    warn!(source_id = %ctx.source_id, slot, "recycle: the slot is still held, reconnecting anyway");
+}
+
+/// How long a recycle waits for the old stream to stop and release its slot.
+const RECYCLE_RELEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// The stream has carried `max` relations (`0`: no bound) and stands at a
+/// transaction boundary: no open transaction, nothing an activation window
+/// read ahead or prepared. A recycle there resumes at `resume_lsn` with
+/// nothing delivered twice.
+fn recycle_due(max: usize, ctx: &RunCtx) -> bool {
+    max > 0
+        && ctx.stream_relations.len() >= max
+        && ctx.current_tx_id.is_none()
+        && ctx.open_tx_events == 0
+        && ctx.lookahead.is_empty()
+        && ctx.deferred.is_none()
+        && ctx.prepared.is_empty()
+}
 
 /// A table of the snapshot plan: its identity columns with their kinds.
 pub type PgPlannedTable = crate::snapshot_plan::PlannedTable<Vec<IdentitySpec>>;
@@ -1849,6 +1906,8 @@ impl PostgresSource {
             deferred: None,
             prepared: HashMap::new(),
             restamped: HashMap::new(),
+            stream_relations: Default::default(),
+            stream_relations_epoch: 0,
         };
         ctx.refresh_stamp();
 
@@ -1989,6 +2048,15 @@ impl PostgresSource {
                 }
             }
 
+            // A new stream session (reconnect, rotation) starts with no
+            // relations; at the bound, recycle it at this boundary.
+            let epoch = ctx.repl_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            if epoch != ctx.stream_relations_epoch {
+                ctx.stream_relations.clear();
+                ctx.stream_relations_epoch = epoch;
+            }
+            let recycle = recycle_due(self.max_stream_relations, &ctx);
+
             // Report the durable delivery frontier to PostgreSQL before blocking on the
             // next read, re-reading it only when it may have changed, so WAL is released
             // only up to what the sinks have durably acknowledged. Fails closed (stops
@@ -2014,7 +2082,9 @@ impl PostgresSource {
             // client lock is released), so the next iteration simply reads again.
             // An activation window's queue first, in order; then what ended
             // its read ahead.
-            let event_result = if let Some(q) = ctx.lookahead.pop_front() {
+            let event_result = if recycle {
+                Err(LoopControl::Reconnect)
+            } else if let Some(q) = ctx.lookahead.pop_front() {
                 postgres_activation_window::dispatch(&mut ctx, q.event, q.may_open)
                     .await
             } else if let Some(d) = ctx.deferred.take() {
@@ -2112,18 +2182,40 @@ impl PostgresSource {
                     ctx.deferred = None;
                     ctx.prepared.clear();
                     ctx.restamped.clear();
-                    let delay = ctx.retry.next_backoff();
-                    warn!(
-                        source_id = %self.id,
-                        delay_ms = delay.as_millis(),
-                        "scheduling reconnect after backoff"
-                    );
+                    if recycle {
+                        // Not a failure: no backoff. The catalog session
+                        // starts again with the stream (its cached state too).
+                        info!(
+                            source_id = %self.id,
+                            relations = ctx.stream_relations.len(),
+                            max_stream_relations = self.max_stream_relations,
+                            "stream recycled"
+                        );
+                        metrics::counter!(
+                            "deltaforge_pg_stream_recycles_total",
+                            "pipeline" => self.pipeline.clone(),
+                            "source" => self.id.clone(),
+                        )
+                        .increment(1);
+                        // The old walsender holds the slot until its stream
+                        // ends: close it, then wait for the release, so the
+                        // new START_REPLICATION is not refused.
+                        close_for_recycle(&mut ctx, &self.slot).await;
+                        ctx.catalog.recycle();
+                    } else {
+                        let delay = ctx.retry.next_backoff();
+                        warn!(
+                            source_id = %self.id,
+                            delay_ms = delay.as_millis(),
+                            "scheduling reconnect after backoff"
+                        );
 
-                    tokio::select! {
-                        _ = tokio::time::sleep(delay) => {}
-                        _ = ctx.cancel.cancelled() => {
-                            info!(source_id = %self.id, "cancelled during reconnect backoff");
-                            break;
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = ctx.cancel.cancelled() => {
+                                info!(source_id = %self.id, "cancelled during reconnect backoff");
+                                break;
+                            }
                         }
                     }
 

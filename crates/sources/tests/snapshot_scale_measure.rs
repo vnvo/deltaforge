@@ -226,6 +226,8 @@ async fn postgres_snapshot_scale() -> Result<()> {
         let slot = format!("slot_scale{n}");
         let src = sources::postgres::PostgresSource {
             max_message_size: None,
+            max_stream_relations:
+                deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             id: format!("scale{n}"),
             dsn: pg_admin_dsn(&db).await.into(),
             slot: slot.clone(),

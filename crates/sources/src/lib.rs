@@ -385,6 +385,7 @@ pub async fn build_source(
                 rotation,
                 snapshot_cohort: Default::default(),
                 max_message_size: c.max_message_bytes,
+                max_stream_relations: c.max_stream_relations,
             }))
         }
 

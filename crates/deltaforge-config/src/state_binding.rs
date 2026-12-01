@@ -141,6 +141,7 @@ const RULES: &[(&str, Class)] = &[
     ("source.postgres.database", Recorded),
     ("source.postgres.start_position", Operational),
     ("source.postgres.max_message_bytes", Operational),
+    ("source.postgres.max_stream_relations", Operational),
     ("source.mysql.proofs", Operational),
     // The rest of the spec.
     ("spec.sharding", Recorded),
