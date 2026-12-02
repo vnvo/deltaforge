@@ -13,6 +13,10 @@
 //! crosses SQLite's default 1,000-page threshold while holding the
 //! connection. The commit still checkpoints inline past
 //! [`WAL_HARD_PAGES`], the WAL's bound while the checkpointer is behind.
+//! Under continuous commits the WAL never finds every frame copied, so it
+//! would not start over: past [`WAL_RESTART_PAGES`] the checkpointer
+//! follows with a `RESTART`, which holds the writer off while it copies
+//! the frames left and makes the next commit start the WAL over.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,6 +131,10 @@ const CHECKPOINT_EVERY: Duration = Duration::from_millis(200);
 /// The WAL size, in pages, past which a commit checkpoints inline (SQLite's
 /// `wal_autocheckpoint`; 64 MiB at the default 4 KiB page).
 const WAL_HARD_PAGES: i64 = 16_384;
+/// The WAL size, in pages, past which the checkpointer restarts the WAL.
+const WAL_RESTART_PAGES: i64 = WAL_HARD_PAGES / 2;
+/// How long a `RESTART` waits for the writer and readers.
+const RESTART_WAIT: Duration = Duration::from_secs(1);
 
 /// Copy the WAL of the database at `path` into it every
 /// [`CHECKPOINT_EVERY`] on a thread of its own, until `stop` is set.
@@ -134,15 +142,14 @@ fn spawn_checkpointer(path: &Path, stop: Arc<AtomicBool>) -> Result<()> {
     let conn = Connection::open(path)?;
     // It only copies frames: a small page cache.
     conn.execute_batch("PRAGMA cache_size=-2048;")?;
+    conn.busy_timeout(RESTART_WAIT)?;
     std::thread::Builder::new()
         .name("df-store-checkpoint".into())
         .spawn(move || {
             let mut failing = false;
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(CHECKPOINT_EVERY);
-                match conn
-                    .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
-                {
+                match checkpoint(&conn) {
                     Ok(()) => failing = false,
                     Err(e) if !failing => {
                         failing = true;
@@ -155,6 +162,17 @@ fn spawn_checkpointer(path: &Path, stop: Arc<AtomicBool>) -> Result<()> {
                 }
             }
         })?;
+    Ok(())
+}
+
+/// One background pass: copy the WAL, and restart it when it is past
+/// [`WAL_RESTART_PAGES`].
+fn checkpoint(conn: &Connection) -> rusqlite::Result<()> {
+    let frames: i64 =
+        conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))?;
+    if frames >= WAL_RESTART_PAGES {
+        conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |_| Ok(()))?;
+    }
     Ok(())
 }
 
@@ -1563,6 +1581,29 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+    }
+
+    /// Under continuous commits the WAL starts over before it reaches its
+    /// bound: a commit never finds every frame copied, so without a
+    /// restart the WAL fills to the bound and checkpoints inline.
+    #[tokio::test]
+    async fn the_wal_starts_over_under_continuous_commits() {
+        let path = store_path();
+        let be = SqliteStorageBackend::open(&path).unwrap();
+        let wal_path = path.with_extension("db-wal");
+        let mut largest = 0;
+        // 160 MiB at about 40 MiB/s, past the 64 MiB bound.
+        for i in 0..800 {
+            be.kv_put("t", &format!("k{i}"), &[7u8; 200 * 1024])
+                .await
+                .unwrap();
+            largest = largest.max(std::fs::metadata(&wal_path).unwrap().len());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            largest <= 48 * 1024 * 1024,
+            "the WAL grew to {largest} bytes: it did not start over"
+        );
     }
 
     /// With the background checkpointer stopped, commits still checkpoint
