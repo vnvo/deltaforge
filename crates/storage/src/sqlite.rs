@@ -6,16 +6,24 @@
 //! `libsqlite3-sys` dependency version in the workspace.
 //!
 //! A background task sweeps expired KV entries every 60 seconds.
+//!
+//! A file-backed store copies its WAL into the database on a background
+//! thread with its own connection ([`CHECKPOINT_EVERY`], `PASSIVE`, which
+//! never blocks the writer or readers), instead of inside the commit that
+//! crosses SQLite's default 1,000-page threshold while holding the
+//! connection. The commit still checkpoints inline past
+//! [`WAL_HARD_PAGES`], the WAL's bound while the checkpointer is behind.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use rusqlite::{Connection, OptionalExtension, params};
 use tokio::task::JoinHandle;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     AppendStatus, AtomicBatch, BatchFault, BatchFaults, BatchOp, BatchOutcome,
@@ -114,9 +122,47 @@ fn ensure_log_meta(
     Ok(())
 }
 
+/// How often the background checkpointer copies the WAL into the database.
+const CHECKPOINT_EVERY: Duration = Duration::from_millis(200);
+/// The WAL size, in pages, past which a commit checkpoints inline (SQLite's
+/// `wal_autocheckpoint`; 64 MiB at the default 4 KiB page).
+const WAL_HARD_PAGES: i64 = 16_384;
+
+/// Copy the WAL of the database at `path` into it every
+/// [`CHECKPOINT_EVERY`] on a thread of its own, until `stop` is set.
+fn spawn_checkpointer(path: &Path, stop: Arc<AtomicBool>) -> Result<()> {
+    let conn = Connection::open(path)?;
+    // It only copies frames: a small page cache.
+    conn.execute_batch("PRAGMA cache_size=-2048;")?;
+    std::thread::Builder::new()
+        .name("df-store-checkpoint".into())
+        .spawn(move || {
+            let mut failing = false;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(CHECKPOINT_EVERY);
+                match conn
+                    .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+                {
+                    Ok(()) => failing = false,
+                    Err(e) if !failing => {
+                        failing = true;
+                        warn!(
+                            "state store: background WAL checkpoint failed \
+                             (commits checkpoint inline past the WAL bound): {e}"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        })?;
+    Ok(())
+}
+
 pub struct SqliteStorageBackend {
     conn: Arc<Mutex<Connection>>,
     _sweep_handle: JoinHandle<()>,
+    /// Stops the background checkpointer when the store is dropped.
+    checkpointer_stop: Arc<AtomicBool>,
     /// Test hook: when set, `log_truncate` returns an error AFTER performing the
     /// delete + horizon update but BEFORE committing, to prove neither is durable
     /// unless the transaction commits. Always false in production (one atomic load).
@@ -132,11 +178,18 @@ impl SqliteStorageBackend {
         Self {
             conn,
             _sweep_handle: tokio::spawn(async {}),
+            checkpointer_stop: Arc::new(AtomicBool::new(false)),
             fail_truncate_after_delete: Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
             ),
             batch_fault: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+impl Drop for SqliteStorageBackend {
+    fn drop(&mut self) {
+        self.checkpointer_stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -230,17 +283,19 @@ CREATE INDEX IF NOT EXISTS df_batch_commit_at ON df_batch_commit(committed_at);
 impl SqliteStorageBackend {
     /// Open (or create) a SQLite database at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>> {
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let conn = Connection::open(path.as_ref())?;
+        Self::init(conn, Some(path.as_ref()))
     }
 
     /// In-memory database - for testing only.
     pub fn in_memory() -> Result<Arc<Self>> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> Result<Arc<Self>> {
+    /// `checkpoint`: the database file, whose WAL a background thread
+    /// checkpoints (none in memory).
+    fn init(conn: Connection, checkpoint: Option<&Path>) -> Result<Arc<Self>> {
         conn.execute_batch(SCHEMA)?;
         // Every hot statement is prepared once and kept: more distinct
         // statements than the default 16 are in use at once.
@@ -255,6 +310,12 @@ impl SqliteStorageBackend {
              ON df_log(ns, key, capture_id) WHERE capture_id IS NOT NULL",
             [],
         )?;
+
+        let checkpointer_stop = Arc::new(AtomicBool::new(false));
+        if let Some(path) = checkpoint {
+            conn.pragma_update(None, "wal_autocheckpoint", WAL_HARD_PAGES)?;
+            spawn_checkpointer(path, Arc::clone(&checkpointer_stop))?;
+        }
 
         let conn = Arc::new(Mutex::new(conn));
 
@@ -299,6 +360,7 @@ impl SqliteStorageBackend {
         Ok(Arc::new(Self {
             conn,
             _sweep_handle: sweep_handle,
+            checkpointer_stop,
             fail_truncate_after_delete: Arc::new(
                 std::sync::atomic::AtomicBool::new(false),
             ),
@@ -1463,6 +1525,67 @@ mod tests {
 
     fn be() -> Arc<dyn StorageBackend> {
         SqliteStorageBackend::in_memory().unwrap()
+    }
+
+    /// A store file in a fresh temporary directory.
+    fn store_path() -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("sqlite_ckpt_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("store.db")
+    }
+
+    /// A commit reaches the database file within about a second without a
+    /// later commit: the background checkpointer copies the WAL, so a WAL
+    /// below the inline threshold does not wait for one.
+    #[tokio::test]
+    async fn a_commit_reaches_the_database_file_without_another_commit() {
+        let path = store_path();
+        let be = SqliteStorageBackend::open(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap().len();
+        // About 64 pages, far below SQLite's 1,000-page inline threshold.
+        for i in 0..64 {
+            be.kv_put("t", &format!("k{i}"), &[7u8; 4096])
+                .await
+                .unwrap();
+        }
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let now = std::fs::metadata(&path).unwrap().len();
+            if now >= before + 64 * 4096 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the database file stayed at {now} bytes (was {before}): \
+                 the WAL was not checkpointed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// With the background checkpointer stopped, commits still checkpoint
+    /// inline past the WAL bound: the WAL stays bounded.
+    #[tokio::test]
+    async fn the_wal_stays_bounded_without_the_checkpointer() {
+        let path = store_path();
+        let be = SqliteStorageBackend::open(&path).unwrap();
+        be.checkpointer_stop.store(true, Ordering::Relaxed);
+        tokio::time::sleep(CHECKPOINT_EVERY * 2).await;
+        // 120 MiB of commits, well past the 64 MiB bound.
+        for i in 0..600 {
+            be.kv_put("t", &format!("k{i}"), &[7u8; 200 * 1024])
+                .await
+                .unwrap();
+        }
+        let wal = std::fs::metadata(path.with_extension("db-wal"))
+            .unwrap()
+            .len();
+        assert!(
+            wal <= 72 * 1024 * 1024,
+            "the WAL grew to {wal} bytes past its bound"
+        );
     }
 
     #[tokio::test]
