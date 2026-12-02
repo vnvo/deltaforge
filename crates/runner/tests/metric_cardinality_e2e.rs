@@ -51,6 +51,39 @@ const TRIGGERS: [&str; 7] = [
     "timer",
     "tx_commit",
 ];
+/// The PostgreSQL activation window's closed set of close causes: a bound
+/// (`tables` is reached only when enough tables are new at once), an event
+/// that ends it early, or the stream stopping.
+const CLOSED_BY: [&str; 17] = [
+    "bytes",
+    "drift",
+    "ended",
+    "events",
+    "keepalive",
+    "message",
+    "origin",
+    "outside_transaction",
+    "read_error",
+    "relation_again",
+    "same_name",
+    "short_relation",
+    "stopped",
+    "tables",
+    "time",
+    "truncate",
+    "type",
+];
+
+/// Labels with a closed set of values that the timing or the burst of new
+/// tables may vary, never a table name: `(metric, label, values)`.
+const TIMING_LABELS: [(&str, &str, &[&str]); 2] = [
+    ("deltaforge_stage_latency_seconds", "trigger", &TRIGGERS),
+    (
+        "deltaforge_pg_activation_windows_total",
+        "closed_by",
+        &CLOSED_BY,
+    ),
+];
 
 /// Every metric this process records, installed before anything records.
 fn snapshotter() -> &'static Snapshotter {
@@ -418,30 +451,41 @@ async fn default_cardinality_ignores_table_count_and_opt_in_is_bounded()
             "{name} carries a table label by default: {labels:?}"
         );
     }
-    // Identical, except where a batch's flush cause differs with timing
-    // (a snapshot's rows still pending at its end barrier, or already
-    // flushed by the timer): `trigger` is a closed set, never a table name.
+    // Identical, except where a closed-set label differs with timing (a
+    // snapshot's rows still pending at its end barrier, or already flushed
+    // by the timer; an activation window closed by its table bound only
+    // when enough tables are new at once): never a table name.
     let only_small: Vec<_> = small.difference(&large).collect();
     let only_large: Vec<_> = large.difference(&small).collect();
     for (name, labels) in only_small.iter().chain(&only_large) {
-        let trigger = labels.iter().find(|(k, _)| k == "trigger");
         assert!(
-            name == "deltaforge_stage_latency_seconds"
-                && trigger.is_some_and(|(_, v)| TRIGGERS.contains(&v.as_str())),
+            TIMING_LABELS.iter().any(|(metric, key, values)| {
+                name == metric
+                    && labels
+                        .iter()
+                        .any(|(k, v)| k == key && values.contains(&v.as_str()))
+            }),
             "series sets differ beyond flush timing: only at 10 tables \
              {only_small:#?}, only at 1,000 tables {only_large:#?}"
         );
     }
-    let without_trigger = |set: &BTreeSet<Shape>| {
+    let without_timing = |set: &BTreeSet<Shape>| {
         set.iter()
             .map(|(n, l)| {
-                let l: Vec<_> =
-                    l.iter().filter(|(k, _)| k != "trigger").cloned().collect();
+                let l: Vec<_> = l
+                    .iter()
+                    .filter(|(k, _)| {
+                        !TIMING_LABELS
+                            .iter()
+                            .any(|(metric, key, _)| n == metric && k == key)
+                    })
+                    .cloned()
+                    .collect();
                 (n.clone(), l)
             })
             .collect::<BTreeSet<_>>()
     };
-    assert_eq!(without_trigger(&small), without_trigger(&large));
+    assert_eq!(without_timing(&small), without_timing(&large));
     assert!(lag_series("small").is_empty() && lag_series("large").is_empty());
 
     // Opt-in: bounded per table-labelled metric and label set.
