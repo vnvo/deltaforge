@@ -5979,6 +5979,11 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn first_sights_share_one_window() -> Result<()> {
+        // The source runs on this test's thread (current-thread runtime),
+        // so a thread-local recorder sees the window's metrics.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
         let ddl = tables_ddl(20);
         let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
         let es = Es::new("eswin", &ddl).await?.with_tables(&["public.w*"]);
@@ -5996,6 +6001,18 @@ mod event_schema_identity {
         assert_eq!(sources::catalog_probe::windows(), (1, 20));
         assert_eq!(sources::catalog_probe::batch_captures(), (1, 20));
         assert_eq!(sources::catalog_probe::counts(), (0, 0));
+        let m = window_metrics(&snapshotter, "eswin");
+        assert_eq!(m.windows, 1, "one window counted");
+        assert_eq!(m.tables, (1, 20.0), "its 20 tables recorded");
+        assert_eq!(m.seconds_count, 1, "its time recorded");
+        for phase in WINDOW_PHASES {
+            assert_eq!(
+                m.phases.get(phase).copied(),
+                Some(1),
+                "phase {phase} timed once: {:?}",
+                m.phases
+            );
+        }
         for i in [1, 20] {
             let t = format!("w{i}");
             assert_eq!(es.stream_of(BINDING_NS, &t).await?.len(), 1, "{t}");
@@ -6698,6 +6715,72 @@ async fn assert_refused_without_reconnect(
         sleep(Duration::from_millis(100)).await;
     }
     Ok(())
+}
+
+/// The phases an admitted activation window times.
+const WINDOW_PHASES: [&str; 6] = [
+    "read",
+    "state_read",
+    "capture",
+    "plan",
+    "commit",
+    "annotate",
+];
+
+/// Activation-window metrics of one source, from a thread-local recorder.
+#[derive(Debug, Default)]
+struct WindowMetrics {
+    windows: u64,
+    /// Observations and sum of the window table histogram.
+    tables: (usize, f64),
+    seconds_count: usize,
+    /// Observations per phase.
+    phases: std::collections::BTreeMap<String, usize>,
+}
+
+fn window_metrics(
+    snapshotter: &metrics_util::debugging::Snapshotter,
+    source: &str,
+) -> WindowMetrics {
+    use metrics_util::debugging::DebugValue;
+    let mut m = WindowMetrics::default();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let k = key.key();
+        if !k
+            .labels()
+            .any(|l| l.key() == "source" && l.value() == source)
+        {
+            continue;
+        }
+        match (k.name(), value) {
+            (
+                "deltaforge_pg_activation_windows_total",
+                DebugValue::Counter(n),
+            ) => m.windows += n,
+            (
+                "deltaforge_pg_activation_window_tables",
+                DebugValue::Histogram(v),
+            ) => {
+                m.tables.0 += v.len();
+                m.tables.1 += v.iter().map(|x| x.into_inner()).sum::<f64>();
+            }
+            (
+                "deltaforge_pg_activation_window_seconds",
+                DebugValue::Histogram(v),
+            ) => m.seconds_count += v.len(),
+            (
+                "deltaforge_pg_activation_window_phase_seconds",
+                DebugValue::Histogram(v),
+            ) => {
+                if let Some(p) = k.labels().find(|l| l.key() == "phase") {
+                    *m.phases.entry(p.value().to_string()).or_default() +=
+                        v.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    m
 }
 
 /// `deltaforge_source_reconnects_total` of source `msglimit`, as recorded by

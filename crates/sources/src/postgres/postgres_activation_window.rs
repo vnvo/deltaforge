@@ -82,6 +82,49 @@ const ADMIT_ATTEMPTS: usize = 4;
 /// Retries of a batch whose outcome a storage error left unknown.
 const COMMIT_RETRIES: usize = 3;
 
+/// Each admitted window, by what closed it.
+const WINDOWS_TOTAL: &str = "deltaforge_pg_activation_windows_total";
+/// Tables each admitted window admitted.
+const WINDOW_TABLES_METRIC: &str = "deltaforge_pg_activation_window_tables";
+/// Each admitted window's time, from its first Relation to its admission.
+const WINDOW_SECONDS: &str = "deltaforge_pg_activation_window_seconds";
+/// A window's time per phase: `read` (the lookahead), `state_read` (the
+/// batched state-store read and first resolutions), `capture` (the locked
+/// catalog capture), `plan` (registry planning and the batch), `commit`
+/// (the admission batch) and `annotate` (the annotation batch). A retried
+/// attempt times its phases again.
+const PHASE_SECONDS: &str = "deltaforge_pg_activation_window_phase_seconds";
+
+/// Times consecutive phases of a window into [`PHASE_SECONDS`].
+struct PhaseClock {
+    pipeline: String,
+    source: String,
+    last: std::time::Instant,
+}
+
+impl PhaseClock {
+    fn starting(ctx: &RunCtx, at: std::time::Instant) -> Self {
+        Self {
+            pipeline: ctx.pipeline.clone(),
+            source: ctx.source_id.clone(),
+            last: at,
+        }
+    }
+
+    /// Record the time since the previous phase ended as `phase`.
+    fn lap(&mut self, phase: &'static str) {
+        let now = std::time::Instant::now();
+        metrics::histogram!(
+            PHASE_SECONDS,
+            "pipeline" => self.pipeline.clone(),
+            "source" => self.source.clone(),
+            "phase" => phase,
+        )
+        .record(now.duration_since(self.last).as_secs_f64());
+        self.last = now;
+    }
+}
+
 /// An event read ahead, waiting for its dispatch.
 pub(crate) struct Queued {
     pub event: ReplicationEvent,
@@ -447,6 +490,7 @@ async fn open(
             }
         }
     };
+    PhaseClock::starting(ctx, started).lap("read");
     let events = queue.len();
     queue.extend(std::mem::take(&mut ctx.lookahead));
     ctx.lookahead = queue;
@@ -475,6 +519,20 @@ async fn open(
         }
     };
     crate::catalog_probe::record_window(admitted);
+    let labels = [
+        ("pipeline", ctx.pipeline.clone()),
+        ("source", ctx.source_id.clone()),
+    ];
+    metrics::counter!(
+        WINDOWS_TOTAL,
+        "pipeline" => ctx.pipeline.clone(),
+        "source" => ctx.source_id.clone(),
+        "closed_by" => closed_by,
+    )
+    .increment(1);
+    metrics::histogram!(WINDOW_TABLES_METRIC, &labels).record(admitted as f64);
+    metrics::histogram!(WINDOW_SECONDS, &labels)
+        .record(started.elapsed().as_secs_f64());
     debug!(
         source_id = %ctx.source_id,
         tables = w.candidates.len(),
@@ -629,6 +687,7 @@ fn commit_error(e: anyhow::Error) -> SourceError {
 }
 
 async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
+    let mut clock = PhaseClock::starting(ctx, std::time::Instant::now());
     let scope = ctx.schema.current_scope()?;
     // Tables with rows in the window, up to the first whose own dispatch
     // could refuse it before its first resolution.
@@ -726,6 +785,7 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
             annotation_len: len(&r[5])?,
         });
     }
+    clock.lap("state_read");
     if decided.is_empty() {
         return Ok(Attempt::Admitted(0));
     }
@@ -765,6 +825,7 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
         &names,
     )
     .await?;
+    clock.lap("capture");
     // Up to the first table the source refuses (its dispatch refuses it).
     let mut admitted: Vec<(Decided<'_>, cc::Read)> = Vec::new();
     for (d, read) in decided.into_iter().zip(captures) {
@@ -927,6 +988,7 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
         }
         bindings.push(binding);
     }
+    clock.lap("plan");
     let mut applies = 0;
     let seqs = match commit_atomic_counted(
         ctx.registry_backend.as_ref(),
@@ -940,6 +1002,7 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
         CommitResult::Committed(seqs) => seqs,
         CommitResult::Conflict(why) => return Ok(Attempt::Again(why)),
     };
+    clock.lap("commit");
     let annotated = notes.ops.is_empty()
         || match commit_atomic_counted(
             ctx.registry_backend.as_ref(),
@@ -964,6 +1027,7 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
             cc::retain_annotations(&ctx.registry_backend, stream).await;
         }
     }
+    clock.lap("annotate");
     let n = admitted.len();
     for (((reg, (d, read)), seq), binding) in
         regs.iter().zip(admitted).zip(sequences).zip(bindings)
