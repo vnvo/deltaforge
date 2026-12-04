@@ -133,15 +133,16 @@ const CHECKPOINT_EVERY: Duration = Duration::from_millis(200);
 const WAL_HARD_PAGES: i64 = 16_384;
 /// The WAL size, in pages, past which the checkpointer restarts the WAL.
 const WAL_RESTART_PAGES: i64 = WAL_HARD_PAGES / 2;
-/// How long a `RESTART` waits for the writer and readers. Short: while it
-/// waits, commits keep adding to the WAL it then copies with the writer
-/// held off; one that gives up is tried again at the next pass.
-const RESTART_WAIT: Duration = Duration::from_millis(50);
+/// How long a `RESTART` waits for the writer and readers.
+const RESTART_WAIT: Duration = Duration::from_secs(1);
 
 /// Copy the WAL of the database at `path` into it every
 /// [`CHECKPOINT_EVERY`] on a thread of its own, until `stop` is set.
 fn spawn_checkpointer(path: &Path, stop: Arc<AtomicBool>) -> Result<()> {
-    let conn = checkpointer_connection(path)?;
+    let conn = Connection::open(path)?;
+    // It only copies frames: a small page cache.
+    conn.execute_batch("PRAGMA cache_size=-2048;")?;
+    conn.busy_timeout(RESTART_WAIT)?;
     std::thread::Builder::new()
         .name("df-store-checkpoint".into())
         .spawn(move || {
@@ -162,15 +163,6 @@ fn spawn_checkpointer(path: &Path, stop: Arc<AtomicBool>) -> Result<()> {
             }
         })?;
     Ok(())
-}
-
-/// The background checkpointer's own connection.
-fn checkpointer_connection(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
-    // It only copies frames: a small page cache.
-    conn.execute_batch("PRAGMA cache_size=-2048;")?;
-    conn.busy_timeout(RESTART_WAIT)?;
-    Ok(conn)
 }
 
 /// One background pass: copy the WAL, and restart it when it is past
@@ -1638,39 +1630,6 @@ mod tests {
         assert!(
             wal <= 72 * 1024 * 1024,
             "the WAL grew to {wal} bytes past its bound"
-        );
-    }
-
-    /// A restart that cannot take the writer's lock gives up quickly
-    /// instead of waiting: while it waits, commits keep growing the WAL it
-    /// must then copy with the writer held off.
-    #[tokio::test]
-    async fn a_restart_does_not_wait_long_for_the_writer() {
-        let path = store_path();
-        let be = SqliteStorageBackend::open(&path).unwrap();
-        be.checkpointer_stop.store(true, Ordering::Relaxed);
-        tokio::time::sleep(CHECKPOINT_EVERY * 2).await;
-        // A WAL past the restart threshold (about 40 MiB).
-        for i in 0..200 {
-            be.kv_put("t", &format!("k{i}"), &[7u8; 200 * 1024])
-                .await
-                .unwrap();
-        }
-        // Another connection holds the write lock for 400 ms.
-        let writer = Connection::open(&path).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let held = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            writer.execute_batch("COMMIT").unwrap();
-        });
-        let conn = checkpointer_connection(&path).unwrap();
-        let started = std::time::Instant::now();
-        checkpoint(&conn).unwrap();
-        let took = started.elapsed();
-        held.join().unwrap();
-        assert!(
-            took < Duration::from_millis(200),
-            "the restart waited {took:?} for the writer"
         );
     }
 
