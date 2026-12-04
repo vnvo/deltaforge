@@ -132,8 +132,11 @@ async fn the_neighbour_offers_its_rate_and_counts_others_row_locks() {
         waits(&recs[0]),
         "alone, no row lock waits"
     );
+    // A stop just after a periodic record writes a final record with no
+    // operations; its percentiles are null.
     assert!(
         recs.iter()
+            .filter(|r| r["lat_us"]["n"].as_u64().unwrap() > 0)
             .all(|r| r["lat_us"]["p99"].as_u64().unwrap() < 200_000)
     );
 

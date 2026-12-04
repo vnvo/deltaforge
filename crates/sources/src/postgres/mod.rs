@@ -5317,3 +5317,22 @@ mod pg_anchor_tests {
         assert_eq!(state(&cdc("0/500", &s)), SinkState::AtOrPast);
     }
 }
+
+/// The per-table log streams PostgreSQL capture writes are the ones the
+/// state store looks up without a capture index (its list names them).
+#[cfg(test)]
+mod short_capture_stream_tests {
+    #[test]
+    fn per_table_streams_are_on_the_store_list() {
+        for ns in [
+            storage::adapters::schema_registry::V1_NS,
+            super::postgres_relation_binding::BINDING_NS,
+            super::postgres_catalog_capture::ANNOTATION_NS,
+        ] {
+            assert!(
+                storage::sqlite::SHORT_CAPTURE_STREAM_NAMESPACES.contains(&ns),
+                "{ns} is not on the state store's per-table list"
+            );
+        }
+    }
+}

@@ -4380,3 +4380,16 @@ mod my_completion_tests {
         assert_eq!(state(&legacy(3)), SinkState::Behind);
     }
 }
+
+/// MySQL's per-table activation streams are on the state store's list of
+/// streams looked up without a capture index.
+#[cfg(test)]
+mod short_capture_stream_tests {
+    #[test]
+    fn activation_streams_are_on_the_store_list() {
+        assert!(
+            storage::sqlite::SHORT_CAPTURE_STREAM_NAMESPACES
+                .contains(&super::mysql_activation::ACTIVATION_NS)
+        );
+    }
+}
