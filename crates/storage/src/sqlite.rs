@@ -20,7 +20,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
@@ -50,6 +50,127 @@ fn kv_live(
         .optional()?;
     let now = now_secs();
     Ok(row.and_then(|(v, exp)| (!exp.is_some_and(|e| e <= now)).then_some(v)))
+}
+
+/// Namespaces whose log streams hold one table's entries each, a few per
+/// table, so a capture lookup reads its stream's entries instead of a
+/// unique capture index (one random index page fewer per append).
+pub const SHORT_CAPTURE_STREAM_NAMESPACES: [&str; 4] = [
+    "schemas.v1",
+    "schemas.v1.pg.relation_binding",
+    "schemas.v1.pg.catalog_annotation",
+    "schemas.v1.activation",
+];
+
+/// `ns NOT IN (<SHORT_CAPTURE_STREAM_NAMESPACES>)`: the capture index's
+/// scope, repeated verbatim in its lookup so the planner can use it.
+static LONG_STREAM_TERM: LazyLock<String> = LazyLock::new(|| {
+    let list = SHORT_CAPTURE_STREAM_NAMESPACES
+        .iter()
+        .map(|ns| format!("'{ns}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("ns NOT IN ({list})")
+});
+
+/// The unique capture index of every stream outside the per-table
+/// namespaces (as stored in `sqlite_master`, so a changed scope is seen).
+static CAPTURE_INDEX_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CREATE UNIQUE INDEX df_log_capture_long ON df_log(ns, key, capture_id) \
+         WHERE capture_id IS NOT NULL AND {}",
+        *LONG_STREAM_TERM
+    )
+});
+
+static LONG_STREAM_LOOKUP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT seq, val, content_hash FROM df_log INDEXED BY df_log_capture_long \
+         WHERE ns=?1 AND key=?2 AND capture_id=?3 AND {}",
+        *LONG_STREAM_TERM
+    )
+});
+
+/// The statement that finds `(seq, val, content_hash)` of a capture id in
+/// a stream of `ns` (parameters ns, key, capture id). `INDEXED BY` makes a
+/// lookup that cannot use its index fail to prepare instead of scanning.
+fn capture_lookup_sql(ns: &str) -> &'static str {
+    if SHORT_CAPTURE_STREAM_NAMESPACES.contains(&ns) {
+        "SELECT seq, val, content_hash FROM df_log INDEXED BY df_log_stream \
+         WHERE ns=?1 AND key=?2 AND capture_id=?3"
+    } else {
+        LONG_STREAM_LOOKUP.as_str()
+    }
+}
+
+/// A log entry's `(seq, val, content_hash)`.
+type CaptureRow = (i64, Vec<u8>, Option<String>);
+
+/// A capture id's `(seq, val, content_hash)` in its stream.
+fn find_capture(
+    conn: &Connection,
+    ns: &str,
+    key: &str,
+    capture_id: &str,
+) -> rusqlite::Result<Option<CaptureRow>> {
+    conn.prepare_cached(capture_lookup_sql(ns))?
+        .query_row(params![ns, key, capture_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+}
+
+/// One stream index `(ns, key, seq, capture_id)` serves ordered reads and
+/// per-table capture lookups; the unique capture index covers the other
+/// namespaces. Replaces the earlier `df_log_ns_key_seq` + `df_log_capture`
+/// pair in one transaction (each admitted table then dirties one random
+/// index page per log entry fewer). Capture identity in the per-table
+/// namespaces is the check every append runs before it inserts.
+/// Returns whether it changed the indexes.
+fn migrate_log_indexes(conn: &Connection) -> Result<bool> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='df_log_capture_long'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let earlier: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index'
+         AND name IN ('df_log_ns_key_seq', 'df_log_capture')",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_stream: bool = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='df_log_stream'",
+        [],
+        |r| r.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if stored.as_deref() == Some(CAPTURE_INDEX_SQL.as_str())
+        && earlier == 0
+        && has_stream
+    {
+        return Ok(false);
+    }
+    let started = std::time::Instant::now();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS df_log_stream ON df_log(ns, key, seq, capture_id);
+         DROP INDEX IF EXISTS df_log_capture_long;",
+    )?;
+    tx.execute_batch(&CAPTURE_INDEX_SQL)?;
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS df_log_ns_key_seq;
+         DROP INDEX IF EXISTS df_log_capture;",
+    )?;
+    tx.commit()?;
+    if stored.is_some() || earlier > 0 {
+        info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "state store log indexes rebuilt"
+        );
+    }
+    Ok(true)
 }
 
 /// A stream's last sequence (0 when empty).
@@ -257,8 +378,7 @@ CREATE TABLE IF NOT EXISTS df_log (
     capture_id   TEXT,
     content_hash TEXT
 );
-CREATE INDEX IF NOT EXISTS df_log_ns_key_seq ON df_log(ns, key, seq);
--- NOTE: the unique capture index is created in init() AFTER the additive column
+-- NOTE: the log indexes are created in init() AFTER the additive column
 -- migration, because an upgraded database does not yet have capture_id here.
 
 -- Durable per-stream metadata: the retention horizon and head sequence, owned by
@@ -321,13 +441,9 @@ impl SqliteStorageBackend {
         // Additive migration for pre-existing df_log tables (no destructive backfill).
         migrate_df_log_columns(&conn)?;
         // Only now that capture_id is guaranteed to exist (fresh CREATE TABLE or the
-        // migration above) can the partial unique index be built - on an upgraded
+        // migration above) can the log indexes be built - on an upgraded
         // database the column did not exist when SCHEMA ran.
-        conn.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS df_log_capture
-             ON df_log(ns, key, capture_id) WHERE capture_id IS NOT NULL",
-            [],
-        )?;
+        let _ = migrate_log_indexes(&conn)?;
 
         let checkpointer_stop = Arc::new(AtomicBool::new(false));
         if let Some(path) = checkpoint {
@@ -628,15 +744,8 @@ impl StorageBackend for SqliteStorageBackend {
                             seqs[i] = seqs[canonical[i]];
                             continue;
                         }
-                        let stored: Option<(i64, Vec<u8>)> = tx
-                            .prepare_cached(
-                                "SELECT seq, val FROM df_log WHERE ns=?1 AND key=?2 AND capture_id=?3",
-                            )?
-                            .query_row(params![ns, key, capture_id], |r| {
-                                Ok((r.get(0)?, r.get(1)?))
-                            })
-                            .optional()?;
-                        if let Some((seq, stored)) = stored {
+                        let stored = find_capture(&tx, ns, key, capture_id)?;
+                        if let Some((seq, stored, _)) = stored {
                             if !idempotent {
                                 return Ok(BatchOutcome::Conflict {
                                     why: format!(
@@ -794,13 +903,8 @@ impl StorageBackend for SqliteStorageBackend {
         let (ns, key, capture_id) =
             (ns.to_string(), key.to_string(), capture_id.to_string());
         db!(self, move |conn: &Connection| {
-            Ok(conn
-                .query_row(
-                    "SELECT seq, val FROM df_log WHERE ns=?1 AND key=?2 AND capture_id=?3",
-                    params![ns, key, capture_id],
-                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
-                )
-                .optional()?)
+            Ok(find_capture(conn, &ns, &key, &capture_id)?
+                .map(|(seq, val, _)| (seq as u64, val)))
         })
     }
 
@@ -1022,14 +1126,7 @@ impl StorageBackend for SqliteStorageBackend {
             let digest = content_digest(&value);
             let tx = conn.unchecked_transaction()?;
             ensure_log_meta(&tx, &ns, &key)?;
-            let existing: Option<(i64, Vec<u8>, Option<String>)> = tx
-                .query_row(
-                    "SELECT seq, val, content_hash FROM df_log
-                     WHERE ns=?1 AND key=?2 AND capture_id=?3",
-                    params![ns, key, capture_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
+            let existing = find_capture(&tx, &ns, &key, &capture_id)?;
             if let Some((seq, val, ch)) = existing {
                 // Cheap digest check, then authoritative exact-bytes comparison.
                 if ch.as_deref() == Some(digest.as_str()) && val == value {
@@ -2011,5 +2108,192 @@ mod tests {
     async fn atomic_batch_conformance() {
         let b = SqliteStorageBackend::in_memory().unwrap();
         crate::atomic_batch_suite::all(b.clone(), b.as_ref(), "batch").await;
+    }
+
+    /// The query plan a capture lookup in `ns` gets.
+    fn capture_lookup_plan(conn: &Connection, ns: &str) -> String {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", capture_lookup_sql(ns)))
+            .unwrap();
+        let rows = stmt
+            .query_map(params![ns, "k", "c"], |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+            .join("; ")
+    }
+
+    /// A capture lookup reaches its entry through an index keyed by the
+    /// capture id in a stream that can grow long (the replay journal: one
+    /// entry per commit unit), and through the stream's own entries in a
+    /// per-table stream, which stays short.
+    #[tokio::test]
+    async fn capture_lookups_do_not_scan_long_streams() {
+        let b = SqliteStorageBackend::in_memory().unwrap();
+        let conn = b.conn.lock().unwrap();
+        for ns in ["journal", "dlq", "schemas.v1.activation.barrier"] {
+            let plan = capture_lookup_plan(&conn, ns);
+            assert!(
+                plan.contains("capture_id=?"),
+                "{ns}: the lookup must seek by capture id: {plan}"
+            );
+        }
+        for ns in SHORT_CAPTURE_STREAM_NAMESPACES {
+            let plan = capture_lookup_plan(&conn, ns);
+            assert!(
+                plan.contains("df_log_stream (ns=? AND key=?)"),
+                "{ns}: the lookup reads the stream's entries: {plan}"
+            );
+        }
+    }
+
+    /// Every capture-identity rule holds in a per-table stream (no unique
+    /// index behind it) exactly as in any other stream.
+    #[tokio::test]
+    async fn per_table_streams_keep_capture_identity() {
+        use crate::{AtomicBatch, BatchOp, BatchOutcome};
+        let b = SqliteStorageBackend::in_memory().unwrap();
+        let op = |ns: &str, idempotent: bool, value: &[u8]| {
+            let (ns, key, capture_id, value) =
+                (ns.into(), "k".into(), "c".into(), value.to_vec());
+            if idempotent {
+                BatchOp::LogAppendIdempotent {
+                    ns,
+                    key,
+                    capture_id,
+                    value,
+                }
+            } else {
+                BatchOp::LogAppendIfAbsent {
+                    ns,
+                    key,
+                    capture_id,
+                    value,
+                }
+            }
+        };
+        let batch = |op| AtomicBatch {
+            preconditions: vec![],
+            ops: vec![op],
+        };
+        for ns in SHORT_CAPTURE_STREAM_NAMESPACES.iter().chain(&["journal"]) {
+            let seq = match b.apply_batch(&batch(op(ns, false, b"v"))).await {
+                Ok(BatchOutcome::Committed { seqs, .. }) => seqs[0].unwrap(),
+                other => panic!("{ns}: first append: {other:?}"),
+            };
+            assert!(
+                matches!(
+                    b.apply_batch(&batch(op(ns, false, b"v"))).await,
+                    Ok(BatchOutcome::Conflict { .. })
+                ),
+                "{ns}: a second if-absent append conflicts"
+            );
+            match b.apply_batch(&batch(op(ns, true, b"v"))).await {
+                Ok(BatchOutcome::Committed { seqs, .. }) => {
+                    assert_eq!(seqs[0], Some(seq), "{ns}: idempotent repeat")
+                }
+                other => panic!("{ns}: idempotent repeat: {other:?}"),
+            }
+            let err = b
+                .apply_batch(&batch(op(ns, true, b"other")))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<LogError>(),
+                    Some(LogError::CaptureIdentityConflict { .. })
+                ),
+                "{ns}: different bytes: {err:#}"
+            );
+            let again =
+                b.log_append_if_absent(ns, "k", "c", b"v").await.unwrap();
+            assert_eq!(
+                (again.seq, again.status),
+                (seq, AppendStatus::AlreadyPresent),
+                "{ns}"
+            );
+            let err = b
+                .log_append_if_absent(ns, "k", "c", b"other")
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<LogError>(),
+                    Some(LogError::CaptureIdentityConflict { .. })
+                ),
+                "{ns}: different bytes: {err:#}"
+            );
+            assert_eq!(
+                b.log_find_capture(ns, "k", "c").await.unwrap(),
+                Some((seq, b"v".to_vec())),
+                "{ns}"
+            );
+            assert_eq!(b.log_since(ns, "k", 0).await.unwrap().len(), 1, "{ns}");
+        }
+    }
+
+    /// The indexes `df_log` carries, by name.
+    fn df_log_indexes(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type='index' AND tbl_name='df_log' ORDER BY name",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// A store written with the earlier pair of log indexes opens with one
+    /// stream index and the scoped capture index, its entries intact and
+    /// their capture identities still found.
+    #[tokio::test]
+    async fn an_earlier_store_moves_to_the_stream_index() {
+        let path = std::env::temp_dir().join(format!(
+            "df_stream_index_{}_{}.db",
+            now_ms(),
+            std::process::id()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS df_log_ns_key_seq ON df_log(ns, key, seq);
+                 CREATE UNIQUE INDEX IF NOT EXISTS df_log_capture
+                 ON df_log(ns, key, capture_id) WHERE capture_id IS NOT NULL;
+                 DROP INDEX IF EXISTS df_log_stream;
+                 DROP INDEX IF EXISTS df_log_capture_long;
+                 INSERT INTO df_log(ns, key, val, capture_id)
+                 VALUES('journal', 's', x'01', 'j1'),
+                       ('schemas.v1', 't', x'02', 'reg/1/a');",
+            )
+            .unwrap();
+        }
+        let b = SqliteStorageBackend::open(&path).unwrap();
+        {
+            let conn = b.conn.lock().unwrap();
+            assert_eq!(
+                df_log_indexes(&conn),
+                ["df_log_capture_long", "df_log_stream"]
+            );
+            assert!(
+                !migrate_log_indexes(&conn).unwrap(),
+                "a store already moved is not rebuilt at the next open"
+            );
+        }
+        assert_eq!(
+            b.log_find_capture("journal", "s", "j1").await.unwrap(),
+            Some((1, vec![1]))
+        );
+        assert_eq!(
+            b.log_find_capture("schemas.v1", "t", "reg/1/a")
+                .await
+                .unwrap(),
+            Some((2, vec![2]))
+        );
+        drop(b);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }
