@@ -32,6 +32,21 @@
 //! other takes the per-table path (its stamp, then its capture). The window
 //! writes nothing for them.
 //!
+//! With `activation_capture_concurrency` 1, the next window's catalog
+//! capture overlaps this window's admission. Before admitting, the window
+//! forms the next one from events already read or already available, never
+//! waiting, with the same rules ([`classify_in`]), counting this window's
+//! tables as known; it starts that window's locked batched capture in a task
+//! on a second catalog session ([`Ahead`]). The task writes nothing. When the
+//! next window opens, it is formed again from the same queued events and
+//! decided exactly as without the capture ahead; the capture is used only if
+//! it was proven against the stream's current walsender, at or past the
+//! window's target, and read every table the window decides. Otherwise it is
+//! discarded (its session dropped, so the server ends its read-only
+//! transaction) and the window captures as it would without it. A capture is
+//! valid for any window whose target it reached under that walsender, so one
+//! taken early is as valid as one taken late.
+//!
 //! A table whose outcome would stop or change the stream (drift, a column
 //! the source refuses, an incomplete-row refusal) is not decided by the
 //! window, and neither is any table after it: their rows take the per-table
@@ -62,6 +77,7 @@ use super::postgres_event::{
 use super::postgres_event_schema::{
     PgEventSchema, RelationBinding, RelationProjection,
 };
+use super::postgres_helpers::StreamToken;
 use super::postgres_relation_binding::{
     BINDING_NS, FirstResolution, ResolvedEventSchema, first_resolution_from,
     parse_binding,
@@ -94,6 +110,154 @@ const WINDOW_SECONDS: &str = "deltaforge_pg_activation_window_seconds";
 /// (the admission batch) and `annotate` (the annotation batch). A retried
 /// attempt times its phases again.
 const PHASE_SECONDS: &str = "deltaforge_pg_activation_window_phase_seconds";
+
+/// Each capture taken ahead, by what became of it: `used`, or not used
+/// because the stream's walsender changed (`stream_changed`), the window
+/// decided a table it did not read or needed a later position
+/// (`not_covered`), it failed (`failed`), or it was dropped unconsulted
+/// (`unused`).
+const CAPTURES_AHEAD: &str = "deltaforge_pg_activation_captures_ahead_total";
+
+/// A task aborted when dropped: a capture ahead never outlives its use.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+type AheadResult = (cc::CatalogSession, SourceResult<Vec<cc::Read>>);
+
+/// The next window's capture, started before the current window's
+/// admission on the second catalog session.
+pub(crate) struct Ahead {
+    /// The walsender it was proven against.
+    token: StreamToken,
+    /// The position it was proven at or past.
+    target: Lsn,
+    /// The tables it reads, in its request order.
+    names: Vec<(String, String)>,
+    task: AbortOnDrop<AheadResult>,
+}
+
+/// Whether a capture taken ahead (`token`, `target`, `names`) serves a
+/// window deciding `want` at `need` under `current`; otherwise why not.
+fn ahead_fits(
+    token: &StreamToken,
+    target: Lsn,
+    names: &[(String, String)],
+    current: &StreamToken,
+    need: Lsn,
+    want: &[(String, String)],
+) -> Result<(), &'static str> {
+    if token != current {
+        return Err("stream_changed");
+    }
+    if target < need || want.iter().any(|n| !names.contains(n)) {
+        return Err("not_covered");
+    }
+    Ok(())
+}
+
+fn record_ahead(ctx: &RunCtx, outcome: &'static str) {
+    crate::catalog_probe::record_ahead(outcome == "used");
+    metrics::counter!(
+        CAPTURES_AHEAD,
+        "pipeline" => ctx.pipeline.clone(),
+        "source" => ctx.source_id.clone(),
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+/// Drop the capture ahead, if any, unconsulted (its window will not be
+/// decided: a failed window, a reconnect); its session is replaced.
+pub(crate) fn discard_ahead(ctx: &mut RunCtx) {
+    if ctx.ahead.take().is_some() {
+        record_ahead(ctx, "unused");
+        ctx.catalog_ahead = Some(ctx.ahead_session());
+    }
+}
+
+/// A capture taken ahead, finished: its session is back.
+struct Settled {
+    token: StreamToken,
+    target: Lsn,
+    names: Vec<(String, String)>,
+    reads: SourceResult<Vec<cc::Read>>,
+}
+
+/// Wait for the capture ahead, if any, and take back its session.
+async fn settle_ahead(ctx: &mut RunCtx) -> Option<Settled> {
+    let Ahead {
+        token,
+        target,
+        names,
+        mut task,
+    } = ctx.ahead.take()?;
+    match (&mut task.0).await {
+        Ok((session, reads)) => {
+            ctx.catalog_ahead = Some(session);
+            Some(Settled {
+                token,
+                target,
+                names,
+                reads,
+            })
+        }
+        Err(e) => {
+            debug!(source_id = %ctx.source_id, error = %e, "activation window: capture ahead failed");
+            ctx.catalog_ahead = Some(ctx.ahead_session());
+            record_ahead(ctx, "failed");
+            None
+        }
+    }
+}
+
+/// The settled capture's reads of `want`, in order, when it serves this
+/// window; otherwise `None` (the window captures).
+fn use_settled(
+    ctx: &RunCtx,
+    settled: Settled,
+    current: &StreamToken,
+    need: Lsn,
+    want: &[(String, String)],
+) -> Option<Vec<cc::Read>> {
+    let Settled {
+        token,
+        target,
+        names,
+        reads,
+    } = settled;
+    if let Err(why) = ahead_fits(&token, target, &names, current, need, want) {
+        record_ahead(ctx, why);
+        return None;
+    }
+    let reads = match reads {
+        Ok(reads) if reads.len() == names.len() => reads,
+        other => {
+            debug!(source_id = %ctx.source_id, error = ?other.err(), "activation window: capture ahead failed; capturing again");
+            record_ahead(ctx, "failed");
+            return None;
+        }
+    };
+    let by_name: HashMap<&(String, String), &cc::Read> =
+        names.iter().zip(&reads).collect();
+    let picked = want
+        .iter()
+        .map(|n| by_name.get(n).map(|r| (*r).clone()))
+        .collect::<Option<Vec<_>>>();
+    record_ahead(
+        ctx,
+        if picked.is_some() {
+            "used"
+        } else {
+            "not_covered"
+        },
+    );
+    picked
+}
 
 /// Times consecutive phases of a window into [`PHASE_SECONDS`].
 struct PhaseClock {
@@ -490,13 +654,26 @@ async fn open(
             }
         }
     };
-    PhaseClock::starting(ctx, started).lap("read");
     let events = queue.len();
     queue.extend(std::mem::take(&mut ctx.lookahead));
     ctx.lookahead = queue;
+    // This window's capture taken ahead, if any, gives its session back
+    // for the next window's.
+    let mut settled = settle_ahead(ctx).await;
+    if ctx.catalog_ahead.is_some() {
+        // The event that closed this window may open the next one.
+        let from = if ctx.lookahead.get(events - 1).is_some_and(|q| q.may_open)
+        {
+            events - 1
+        } else {
+            events
+        };
+        collect_ahead(ctx, &w, from, final_lsn).await;
+    }
+    PhaseClock::starting(ctx, started).lap("read");
     // The re-sends first: they write nothing.
     let decided = match restamp(ctx, &w).await {
-        Ok(()) => admit(ctx, &w).await,
+        Ok(()) => admit(ctx, &w, &mut settled).await,
         Err(e) => Err(e),
     };
     let admitted = match decided {
@@ -504,6 +681,7 @@ async fn open(
         Err(e) => {
             // Nothing of the window is dispatched.
             ctx.lookahead.clear();
+            discard_ahead(ctx);
             // A capture refused because the stream's session ended reports
             // why it ended, which the read ahead kept.
             if super::postgres_event::is_ended_stream(&e)
@@ -518,6 +696,10 @@ async fn open(
             return Err(LoopControl::Fail(e));
         }
     };
+    if settled.is_some() {
+        // Its window decided no table that needed a capture.
+        record_ahead(ctx, "unused");
+    }
     crate::catalog_probe::record_window(admitted);
     let labels = [
         ("pipeline", ctx.pipeline.clone()),
@@ -595,6 +777,230 @@ async fn restamp(ctx: &mut RunCtx, w: &Window) -> SourceResult<()> {
     Ok(())
 }
 
+/// The window's new tables with rows, up to the first whose own dispatch
+/// could refuse it before its first resolution, with their event schemas.
+fn chosen(complete_rows: bool, w: &Window) -> Vec<(&Candidate, PgEventSchema)> {
+    let mut chosen = Vec::new();
+    for c in w.candidates.iter().filter(|c| c.rows) {
+        if complete_rows && c.relation.replica_identity != 'f' {
+            break;
+        }
+        let columns = c.relation.columns.as_deref().unwrap_or_default();
+        let Ok(event) =
+            PgEventSchema::from_relation(c.relation.replica_identity, columns)
+        else {
+            break;
+        };
+        chosen.push((c, event));
+    }
+    chosen
+}
+
+/// The next window, formed ahead from events fed in stream order.
+struct Collector {
+    next: Window,
+    /// Whether the next window's first Relation was seen.
+    started: bool,
+    final_lsn: Option<Lsn>,
+    events: usize,
+    bytes: usize,
+}
+
+impl Collector {
+    /// Feed `event`; `true` when collecting ends with it: the next window
+    /// closed, a bound was reached, or it is something only the stream's
+    /// own dispatch handles before any window opens.
+    fn feed(
+        &mut self,
+        ctx: &RunCtx,
+        current: &Window,
+        event: &ReplicationEvent,
+    ) -> bool {
+        self.events += 1;
+        self.bytes += event_bytes(event);
+        if self.events >= WINDOW_EVENTS || self.bytes >= WINDOW_BYTES {
+            return true;
+        }
+        // The current window's tables are mapped (and captured) by its
+        // dispatch before the next window opens.
+        let known = |id: u32| {
+            ctx.relation_map
+                .get(&id)
+                .map(|r| r.projection.clone())
+                .or_else(|| {
+                    current
+                        .by_id
+                        .get(&id)
+                        .map(|i| current.candidates[*i].projection.clone())
+                })
+                .or_else(|| {
+                    current
+                        .resends
+                        .iter()
+                        .find(|r| r.relation_id == id)
+                        .map(|r| r.projection.clone())
+                })
+        };
+        let allowed = |s: &str, t: &str| ctx.allow.matches(s, t);
+        let captured = |s: &str, t: &str| {
+            let name = (s.to_string(), t.to_string());
+            ctx.catalog_digests.contains_key(&name)
+                || current.names.contains(&name)
+        };
+        if self.started {
+            return matches!(
+                classify_in(
+                    &known,
+                    &allowed,
+                    &captured,
+                    &mut self.next,
+                    event,
+                    &mut self.final_lsn,
+                ),
+                Step::Close(_)
+            );
+        }
+        // Before the next window's first Relation: what `opener` accepts.
+        match event {
+            ReplicationEvent::Begin { final_lsn: f, .. } => {
+                self.final_lsn = Some(*f);
+                false
+            }
+            ReplicationEvent::Commit { .. } => false,
+            ReplicationEvent::KeepAlive {
+                reply_requested: false,
+                ..
+            } => false,
+            ReplicationEvent::XLogData { data, .. } => match data.first() {
+                Some(b'R') => {
+                    let Some(r) = parse_relation(&data[1..]) else {
+                        return true;
+                    };
+                    let Some(columns) = r.columns.as_deref() else {
+                        return true;
+                    };
+                    let Some(target) = self.final_lsn else {
+                        return true;
+                    };
+                    if !allowed(&r.schema, &r.table) {
+                        return false;
+                    }
+                    match known(r.relation_id) {
+                        None => self.next.add(r, target),
+                        Some(p) => {
+                            let same = p
+                                == RelationProjection::of(
+                                    r.relation_id,
+                                    r.replica_identity,
+                                    columns,
+                                );
+                            if !(same && captured(&r.schema, &r.table)) {
+                                return true;
+                            }
+                            self.next.add_resend(&r, target);
+                        }
+                    }
+                    self.started = true;
+                    false
+                }
+                Some(b'I' | b'U' | b'D' | b'B' | b'C') => false,
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+}
+
+/// Form the next window from the events after the current window's queue
+/// (`ctx.lookahead` from `from`) and from events already available, never
+/// waiting; start its capture on the second catalog session.
+async fn collect_ahead(
+    ctx: &mut RunCtx,
+    current: &Window,
+    from: usize,
+    final_lsn: Option<Lsn>,
+) {
+    if ctx.catalog_ahead.is_none() || ctx.deferred.is_some() {
+        return;
+    }
+    if !std::sync::Arc::ptr_eq(
+        ctx.schema.registry().backend(),
+        &ctx.registry_backend,
+    ) {
+        return;
+    }
+    let Some(token) = ctx.stream_token.read().expect("not poisoned").clone()
+    else {
+        return;
+    };
+    let mut c = Collector {
+        next: Window::default(),
+        started: false,
+        final_lsn,
+        events: 0,
+        bytes: 0,
+    };
+    let mut done = false;
+    for q in ctx.lookahead.iter().skip(from) {
+        if c.feed(ctx, current, &q.event) {
+            done = true;
+            break;
+        }
+    }
+    let mut read = Vec::new();
+    while !done {
+        match tokio::time::timeout(
+            std::time::Duration::ZERO,
+            read_next_event(ctx),
+        )
+        .await
+        {
+            Err(_) => break,
+            Ok(Ok(Some(e))) => {
+                done = c.feed(ctx, current, &e);
+                read.push(e);
+            }
+            Ok(Ok(None)) => {
+                ctx.deferred = Some(Deferred::Ended);
+                break;
+            }
+            Ok(Err(control)) => {
+                ctx.deferred = Some(Deferred::Control(control));
+                break;
+            }
+        }
+    }
+    ctx.lookahead.extend(read.into_iter().map(|event| Queued {
+        event,
+        may_open: true,
+    }));
+    let picked = chosen(ctx.complete_rows, &c.next);
+    if picked.is_empty() {
+        return;
+    }
+    let target = picked.iter().map(|(c, _)| c.target).max().unwrap_or(Lsn(0));
+    let names: Vec<(String, String)> = picked
+        .iter()
+        .map(|(c, _)| (c.relation.schema.clone(), c.relation.table.clone()))
+        .collect();
+    let Some(mut session) = ctx.catalog_ahead.take() else {
+        return;
+    };
+    let (source_id, t, n) =
+        (ctx.source_id.clone(), token.clone(), names.clone());
+    let task = tokio::spawn(async move {
+        let r =
+            cc::capture_batch(&mut session, &source_id, &t, target, &n).await;
+        (session, r)
+    });
+    ctx.ahead = Some(Ahead {
+        token,
+        target,
+        names,
+        task: AbortOnDrop(task),
+    });
+}
+
 /// One window table being decided.
 struct Decided<'a> {
     candidate: &'a Candidate,
@@ -616,10 +1022,14 @@ enum Attempt {
 }
 
 /// Decide and admit the window's tables: how many were admitted.
-async fn admit(ctx: &mut RunCtx, w: &Window) -> SourceResult<usize> {
+async fn admit(
+    ctx: &mut RunCtx,
+    w: &Window,
+    settled: &mut Option<Settled>,
+) -> SourceResult<usize> {
     let mut why = String::new();
     for attempt in 1..=ADMIT_ATTEMPTS {
-        match admit_once(ctx, w).await? {
+        match admit_once(ctx, w, settled).await? {
             Attempt::Admitted(n) => return Ok(n),
             Attempt::Again(w) => {
                 debug!(source_id = %ctx.source_id, attempt, why = %w, "activation window: deciding again");
@@ -686,28 +1096,19 @@ fn commit_error(e: anyhow::Error) -> SourceError {
     SourceError::Other(e.context("commit the activation window"))
 }
 
-async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
+async fn admit_once(
+    ctx: &mut RunCtx,
+    w: &Window,
+    settled: &mut Option<Settled>,
+) -> SourceResult<Attempt> {
     let mut clock = PhaseClock::starting(ctx, std::time::Instant::now());
     let scope = ctx.schema.current_scope()?;
-    // Tables with rows in the window, up to the first whose own dispatch
-    // could refuse it before its first resolution.
-    let mut chosen = Vec::new();
-    for c in w.candidates.iter().filter(|c| c.rows) {
-        if ctx.complete_rows && c.relation.replica_identity != 'f' {
-            break;
-        }
-        let columns = c.relation.columns.as_deref().unwrap_or_default();
-        let Ok(event) =
-            PgEventSchema::from_relation(c.relation.replica_identity, columns)
-        else {
-            break;
-        };
-        chosen.push((
-            c,
-            scope.key(&c.relation.schema, &c.relation.table),
-            event,
-        ));
-    }
+    let chosen: Vec<_> = chosen(ctx.complete_rows, w)
+        .into_iter()
+        .map(|(c, event)| {
+            (c, scope.key(&c.relation.schema, &c.relation.table), event)
+        })
+        .collect();
     if chosen.is_empty() {
         return Ok(Attempt::Admitted(0));
     }
@@ -817,14 +1218,22 @@ async fn admit_once(ctx: &mut RunCtx, w: &Window) -> SourceResult<Attempt> {
             )
         })
         .collect();
-    let captures = cc::capture_batch(
-        &mut ctx.catalog,
-        &ctx.source_id,
-        &token,
-        target,
-        &names,
-    )
-    .await?;
+    let ahead = settled
+        .take()
+        .and_then(|a| use_settled(ctx, a, &token, target, &names));
+    let captures = match ahead {
+        Some(reads) => reads,
+        None => {
+            cc::capture_batch(
+                &mut ctx.catalog,
+                &ctx.source_id,
+                &token,
+                target,
+                &names,
+            )
+            .await?
+        }
+    };
     clock.lap("capture");
     // Up to the first table the source refuses (its dispatch refuses it).
     let mut admitted: Vec<(Decided<'_>, cc::Read)> = Vec::new();
@@ -1317,5 +1726,52 @@ mod tests {
         let (w, closes) = window_with(&known, &events);
         assert_eq!(closes, ["tables"]);
         assert_eq!(w.candidates.len(), WINDOW_TABLES);
+    }
+
+    fn token(pid: i32) -> StreamToken {
+        StreamToken {
+            slot: "s".into(),
+            walsender: super::super::postgres_continuity::Walsender {
+                pid,
+                backend_start: "2026-12-02 10:00:00.123456+00".into(),
+                application_name: "deltaforge:abc".into(),
+            },
+            system_identifier: 7,
+            database_oid: 5,
+        }
+    }
+
+    fn names(tables: &[&str]) -> Vec<(String, String)> {
+        tables
+            .iter()
+            .map(|t| ("public".to_string(), t.to_string()))
+            .collect()
+    }
+
+    /// A capture taken ahead serves a window only under the same
+    /// walsender, at or past the window's target, and covering every table
+    /// the window decides (it may read more).
+    #[test]
+    fn a_capture_ahead_serves_only_what_it_proved() {
+        let ahead = names(&["a", "b", "c"]);
+        let fits = |current: i32, need: u64, want: &[&str]| {
+            ahead_fits(
+                &token(1),
+                Lsn(100),
+                &ahead,
+                &token(current),
+                Lsn(need),
+                &names(want),
+            )
+        };
+        assert_eq!(fits(1, 100, &["a", "b", "c"]), Ok(()));
+        assert_eq!(fits(1, 90, &["b"]), Ok(()), "a subset, an earlier target");
+        assert_eq!(fits(2, 100, &["a"]), Err("stream_changed"));
+        assert_eq!(fits(1, 101, &["a"]), Err("not_covered"), "a later target");
+        assert_eq!(
+            fits(1, 100, &["a", "d"]),
+            Err("not_covered"),
+            "a table it did not read"
+        );
     }
 }

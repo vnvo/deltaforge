@@ -201,6 +201,7 @@ async fn run_pipeline(
 ) -> Result<()> {
     let src = PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: SID.into(),
         dsn: src_dsn.into(),

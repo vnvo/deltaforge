@@ -239,6 +239,7 @@ async fn make_source(
 ) -> PostgresSource {
     PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
@@ -1707,6 +1708,7 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
         .await;
         let src = PostgresSource {
             max_message_size: None,
+            activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             backend: backend.clone(),
@@ -1749,6 +1751,7 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
         .await;
         let src = PostgresSource {
             max_message_size: None,
+            activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
             backend: backend.clone(),
@@ -4287,6 +4290,7 @@ async fn make_snap_source(
 ) -> PostgresSource {
     PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
@@ -4985,6 +4989,9 @@ mod event_schema_identity {
         ckpt: Arc<dyn CheckpointStore>,
         /// The source's table patterns (`public.orders` unless a test asks).
         tables: Vec<String>,
+        /// The source's `activation_capture_concurrency` (0 unless a test
+        /// asks).
+        capture_ahead: usize,
     }
 
     impl Es {
@@ -5024,12 +5031,18 @@ mod event_schema_identity {
                 backend,
                 ckpt: Arc::new(MemCheckpointStore::new()?),
                 tables: vec!["public.orders".into()],
+                capture_ahead: 0,
             })
         }
 
         /// Capture `tables` instead of `public.orders`.
         fn with_tables(mut self, tables: &[&str]) -> Self {
             self.tables = tables.iter().map(|t| t.to_string()).collect();
+            self
+        }
+
+        fn with_capture_ahead(mut self, windows: usize) -> Self {
+            self.capture_ahead = windows;
             self
         }
 
@@ -5083,7 +5096,7 @@ mod event_schema_identity {
             writes: &[&str],
             until: i32,
         ) -> (Vec<Event>, std::result::Result<(), anyhow::Error>) {
-            let src = configured_source_over(
+            let mut src = configured_source_over(
                 &self.id,
                 &self.db,
                 &format!("slot_{}", self.id),
@@ -5094,6 +5107,7 @@ mod event_schema_identity {
                 backend,
             )
             .await;
+            src.activation_capture_concurrency = self.capture_ahead;
             let (tx, mut rx) =
                 test_common::acked_channel(&src, &ckpt, &src.id, 128);
             let h = src.run(tx, ckpt.clone()).await;
@@ -6019,6 +6033,64 @@ mod event_schema_identity {
             assert_eq!(es.stream_of(ANNOTATION_NS, &t).await?.len(), 1, "{t}");
         }
         es.done().await;
+        Ok(())
+    }
+
+    /// A burst larger than one window is admitted in two windows; with one
+    /// window captured ahead, the second window's capture is taken during
+    /// the first's admission and used, and the source delivers and writes
+    /// exactly what it does without it.
+    #[tokio::test]
+    #[ignore = "requires docker"]
+    async fn the_next_window_is_captured_ahead() -> Result<()> {
+        let ddl = tables_ddl(260);
+        let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
+        let txn = format!(
+            "BEGIN; {} COMMIT",
+            (1..=260)
+                .map(|i| format!("INSERT INTO w{i} VALUES ({i}, 'x');"))
+                .collect::<String>()
+        );
+        let mut outcome = Vec::new();
+        for (name, ahead) in [("esahead0", 0), ("esahead1", 1)] {
+            let es = Es::new(name, &ddl)
+                .await?
+                .with_tables(&["public.w*"])
+                .with_capture_ahead(ahead);
+            sources::catalog_probe::reset();
+            let (ev, ended) = es.run(OnSchemaDrift::Halt, &[&txn], 260).await;
+            assert!(ended.is_ok(), "{name}: {ended:?}");
+            assert_eq!(ids(&ev), (1..=260).collect::<Vec<i64>>(), "{name}");
+            assert_eq!(sources::catalog_probe::windows(), (2, 260), "{name}");
+            assert_eq!(
+                sources::catalog_probe::batch_captures(),
+                (2, 260),
+                "{name}: one capture per window"
+            );
+            assert_eq!(
+                sources::catalog_probe::captures_ahead(),
+                if ahead == 1 { (1, 0) } else { (0, 0) },
+                "{name}: (used, not used)"
+            );
+            let events: Vec<Value> = ev
+                .iter()
+                .map(|e| {
+                    serde_json::json!([
+                        e.source.table,
+                        e.after.as_ref().map(test_common::row_view),
+                        e.schema_version,
+                    ])
+                })
+                .collect();
+            let mut records = Vec::new();
+            for t in ["w1", "w200", "w201", "w260"] {
+                records.push(es.records_of(t).await?);
+            }
+            outcome.push((events, records));
+            es.done().await;
+        }
+        assert_eq!(outcome[0].0, outcome[1].0, "events");
+        assert_eq!(outcome[0].1, outcome[1].1, "records");
         Ok(())
     }
 

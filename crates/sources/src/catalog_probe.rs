@@ -25,6 +25,8 @@ static BATCH_TABLES: AtomicU64 = AtomicU64::new(0);
 static WINDOWS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_TABLES: AtomicU64 = AtomicU64::new(0);
 static BATCH_STAMPS: AtomicU64 = AtomicU64::new(0);
+static AHEAD_USED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_NOT_USED: AtomicU64 = AtomicU64::new(0);
 static BATCH_STAMP_TABLES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn record_stamp() {
@@ -77,6 +79,23 @@ pub fn windows() -> (u64, u64) {
     )
 }
 
+pub(crate) fn record_ahead(used: bool) {
+    if used {
+        AHEAD_USED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        AHEAD_NOT_USED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(window captures taken ahead and used, taken ahead and not used)`
+/// since start or the last [`reset`].
+pub fn captures_ahead() -> (u64, u64) {
+    (
+        AHEAD_USED.load(Ordering::Relaxed),
+        AHEAD_NOT_USED.load(Ordering::Relaxed),
+    )
+}
+
 pub(crate) fn record_incident_lookup() {
     INCIDENT_LOOKUPS.fetch_add(1, Ordering::Relaxed);
 }
@@ -106,4 +125,6 @@ pub fn reset() {
     WINDOW_TABLES.store(0, Ordering::Relaxed);
     BATCH_STAMPS.store(0, Ordering::Relaxed);
     BATCH_STAMP_TABLES.store(0, Ordering::Relaxed);
+    AHEAD_USED.store(0, Ordering::Relaxed);
+    AHEAD_NOT_USED.store(0, Ordering::Relaxed);
 }

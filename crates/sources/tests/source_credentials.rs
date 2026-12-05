@@ -107,6 +107,7 @@ fn pg_cfg(
         rotation: None,
         type_mapping: Default::default(),
         max_message_bytes: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
     }
 }

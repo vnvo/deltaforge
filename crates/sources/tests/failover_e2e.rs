@@ -270,6 +270,7 @@ async fn make_pg_source(
 ) -> PostgresSource {
     PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: dsn.into(),

@@ -949,6 +949,7 @@ fn postgres_cfg_with_inline_dsn(
         rotation: None,
         type_mapping: Default::default(),
         max_message_bytes: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
     }
 }
@@ -1281,6 +1282,28 @@ fn postgres_max_stream_relations_defaults_to_100k() {
     assert_eq!(parse(""), 100_000);
     assert_eq!(parse(r#","max_stream_relations":0"#), 0);
     assert_eq!(parse(r#","max_stream_relations":250000"#), 250_000);
+}
+
+/// `activation_capture_concurrency` (PostgreSQL): 0 when absent; 0 or 1
+/// as given; anything else refused.
+#[test]
+fn postgres_activation_capture_concurrency_is_0_or_1() {
+    let parse = |extra: &str| {
+        serde_json::from_str::<deltaforge_config::PostgresSrcCfg>(&format!(
+            r#"{{"id":"pg","dsn":"postgres://h/db","publication":"p","slot":"s","tables":[]{extra}}}"#
+        ))
+    };
+    let got =
+        |extra: &str| parse(extra).unwrap().activation_capture_concurrency;
+    assert_eq!(got(""), 0);
+    assert_eq!(got(r#","activation_capture_concurrency":0"#), 0);
+    assert_eq!(got(r#","activation_capture_concurrency":1"#), 1);
+    let err = parse(r#","activation_capture_concurrency":2"#)
+        .expect_err("2 must be refused");
+    assert!(
+        err.to_string().contains("activation_capture_concurrency"),
+        "{err}"
+    );
 }
 
 /// `proofs` (MySQL): defaults when absent, every bound enforced, unknown

@@ -260,6 +260,7 @@ fn pg_rotation_cfg(
 ) -> PostgresSrcCfg {
     PostgresSrcCfg {
         max_message_bytes: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: "pg-rot".to_string(),
         dsn: Some(format!("host=127.0.0.1 port={port} dbname={db}")),
@@ -410,6 +411,7 @@ async fn start_rotation_harness(
 
     let src = PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: cfg.id.clone(),
         dsn: initial_dsn,
@@ -820,6 +822,7 @@ fn cfg_with_file_creds(
 ) -> PostgresSrcCfg {
     PostgresSrcCfg {
         max_message_bytes: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: "pg".to_string(),
         dsn: Some("host=127.0.0.1 dbname=d".to_string()),
