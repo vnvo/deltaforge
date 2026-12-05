@@ -951,6 +951,7 @@ fn postgres_cfg_with_inline_dsn(
         max_message_bytes: None,
         activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+        idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
     }
 }
 

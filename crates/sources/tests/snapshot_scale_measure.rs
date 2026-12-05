@@ -229,6 +229,8 @@ async fn postgres_snapshot_scale() -> Result<()> {
             activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+            idle_checkpoint_secs:
+                deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
             id: format!("scale{n}"),
             dsn: pg_admin_dsn(&db).await.into(),
             slot: slot.clone(),

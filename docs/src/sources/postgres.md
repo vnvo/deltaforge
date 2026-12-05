@@ -214,6 +214,7 @@ Set `spec.source.type` to `postgres` and provide a config object:
 | `max_message_bytes` | integer | No | 1 GiB | Largest replication message accepted, 1 to 1073741824 bytes (see [Message size limit](#message-size-limit)) |
 | `max_stream_relations` | integer | No | 100000 | Distinct tables one replication stream may carry before the source starts a new one; `0` never recycles (see [Walsender memory bound](#walsender-memory-bound)) |
 | `activation_capture_concurrency` | integer | No | 0 | Activation windows captured ahead of the one being admitted: `0` or `1` (see [Capturing the next window ahead](#capturing-the-next-window-ahead)) |
+| `idle_checkpoint_secs` | integer | No | 10 | While the captured tables are idle, record the server's replication position as a checkpoint at most once per this many seconds, so the slot releases WAL written elsewhere; `0` never does (see [Idle captured tables](#idle-captured-tables)) |
 
 ### Message size limit
 
@@ -518,6 +519,16 @@ SELECT slot_name,
        pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) as lag
 FROM pg_replication_slots;
 ```
+
+### Idle captured tables
+
+The slot releases WAL up to the position the source has durably checkpointed. A checkpoint normally follows a captured transaction, and since PostgreSQL 15 a transaction that touches no captured table sends the source nothing. Without more, a source whose tables are quiet while other tables, or other databases on the same server, keep writing would hold all of that WAL.
+
+While the captured tables are idle, the source therefore turns the server's keepalive position into a checkpoint at most once per `idle_checkpoint_secs` (default 10). It does so only between transactions, with nothing received and still undelivered: every transaction committed before that position has already been sent. The checkpoint is delivered behind everything before it and saved like a commit, so the slot advances only past what is durable, and a restart resumes from the same position. A captured transaction still open at that point is sent again in full when it commits.
+
+- Each idle checkpoint is one checkpoint-store write and an empty batch to every sink (a sink that records batches, such as S3, records an empty one).
+- `deltaforge_pg_idle_checkpoints_total` counts them.
+- With `idle_checkpoint_secs: 0`, the slot advances only with captured traffic.
 
 ## Troubleshooting
 

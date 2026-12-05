@@ -46,6 +46,7 @@ async fn source(
         max_message_size: None,
         activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+        idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: id.into(),
         dsn: pg_admin_dsn(db).await.into(),
         slot: format!("slot_{id}"),

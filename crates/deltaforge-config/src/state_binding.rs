@@ -146,6 +146,7 @@ const RULES: &[(&str, Class)] = &[
         "source.postgres.activation_capture_concurrency",
         Operational,
     ),
+    ("source.postgres.idle_checkpoint_secs", Operational),
     ("source.mysql.proofs", Operational),
     // The rest of the spec.
     ("spec.sharding", Recorded),

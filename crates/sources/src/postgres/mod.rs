@@ -336,6 +336,9 @@ pub struct PostgresSource {
     /// Activation windows captured ahead of the one being admitted (`0` or
     /// `1`; `postgres_activation_window`).
     pub activation_capture_concurrency: usize,
+    /// While the captured tables are idle, a checkpoint at the server's
+    /// replication position at most once per this many seconds (`0`: never).
+    pub idle_checkpoint_secs: u64,
 }
 
 // ============================================================================
@@ -383,6 +386,10 @@ pub(crate) struct RunCtx {
     pub drift_resolver: crate::incident_drafts::DriftResolver,
     /// Events handed to the coordinator for the open transaction.
     pub open_tx_events: u64,
+    /// Idle checkpoints: at most one per this interval (`None`: off).
+    pub idle_checkpoint_interval: Option<Duration>,
+    /// When the last idle checkpoint was handed to the coordinator.
+    pub last_idle_checkpoint: Option<std::time::Instant>,
     pub current_tx_id: Option<u32>,
     pub current_tx_commit_time: Option<i64>,
     /// The current transaction's final LSN (from `BEGIN`) - the stable identity
@@ -542,9 +549,13 @@ const RECYCLE_RELEASE_WAIT: Duration = Duration::from_secs(10);
 /// read ahead or prepared. A recycle there resumes at `resume_lsn` with
 /// nothing delivered twice.
 fn recycle_due(max: usize, ctx: &RunCtx) -> bool {
-    max > 0
-        && ctx.stream_relations.len() >= max
-        && ctx.current_tx_id.is_none()
+    max > 0 && ctx.stream_relations.len() >= max && at_tx_boundary(ctx)
+}
+
+/// No open transaction and nothing an activation window read ahead or
+/// prepared: everything received so far has been handed to the coordinator.
+pub(super) fn at_tx_boundary(ctx: &RunCtx) -> bool {
+    ctx.current_tx_id.is_none()
         && ctx.open_tx_events == 0
         && ctx.lookahead.is_empty()
         && ctx.deferred.is_none()
@@ -1904,6 +1915,9 @@ impl PostgresSource {
                 &self.id,
             ),
             open_tx_events: 0,
+            idle_checkpoint_interval: (self.idle_checkpoint_secs > 0)
+                .then(|| Duration::from_secs(self.idle_checkpoint_secs)),
+            last_idle_checkpoint: None,
             current_tx_id: None,
             current_tx_commit_time: None,
             current_final_lsn: None,

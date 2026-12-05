@@ -388,6 +388,7 @@ pub async fn build_source(
                 activation_capture_concurrency: c
                     .activation_capture_concurrency,
                 max_stream_relations: c.max_stream_relations,
+                idle_checkpoint_secs: c.idle_checkpoint_secs,
             }))
         }
 

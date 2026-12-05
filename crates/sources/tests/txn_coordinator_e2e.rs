@@ -393,6 +393,7 @@ async fn pg_source(
         max_message_size: None,
         activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+        idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: id.into(),
         dsn: test_common::pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
@@ -450,6 +451,8 @@ async fn postgres_tx_intact_and_resume_from_commit() -> Result<()> {
                 activation_capture_concurrency: 0,
                 max_stream_relations:
                     deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+                idle_checkpoint_secs:
+                    deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
                 backend: backend.clone(),
                 ..pg_source("txc", &db, "slot_txc", "pub_txc").await
             },
@@ -492,6 +495,8 @@ async fn postgres_tx_intact_and_resume_from_commit() -> Result<()> {
             activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+            idle_checkpoint_secs:
+                deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
             backend: backend.clone(),
             ..pg_source("txc", &db, "slot_txc", "pub_txc").await
         },

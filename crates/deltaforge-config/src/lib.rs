@@ -489,6 +489,19 @@ pub struct PostgresSrcCfg {
         deserialize_with = "postgres_activation_capture_concurrency"
     )]
     pub activation_capture_concurrency: usize,
+    /// While the captured tables are idle, the source records the server's
+    /// replication position as a checkpoint at most once per this many
+    /// seconds (`0`: never), so WAL written outside the captured tables is
+    /// released from the slot. Default 10.
+    #[serde(default = "default_idle_checkpoint_secs")]
+    pub idle_checkpoint_secs: u64,
+}
+
+/// The default `idle_checkpoint_secs`.
+pub const DEFAULT_IDLE_CHECKPOINT_SECS: u64 = 10;
+
+fn default_idle_checkpoint_secs() -> u64 {
+    DEFAULT_IDLE_CHECKPOINT_SECS
 }
 
 /// A PostgreSQL source's `activation_capture_concurrency`: 0 or 1.

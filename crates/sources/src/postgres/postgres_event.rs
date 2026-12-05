@@ -133,6 +133,54 @@ fn boundary_for_pg_commit(
     }
 }
 
+/// Whether a keepalive at `wal_end` becomes an idle checkpoint: enabled, the
+/// interval since the last one elapsed, the stream at a transaction boundary
+/// (everything received already handed to the coordinator) and the server
+/// past the position the source last handed over.
+pub(super) fn idle_checkpoint_due(
+    interval: Option<std::time::Duration>,
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    at_boundary: bool,
+    wal_end: Lsn,
+    resume_lsn: Lsn,
+) -> bool {
+    let Some(interval) = interval else {
+        return false;
+    };
+    at_boundary
+        && wal_end > resume_lsn
+        && last.is_none_or(|t| now.duration_since(t) >= interval)
+}
+
+/// Hand the coordinator a row-less boundary at `wal_end`. A logical walsender's
+/// keepalive reports the position it has decoded and sent up to: every
+/// transaction committed at or before it was already received, so nothing
+/// captured lies between the last handed-over commit and `wal_end`. A captured
+/// transaction still open on the server commits later and is sent in full
+/// after a resume from here. The coordinator delivers the boundary behind
+/// everything before it and persists it like a commit; the WAL feedback then
+/// reports it, and the slot releases the WAL written outside the captured
+/// tables.
+async fn emit_idle_checkpoint(ctx: &mut RunCtx, wal_end: Lsn) {
+    let checkpoint = make_checkpoint_meta(&wal_end, None, &ctx.stamp_members);
+    let boundary = boundary_for_pg_commit(
+        ctx.system_identifier,
+        &wal_end,
+        None,
+        checkpoint,
+    );
+    if ctx.tx.send(SourceItem::Boundary { boundary }).await.is_ok() {
+        ctx.resume_lsn = wal_end;
+        counter!(
+            "deltaforge_pg_idle_checkpoints_total",
+            "pipeline" => ctx.pipeline.clone(),
+            "source" => ctx.source_id.clone(),
+        )
+        .increment(1);
+    }
+}
+
 /// Read next replication event with watchdog timeout.
 pub(super) async fn read_next_event(
     ctx: &RunCtx,
@@ -335,6 +383,18 @@ pub(super) async fn dispatch_event(
             // starts reading: the read position never moves back.
             if wal_end > ctx.last_lsn {
                 ctx.last_lsn = wal_end;
+            }
+            let now = std::time::Instant::now();
+            if idle_checkpoint_due(
+                ctx.idle_checkpoint_interval,
+                ctx.last_idle_checkpoint,
+                now,
+                super::at_tx_boundary(ctx),
+                wal_end,
+                ctx.resume_lsn,
+            ) {
+                emit_idle_checkpoint(ctx, wal_end).await;
+                ctx.last_idle_checkpoint = Some(now);
             }
         }
         ReplicationEvent::Begin {
@@ -1670,6 +1730,39 @@ fn read_cstring(data: &[u8], offset: &mut usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An idle checkpoint needs the option on, the stream at a transaction
+    /// boundary, the server past the last handed-over position and the
+    /// interval elapsed since the previous one.
+    #[test]
+    fn idle_checkpoint_only_at_a_boundary_past_the_last_position_per_interval()
+    {
+        use std::time::{Duration, Instant};
+        let every = Some(Duration::from_secs(10));
+        let now = Instant::now();
+        let (past, at) = (Lsn::from_u64(200), Lsn::from_u64(100));
+        // Due: on, at a boundary, server ahead, none yet.
+        assert!(idle_checkpoint_due(every, None, now, true, past, at));
+        // Off.
+        assert!(!idle_checkpoint_due(None, None, now, true, past, at));
+        // An open transaction or held window events.
+        assert!(!idle_checkpoint_due(every, None, now, false, past, at));
+        // The server has not moved past the last handed-over position.
+        assert!(!idle_checkpoint_due(every, None, now, true, at, at));
+        assert!(!idle_checkpoint_due(every, None, now, true, at, past));
+        // The previous one is more recent than the interval.
+        let recent = now - Duration::from_secs(9);
+        assert!(!idle_checkpoint_due(
+            every,
+            Some(recent),
+            now,
+            true,
+            past,
+            at
+        ));
+        let old = now - Duration::from_secs(10);
+        assert!(idle_checkpoint_due(every, Some(old), now, true, past, at));
+    }
 
     /// The TxCommit marker carries a boundary built from the COMMIT record's
     /// end_lsn and the frozen system_identifier lineage: the checkpoint passes
