@@ -333,6 +333,9 @@ pub struct PostgresSource {
     /// Distinct relations one replication stream may carry before it is
     /// recycled at the next transaction boundary (`0`: never).
     pub max_stream_relations: usize,
+    /// Activation windows captured ahead of the one being admitted (`0` or
+    /// `1`; `postgres_activation_window`).
+    pub activation_capture_concurrency: usize,
 }
 
 // ============================================================================
@@ -451,6 +454,12 @@ pub(crate) struct RunCtx {
     pub(crate) stream_relations: std::collections::HashSet<u32>,
     /// The `repl_epoch` `stream_relations` was counted on.
     pub(crate) stream_relations_epoch: u64,
+    /// The catalog session of the window captured ahead: `Some` when this
+    /// run captures one window ahead (`activation_capture_concurrency`).
+    pub(crate) catalog_ahead: Option<postgres_catalog_capture::CatalogSession>,
+    /// The next window's capture, started before the current window's
+    /// admission (`postgres_activation_window`).
+    pub(crate) ahead: Option<postgres_activation_window::Ahead>,
 }
 
 impl RunCtx {
@@ -462,6 +471,14 @@ impl RunCtx {
             .expect("not poisoned")
             .as_ref()
             .map_or(Arc::from(""), |s| Arc::from(s.checkpoint_members()));
+    }
+
+    /// A second catalog session, for the window captured ahead.
+    pub(crate) fn ahead_session(
+        &self,
+    ) -> postgres_catalog_capture::CatalogSession {
+        postgres_catalog_capture::CatalogSession::new(self.dsn.clone())
+            .with_stream_alive(stream_alive(&self.repl_client))
     }
 
     fn active_stamp(&self) -> Option<postgres_continuity::Stamp> {
@@ -1920,7 +1937,12 @@ impl PostgresSource {
             restamped: HashMap::new(),
             stream_relations: Default::default(),
             stream_relations_epoch: 0,
+            catalog_ahead: None,
+            ahead: None,
         };
+        if self.activation_capture_concurrency > 0 {
+            ctx.catalog_ahead = Some(ctx.ahead_session());
+        }
         ctx.refresh_stamp();
 
         // The server may have changed between the check above and the open:
@@ -2194,6 +2216,7 @@ impl PostgresSource {
                     ctx.deferred = None;
                     ctx.prepared.clear();
                     ctx.restamped.clear();
+                    postgres_activation_window::discard_ahead(&mut ctx);
                     if recycle {
                         // Not a failure: no backoff. The catalog session
                         // starts again with the stream (its cached state too).
@@ -2214,6 +2237,9 @@ impl PostgresSource {
                         // new START_REPLICATION is not refused.
                         close_for_recycle(&mut ctx, &self.slot).await;
                         ctx.catalog.recycle();
+                        if let Some(c) = ctx.catalog_ahead.as_mut() {
+                            c.recycle();
+                        }
                     } else {
                         let delay = ctx.retry.next_backoff();
                         warn!(

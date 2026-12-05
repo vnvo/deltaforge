@@ -317,6 +317,7 @@ async fn pg_to_kafka_backlog_drain_throughput() -> Result<()> {
 
     let src = PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: SID.into(),
         dsn: pg_dsn(port).into(),

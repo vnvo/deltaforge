@@ -213,6 +213,7 @@ Set `spec.source.type` to `postgres` and provide a config object:
 | `start_position` | string/object | No | — | ⚠️ Parsed but not yet implemented — a new slot always starts at its consistent point (the current WAL LSN when it is created) |
 | `max_message_bytes` | integer | No | 1 GiB | Largest replication message accepted, 1 to 1073741824 bytes (see [Message size limit](#message-size-limit)) |
 | `max_stream_relations` | integer | No | 100000 | Distinct tables one replication stream may carry before the source starts a new one; `0` never recycles (see [Walsender memory bound](#walsender-memory-bound)) |
+| `activation_capture_concurrency` | integer | No | 0 | Activation windows captured ahead of the one being admitted: `0` or `1` (see [Capturing the next window ahead](#capturing-the-next-window-ahead)) |
 
 ### Message size limit
 
@@ -233,6 +234,17 @@ PostgreSQL's walsender keeps decoding state for every table its stream has carri
 - Each recycle logs `stream recycled` and counts in `deltaforge_pg_stream_recycles_total`.
 - With more active tables than the bound, the stream recycles every time the bound is reached. Raise it if the server has the memory; lower it on a tight server.
 - The count covers the tables the stream sends. Tables changed on the server but outside the publication add to the walsender's memory too and are not counted.
+
+### Capturing the next window ahead
+
+Tables the source sees for the first time are admitted in activation windows of up to 200 tables: one locked catalog capture of the window's tables (a read-only transaction holding `ACCESS SHARE` on them), then one state-store write. Windows are admitted one after another, so during a burst of new tables the source spends its time alternating between the capture on PostgreSQL and the write to its own store.
+
+With `activation_capture_concurrency: 1`, while a window's state-store write runs, the source forms the next window from events it has already received and starts that window's capture on a second catalog connection. Decisions, writes, delivery order and checkpoints are unchanged: the next window is decided only after the current one is written, and it uses the early capture only if that capture was proven against the same replication stream, at or past the window's position, and read every table the window decides. Otherwise the early capture is discarded and the window captures as it would without it.
+
+- Up to two capture transactions are open on the server at once, each holding `ACCESS SHARE` locks on up to 200 tables: plan `max_locks_per_transaction` for twice the window's tables. A DDL statement that needs `ACCESS EXCLUSIVE` on one of them waits for that capture to finish, as it does with one.
+- The source opens one more connection to the server.
+- `deltaforge_pg_activation_captures_ahead_total{outcome}` counts each early capture: `used`, or not used (`stream_changed`, `not_covered`, `failed`, `unused`).
+- Leave it at `0` on a server with little spare CPU: the catalog reads of two windows can run at once.
 
 ### DSN Formats
 

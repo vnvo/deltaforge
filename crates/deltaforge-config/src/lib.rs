@@ -478,6 +478,31 @@ pub struct PostgresSrcCfg {
     /// whole life (about 9 KB per relation); a new stream starts empty.
     #[serde(default = "default_max_stream_relations")]
     pub max_stream_relations: usize,
+    /// Activation windows formed and captured ahead of the window being
+    /// admitted, on a second catalog session: `0` (default) or `1`. One
+    /// ahead overlaps the next window's locked catalog capture with the
+    /// current window's state-store writes; decisions and writes stay
+    /// serial, in stream order. Up to two capture transactions are then
+    /// open on the source at once.
+    #[serde(
+        default,
+        deserialize_with = "postgres_activation_capture_concurrency"
+    )]
+    pub activation_capture_concurrency: usize,
+}
+
+/// A PostgreSQL source's `activation_capture_concurrency`: 0 or 1.
+fn postgres_activation_capture_concurrency<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<usize, D::Error> {
+    let n = usize::deserialize(d)?;
+    if n > 1 {
+        return Err(serde::de::Error::custom(format!(
+            "activation_capture_concurrency must be 0 or 1 for a PostgreSQL \
+             source, got {n}"
+        )));
+    }
+    Ok(n)
 }
 
 /// The default `max_stream_relations` (about 0.9 GB of walsender memory).
@@ -887,6 +912,10 @@ impl std::fmt::Debug for PostgresSrcCfg {
             .field("on_schema_drift", &self.on_schema_drift)
             .field("type_mapping", &self.type_mapping)
             .field("max_stream_relations", &self.max_stream_relations)
+            .field(
+                "activation_capture_concurrency",
+                &self.activation_capture_concurrency,
+            )
             .finish()
     }
 }

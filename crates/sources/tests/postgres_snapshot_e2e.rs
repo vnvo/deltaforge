@@ -63,6 +63,7 @@ async fn pg_source(
     .await?;
     Ok(PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: id.into(),
         dsn: pg_admin_dsn(db).await.into(),
@@ -734,6 +735,7 @@ async fn snapshot_with_setup(
     let slot = format!("slot_shape{n}");
     let src = PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: format!("shape{n}"),
         dsn: pg_admin_dsn(&db).await.into(),
@@ -901,6 +903,7 @@ async fn wildcard_legacy_progress_ambiguity_is_detected() -> Result<()> {
         .await?;
     let src = PostgresSource {
         max_message_size: None,
+        activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         id: "ambig".into(),
         dsn: pg_admin_dsn(&db).await.into(),
