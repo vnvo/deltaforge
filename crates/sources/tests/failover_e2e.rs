@@ -318,6 +318,8 @@ where
             }
             Ok(Some(SourceItem::TxBegin { .. })) => continue,
             Ok(Some(SourceItem::TxCommit { .. })) => continue,
+            // Row-less progress (idle checkpoints) between transactions.
+            Ok(Some(SourceItem::Boundary { .. })) => continue,
             _ => break,
         }
     }
