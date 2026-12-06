@@ -281,7 +281,23 @@ pub(crate) struct ChunkRequest {
 /// What the reader answered.
 pub(crate) struct ChunkResult {
     id: u64,
-    outcome: Result<ChunkRead, String>,
+    outcome: Result<ChunkRead, anyhow::Error>,
+}
+
+/// What a failed read means for the generation.
+enum ReadFailure {
+    /// A classified failure (an incident, such as a value its type cannot
+    /// decode): reading again meets it again, so the source stops with it.
+    Stop(SourceError),
+    /// Anything else (a lost connection, a statement error): read again.
+    Retry(String),
+}
+
+fn read_failure(e: anyhow::Error) -> ReadFailure {
+    match e.downcast::<SourceError>() {
+        Ok(e) => ReadFailure::Stop(e),
+        Err(e) => ReadFailure::Retry(format!("{e:#}")),
+    }
 }
 
 /// One chunk, read.
@@ -362,8 +378,7 @@ impl Reader {
         while let Some(req) = requests.recv().await {
             let outcome = self
                 .read(&mut client, &mut database, &mut table, &req)
-                .await
-                .map_err(|e| format!("{e:#}"));
+                .await;
             if outcome.is_err() {
                 // A fresh connection next time.
                 client = None;
@@ -976,6 +991,12 @@ pub(crate) async fn on_result(
                     d.phase = Phase::Ready(window, read);
                 }
                 Err(e) => {
+                    let e = match read_failure(e) {
+                        ReadFailure::Stop(e) => {
+                            return Err(LoopControl::Fail(e));
+                        }
+                        ReadFailure::Retry(e) => e,
+                    };
                     d.reader_failures += 1;
                     if d.reader_failures >= MAX_READER_FAILURES {
                         return Err(fail(format!(
@@ -1273,6 +1294,26 @@ mod tests {
 
     fn snap(text: &str) -> XidSnapshot {
         XidSnapshot::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_classified_read_failure_stops_and_others_are_read_again() {
+        let decode =
+            anyhow::Error::new(crate::incident_drafts::source_decode_failed(
+                "s", "public.t", "c", "int4[]", "bounds",
+            ))
+            .context("read chunk");
+        match read_failure(decode) {
+            ReadFailure::Stop(e) => assert!(
+                format!("{e:?}").contains("SourceDecodeFailed"),
+                "{e:?}"
+            ),
+            ReadFailure::Retry(e) => panic!("retried: {e}"),
+        }
+        match read_failure(anyhow!("connection reset")) {
+            ReadFailure::Retry(e) => assert!(e.contains("connection reset")),
+            ReadFailure::Stop(e) => panic!("stopped: {e:?}"),
+        }
     }
 
     #[test]
