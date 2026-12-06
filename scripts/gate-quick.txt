@@ -1,0 +1,51 @@
+# Suite selection for `scripts/gate.sh --quick`.
+#
+# One rule per line: a path pattern and a suite pattern (both extended regular
+# expressions; the suite pattern is matched against the manifest names of
+# scripts/gate-suites.txt, `-` selects no suite). A changed file (against the
+# merge base with origin/main, committed or not) selects the suites of every
+# rule whose path pattern it matches. A changed integration test file
+# `crates/<crate>/tests/<name>.rs` that is a gated suite selects itself; one
+# the workspace step runs needs nothing more; a shared test helper
+# (`*common*`) has no rule, so it runs the core gate.
+# A changed file that matches no rule (and is not such a test file) makes the
+# quick gate run the full core gate instead: add a rule rather than guess.
+#
+# The quick gate always runs fmt, clippy (also with `vault`) and the
+# workspace tests; the vendored crates only when vendor/ changed.
+
+# Text only.
+^docs/                                    -
+^(CHANGELOG|README|SECURITY|CONTRIBUTING)\.md$   -
+^\.github/                                -
+^scripts/gate-quick\.txt$                 -
+# The gate itself is tested by scripts/gate-selftest.sh, not by the suites.
+^scripts/gate(-selftest)?\.sh$            -
+
+# PostgreSQL source.
+^crates/sources/src/postgres/             ^sources/(postgres_|pg_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib-pg$)|^runner/(publication_contract_e2e|capture_boundary_e2e|replay_pg_integration|snapshot_restart_e2e)$|^fleet-harness/(postgres_smoke|pg_qualify_smoke)$
+
+# MySQL source.
+^crates/sources/src/mysql/                ^sources/(mysql_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib$|lib-perf-phases$)|^runner/(mysql_|capture_boundary_e2e$|snapshot_restart_e2e$|kafka_outage_restart_e2e$)|^fleet-harness/(harness_smoke|neighbour_live)$
+
+# Source construction from configuration (build_source, credentials wiring).
+^crates/sources/src/lib\.rs$              ^sources/(postgres_rotation_e2e|mysql_rotation_e2e|vault_source_e2e|source_credentials)$|^runner/(capture_boundary_e2e|kafka_outage_restart_e2e|preflight_e2e)$
+
+# Vault and secrets.
+^crates/secrets/(src/|Cargo\.toml$)                          ^secrets/|vault|^sources/source_credentials$
+
+# Configuration (its own tests run in the workspace step).
+^crates/deltaforge-config/(src/|Cargo\.toml$)                ^sources/source_credentials$|^runner/(preflight_e2e|store_gate_cli)$
+
+# Storage.
+^crates/storage/(src/|Cargo\.toml$)                          ^storage/|^sources/lib-pg$|^runner/(replay_pg_integration|store_gate_cli)$
+
+# Sinks.
+^crates/sinks/(src/|Cargo\.toml$)                            ^sinks/|^runner/(s3_e2e_tests|kafka_outage_restart_e2e|incidents_e2e)$
+
+# Runner.
+^crates/runner/(src/|Cargo\.toml$)                           ^runner/
+
+# Harnesses.
+^crates/fleet-harness/(src/|Cargo\.toml$)                    ^fleet-harness/
+^crates/scale-harness/(src/|Cargo\.toml$)                    ^scale-harness/

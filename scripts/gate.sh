@@ -6,6 +6,15 @@
 #                                       (service-backed sinks, S3 canary) and
 #                                       the release images
 #                                       (scripts/release-images.sh)
+#   scripts/gate.sh --quick [label]     fmt, clippy and workspace tests, then
+#                                       only the suites the changed files can
+#                                       affect (scripts/gate-quick.txt); the
+#                                       core gate when a file has no rule.
+#                                       Enough to merge an ordinary PR; not
+#                                       for releases.
+#                                       GATE_QUICK_LIST=1 prints the selection
+#                                       and runs nothing; GATE_QUICK_BASE
+#                                       overrides the merge base
 #   scripts/gate.sh --check             only check the manifest: every
 #                                       integration test file classified once,
 #                                       no stale entry, a reason on every
@@ -29,7 +38,7 @@
 #
 # Results go to $GATE_DIR/<label> (default target/gate/<label>); the label is
 # a plain name, and an existing directory there is replaced only if a gate
-# wrote it. The gate stops if less than GATE_MIN_FREE_GB (default 15) is free
+# wrote it. The gate stops if less than GATE_MIN_FREE_GB (default 4) is free
 # on the build disk, and a suite is not started (it fails) below that.
 #
 # Disk: a gate builds each tree once, so it builds without incremental
@@ -160,6 +169,65 @@ TIER=core
 if [ "${1:-}" = "--release" ]; then
   TIER=release
   shift
+elif [ "${1:-}" = "--quick" ]; then
+  TIER=quick
+  shift
+fi
+
+# The quick tier's suite selection: an extended regular expression over the
+# manifest names, built from the files changed against the merge base with
+# origin/main (committed or not) and the rules of scripts/gate-quick.txt.
+# A file without a rule falls back to the core tier.
+QUICK_RE=""
+QUICK_VENDOR=0
+if [ "$TIER" = quick ]; then
+  QUICK_RULES=${GATE_QUICK_RULES:-$ROOT/scripts/gate-quick.txt}
+  base=${GATE_QUICK_BASE:-$(git merge-base HEAD origin/main)} || die "no merge base with origin/main"
+  parts=()
+  while read -r f; do
+    [ -n "$f" ] || continue
+    matched=0
+    case $f in
+      vendor/*) QUICK_VENDOR=1; matched=1 ;;
+    esac
+    if [[ $f =~ ^crates/([^/]+)/tests/([^/]+)\.rs$ ]]; then
+      name="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
+      if grep -Eq "^(serial-pg|serial|parallel)[[:space:]]+$name[[:space:]]" "$MANIFEST"; then
+        parts+=("^$name\$")
+        matched=1
+      elif [[ $name != *common* ]] &&
+        grep -Eq "^(workspace|excluded|release)[[:space:]]+$name([[:space:]]|$)" "$MANIFEST"; then
+        matched=1
+      fi
+    fi
+    while read -r pre suites; do
+      if [[ $f =~ $pre ]]; then
+        matched=1
+        [ "$suites" = - ] || parts+=("$suites")
+      fi
+    done < <(grep -Ev '^\s*(#|$)' "$QUICK_RULES")
+    if [ "$matched" = 0 ]; then
+      echo "gate: quick: $f has no rule in $QUICK_RULES; running the core gate" >&2
+      TIER=core
+      break
+    fi
+  done < <({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+  if [ "$TIER" = quick ]; then
+    if [ ${#parts[@]} -eq 0 ]; then
+      QUICK_RE='^$'
+    else
+      QUICK_RE=$(IFS='|'; echo "${parts[*]}")
+    fi
+  fi
+  # GATE_QUICK_LIST=1: print the tier and the selected suites, run nothing.
+  if [ "${GATE_QUICK_LIST:-}" = 1 ]; then
+    echo "tier $TIER"
+    if [ "$TIER" = quick ]; then
+      awk '$1 ~ /^(serial-pg|serial|parallel)$/ {print $2}' "$MANIFEST" |
+        while read -r n; do [[ $n =~ $QUICK_RE ]] && echo "$n"; done
+    fi
+    exit 0
+  fi
 fi
 LABEL=${1:-$TIER}
 [[ $LABEL =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] ||
@@ -171,7 +239,7 @@ esac
 OUT="$BASE/$LABEL"
 [ "$(dirname -- "$OUT")" = "$BASE" ] || die "output $OUT is not inside $BASE"
 
-min_free=${GATE_MIN_FREE_GB:-15}
+min_free=${GATE_MIN_FREE_GB:-4}
 free_gb=$(df --output=avail -BG -- "$ROOT" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge "$min_free" ] ||
   die "only ${free_gb} GB free on the build disk (need ${min_free}); free space (for example \`cargo clean\`) or set GATE_MIN_FREE_GB, then rerun"
@@ -326,7 +394,16 @@ suite() {
 }
 export -f run summ suite
 
-lane() { grep -E "^$1[[:space:]]" "$MANIFEST" | awk '{$1=""; print substr($0, 2)}'; }
+lane() {
+  grep -E "^$1[[:space:]]" "$MANIFEST" | awk '{$1=""; print substr($0, 2)}' |
+    if [ -n "$QUICK_RE" ]; then
+      while read -r name rest; do
+        [[ $name =~ $QUICK_RE ]] && echo "$name $rest"
+      done
+    else
+      cat
+    fi
+}
 
 # Each crate of the vendor manifest, from a copy in a gate-owned temporary
 # directory outside the workspace (so it builds against its own manifest),
@@ -384,7 +461,9 @@ if [ "${GATE_ONLY_SUITES:-}" != 1 ]; then
   run clippy-vault "$OUT/clippy-vault.log" \
     cargo clippy -p sources -p runner -p secrets --features vault --all-targets -- -D warnings
   run workspace "$OUT/workspace.log" cargo test --workspace --no-fail-fast
-  vendor_crates
+  if [ "$TIER" != quick ] || [ "$QUICK_VENDOR" = 1 ]; then
+    vendor_crates
+  fi
   if [ "$TIER" = release ]; then
     run release-images "$OUT/release-images.log" "$ROOT/scripts/release-images.sh"
   fi
@@ -399,6 +478,9 @@ concurrent() {
 lane serial-pg >  "$OUT/suites"
 lane serial    >> "$OUT/suites"
 concurrent     >> "$OUT/suites"
+if [ "$TIER" = quick ]; then
+  echo "quick: $(wc -l < "$OUT/suites") suites selected (enough to merge an ordinary PR; releases need the core and release gates)" >> "$OUT/summary"
+fi
 while read -r _ args; do
   cargo test ${args%% -- *} --no-run >> "$OUT/build.log" 2>&1 &
   wait $!
@@ -455,6 +537,9 @@ grep -v "rc=0" "$OUT/summary" | grep "rc=" | sed 's/^/FAILED /' >> "$OUT/summary
 grep -E "^excluded" "$MANIFEST" | awk '{print "not gated: " $2}' >> "$OUT/summary"
 if [ "$TIER" = core ]; then
   grep -E "^release" "$MANIFEST" | awk '{print "release tier only: " $2}' >> "$OUT/summary"
+fi
+if [ "$TIER" = quick ]; then
+  echo "quick: suites not selected are not run" >> "$OUT/summary"
 fi
 cat "$OUT/summary"
 ! grep -q "^FAILED" "$OUT/summary"
