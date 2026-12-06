@@ -10,8 +10,8 @@
 #                                       only the suites the changed files can
 #                                       affect (scripts/gate-quick.txt); the
 #                                       core gate when a file has no rule.
-#                                       For iterating on a branch, not for
-#                                       merging or releasing.
+#                                       Enough to merge an ordinary PR; not
+#                                       for releases.
 #                                       GATE_QUICK_LIST=1 prints the selection
 #                                       and runs nothing; GATE_QUICK_BASE
 #                                       overrides the merge base
@@ -479,7 +479,7 @@ lane serial-pg >  "$OUT/suites"
 lane serial    >> "$OUT/suites"
 concurrent     >> "$OUT/suites"
 if [ "$TIER" = quick ]; then
-  echo "quick: $(wc -l < "$OUT/suites") suites selected (not a merge or release gate)" >> "$OUT/summary"
+  echo "quick: $(wc -l < "$OUT/suites") suites selected (enough to merge an ordinary PR; releases need the core and release gates)" >> "$OUT/summary"
 fi
 while read -r _ args; do
   cargo test ${args%% -- *} --no-run >> "$OUT/build.log" 2>&1 &
@@ -539,7 +539,7 @@ if [ "$TIER" = core ]; then
   grep -E "^release" "$MANIFEST" | awk '{print "release tier only: " $2}' >> "$OUT/summary"
 fi
 if [ "$TIER" = quick ]; then
-  echo "quick: suites not selected are not run; merge and release still need the core and release gates" >> "$OUT/summary"
+  echo "quick: suites not selected are not run" >> "$OUT/summary"
 fi
 cat "$OUT/summary"
 ! grep -q "^FAILED" "$OUT/summary"
