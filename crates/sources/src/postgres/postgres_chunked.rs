@@ -54,7 +54,9 @@ use super::postgres_snapshot::{IdentitySpec, RowBuilder, SnapshotRead};
 use super::{PgAnchor, PostgresCheckpoint, RunCtx};
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::snapshot_generation::PersistedLineage;
-use crate::snapshot_position::{ChunkCursor, PROGRESS_FORMAT, Progress};
+use crate::snapshot_position::{
+    ChunkCursor, LaneCursor, PROGRESS_FORMAT, Progress,
+};
 use crate::snapshot_queue::{PlanItem, QueueStore, State, Stored};
 
 /// One key: each key column's output text (`None`: NULL).
@@ -229,43 +231,6 @@ fn tuple_key(
         .collect()
 }
 
-/// A row change the stream decoded: record its keys in the open window of
-/// its table.
-pub(crate) fn note_change(
-    ctx: &mut RunCtx,
-    relation_id: u32,
-    tuples: &[&[TupleValue<'_>]],
-) {
-    let Some(driver) = ctx.chunked.as_mut() else {
-        return;
-    };
-    let Some(window) = driver.window_mut() else {
-        return;
-    };
-    let Some(relation) = ctx.relation_map.get(&relation_id) else {
-        return;
-    };
-    if !window.is(&relation.schema, &relation.table) {
-        return;
-    }
-    let xid = ctx.current_tx_id;
-    for values in tuples {
-        let key = tuple_key(&relation.columns, values, &window.key_cols);
-        window.note(xid, key);
-    }
-}
-
-/// The stream changed table `schema.table` in a way no key describes (a
-/// truncate, a changed Relation).
-pub(crate) fn note_table(ctx: &mut RunCtx, schema: &str, table: &str) {
-    let xid = ctx.current_tx_id;
-    if let Some(window) = ctx.chunked.as_mut().and_then(|d| d.window_mut())
-        && window.is(schema, table)
-    {
-        window.note(xid, None);
-    }
-}
-
 // ============================================================================
 // The reader
 // ============================================================================
@@ -325,7 +290,8 @@ struct TableRead {
     keys: Vec<(usize, String)>,
 }
 
-/// What the reader task needs.
+/// What a lane's reader task needs.
+#[derive(Clone)]
 pub(crate) struct Reader {
     pub dsn: crate::credentials::ProtectedDsn,
     pub loader: PostgresSchemaLoader,
@@ -724,12 +690,32 @@ pub(crate) struct ChunkedStart {
     pub chunk_size: usize,
     pub max_window_keys: usize,
     pub page_size: usize,
+    /// The most tables copied at once (each its own reader connection).
+    pub lanes: usize,
     pub reader: Reader,
     /// Held while the generation reads (its connections).
     pub permits: Arc<crate::snapshot_permits::SnapshotPermits>,
     /// Run once the rows are produced and the terminal is sent (the
     /// completion watch).
     pub on_terminal: Box<dyn FnOnce() + Send>,
+}
+
+/// The table a lane copies.
+struct Work {
+    key: String,
+    item: PlanItem,
+    /// The last key emitted (`None`: none yet).
+    after: Option<Key>,
+    phase: Phase,
+}
+
+/// One lane: its reader (own connection) and the table it copies.
+struct Lane {
+    requests: mpsc::Sender<ChunkRequest>,
+    reader: tokio::task::JoinHandle<()>,
+    /// The connection permit of a lane above the first.
+    _permit: Option<crate::snapshot_permits::ExtraPermit>,
+    work: Option<Work>,
 }
 
 /// A running chunked generation, driven by the replication loop.
@@ -741,25 +727,27 @@ pub(crate) struct ChunkDriver {
     lineage: PersistedLineage,
     anchor: PgAnchor,
     anchor_lsn: u64,
-    cursor: ChunkCursor,
+    /// The key of the last plan item a lane took.
+    issued: Option<String>,
     seq: u64,
     hold: Lsn,
     chunk_size: usize,
     max_window_keys: usize,
     page_size: usize,
-    requests: mpsc::Sender<ChunkRequest>,
+    max_lanes: usize,
+    template: Reader,
+    results: mpsc::Sender<ChunkResult>,
     next_id: u64,
-    phase: Phase,
-    /// The plan item being read, and the ones after it (paged).
-    current: Option<(String, PlanItem)>,
+    lanes: Vec<Lane>,
+    /// Items the cursor shows in progress, taken before the plan's next.
+    resumed: VecDeque<(String, Option<Key>)>,
+    /// The plan items after `issued` (paged).
     pending: VecDeque<(String, PlanItem)>,
     page_after: Option<String>,
     pages_done: bool,
-    plan_started: bool,
     retries: u64,
     reader_failures: u32,
-    reader: tokio::task::JoinHandle<()>,
-    _permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+    permits: Arc<crate::snapshot_permits::SnapshotPermits>,
     /// Behind a mutex only so the driver is `Sync`.
     on_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     rows: u64,
@@ -768,60 +756,114 @@ pub(crate) struct ChunkDriver {
 
 impl Drop for ChunkDriver {
     fn drop(&mut self) {
-        self.reader.abort();
+        for lane in &self.lanes {
+            lane.reader.abort();
+        }
     }
 }
 
 impl ChunkDriver {
-    /// Start the reader; the results come on the returned receiver, which
-    /// the replication loop hands to [`on_result`].
+    /// Start the first lane's reader; the results of every lane come on
+    /// the returned receiver, which the replication loop hands to
+    /// [`on_result`].
     pub(crate) fn start(
         s: ChunkedStart,
     ) -> anyhow::Result<(Self, mpsc::Receiver<ChunkResult>)> {
         let anchor_lsn = crate::durable_checkpoint::parse_lsn(&s.anchor.lsn)
             .ok_or_else(|| anyhow!("invalid anchor {:?}", s.anchor.lsn))?;
-        let (req_tx, req_rx) = mpsc::channel(1);
-        let (res_tx, res_rx) = mpsc::channel(1);
-        let reader = tokio::spawn(s.reader.run(req_rx, res_tx));
-        Ok((
-            Self {
-                queue: s.queue,
-                chain: s.chain,
-                generation: s.generation,
-                run: s.run,
-                lineage: s.lineage,
-                anchor: s.anchor,
-                anchor_lsn,
-                cursor: s.cursor,
-                seq: s.seq,
-                hold: s.hold,
-                chunk_size: s.chunk_size.max(1),
-                max_window_keys: s.max_window_keys.max(1),
-                page_size: s.page_size.max(1),
-                requests: req_tx,
-                next_id: 0,
-                phase: Phase::Idle,
-                current: None,
-                pending: VecDeque::new(),
-                page_after: None,
-                pages_done: false,
-                plan_started: false,
-                retries: 0,
-                reader_failures: 0,
-                reader,
-                _permits: s.permits,
-                on_terminal: std::sync::Mutex::new(Some(s.on_terminal)),
-                rows: 0,
-                done: false,
-            },
-            res_rx,
-        ))
+        let max_lanes = s.lanes.max(1);
+        let (res_tx, res_rx) = mpsc::channel(max_lanes);
+        let page_after = s
+            .cursor
+            .issued
+            .as_deref()
+            .map(|k| s.queue.items_after(s.generation, k));
+        let resumed = s
+            .cursor
+            .lanes
+            .into_iter()
+            .map(|l| (l.item, l.after))
+            .collect();
+        let mut d = Self {
+            queue: s.queue,
+            chain: s.chain,
+            generation: s.generation,
+            run: s.run,
+            lineage: s.lineage,
+            anchor: s.anchor,
+            anchor_lsn,
+            issued: s.cursor.issued,
+            seq: s.seq,
+            hold: s.hold,
+            chunk_size: s.chunk_size.max(1),
+            max_window_keys: s.max_window_keys.max(1),
+            page_size: s.page_size.max(1),
+            max_lanes,
+            template: s.reader,
+            results: res_tx,
+            next_id: 0,
+            lanes: Vec::new(),
+            resumed,
+            pending: VecDeque::new(),
+            page_after,
+            pages_done: false,
+            retries: 0,
+            reader_failures: 0,
+            permits: s.permits,
+            on_terminal: std::sync::Mutex::new(Some(s.on_terminal)),
+            rows: 0,
+            done: false,
+        };
+        // The first lane reads on the base connections.
+        d.open_lane(None);
+        Ok((d, res_rx))
     }
 
-    fn window_mut(&mut self) -> Option<&mut Window> {
-        match &mut self.phase {
-            Phase::Waiting(w) | Phase::Ready(w, _) => Some(w),
-            Phase::Idle => None,
+    fn open_lane(
+        &mut self,
+        permit: Option<crate::snapshot_permits::ExtraPermit>,
+    ) {
+        let (req_tx, req_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(
+            self.template.clone().run(req_rx, self.results.clone()),
+        );
+        self.lanes.push(Lane {
+            requests: req_tx,
+            reader,
+            _permit: permit,
+            work: None,
+        });
+    }
+
+    /// The open window on `schema.table`, if a lane copies it.
+    fn window_on(&mut self, schema: &str, table: &str) -> Option<&mut Window> {
+        self.lanes
+            .iter_mut()
+            .find_map(|l| match l.work.as_mut()?.phase {
+                Phase::Waiting(ref mut w) | Phase::Ready(ref mut w, _)
+                    if w.is(schema, table) =>
+                {
+                    Some(w)
+                }
+                _ => None,
+            })
+    }
+
+    /// The copy's cursor: the last item taken and each lane's progress.
+    fn cursor(&self) -> ChunkCursor {
+        let mut lanes: Vec<LaneCursor> = self
+            .lanes
+            .iter()
+            .filter_map(|l| l.work.as_ref())
+            .map(|w| LaneCursor {
+                item: w.key.clone(),
+                after: w.after.clone(),
+            })
+            .collect();
+        lanes.sort_by(|a, b| a.item.cmp(&b.item));
+        ChunkCursor {
+            issued: self.issued.clone(),
+            lanes,
         }
     }
 
@@ -835,7 +877,7 @@ impl ChunkDriver {
                 generation: self.generation,
                 anchor: self.anchor.clone(),
                 seq: self.seq,
-                cursor: self.cursor.clone(),
+                cursor: self.cursor(),
             }
             .members(),
         )
@@ -863,25 +905,12 @@ impl ChunkDriver {
         )
     }
 
-    /// The next plan item to read, from the cursor on the first call.
-    async fn next_item(
-        &mut self,
-    ) -> anyhow::Result<Option<(String, PlanItem)>> {
-        if !self.plan_started {
-            self.plan_started = true;
-            if let Some(key) = self.cursor.item.clone() {
-                self.page_after =
-                    Some(self.queue.items_after(self.generation, &key));
-                if !self.cursor.item_done {
-                    let item =
-                        self.queue.item(&key).await?.ok_or_else(|| {
-                            anyhow!("the plan item {key} of the cursor is gone")
-                        })?;
-                    return Ok(Some((key, item)));
-                }
-            }
+    /// Whether an item waits for a lane (a plan page is read if needed).
+    async fn has_next(&mut self) -> anyhow::Result<bool> {
+        if !self.resumed.is_empty() || !self.pending.is_empty() {
+            return Ok(true);
         }
-        if self.pending.is_empty() && !self.pages_done {
+        if !self.pages_done {
             let (items, next) = self
                 .queue
                 .items_page(
@@ -894,23 +923,73 @@ impl ChunkDriver {
             self.page_after = next;
             self.pending.extend(items);
         }
-        Ok(self.pending.pop_front())
+        Ok(!self.pending.is_empty())
     }
 
-    fn after(&self, key: &str) -> Option<Key> {
-        match &self.cursor {
-            ChunkCursor {
-                item: Some(k),
-                after,
-                item_done: false,
-            } if k == key => after.clone(),
-            _ => None,
+    /// The next item for a lane: a resumed one first, then the plan's.
+    async fn next_item(&mut self) -> anyhow::Result<Option<Work>> {
+        if !self.has_next().await? {
+            return Ok(None);
+        }
+        let (key, item, after) = match self.resumed.pop_front() {
+            Some((key, after)) => {
+                let item = self.queue.item(&key).await?.ok_or_else(|| {
+                    anyhow!("the plan item {key} of the cursor is gone")
+                })?;
+                (key, item, after)
+            }
+            None => {
+                let (key, item) = self.pending.pop_front().expect("has next");
+                (key, item, None)
+            }
+        };
+        if self.issued.as_deref().is_none_or(|i| i < key.as_str()) {
+            self.issued = Some(key.clone());
+        }
+        Ok(Some(Work {
+            key,
+            item,
+            after,
+            phase: Phase::Idle,
+        }))
+    }
+
+    /// Give every free lane an item, opening lanes while items wait and a
+    /// connection is free. `true`: the cursor changed.
+    async fn assign(&mut self) -> anyhow::Result<bool> {
+        let mut changed = false;
+        loop {
+            let lane = match self.lanes.iter().position(|l| l.work.is_none()) {
+                Some(i) => i,
+                None if self.lanes.len() < self.max_lanes
+                    && self.has_next().await? =>
+                {
+                    match self.permits.try_extra() {
+                        Some(p) => {
+                            self.open_lane(Some(p));
+                            self.lanes.len() - 1
+                        }
+                        None => return Ok(changed),
+                    }
+                }
+                None => return Ok(changed),
+            };
+            match self.next_item().await? {
+                Some(work) => {
+                    self.lanes[lane].work = Some(work);
+                    changed = true;
+                }
+                None => return Ok(changed),
+            }
         }
     }
 
-    /// Ask for the next chunk, opening its window first.
-    fn request(&mut self) -> anyhow::Result<()> {
-        let (key, item) = self.current.clone().expect("an item is current");
+    /// Ask for lane `i`'s next chunk, opening its window first.
+    fn request(&mut self, i: usize) -> anyhow::Result<()> {
+        let (item, after) = {
+            let w = self.lanes[i].work.as_ref().expect("a lane with work");
+            (w.item.clone(), w.after.clone())
+        };
         let identity: Vec<IdentitySpec> =
             serde_json::from_value(item.identity.clone())
                 .context("the plan item's identity columns")?;
@@ -924,13 +1003,14 @@ impl ChunkDriver {
         );
         let req = ChunkRequest {
             id: self.next_id,
-            after: self.after(&key),
+            after,
             item,
             limit: self.chunk_size,
         };
-        match self.requests.try_send(req) {
+        match self.lanes[i].requests.try_send(req) {
             Ok(()) => {
-                self.phase = Phase::Waiting(window);
+                self.lanes[i].work.as_mut().expect("work").phase =
+                    Phase::Waiting(window);
                 Ok(())
             }
             // The reader still has an earlier (stale) request: asked again
@@ -942,13 +1022,60 @@ impl ChunkDriver {
         }
     }
 
-    /// A reconnect: the open chunk is read again (its result, if any, is
+    /// A reconnect: every open chunk is read again (its result, if any, is
     /// stale by its id).
     pub(crate) fn discard(&mut self) {
-        if !matches!(self.phase, Phase::Idle) {
-            self.retries += 1;
+        for lane in &mut self.lanes {
+            if let Some(w) = lane.work.as_mut()
+                && !matches!(w.phase, Phase::Idle)
+            {
+                self.retries += 1;
+                w.phase = Phase::Idle;
+            }
         }
-        self.phase = Phase::Idle;
+    }
+
+    /// Every item copied: no lane has work and no item waits.
+    async fn copied(&mut self) -> anyhow::Result<bool> {
+        Ok(self.lanes.iter().all(|l| l.work.is_none())
+            && !self.has_next().await?)
+    }
+}
+
+/// A row change the stream decoded: record its keys in the open window of
+/// its table.
+pub(crate) fn note_change(
+    ctx: &mut RunCtx,
+    relation_id: u32,
+    tuples: &[&[TupleValue<'_>]],
+) {
+    let Some(driver) = ctx.chunked.as_mut() else {
+        return;
+    };
+    let Some(relation) = ctx.relation_map.get(&relation_id) else {
+        return;
+    };
+    let Some(window) = driver.window_on(&relation.schema, &relation.table)
+    else {
+        return;
+    };
+    let xid = ctx.current_tx_id;
+    for values in tuples {
+        let key = tuple_key(&relation.columns, values, &window.key_cols);
+        window.note(xid, key);
+    }
+}
+
+/// The stream changed table `schema.table` in a way no key describes (a
+/// truncate, a changed Relation).
+pub(crate) fn note_table(ctx: &mut RunCtx, schema: &str, table: &str) {
+    let xid = ctx.current_tx_id;
+    if let Some(window) = ctx
+        .chunked
+        .as_mut()
+        .and_then(|d| d.window_on(schema, table))
+    {
+        window.note(xid, None);
     }
 }
 
@@ -974,52 +1101,57 @@ pub(crate) async fn on_result(
     let Some(d) = ctx.chunked.as_mut() else {
         return Ok(());
     };
-    let phase = std::mem::replace(&mut d.phase, Phase::Idle);
-    match phase {
-        Phase::Waiting(mut window) if window.id == result.id => {
-            match result.outcome {
-                Ok(read) => {
-                    debug!(
-                        source_id = %ctx.source_id,
-                        rows = read.rows.len(),
-                        h = %read.h,
-                        end = read.end,
-                        "chunk read"
-                    );
-                    d.reader_failures = 0;
-                    window.read_with(&read.snapshot);
-                    d.phase = Phase::Ready(window, read);
+    let waiting = d.lanes.iter_mut().filter_map(|l| l.work.as_mut()).find(
+        |w| matches!(&w.phase, Phase::Waiting(window) if window.id == result.id),
+    );
+    // Not awaited (a stale result of a discarded chunk): ignored.
+    if let Some(work) = waiting {
+        let Phase::Waiting(mut window) =
+            std::mem::replace(&mut work.phase, Phase::Idle)
+        else {
+            unreachable!("matched above");
+        };
+        match result.outcome {
+            Ok(read) => {
+                debug!(
+                    source_id = %ctx.source_id,
+                    table = %format!("{}.{}", window.schema, window.table),
+                    rows = read.rows.len(),
+                    h = %read.h,
+                    end = read.end,
+                    "chunk read"
+                );
+                d.reader_failures = 0;
+                window.read_with(&read.snapshot);
+                work.phase = Phase::Ready(window, read);
+            }
+            Err(e) => {
+                let e = match read_failure(e) {
+                    ReadFailure::Stop(e) => return Err(LoopControl::Fail(e)),
+                    ReadFailure::Retry(e) => e,
+                };
+                d.reader_failures += 1;
+                if d.reader_failures >= MAX_READER_FAILURES {
+                    return Err(fail(format!(
+                        "the chunk reader failed {} times in a row: {e}",
+                        d.reader_failures
+                    )));
                 }
-                Err(e) => {
-                    let e = match read_failure(e) {
-                        ReadFailure::Stop(e) => {
-                            return Err(LoopControl::Fail(e));
-                        }
-                        ReadFailure::Retry(e) => e,
-                    };
-                    d.reader_failures += 1;
-                    if d.reader_failures >= MAX_READER_FAILURES {
-                        return Err(fail(format!(
-                            "the chunk reader failed {} times in a row: {e}",
-                            d.reader_failures
-                        )));
-                    }
-                    warn!(
-                        source_id = %ctx.source_id,
-                        error = %e,
-                        "chunk read failed; reading it again"
-                    );
-                }
+                warn!(
+                    source_id = %ctx.source_id,
+                    error = %e,
+                    "chunk read failed; reading it again"
+                );
             }
         }
-        other => d.phase = other,
     }
     step(ctx).await
 }
 
-/// Drive the generation: ask for a chunk when none is open, emit a read one
-/// once the stream passed it, finish after the last. Emits and finishes
-/// only at a transaction boundary.
+/// Drive the generation: give free lanes their tables, ask for a chunk in
+/// every lane without one open, emit read chunks once the stream passed
+/// them, finish after the last. Emits and finishes only at a transaction
+/// boundary.
 pub(crate) async fn step(ctx: &mut RunCtx) -> Result<(), LoopControl> {
     let Some(mut d) = ctx.chunked.take() else {
         return Ok(());
@@ -1039,46 +1171,48 @@ async fn drive(
     ctx: &mut RunCtx,
 ) -> Result<(), LoopControl> {
     loop {
-        match &d.phase {
-            Phase::Waiting(_) => return Ok(()),
-            Phase::Idle => {
-                if d.current.is_none() {
-                    d.current = d.next_item().await.map_err(fail)?;
-                }
-                if d.current.is_some() {
-                    // Waiting, or still idle when the reader is busy.
-                    d.request().map_err(fail)?;
-                    return Ok(());
-                }
-                // Every item read: the terminal, at a boundary.
-                if !super::at_tx_boundary(ctx) {
-                    return Ok(());
-                }
-                return finish(d, ctx).await;
-            }
-            Phase::Ready(_, read) => {
-                if !super::at_tx_boundary(ctx) {
-                    return Ok(());
-                }
-                let pos = ctx.resume_lsn.max(ctx.sent_lsn);
-                if pos < read.h || pos < d.hold {
-                    debug!(
-                        source_id = %ctx.source_id,
-                        position = %pos,
-                        h = %read.h,
-                        hold = %d.hold,
-                        "chunk waits for the stream"
-                    );
-                    return Ok(());
-                }
-                let Phase::Ready(window, read) =
-                    std::mem::replace(&mut d.phase, Phase::Idle)
-                else {
-                    unreachable!("matched above");
-                };
-                emit(d, ctx, pos, &window, read).await?;
+        if d.assign().await.map_err(fail)? {
+            ctx.progress_members = Some(d.members());
+            ctx.refresh_stamp();
+        }
+        for i in 0..d.lanes.len() {
+            if d.lanes[i]
+                .work
+                .as_ref()
+                .is_some_and(|w| matches!(w.phase, Phase::Idle))
+            {
+                d.request(i).map_err(fail)?;
             }
         }
+        if !super::at_tx_boundary(ctx) {
+            return Ok(());
+        }
+        let pos = ctx.resume_lsn.max(ctx.sent_lsn);
+        let mut emitted = false;
+        for i in 0..d.lanes.len() {
+            let passed = matches!(
+                d.lanes[i].work.as_ref().map(|w| &w.phase),
+                Some(Phase::Ready(_, read)) if pos >= read.h && pos >= d.hold
+            );
+            if !passed {
+                continue;
+            }
+            let work = d.lanes[i].work.as_mut().expect("ready");
+            let Phase::Ready(window, read) =
+                std::mem::replace(&mut work.phase, Phase::Idle)
+            else {
+                unreachable!("matched above");
+            };
+            emit(d, ctx, i, pos, &window, read).await?;
+            emitted = true;
+        }
+        if emitted {
+            continue;
+        }
+        if d.copied().await.map_err(fail)? {
+            return finish(d, ctx).await;
+        }
+        return Ok(());
     }
 }
 
@@ -1115,19 +1249,22 @@ fn checkpoint_at(ctx: &RunCtx, pos: Lsn) -> CheckpointMeta {
     )
 }
 
+/// Emit lane `lane`'s chunk, read and passed by the stream at `pos`.
 async fn emit(
     d: &mut ChunkDriver,
     ctx: &mut RunCtx,
+    lane: usize,
     pos: Lsn,
     window: &Window,
     read: ChunkRead,
 ) -> Result<(), LoopControl> {
+    let table = format!("{}.{}", window.schema, window.table);
     let Some(keep) = window.keep(&read.snapshot, &read.keys) else {
         d.retries += 1;
         if d.retries.is_multiple_of(RETRY_WARN_EVERY) {
             warn!(
                 source_id = %ctx.source_id,
-                table = %format!("{}.{}", window.schema, window.table),
+                table = %table,
                 retries = d.retries,
                 "chunk changed while it was read; reading it again"
             );
@@ -1146,13 +1283,16 @@ async fn emit(
     if pos > ctx.resume_lsn {
         ctx.resume_lsn = pos;
     }
-    let (key, _) = d.current.clone().expect("an item is current");
     d.seq += 1;
-    d.cursor = ChunkCursor {
-        item: Some(key),
-        after: read.last.clone().or_else(|| d.after_of_current()),
-        item_done: read.end,
-    };
+    {
+        let work = d.lanes[lane].work.as_mut().expect("a lane with work");
+        if read.last.is_some() {
+            work.after = read.last.clone();
+        }
+    }
+    if read.end {
+        d.lanes[lane].work = None;
+    }
     ctx.progress_members = Some(d.members());
     ctx.refresh_stamp();
     let boundary = SourceBoundary {
@@ -1191,7 +1331,7 @@ async fn emit(
         deltaforge_core::table_metrics::with_table(
             vec![metrics::Label::new("pipeline", ctx.pipeline.clone())],
             deltaforge_core::table_metrics::for_pipeline(&ctx.pipeline)
-                .label(&format!("{}.{}", window.schema, window.table))
+                .label(&table)
                 .as_ref(),
         )
     )
@@ -1199,19 +1339,11 @@ async fn emit(
     if read.end {
         info!(
             source_id = %ctx.source_id,
-            table = %format!("{}.{}", window.schema, window.table),
+            table = %table,
             "snapshot table copied"
         );
-        d.current = None;
     }
     Ok(())
-}
-
-impl ChunkDriver {
-    fn after_of_current(&self) -> Option<Key> {
-        let key = self.current.as_ref().map(|(k, _)| k.as_str())?;
-        self.after(key)
-    }
 }
 
 /// Every item read: `rows_produced`, then the terminal at the stream's

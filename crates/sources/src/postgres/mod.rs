@@ -1560,23 +1560,26 @@ fn stored_lsn(raw: &[u8]) -> SourceResult<Lsn> {
 }
 
 impl PostgresSource {
-    /// The connections a chunked generation reads with (the reader), taken
-    /// before anything else; cancellable while queued.
+    /// The connections a chunked generation reads with, taken before
+    /// anything else (cancellable while queued): the base, whose reader is
+    /// the first lane's; each further lane takes one more when one is free.
     async fn chunked_permits(
         &self,
         cancel: &CancellationToken,
     ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {
         use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
         let cap = self.snapshot_cfg.snapshot_connection_cap();
-        validate(
-            global_cap(),
-            cap,
-            PG_BASE_SNAPSHOT_CONNECTIONS,
-            PG_BASE_SNAPSHOT_CONNECTIONS,
+        let most = u32::try_from(
+            self.snapshot_cfg
+                .max_parallel_tables
+                .max(1)
+                .saturating_add(2),
         )
-        .map_err(|e| SourceError::Incompatible {
-            details: format!("source {}: {e}", self.id).into(),
-        })?;
+        .unwrap_or(u32::MAX);
+        validate(global_cap(), cap, PG_BASE_SNAPSHOT_CONNECTIONS, most)
+            .map_err(|e| SourceError::Incompatible {
+                details: format!("source {}: {e}", self.id).into(),
+            })?;
         Ok(Arc::new(
             SnapshotPermits::acquire(
                 &self.pipeline,
@@ -2422,6 +2425,7 @@ impl PostgresSource {
                     chunk_size: self.snapshot_cfg.chunk_size,
                     max_window_keys: self.snapshot_cfg.max_window_keys,
                     page_size: self.snapshot_cfg.discovery_page_size,
+                    lanes: self.snapshot_cfg.max_parallel_tables,
                     reader: postgres_chunked::Reader {
                         dsn: self.dsn.clone(),
                         loader: ctx.schema.clone(),

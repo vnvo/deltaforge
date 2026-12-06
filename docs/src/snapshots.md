@@ -6,7 +6,7 @@ An initial snapshot copies the existing rows of every captured table while the c
 
 `snapshot.strategy` chooses how the copy meets the change stream:
 
-- **`chunked`** (default, PostgreSQL): the stream starts at the anchor at once, and each table is read in key order, one chunk (`chunk_size` rows) at a time, each chunk in its own short read-only transaction while the stream runs. Before a chunk's rows are emitted, the stream has passed the end of the chunk's read, and every row a later transaction changed is left out (that change arrives as its own event). A consumer applying events in order never sees a row go back to an older state. No read view is held open, so no anchor-age bound applies, and the slot releases WAL while the snapshot runs. **An interrupted snapshot resumes at its last emitted chunk.** Each chunk's read is consistent on its own; the snapshot as a whole is not one point in time.
+- **`chunked`** (default, PostgreSQL): the stream starts at the anchor at once, and up to `max_parallel_tables` tables are read at once, each in key order, one chunk (`chunk_size` rows) at a time, each chunk in its own short read-only transaction while the stream runs. Before a chunk's rows are emitted, the stream has passed the end of the chunk's read, and every row a later transaction changed is left out (that change arrives as its own event). A consumer applying events in order never sees a row go back to an older state. No read view is held open, so no anchor-age bound applies, and the slot releases WAL while the snapshot runs. **An interrupted snapshot resumes at its last emitted chunk.** Each chunk's read is consistent on its own; the snapshot as a whole is not one point in time.
 - **`anchor`**: every table is read in database read views opened at one anchor, and the stream continues from the anchor when the copy is done. The copy is one consistent cut across all tables; an interrupted snapshot is copied again in full. MySQL snapshots use it whatever is set (chunked MySQL snapshots come later).
 
 Tables without a primary key (or configured `identity_columns`) are refused by both strategies.
@@ -17,7 +17,7 @@ Each snapshot is a **generation**: one complete copy of one sealed table plan. A
 
 - The source discovers its tables in catalog pages and writes each table to a durable plan in the state store. The plan is sealed at the anchor and never changes.
 - Before any row of a generation is published, every sink of the pipeline moves its own checkpoint into that generation (the **start barrier**). Every sink must accept, including optional ones. A sink that is unavailable, or whose stored position cannot move into the generation (another snapshot chain, a later generation, an unknown format), fails the start: the pipeline stops, and each later start tries again with a new generation.
-- Rows are published chunk by chunk. Each boundary records a constant-size snapshot position, not a per-table cursor (a chunked generation's: the stream position, the plan item and the last key emitted).
+- Rows are published chunk by chunk. Each boundary records a constant-size snapshot position, not a per-table cursor (a chunked generation's: the stream position, the last plan item started, and the last key emitted in each table being copied, at most `max_parallel_tables`).
 - When every table is read and every final check passed, the source sends the **terminal barrier**, and each sink commits it once all earlier rows are durably delivered.
 - The generation is **completed** when the sinks that acknowledged the terminal satisfy the commit policy. An anchor generation's stream then continues from the anchor; a chunked generation's stream already runs.
 
@@ -25,7 +25,7 @@ Generation numbers never repeat. Generations of one source belong to a **snapsho
 
 ## Restarts
 
-**Chunked**: a restart resumes the same generation where its sinks stand: the stream at the lowest sink's position, the copy at that sink's last emitted chunk. Rows and changes after it are delivered again (at-least-once). No chunk is emitted before the stream reaches the highest sink's position, so a sink that was ahead never skips a chunk read again. A generation interrupted before every sink entered it, or after its terminal was sent but before it completed, is replaced as below.
+**Chunked**: a restart resumes the same generation where its sinks stand: the stream at the lowest sink's position, the copy of every table that sink's copy was in at its last emitted chunk there. Rows and changes after it are delivered again (at-least-once). No chunk is emitted before the stream reaches the highest sink's position, so a sink that was ahead never skips a chunk read again. A generation interrupted before every sink entered it, or after its terminal was sent but before it completed, is replaced as below.
 
 **Anchor**: a generation lives and dies with its read view. **An interrupted anchor snapshot is never resumed table by table or chunk by chunk**: a process restart, a lost worker connection or a lost read view replaces the generation, and the next generation reads every table again under a new anchor. Sinks receive the rows already sent once more (at-least-once; never loss). The replacement raises a non-blocking `snapshot_replaced` incident.
 

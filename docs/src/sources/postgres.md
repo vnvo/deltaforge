@@ -331,10 +331,12 @@ starts.
 ### Chunked (default)
 
 The slot is created and the stream starts at its consistent point at once.
-Tables are read one at a time, in primary-key order, `chunk_size` rows per
-chunk, each chunk in its own `REPEATABLE READ READ ONLY` transaction on one
-reader connection: the transaction's snapshot (`pg_current_snapshot()`), the
-rows after the last key, then the WAL position after the read. No lock, no write
+Up to `max_parallel_tables` tables are read at once, each on its own reader
+connection, in primary-key order, `chunk_size` rows per chunk, each chunk in
+its own `REPEATABLE READ READ ONLY` transaction: the transaction's snapshot
+(`pg_current_snapshot()`), the rows after the last key, then the WAL position
+after the read. A reader beyond the first starts only while a connection of
+the source's share (`max_snapshot_connections`) is free. No lock, no write
 and no exported snapshot is held on the source.
 
 The source holds a chunk until the stream reaches that WAL position at a
@@ -394,7 +396,7 @@ source:
       mode: initial           # initial | always | never (default: never)
       strategy: chunked       # chunked | anchor (default: chunked)
       chunk_size: 10000       # rows per chunk
-      max_parallel_tables: 8  # anchor: tables snapshotted concurrently
+      max_parallel_tables: 8  # tables snapshotted concurrently
 ```
 
 | Field | Default | Description |
@@ -403,7 +405,7 @@ source:
 | `strategy` | `chunked` | `chunked`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart |
 | `chunk_size` | `10000` | Rows per chunk (anchor: integer PK tables only; others use ctid chunking) |
 | `max_window_keys` | `100000` | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
-| `max_parallel_tables` | `8` | Anchor: tables snapshotted concurrently (chunked reads one table at a time) |
+| `max_parallel_tables` | `8` | Tables snapshotted concurrently (chunked: one reader connection each) |
 | `discovery_page_size` | `1000` | Tables read per catalog query during discovery; also the most plan entries held in memory |
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
 | `max_anchor_age_secs` | `86400` | Anchor: how long a generation may hold its anchor; blocks at the limit |
@@ -441,8 +443,8 @@ Re-snapshotting under this version records the safe anchor and resets the gauge 
 ### Resume after interruption
 
 A chunked snapshot **resumes** on the next restart in the same generation: the
-stream at the lowest sink's position, the copy after the last chunk that sink
-committed ([Restarts](../snapshots.md#restarts)).
+stream at the lowest sink's position, every table that sink's copy was in after
+the last chunk it committed there ([Restarts](../snapshots.md#restarts)).
 
 An anchor snapshot is **copied again in full** on the next restart, as a new
 [snapshot generation](../snapshots.md#generations) with a new anchor; it is
