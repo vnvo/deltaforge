@@ -32,65 +32,90 @@ pub async fn resolve_identity_kinds(
     table: &str,
     cols: &[String],
 ) -> Result<Vec<(String, IdentityKind)>> {
+    let mut all =
+        resolve_identity_kinds_many(client, &[(schema, table, cols)]).await?;
+    Ok(all.pop().expect("one table asked, one answered"))
+}
+
+/// [`resolve_identity_kinds`] for many tables in one query: per table, in
+/// `tables`' order, its identity columns' kinds in its columns' order.
+pub async fn resolve_identity_kinds_many(
+    client: &tokio_postgres::Client,
+    tables: &[(&str, &str, &[String])],
+) -> Result<Vec<Vec<(String, IdentityKind)>>> {
     use std::collections::HashMap;
 
     // Recursively peel domains (`typtype = 'd'`) down to the base type, then
-    // return the terminal (non-domain) type per identity column.
+    // return the terminal (non-domain) type per identity column. Tables by
+    // name in the session's snapshot (a `::regclass` cast reads the latest
+    // catalog instead).
     let sql = r#"
-        WITH RECURSIVE resolved AS (
-            SELECT a.attname::text AS name,
+        WITH RECURSIVE k AS (
+            SELECT * FROM unnest($1::text[], $2::text[], $3::text[])
+                AS k(s, t, col)
+        ), resolved AS (
+            SELECT k.s, k.t, a.attname::text AS name,
                    a.atttypid       AS oid,
-                   t.typtype::text  AS typtype,
-                   t.typbasetype    AS base
-            FROM pg_attribute a
-            JOIN pg_type t ON t.oid = a.atttypid
-            WHERE a.attrelid = (
-                    -- By name in the session's snapshot (a `::regclass`
-                    -- cast reads the latest catalog instead).
-                    SELECT c.oid FROM pg_class c
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = $1::text AND c.relname = $2::text
-                  )
-              AND a.attname::text = ANY($3::text[])
-              AND a.attnum > 0
-              AND NOT a.attisdropped
+                   ty.typtype::text AS typtype,
+                   ty.typbasetype   AS base
+            FROM k
+            JOIN pg_namespace n ON n.nspname = k.s
+            JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = k.t
+            JOIN pg_attribute a ON a.attrelid = c.oid
+                AND a.attname::text = k.col
+                AND a.attnum > 0
+                AND NOT a.attisdropped
+            JOIN pg_type ty ON ty.oid = a.atttypid
             UNION ALL
-            SELECT r.name, t.oid, t.typtype::text, t.typbasetype
+            SELECT r.s, r.t, r.name, ty.oid, ty.typtype::text, ty.typbasetype
             FROM resolved r
-            JOIN pg_type t ON t.oid = r.base
+            JOIN pg_type ty ON ty.oid = r.base
             WHERE r.typtype = 'd'
         )
-        SELECT name, oid, typtype FROM resolved WHERE typtype <> 'd'
+        SELECT s, t, name, oid, typtype FROM resolved WHERE typtype <> 'd'
     "#;
 
-    let cols_vec: Vec<String> = cols.to_vec();
+    let (mut ss, mut ts, mut cs) = (Vec::new(), Vec::new(), Vec::new());
+    for (schema, table, cols) in tables {
+        for c in *cols {
+            ss.push(schema.to_string());
+            ts.push(table.to_string());
+            cs.push(c.clone());
+        }
+    }
     let rows = client
-        .query(sql, &[&schema, &table, &cols_vec])
+        .query(sql, &[&ss, &ts, &cs])
         .await
         .context("resolve identity column types from catalog")?;
 
-    let mut found: HashMap<String, (u32, String)> = HashMap::new();
+    let mut found: HashMap<(String, String, String), (u32, String)> =
+        HashMap::new();
     for row in rows {
-        let name: String = row.get(0);
-        let oid: u32 = row.get(1);
-        let typtype: String = row.get(2);
-        found.insert(name, (oid, typtype));
+        found.insert(
+            (row.get(0), row.get(1), row.get(2)),
+            (row.get(3), row.get(4)),
+        );
     }
 
-    let mut out = Vec::with_capacity(cols.len());
-    for c in cols {
-        let (oid, typtype) = found.get(c).ok_or_else(|| {
-            anyhow!("identity column {c:?} not found in catalog")
-        })?;
-        let kind = classify_catalog_type(*oid, typtype).ok_or_else(|| {
-            anyhow!(
-                "identity column {c:?} has a type unsupported for stable \
-                 identity (composite, range, array, or unknown custom type)"
-            )
-        })?;
-        out.push((c.clone(), kind));
+    let mut all = Vec::with_capacity(tables.len());
+    for (schema, table, cols) in tables {
+        let mut out = Vec::with_capacity(cols.len());
+        for c in *cols {
+            let key = (schema.to_string(), table.to_string(), c.clone());
+            let (oid, typtype) = found.get(&key).ok_or_else(|| {
+                anyhow!("identity column {c:?} not found in catalog")
+            })?;
+            let kind = classify_catalog_type(*oid, typtype).ok_or_else(|| {
+                anyhow!(
+                    "identity column {c:?} has a type unsupported for stable \
+                     identity (composite, range, array, or unknown custom type)"
+                )
+            })?;
+            out.push((c.clone(), kind));
+        }
+        all.push(out);
     }
-    Ok(out)
+    Ok(all)
 }
 
 /// Classify a terminal (domain-resolved) catalog type into an [`IdentityKind`].

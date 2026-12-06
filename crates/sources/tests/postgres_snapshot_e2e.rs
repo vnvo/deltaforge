@@ -1887,3 +1887,102 @@ async fn an_interrupted_copy_resumes_every_lane_at_its_progress() -> Result<()>
     pg_drop_db(&db).await;
     Ok(())
 }
+
+/// The plan resolves a discovery page's identity column types in one query:
+/// each table's own columns, domains to their base type, and a table whose
+/// key type has no stable identity stops the snapshot before any row,
+/// named, whatever else the page holds.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_page_with_an_unusable_key_type_stops_before_any_row() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_key_types").await?;
+    client
+        .batch_execute(
+            "CREATE DOMAIN uid AS uuid; \
+             CREATE TABLE k1 (a INT, b TEXT, v INT, PRIMARY KEY (b, a)); \
+             CREATE TABLE k2 (id uid PRIMARY KEY, v INT); \
+             CREATE TABLE k3 (r int4range PRIMARY KEY, v INT); \
+             INSERT INTO k1 VALUES (1, 'x', 0); \
+             INSERT INTO k2 VALUES ('11111111-1111-1111-1111-111111111111', 0); \
+             INSERT INTO k3 VALUES ('[1,2)', 0);",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_key_types",
+        &["public.k*"],
+        chunked_cfg(10),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(60), handle.join())
+        .await
+        .expect("the source stops");
+    let err = format!("{:#}", ended.expect_err("the snapshot is refused"));
+    assert!(
+        err.contains("\"r\"")
+            && err.contains("unsupported for stable identity"),
+        "{err}"
+    );
+    while let Ok(item) = rx.try_recv() {
+        if let SourceItem::Event(ev) = item {
+            assert_ne!(ev.op, Op::Read, "a row before the refusal");
+        }
+    }
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+
+    // Without the range-keyed table, the page's other tables are copied:
+    // the composite key in its key order, the domain as its base type.
+    let (db, client) = pg_setup("snap_key_types_ok").await?;
+    client
+        .batch_execute(
+            "CREATE DOMAIN uid AS uuid; \
+             CREATE TABLE k1 (a INT, b TEXT, v INT, PRIMARY KEY (b, a)); \
+             CREATE TABLE k2 (id uid PRIMARY KEY, v INT); \
+             INSERT INTO k1 VALUES (1, 'x', 0); \
+             INSERT INTO k2 VALUES ('11111111-1111-1111-1111-111111111111', 0);",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_key_types_ok",
+        &["public.k*"],
+        chunked_cfg(10),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut tables = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tables.len() < 2 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => {
+                tables.insert(ev.source.table.clone());
+            }
+            Ok(Some(_)) => {}
+            other => panic!("copied {tables:?}, then {:?}", other.is_ok()),
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert_eq!(
+        tables.into_iter().collect::<Vec<_>>(),
+        vec!["k1".to_string(), "k2".to_string()]
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}

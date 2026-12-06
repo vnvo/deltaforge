@@ -73,7 +73,7 @@ pub use postgres_event_id::pg_row_event_id;
 pub mod postgres_identity;
 pub use postgres_identity::{
     PgIdentityError, PgIdentityRaw, pg_identity_cell, pg_identity_kind,
-    quote_ident, resolve_identity_kinds,
+    quote_ident, resolve_identity_kinds_many,
 };
 
 pub mod postgres_table_schema;
@@ -821,9 +821,11 @@ impl PostgresSource {
             crate::snapshot_probe::record_discovery_time(t.elapsed());
             let page = discovery.accept(rows)?;
             crate::snapshot_probe::after_discovery_page().await;
-            for (schema, table) in page {
-                let loaded =
-                    loader.load_schema_on(&client, &schema, &table).await?;
+            // The page's schemas in one batched catalog read, their
+            // identity column types in one more query.
+            let loaded = loader.load_schemas_on(&client, &page).await?;
+            let mut columns = Vec::with_capacity(page.len());
+            for ((schema, table), loaded) in page.iter().zip(&loaded) {
                 let s = &loaded.schema;
                 let col_names: Vec<String> =
                     s.columns.iter().map(|c| c.name.clone()).collect();
@@ -837,23 +839,29 @@ impl PostgresSource {
                     unique_constraints: &[],
                 };
                 let resolved = resolve_identity(
-                    &schema,
-                    &table,
+                    schema,
+                    table,
                     &view,
                     opts.and_then(|o| o.identity_columns.as_deref()),
                     opts.map(|o| o.assume_unique).unwrap_or(false),
                 )
                 .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
-                // Resolve + validate the identity column types from the
-                // catalog (rejects unsupported types before any row).
-                let kinds = resolve_identity_kinds(
-                    &client,
-                    &schema,
-                    &table,
-                    &resolved.columns,
-                )
+                columns.push(resolved.columns);
+            }
+            // Resolve + validate the identity column types from the catalog
+            // (rejects unsupported types before any row).
+            let asked: Vec<(&str, &str, &[String])> = page
+                .iter()
+                .zip(&columns)
+                .map(|((s, t), c)| (s.as_str(), t.as_str(), c.as_slice()))
+                .collect();
+            let all_kinds = resolve_identity_kinds_many(&client, &asked)
                 .await
                 .map_err(SourceError::Other)?;
+            for (((schema, table), loaded), kinds) in
+                page.into_iter().zip(loaded).zip(all_kinds)
+            {
+                let s = &loaded.schema;
                 let identity: Vec<IdentitySpec> = kinds
                     .into_iter()
                     .map(|(name, kind)| IdentitySpec { name, kind })

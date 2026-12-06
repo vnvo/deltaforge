@@ -398,13 +398,22 @@ impl Reader {
         if before.is_empty() {
             return Ok(None);
         }
-        let loaded = self
+        // The schema the plan loaded and registered, unless the table's
+        // columns are no longer the ones it shows: then loaded again.
+        let mut loaded = self
             .loader
-            .reload_schema(&item.qualifier, &item.table)
+            .load_schema(&item.qualifier, &item.table)
             .await
             .map_err(|e| anyhow!("load the schema of {regclass}: {e}"))?;
-        let after: String =
-            client.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
+        let mut after = before.clone();
+        if columns_of(&loaded.schema) != before {
+            loaded = self
+                .loader
+                .reload_schema(&item.qualifier, &item.table)
+                .await
+                .map_err(|e| anyhow!("load the schema of {regclass}: {e}"))?;
+            after = client.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
+        }
         let columns = columns_of(&loaded.schema);
         if before != after || columns != after {
             // Changed while it loaded: the next chunk loads it again.
