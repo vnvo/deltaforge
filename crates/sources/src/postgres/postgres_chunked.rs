@@ -684,14 +684,58 @@ enum Phase {
     Ready(Window, ChunkRead),
 }
 
+/// Whose copy a driver runs.
+pub(crate) enum Owner {
+    /// A snapshot generation: its durable plan (paged), its control record
+    /// and its terminal.
+    Generation {
+        queue: QueueStore,
+        chain: String,
+        generation: u64,
+        anchor: PgAnchor,
+        /// Run once the rows are produced and the terminal is sent (the
+        /// completion watch).
+        on_terminal: Box<dyn FnOnce() + Send>,
+    },
+    /// A table job: its prepared items (in key order) and its record.
+    Job {
+        jobs: crate::snapshot_jobs::JobStore,
+        id: u64,
+        items: Vec<(String, PlanItem)>,
+    },
+}
+
+/// A driver's owner, as it runs.
+enum Copy {
+    Generation {
+        queue: QueueStore,
+        chain: String,
+        generation: u64,
+        anchor: PgAnchor,
+        anchor_lsn: u64,
+        /// Behind a mutex only so the driver is `Sync`.
+        on_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The plan items after `issued` (paged).
+        pending: VecDeque<(String, PlanItem)>,
+        page_after: Option<String>,
+        pages_done: bool,
+    },
+    Job {
+        jobs: crate::snapshot_jobs::JobStore,
+        id: u64,
+        items: Vec<(String, PlanItem)>,
+        /// The index of the next item to take.
+        next: usize,
+        /// Cancel was asked: the copy stops.
+        cancelled: bool,
+    },
+}
+
 /// What the driver starts from.
 pub(crate) struct ChunkedStart {
-    pub queue: QueueStore,
-    pub chain: String,
-    pub generation: u64,
+    pub owner: Owner,
     pub run: String,
     pub lineage: PersistedLineage,
-    pub anchor: PgAnchor,
     pub cursor: ChunkCursor,
     pub seq: u64,
     /// No chunk is emitted before the stream reaches it.
@@ -702,11 +746,8 @@ pub(crate) struct ChunkedStart {
     /// The most tables copied at once (each its own reader connection).
     pub lanes: usize,
     pub reader: Reader,
-    /// Held while the generation reads (its connections).
+    /// Held while the copy reads (its connections).
     pub permits: Arc<crate::snapshot_permits::SnapshotPermits>,
-    /// Run once the rows are produced and the terminal is sent (the
-    /// completion watch).
-    pub on_terminal: Box<dyn FnOnce() + Send>,
 }
 
 /// The table a lane copies.
@@ -727,15 +768,12 @@ struct Lane {
     work: Option<Work>,
 }
 
-/// A running chunked generation, driven by the replication loop.
+/// A running chunked copy (a generation or a table job), driven by the
+/// replication loop.
 pub(crate) struct ChunkDriver {
-    queue: QueueStore,
-    chain: String,
-    generation: u64,
+    copy: Copy,
     run: String,
     lineage: PersistedLineage,
-    anchor: PgAnchor,
-    anchor_lsn: u64,
     /// The key of the last plan item a lane took.
     issued: Option<String>,
     seq: u64,
@@ -750,16 +788,12 @@ pub(crate) struct ChunkDriver {
     lanes: Vec<Lane>,
     /// Items the cursor shows in progress, taken before the plan's next.
     resumed: VecDeque<(String, Option<Key>)>,
-    /// The plan items after `issued` (paged).
-    pending: VecDeque<(String, PlanItem)>,
-    page_after: Option<String>,
-    pages_done: bool,
     retries: u64,
     reader_failures: u32,
     permits: Arc<crate::snapshot_permits::SnapshotPermits>,
-    /// Behind a mutex only so the driver is `Sync`.
-    on_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     rows: u64,
+    /// The publish order of the last chunk that carried rows (`0`: none).
+    rows_seq: u64,
     done: bool,
 }
 
@@ -778,15 +812,42 @@ impl ChunkDriver {
     pub(crate) fn start(
         s: ChunkedStart,
     ) -> anyhow::Result<(Self, mpsc::Receiver<ChunkResult>)> {
-        let anchor_lsn = crate::durable_checkpoint::parse_lsn(&s.anchor.lsn)
-            .ok_or_else(|| anyhow!("invalid anchor {:?}", s.anchor.lsn))?;
+        let issued = s.cursor.issued.clone();
+        let copy = match s.owner {
+            Owner::Generation {
+                queue,
+                chain,
+                generation,
+                anchor,
+                on_terminal,
+            } => Copy::Generation {
+                anchor_lsn: crate::durable_checkpoint::parse_lsn(&anchor.lsn)
+                    .ok_or_else(|| {
+                    anyhow!("invalid anchor {:?}", anchor.lsn)
+                })?,
+                page_after: issued
+                    .as_deref()
+                    .map(|k| queue.items_after(generation, k)),
+                queue,
+                chain,
+                generation,
+                anchor,
+                on_terminal: std::sync::Mutex::new(Some(on_terminal)),
+                pending: VecDeque::new(),
+                pages_done: false,
+            },
+            Owner::Job { jobs, id, items } => Copy::Job {
+                next: items.partition_point(|(k, _)| {
+                    issued.as_deref().is_some_and(|i| k.as_str() <= i)
+                }),
+                jobs,
+                id,
+                items,
+                cancelled: false,
+            },
+        };
         let max_lanes = s.lanes.max(1);
         let (res_tx, res_rx) = mpsc::channel(max_lanes);
-        let page_after = s
-            .cursor
-            .issued
-            .as_deref()
-            .map(|k| s.queue.items_after(s.generation, k));
         let resumed = s
             .cursor
             .lanes
@@ -794,14 +855,10 @@ impl ChunkDriver {
             .map(|l| (l.item, l.after))
             .collect();
         let mut d = Self {
-            queue: s.queue,
-            chain: s.chain,
-            generation: s.generation,
+            copy,
             run: s.run,
             lineage: s.lineage,
-            anchor: s.anchor,
-            anchor_lsn,
-            issued: s.cursor.issued,
+            issued,
             seq: s.seq,
             hold: s.hold,
             chunk_size: s.chunk_size.max(1),
@@ -813,14 +870,11 @@ impl ChunkDriver {
             next_id: 0,
             lanes: Vec::new(),
             resumed,
-            pending: VecDeque::new(),
-            page_after,
-            pages_done: false,
             retries: 0,
             reader_failures: 0,
             permits: s.permits,
-            on_terminal: std::sync::Mutex::new(Some(s.on_terminal)),
             rows: 0,
+            rows_seq: 0,
             done: false,
         };
         // The first lane reads on the base connections.
@@ -876,20 +930,40 @@ impl ChunkDriver {
         }
     }
 
-    /// The progress members every position carries while the generation
-    /// runs.
+    /// The progress members every position carries while the copy runs.
     pub(crate) fn members(&self) -> Arc<str> {
-        Arc::from(
-            Progress {
-                format: PROGRESS_FORMAT,
-                snapshot_chain: self.chain.clone(),
-                generation: self.generation,
-                anchor: self.anchor.clone(),
-                seq: self.seq,
-                cursor: self.cursor(),
-            }
-            .members(),
-        )
+        self.members_done(false)
+    }
+
+    fn members_done(&self, done: bool) -> Arc<str> {
+        match &self.copy {
+            Copy::Generation {
+                chain,
+                generation,
+                anchor,
+                ..
+            } => Arc::from(
+                Progress {
+                    format: PROGRESS_FORMAT,
+                    snapshot_chain: chain.clone(),
+                    generation: *generation,
+                    anchor: anchor.clone(),
+                    seq: self.seq,
+                    cursor: self.cursor(),
+                }
+                .members(),
+            ),
+            Copy::Job { id, .. } => Arc::from(format!(
+                ",\"snapshot_job\":{}",
+                serde_json::to_string(&super::PgJobMark {
+                    id: *id,
+                    seq: self.seq,
+                    done,
+                    cursor: self.cursor(),
+                })
+                .expect("a job mark serializes")
+            )),
+        }
     }
 
     /// The watermark of a position at `lsn` of this generation.
@@ -898,41 +972,65 @@ impl ChunkDriver {
     }
 
     fn watermark_at(&self, lsn: Lsn, seq: u64, completed: bool) -> Arc<[u8]> {
-        Arc::from(
-            DurableWatermark::new(
-                self.lineage.clone(),
-                WmPos::PgSnapshotProgress {
-                    snapshot_chain: self.chain.clone(),
-                    generation: self.generation,
-                    anchor: self.anchor_lsn,
-                    lsn: lsn.as_u64(),
-                    seq,
-                    completed,
-                },
-            )
-            .to_bytes(),
-        )
+        let pos = match &self.copy {
+            Copy::Generation {
+                chain,
+                generation,
+                anchor_lsn,
+                ..
+            } => WmPos::PgSnapshotProgress {
+                snapshot_chain: chain.clone(),
+                generation: *generation,
+                anchor: *anchor_lsn,
+                lsn: lsn.as_u64(),
+                seq,
+                completed,
+            },
+            Copy::Job { id, .. } => WmPos::PgJob {
+                lsn: lsn.as_u64(),
+                job: *id,
+                seq,
+                done: completed,
+            },
+        };
+        Arc::from(DurableWatermark::new(self.lineage.clone(), pos).to_bytes())
     }
 
     /// Whether an item waits for a lane (a plan page is read if needed).
     async fn has_next(&mut self) -> anyhow::Result<bool> {
-        if !self.resumed.is_empty() || !self.pending.is_empty() {
+        if !self.resumed.is_empty() {
             return Ok(true);
         }
-        if !self.pages_done {
-            let (items, next) = self
-                .queue
-                .items_page(
-                    self.generation,
-                    self.page_after.as_deref(),
-                    self.page_size,
-                )
-                .await?;
-            self.pages_done = next.is_none() || items.is_empty();
-            self.page_after = next;
-            self.pending.extend(items);
+        match &mut self.copy {
+            Copy::Generation {
+                queue,
+                generation,
+                pending,
+                page_after,
+                pages_done,
+                ..
+            } => {
+                if pending.is_empty() && !*pages_done {
+                    let (items, next) = queue
+                        .items_page(
+                            *generation,
+                            page_after.as_deref(),
+                            self.page_size,
+                        )
+                        .await?;
+                    *pages_done = next.is_none() || items.is_empty();
+                    *page_after = next;
+                    pending.extend(items);
+                }
+                Ok(!pending.is_empty())
+            }
+            Copy::Job {
+                items,
+                next,
+                cancelled,
+                ..
+            } => Ok(!*cancelled && *next < items.len()),
         }
-        Ok(!self.pending.is_empty())
     }
 
     /// The next item for a lane: a resumed one first, then the plan's.
@@ -942,13 +1040,28 @@ impl ChunkDriver {
         }
         let (key, item, after) = match self.resumed.pop_front() {
             Some((key, after)) => {
-                let item = self.queue.item(&key).await?.ok_or_else(|| {
+                let item = match &self.copy {
+                    Copy::Generation { queue, .. } => queue.item(&key).await?,
+                    Copy::Job { items, .. } => items
+                        .binary_search_by(|(k, _)| k.as_str().cmp(&key))
+                        .ok()
+                        .map(|i| items[i].1.clone()),
+                };
+                let item = item.ok_or_else(|| {
                     anyhow!("the plan item {key} of the cursor is gone")
                 })?;
                 (key, item, after)
             }
             None => {
-                let (key, item) = self.pending.pop_front().expect("has next");
+                let (key, item) = match &mut self.copy {
+                    Copy::Generation { pending, .. } => {
+                        pending.pop_front().expect("has next")
+                    }
+                    Copy::Job { items, next, .. } => {
+                        *next += 1;
+                        items[*next - 1].clone()
+                    }
+                };
                 (key, item, None)
             }
         };
@@ -1225,26 +1338,57 @@ async fn drive(
     }
 }
 
-/// The control record must still show this run's running generation.
-async fn check_owner(d: &ChunkDriver) -> Result<(), LoopControl> {
-    match d.queue.read().await {
-        Ok(Some(Stored::Current { control, .. }))
-            if control.snapshot_chain == d.chain
-                && control.generation == d.generation
-                && control.run.as_deref() == Some(d.run.as_str())
-                && control.blocked.is_none()
-                && control.state == State::Running =>
-        {
-            Ok(())
-        }
-        Ok(other) => Err(LoopControl::Fail(SourceError::Incompatible {
-            details: format!(
-                "snapshot generation {} is no longer this run's: {other:?}",
-                d.generation
-            )
-            .into(),
-        })),
-        Err(e) => Err(fail(format!("read the snapshot control record: {e}"))),
+/// The copy must still be this run's: a generation's control record shows
+/// it running under this run; a job's record shows it running under this
+/// run and not cancelled (`false`: cancelled or taken over, the job stops).
+async fn check_owner(d: &mut ChunkDriver) -> Result<bool, LoopControl> {
+    let run = d.run.clone();
+    match &mut d.copy {
+        Copy::Generation {
+            queue,
+            chain,
+            generation,
+            ..
+        } => match queue.read().await {
+            Ok(Some(Stored::Current { control, .. }))
+                if control.snapshot_chain == *chain
+                    && control.generation == *generation
+                    && control.run.as_deref() == Some(run.as_str())
+                    && control.blocked.is_none()
+                    && control.state == State::Running =>
+            {
+                Ok(true)
+            }
+            Ok(other) => Err(LoopControl::Fail(SourceError::Incompatible {
+                details: format!(
+                    "snapshot generation {generation} is no longer this \
+                     run's: {other:?}"
+                )
+                .into(),
+            })),
+            Err(e) => {
+                Err(fail(format!("read the snapshot control record: {e}")))
+            }
+        },
+        Copy::Job {
+            jobs,
+            id,
+            cancelled,
+            ..
+        } => match jobs.get(*id).await {
+            Ok(Some((_, r)))
+                if r.state == crate::snapshot_jobs::JobState::Running
+                    && r.run.as_deref() == Some(run.as_str())
+                    && !r.cancel_requested =>
+            {
+                Ok(true)
+            }
+            Ok(_) => {
+                *cancelled = true;
+                Ok(false)
+            }
+            Err(e) => Err(fail(format!("read snapshot job {id}: {e}"))),
+        },
     }
 }
 
@@ -1286,7 +1430,13 @@ async fn emit(
         .increment(1);
         return Ok(());
     };
-    check_owner(d).await?;
+    if !check_owner(d).await? {
+        // Cancelled: no more chunks of any table.
+        for lane in &mut d.lanes {
+            lane.work = None;
+        }
+        return Ok(());
+    }
     // Everything up to `pos` was received (a keepalive's position at a
     // boundary): the stream resumes there.
     if pos > ctx.resume_lsn {
@@ -1335,6 +1485,9 @@ async fn emit(
     }
     .map_err(|_| fail("the output channel closed"))?;
     d.rows += kept;
+    if kept > 0 {
+        d.rows_seq = d.seq;
+    }
     metrics::counter!(
         "deltaforge_snapshot_rows_total",
         deltaforge_core::table_metrics::with_table(
@@ -1355,13 +1508,102 @@ async fn emit(
     Ok(())
 }
 
-/// Every item read: `rows_produced`, then the terminal at the stream's
-/// position, then the completion watch.
+/// Every item read (or a job cancelled): the copy's end.
 async fn finish(
     d: &mut ChunkDriver,
     ctx: &mut RunCtx,
 ) -> Result<(), LoopControl> {
-    let (version, control) = match d.queue.read().await {
+    match d.copy {
+        Copy::Generation { .. } => finish_generation(d, ctx).await,
+        Copy::Job { .. } => finish_job(d, ctx).await,
+    }
+}
+
+/// A table job's end: its done mark at the stream's position (positions at
+/// that position after its chunks), then its record `copied` (or
+/// `cancelled`); the sinks taking the mark make it `done`.
+async fn finish_job(
+    d: &mut ChunkDriver,
+    ctx: &mut RunCtx,
+) -> Result<(), LoopControl> {
+    let Copy::Job {
+        jobs,
+        id,
+        cancelled,
+        ..
+    } = &d.copy
+    else {
+        unreachable!("a job's driver");
+    };
+    let (jobs, id, cancelled) = (jobs.clone(), *id, *cancelled);
+    let pos = ctx.resume_lsn.max(ctx.sent_lsn);
+    if pos > ctx.resume_lsn {
+        ctx.resume_lsn = pos;
+    }
+    ctx.progress_members = Some(d.members_done(true));
+    ctx.refresh_stamp();
+    let boundary = SourceBoundary {
+        checkpoint: checkpoint_at(ctx, pos),
+        durable_watermark: Some(d.watermark_at(pos, d.seq, true)),
+    };
+    ctx.tx
+        .send(SourceItem::Boundary { boundary })
+        .await
+        .map_err(|_| fail("the output channel closed"))?;
+    let rows = d.rows;
+    // A row-less boundary need not reach a sink: a sink took the job once
+    // it holds its last chunk with rows.
+    let seq = d.rows_seq;
+    let run = d.run.clone();
+    jobs.update(id, |r| {
+        if r.run.as_deref() != Some(run.as_str()) {
+            return Err(crate::snapshot_jobs::JobError::State {
+                id,
+                state: r.state,
+                what: "is no longer this run's",
+            });
+        }
+        r.state = if cancelled || r.cancel_requested {
+            crate::snapshot_jobs::JobState::Cancelled
+        } else {
+            crate::snapshot_jobs::JobState::Copied
+        };
+        r.done_at = Some(pos.to_string());
+        r.done_seq = seq;
+        r.rows = rows;
+        Ok(())
+    })
+    .await
+    .map_err(|e| fail(format!("record the end of snapshot job {id}: {e}")))?;
+    info!(
+        source_id = %ctx.source_id,
+        job = id,
+        rows,
+        position = %pos,
+        cancelled,
+        "snapshot job rows produced"
+    );
+    d.done = true;
+    Ok(())
+}
+
+/// Every item read: `rows_produced`, then the terminal at the stream's
+/// position, then the completion watch.
+async fn finish_generation(
+    d: &mut ChunkDriver,
+    ctx: &mut RunCtx,
+) -> Result<(), LoopControl> {
+    let Copy::Generation {
+        queue,
+        generation,
+        on_terminal,
+        ..
+    } = &d.copy
+    else {
+        unreachable!("a generation's driver");
+    };
+    let generation = *generation;
+    let (version, control) = match queue.read().await {
         Ok(Some(Stored::Current { version, control })) => (version, *control),
         other => {
             return Err(fail(format!(
@@ -1369,15 +1611,14 @@ async fn finish(
             )));
         }
     };
-    let (_, produced) = d
-        .queue
+    let (_, produced) = queue
         .rows_produced(version, &control, &d.run)
         .await
         .map_err(|e| {
             LoopControl::Fail(SourceError::Incompatible {
                 details: format!(
-                    "record the rows produced of snapshot generation {}: {e}",
-                    d.generation
+                    "record the rows produced of snapshot generation \
+                     {generation}: {e}"
                 )
                 .into(),
             })
@@ -1395,6 +1636,7 @@ async fn finish(
         transition: stamp.as_ref().map(|s| s.transition),
         snapshot_completed: Some(produced.generation),
         snapshot_chain: Some(produced.snapshot_chain.clone()),
+        snapshot_job: None,
     })
     .expect("a checkpoint always serializes");
     let boundary = SourceBoundary {
@@ -1412,17 +1654,85 @@ async fn finish(
         .map_err(|_| fail("the output channel closed"))?;
     info!(
         source_id = %ctx.source_id,
-        generation = d.generation,
+        generation,
         rows = d.rows,
         position = %pos,
         "chunked snapshot rows produced"
     );
-    let f = d.on_terminal.lock().expect("not poisoned").take();
+    let f = on_terminal.lock().expect("not poisoned").take();
     if let Some(f) = f {
         f();
     }
     d.done = true;
     Ok(())
+}
+
+/// Where a table job continues, from its sinks' stored positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JobResume {
+    /// Every sink holds the job's done mark: its rows are all out.
+    Copied,
+    /// Copy at `cursor` (the lowest sink's), numbering chunks above `seq`
+    /// (every sink's highest), emitting none before the stream reaches
+    /// `hold` (the highest sink's position).
+    At {
+        cursor: ChunkCursor,
+        seq: u64,
+        hold: Lsn,
+    },
+}
+
+/// [`JobResume`] of job `id` from each sink's stored checkpoint (`None`: a
+/// sink without one).
+pub(crate) fn job_resume(id: u64, stored: &[Option<Vec<u8>>]) -> JobResume {
+    let marks: Vec<(&[u8], Option<PostgresCheckpoint>)> = stored
+        .iter()
+        .flatten()
+        .map(|raw| {
+            (
+                raw.as_slice(),
+                serde_json::from_slice::<PostgresCheckpoint>(raw).ok(),
+            )
+        })
+        .collect();
+    let mine = |cp: &Option<PostgresCheckpoint>| {
+        cp.as_ref()
+            .and_then(|c| c.snapshot_job.clone())
+            .filter(|m| m.id == id)
+    };
+    let seq = marks
+        .iter()
+        .filter_map(|(_, cp)| mine(cp).map(|m| m.seq))
+        .max()
+        .unwrap_or(0);
+    let hold = marks
+        .iter()
+        .filter_map(|(_, cp)| cp.as_ref().and_then(|c| Lsn::parse(&c.lsn).ok()))
+        .max()
+        .unwrap_or(Lsn::from(0));
+    let mut low: Option<&(&[u8], Option<PostgresCheckpoint>)> = None;
+    for m in &marks {
+        if low.is_none_or(|l| {
+            super::compare_pg_stream_checkpoints(m.0, l.0)
+                == deltaforge_core::CheckpointOrder::Before
+        }) {
+            low = Some(m);
+        }
+    }
+    match low.and_then(|l| mine(&l.1)) {
+        Some(m) if m.done => JobResume::Copied,
+        Some(m) => JobResume::At {
+            cursor: m.cursor,
+            seq,
+            hold,
+        },
+        // The lowest sink is before the job: its copy starts over.
+        None => JobResume::At {
+            cursor: ChunkCursor::default(),
+            seq,
+            hold,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1435,6 +1745,46 @@ mod tests {
 
     fn snap(text: &str) -> XidSnapshot {
         XidSnapshot::parse(text).unwrap()
+    }
+
+    fn job_at(lsn: &str, mark: Option<(u64, u64, bool, &str)>) -> Vec<u8> {
+        let mut cp = serde_json::json!({"lsn": lsn, "tx_id": null});
+        if let Some((id, seq, done, item)) = mark {
+            cp["snapshot_job"] = serde_json::json!({
+                "id": id, "seq": seq, "done": done,
+                "cursor": {"issued": item, "lanes": [{"item": item, "after": ["7"]}]}
+            });
+        }
+        serde_json::to_vec(&cp).unwrap()
+    }
+
+    #[test]
+    fn a_job_resumes_at_its_lowest_sink_numbering_above_every_sink() {
+        let low = job_at("0/10", Some((3, 4, false, "a")));
+        let high = job_at("0/20", Some((3, 9, false, "b")));
+        match job_resume(3, &[Some(high.clone()), Some(low), None]) {
+            JobResume::At { cursor, seq, hold } => {
+                assert_eq!(cursor.issued.as_deref(), Some("a"));
+                assert_eq!((seq, hold), (9, Lsn::parse("0/20").unwrap()));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A sink before the job: the copy starts over, numbered above.
+        match job_resume(3, &[Some(high.clone()), Some(job_at("0/5", None))]) {
+            JobResume::At { cursor, seq, .. } => {
+                assert_eq!((cursor, seq), (ChunkCursor::default(), 9));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another job's marks do not count.
+        match job_resume(4, &[Some(high)]) {
+            JobResume::At { cursor, seq, .. } => {
+                assert_eq!((cursor, seq), (ChunkCursor::default(), 0));
+            }
+            other => panic!("{other:?}"),
+        }
+        let done = job_at("0/30", Some((3, 9, true, "b")));
+        assert_eq!(job_resume(3, &[Some(done)]), JobResume::Copied);
     }
 
     #[test]

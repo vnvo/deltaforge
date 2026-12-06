@@ -253,6 +253,61 @@ pub trait PipelineController: Send + Sync {
         )))
     }
 
+    // ── Table jobs (on-demand snapshots) ───────────────────────────────
+
+    /// Queue a table job on `source` of pipeline `name`: its tables copied
+    /// again while the source streams. A `request_id` seen before answers
+    /// its job.
+    async fn snapshot_job_create(
+        &self,
+        name: &str,
+        source: &str,
+        req: SnapshotJobRequest,
+    ) -> Result<Value, PipelineAPIError> {
+        let _ = (name, source, req);
+        Err(PipelineAPIError::Failed(anyhow::anyhow!(
+            "table jobs are not enabled for this pipeline"
+        )))
+    }
+
+    /// The source's table jobs, newest last.
+    async fn snapshot_jobs(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<Value, PipelineAPIError> {
+        let _ = (name, source);
+        Err(PipelineAPIError::Failed(anyhow::anyhow!(
+            "table jobs are not enabled for this pipeline"
+        )))
+    }
+
+    /// One table job.
+    async fn snapshot_job(
+        &self,
+        name: &str,
+        source: &str,
+        id: u64,
+    ) -> Result<Value, PipelineAPIError> {
+        let _ = (name, source, id);
+        Err(PipelineAPIError::Failed(anyhow::anyhow!(
+            "table jobs are not enabled for this pipeline"
+        )))
+    }
+
+    /// Cancel a table job (a running one stops after its current chunks).
+    async fn snapshot_job_cancel(
+        &self,
+        name: &str,
+        source: &str,
+        id: u64,
+    ) -> Result<Value, PipelineAPIError> {
+        let _ = (name, source, id);
+        Err(PipelineAPIError::Failed(anyhow::anyhow!(
+            "table jobs are not enabled for this pipeline"
+        )))
+    }
+
     // ── Checkpoint inspection ──────────────────────────────────────────
 
     /// Get per-sink checkpoint positions for a pipeline.
@@ -343,6 +398,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/pipelines/{name}/journal/replay/cancel",
             post(handle_replay_cancel),
+        )
+        // Table jobs (on-demand snapshots)
+        .route(
+            "/pipelines/{name}/sources/{source}/snapshots",
+            post(handle_snapshot_job_create).get(handle_snapshot_jobs),
+        )
+        .route(
+            "/pipelines/{name}/sources/{source}/snapshots/{id}",
+            get(handle_snapshot_job),
+        )
+        .route(
+            "/pipelines/{name}/sources/{source}/snapshots/{id}/cancel",
+            post(handle_snapshot_job_cancel),
         )
         // Checkpoint inspection
         .route("/pipelines/{name}/checkpoints", get(handle_checkpoints))
@@ -655,6 +723,63 @@ async fn handle_replay_status(
 ) -> ApiResult<Option<ReplayJobStatus>> {
     st.controller
         .replay_status(&name)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+/// A table job request: the tables (`schema.table`) and an optional
+/// request id (a retried request with the same id answers its job).
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct SnapshotJobRequest {
+    pub tables: Vec<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+async fn handle_snapshot_job_create(
+    State(st): State<AppState>,
+    Path((name, source)): Path<(String, String)>,
+    Json(body): Json<SnapshotJobRequest>,
+) -> Result<
+    (StatusCode, Json<Value>),
+    (StatusCode, Json<crate::errors::ApiError>),
+> {
+    st.controller
+        .snapshot_job_create(&name, &source, body)
+        .await
+        .map(|v| (StatusCode::ACCEPTED, Json(v)))
+        .map_err(pipeline_error)
+}
+
+async fn handle_snapshot_jobs(
+    State(st): State<AppState>,
+    Path((name, source)): Path<(String, String)>,
+) -> ApiResult<Value> {
+    st.controller
+        .snapshot_jobs(&name, &source)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn handle_snapshot_job(
+    State(st): State<AppState>,
+    Path((name, source, id)): Path<(String, String, u64)>,
+) -> ApiResult<Value> {
+    st.controller
+        .snapshot_job(&name, &source, id)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn handle_snapshot_job_cancel(
+    State(st): State<AppState>,
+    Path((name, source, id)): Path<(String, String, u64)>,
+) -> ApiResult<Value> {
+    st.controller
+        .snapshot_job_cancel(&name, &source, id)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -1021,6 +1146,91 @@ mod tests {
         ) -> Result<(), PipelineAPIError> {
             Ok(())
         }
+        async fn snapshot_job_create(
+            &self,
+            name: &str,
+            source: &str,
+            req: SnapshotJobRequest,
+        ) -> Result<Value, PipelineAPIError> {
+            Ok(serde_json::json!({
+                "pipeline": name, "source": source, "id": 1,
+                "tables": req.tables, "request_id": req.request_id,
+            }))
+        }
+        async fn snapshot_job(
+            &self,
+            _name: &str,
+            _source: &str,
+            id: u64,
+        ) -> Result<Value, PipelineAPIError> {
+            Ok(serde_json::json!({ "id": id }))
+        }
+        async fn snapshot_job_cancel(
+            &self,
+            _name: &str,
+            _source: &str,
+            id: u64,
+        ) -> Result<Value, PipelineAPIError> {
+            Err(PipelineAPIError::Conflict(format!("job {id} is finished")))
+        }
+    }
+
+    #[tokio::test]
+    async fn table_job_routes_reach_the_controller() {
+        let app = router(AppState {
+            controller: Arc::new(ReplayMock::default()),
+        });
+        let call = |method: Method, uri: &str, body: Option<Value>| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(match body {
+                    Some(b) => Body::from(b.to_string()),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes =
+                    to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).ok())
+            }
+        };
+        let (status, body) = call(
+            Method::POST,
+            "/pipelines/demo/sources/pg/snapshots",
+            Some(
+                serde_json::json!({"tables": ["public.t"], "request_id": "r1"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let body = body.unwrap();
+        assert_eq!(body["source"], "pg");
+        assert_eq!(body["tables"][0], "public.t");
+        assert_eq!(body["request_id"], "r1");
+        let (status, body) =
+            call(Method::GET, "/pipelines/demo/sources/pg/snapshots/3", None)
+                .await;
+        assert_eq!(
+            (status, body.unwrap()["id"].clone()),
+            (StatusCode::OK, 3.into())
+        );
+        let (status, _) = call(
+            Method::POST,
+            "/pipelines/demo/sources/pg/snapshots/9/cancel",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        // Without an implementation the endpoints refuse.
+        let (status, _) =
+            call(Method::GET, "/pipelines/demo/sources/pg/snapshots", None)
+                .await;
+        assert!(status.is_server_error() || status.is_client_error());
     }
 
     #[tokio::test]

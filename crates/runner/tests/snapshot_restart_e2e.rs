@@ -919,6 +919,93 @@ async fn postgres_on_sqlite_an_interrupted_chunked_generation_resumes()
     Ok(())
 }
 
+/// A table job through the pipeline's API: a table the source does not
+/// capture is refused; a captured one is copied again while the pipeline
+/// streams and the job is done once the sink took its done mark.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn postgres_a_table_job_copies_a_table_again_through_the_api()
+-> Result<()> {
+    let (_pg, port) = start_postgres().await;
+    let (_dir, backend) = sqlite();
+    let hook = Hook::start().await;
+    let mgr = manager_over(backend.clone()).await;
+    hook.answer(Answer::Accept);
+    mgr.start_pipeline(pg_spec_as(
+        "pgjob",
+        port,
+        "chunked",
+        "",
+        &hooks_yaml(&[("hook", &hook.url, true)]),
+        "",
+    ))
+    .await?;
+    every_row_arrives(&mgr, "pgjob", &hook).await;
+    until_control(&backend, "pg-src", completed).await;
+    let reads = hook.snapshot_reads();
+
+    let refused = mgr
+        .snapshot_job_create(
+            "pgjob",
+            "pg-src",
+            rest_api::pipelines::SnapshotJobRequest {
+                tables: vec!["public.other".into()],
+                request_id: None,
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(rest_api::PipelineAPIError::BadRequest(_))),
+        "{refused:?}"
+    );
+    let job = mgr
+        .snapshot_job_create(
+            "pgjob",
+            "pg-src",
+            rest_api::pipelines::SnapshotJobRequest {
+                tables: vec!["public.orders".into()],
+                request_id: Some("again".into()),
+            },
+        )
+        .await?;
+    let id = job["id"].as_u64().expect("a job number");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let job = mgr.snapshot_job("pgjob", "pg-src", id).await?;
+        if job["state"] == "done" {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let raw = backend
+                .kv_get("checkpoints", "pg-src::sink::hook")
+                .await
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).to_string());
+            panic!("job not done: {job}; sink checkpoint {raw:?}");
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        hook.snapshot_reads(),
+        reads + ROWS as usize,
+        "one copy again"
+    );
+    // The same request again answers the same job.
+    let again = mgr
+        .snapshot_job_create(
+            "pgjob",
+            "pg-src",
+            rest_api::pipelines::SnapshotJobRequest {
+                tables: vec!["public.orders".into()],
+                request_id: Some("again".into()),
+            },
+        )
+        .await?;
+    assert_eq!(again["id"].as_u64(), Some(id));
+    Ok(())
+}
+
 /// MySQL source over a PostgreSQL store: the same.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires docker"]

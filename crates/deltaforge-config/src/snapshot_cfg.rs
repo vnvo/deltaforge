@@ -47,6 +47,19 @@ pub struct SnapshotCfg {
     #[serde(default = "default_max_window_keys")]
     pub max_window_keys: usize,
 
+    /// PostgreSQL: the table on the source whose inserted rows ask for a
+    /// table job (`schema.table`; columns `id`, `kind`, `data`). Its rows
+    /// are acted on once and never delivered. The operator creates it and
+    /// adds it to the source's publication.
+    #[serde(default = "default_signal_table")]
+    pub signal_table: String,
+
+    /// PostgreSQL: the prefix of logical decoding messages
+    /// (`pg_logical_emit_message`) that ask for a table job, with the same
+    /// payload as a signal row. Never delivered.
+    #[serde(default = "default_signal_message_prefix")]
+    pub signal_message_prefix: String,
+
     /// Max tables snapshotted concurrently.
     /// Default: 8 (or table count if smaller).
     #[serde(default = "default_parallel_tables")]
@@ -121,6 +134,8 @@ impl Default for SnapshotCfg {
             max_parallel_chunks: default_parallel_chunks(),
             strategy: SnapshotStrategy::default(),
             max_window_keys: default_max_window_keys(),
+            signal_table: default_signal_table(),
+            signal_message_prefix: default_signal_message_prefix(),
             anchor_timeout_secs: default_anchor_timeout_secs(),
             discovery_page_size: default_discovery_page_size(),
             max_snapshot_connections: None,
@@ -157,6 +172,12 @@ fn default_parallel_chunks() -> usize {
 }
 fn default_max_window_keys() -> usize {
     100_000
+}
+fn default_signal_table() -> String {
+    "public.deltaforge_signal".to_string()
+}
+fn default_signal_message_prefix() -> String {
+    "deltaforge_signal".to_string()
 }
 fn default_anchor_timeout_secs() -> u64 {
     10

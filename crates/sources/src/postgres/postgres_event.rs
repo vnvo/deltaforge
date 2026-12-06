@@ -503,6 +503,13 @@ pub(super) async fn dispatch_event(
             let message_ordinal = ctx.message_ordinal;
             ctx.message_ordinal += 1;
 
+            if prefix == ctx.signal_prefix {
+                // A signal: acted on, never delivered.
+                super::postgres_signal::on_message(ctx, &content).await;
+                ctx.last_lsn = lsn;
+                return Ok(());
+            }
+
             // The stable `msg` id is required - fail closed without lineage.
             if ctx.system_identifier == 0 {
                 return Err(LoopControl::Fail(SourceError::Other(
@@ -1262,6 +1269,19 @@ async fn handle_insert(
         warn!(relation_id, "insert for unknown relation");
         return Ok(());
     };
+
+    if super::postgres_signal::is_signal_table(
+        ctx,
+        &relation.schema,
+        &relation.table,
+    ) {
+        // A signal: acted on, never delivered.
+        let columns = Arc::clone(&relation.columns);
+        let qualified_name = Arc::clone(&relation.qualified_name);
+        let (values, _) = tuple(ctx, &qualified_name, &payload[5..])?;
+        super::postgres_signal::on_row(ctx, &columns, &values).await;
+        return Ok(());
+    }
 
     if !ctx.allow.matches(&relation.schema, &relation.table) {
         return Ok(());

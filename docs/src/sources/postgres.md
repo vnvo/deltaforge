@@ -405,6 +405,8 @@ source:
 | `strategy` | `chunked` | `chunked`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart |
 | `chunk_size` | `10000` | Rows per chunk (anchor: integer PK tables only; others use ctid chunking) |
 | `max_window_keys` | `100000` | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
+| `signal_table` | `public.deltaforge_signal` | Table whose inserted rows ask for a table job (never delivered); see [On-demand table snapshots](#on-demand-table-snapshots) |
+| `signal_message_prefix` | `deltaforge_signal` | Prefix of logical decoding messages that ask for a table job (never delivered) |
 | `max_parallel_tables` | `8` | Tables snapshotted concurrently (chunked: one reader connection each) |
 | `discovery_page_size` | `1000` | Tables read per catalog query during discovery; also the most plan entries held in memory |
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
@@ -439,6 +441,27 @@ anchor is flagged so you can decide to re-snapshot:
 
 Re-snapshotting under this version records the safe anchor and resets the gauge to
 `0`. See [Upgrade guidance](#upgrade-guidance).
+
+### On-demand table snapshots
+
+A table job copies some captured tables again while the source streams ([Initial Snapshots](../snapshots.md#on-demand-table-snapshots)). Besides the REST API, a job is asked for on the source itself, in two ways with one payload (`id`: the request id, acted on once; `kind`: `snapshot` or `cancel_snapshot`; `data`: `{"tables": ["schema.table", ...]}`, or `{"request": "<id>"}` to cancel):
+
+- **A signal table** (`snapshot.signal_table`, default `public.deltaforge_signal`). DeltaForge never creates it: create it and make it a member of the source's publication **before the publication is registered** (on a registered publication, adding it is the publication maintenance procedure). Its rows are acted on and never delivered to sinks.
+
+  ```sql
+  CREATE TABLE public.deltaforge_signal (id text PRIMARY KEY, kind text NOT NULL, data jsonb);
+  INSERT INTO public.deltaforge_signal VALUES
+    ('rebuild-1', 'snapshot', '{"tables": ["public.orders"]}');
+  ```
+
+- **A logical decoding message** with the prefix `snapshot.signal_message_prefix` (default `deltaforge_signal`): no table and no publication change.
+
+  ```sql
+  SELECT pg_logical_emit_message(true, 'deltaforge_signal',
+    '{"id": "rebuild-2", "kind": "snapshot", "data": {"tables": ["public.orders"]}}');
+  ```
+
+A malformed signal is logged and ignored. A table the source does not capture fails the job (`failed`, with the reason).
 
 ### Resume after interruption
 

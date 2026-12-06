@@ -1986,3 +1986,366 @@ async fn a_page_with_an_unusable_key_type_stops_before_any_row() -> Result<()> {
     pg_drop_db(&db).await;
     Ok(())
 }
+
+/// A table job copies a table again while it streams and is written to: no
+/// key ever goes back to an older state, the consumer ends at the table's
+/// state, and the job is done once the sink holds its done mark.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_table_job_copies_a_table_again_while_it_streams() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_job").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 3000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_job",
+        &["public.t"],
+        SnapshotCfg {
+            mode: SnapshotMode::Never,
+            ..chunked_cfg(40)
+        },
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    // The stream runs before the job is asked for.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = spawn_writer(pg_admin_dsn(&db).await, 3000, Arc::clone(&stop));
+    let jobs = JobStore::new(backend.clone(), &src.id);
+    let (job, created) = jobs
+        .create("first", JobOrigin::Rest, vec!["public.t".into()])
+        .await?;
+    assert!(created);
+
+    let mut model = Model::default();
+    let mut writer = Some(writer);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        match item {
+            Ok(Some(SourceItem::Event(ev))) => model.apply(&ev),
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => break,
+        }
+        if writer.is_some() && model.reads >= 1500 {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(writer.take().unwrap().await?? > 0);
+        }
+        let state = jobs.get(job.id).await?.map(|(_, r)| r.state);
+        if writer.is_none()
+            && quiet
+            && state == Some(JobState::Done)
+            && model.rows == table_rows(&client).await?
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {state:?}, reads {}",
+            model.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
+    assert!(model.reads >= 2900, "reads {}", model.reads);
+    let done = jobs.get(job.id).await?.unwrap().1;
+    assert!(done.rows >= 2900 && done.done_at.is_some(), "{done:?}");
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A table job interrupted part way resumes at its sink's progress after a
+/// restart: no row is lost and the copy does not start over.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_interrupted_table_job_resumes_at_its_progress() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_job_resume").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 20000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_job_resume",
+        &["public.t"],
+        SnapshotCfg {
+            mode: SnapshotMode::Never,
+            ..chunked_cfg(20)
+        },
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let jobs = JobStore::new(backend.clone(), &src.id);
+
+    // Run 1: part of the job.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (job, _) = jobs
+        .create("resume", JobOrigin::Rest, vec!["public.t".into()])
+        .await?;
+    let mut first = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while first.reads < 600 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => first.apply(&ev),
+            Ok(Some(_)) => {}
+            _ => panic!("run 1 ended after {} rows", first.reads),
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    while let Some(item) = rx.recv().await {
+        if let SourceItem::Event(ev) = item {
+            first.apply(&ev);
+        }
+    }
+    assert_eq!(jobs.get(job.id).await?.unwrap().1.state, JobState::Running);
+
+    // Run 2: the same job, from the sink's progress.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut second = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) => second.apply(&ev),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("run 2 ended after {} rows", second.reads),
+            Err(_) => {
+                if jobs.get(job.id).await?.unwrap().1.state == JobState::Done {
+                    break;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run 2 never finished the job"
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    let copied: std::collections::BTreeSet<i64> = first
+        .rows
+        .keys()
+        .chain(second.rows.keys())
+        .copied()
+        .collect();
+    assert_eq!(copied.len(), 20000, "rows lost");
+    assert!(
+        second.reads < 20000 - first.reads + 100,
+        "run 2 copied {} rows after run 1's {}: the job started over",
+        second.reads,
+        first.reads
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A row in the signal table and a logical message with the signal prefix
+/// each queue one table job (acted on once, by id), which copies the table;
+/// neither the signal row nor the message is delivered.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn signals_queue_table_jobs_and_are_never_delivered() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_signal").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 500) g; \
+             CREATE TABLE deltaforge_signal \
+               (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data JSONB)",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_signal",
+        &["public.t"],
+        SnapshotCfg {
+            mode: SnapshotMode::Never,
+            ..chunked_cfg(50)
+        },
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = JobStore::new(backend.clone(), &src.id);
+
+    let mut reads = 0usize;
+    let mut leaked = Vec::new();
+    let mut wait_done = async |rx: &mut tokio::sync::mpsc::Receiver<
+        SourceItem,
+    >,
+                               request: &str,
+                               origin: JobOrigin|
+           -> Result<()> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            match tokio::time::timeout(Duration::from_millis(200), rx.recv())
+                .await
+            {
+                Ok(Some(SourceItem::Event(ev))) => {
+                    if ev.op == Op::Read {
+                        reads += 1;
+                    } else if ev.source.table != "t" {
+                        leaked.push(format!("{:?} {}", ev.op, ev.source.table));
+                    }
+                }
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => anyhow::bail!("the source stopped"),
+            }
+            if let Some(job) = jobs.by_request(request).await?
+                && job.state == JobState::Done
+            {
+                assert_eq!(job.origin, origin);
+                return Ok(());
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "job of {request} not done"
+            );
+        }
+    };
+
+    client
+        .execute(
+            "INSERT INTO deltaforge_signal VALUES \
+             ('s1', 'snapshot', '{\"tables\": [\"public.t\"]}')",
+            &[],
+        )
+        .await?;
+    wait_done(&mut rx, "s1", JobOrigin::SignalTable).await?;
+    client
+        .execute(
+            "SELECT pg_logical_emit_message(true, 'deltaforge_signal', \
+             '{\"id\": \"m1\", \"kind\": \"snapshot\", \
+               \"data\": {\"tables\": [\"public.t\"]}}')",
+            &[],
+        )
+        .await?;
+    wait_done(&mut rx, "m1", JobOrigin::SignalMessage).await?;
+    handle.stop();
+    let _ = handle.join().await;
+    assert_eq!(reads, 1000, "two copies of 500 rows");
+    assert!(leaked.is_empty(), "delivered: {leaked:?}");
+    assert_eq!(jobs.list(None, 10).await?.len(), 2);
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// Cancelling a running table job stops its copy after its current chunks:
+/// the job ends cancelled and no further rows of it arrive.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_cancelled_table_job_stops_copying() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_job_cancel").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 50000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_job_cancel",
+        &["public.t"],
+        SnapshotCfg {
+            mode: SnapshotMode::Never,
+            ..chunked_cfg(20)
+        },
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 64);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = JobStore::new(backend.clone(), &src.id);
+    let (job, _) = jobs
+        .create("cancel", JobOrigin::Rest, vec!["public.t".into()])
+        .await?;
+    let mut reads = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while reads < 200 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => reads += 1,
+            Ok(Some(_)) => {}
+            _ => panic!("the job copied {reads} rows"),
+        }
+    }
+    jobs.cancel(job.id).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => reads += 1,
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("the source stopped"),
+        }
+        if jobs.get(job.id).await?.unwrap().1.state == JobState::Cancelled {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not cancelled");
+    }
+    let at_cancel = reads;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    while let Ok(item) = rx.try_recv() {
+        if let SourceItem::Event(ev) = item
+            && ev.op == Op::Read
+        {
+            reads += 1;
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(reads < 50_000, "copied every row ({reads})");
+    assert!(
+        reads - at_cancel <= 8 * 20,
+        "{} rows after cancel",
+        reads - at_cancel
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
