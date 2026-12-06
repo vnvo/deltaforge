@@ -32,7 +32,7 @@ pub const SNAPSHOT_POSITION_FORMAT_CHAINED: u32 = 2;
 /// The generation start position's format.
 pub const ADOPTION_POSITION_FORMAT: u32 = 1;
 /// The format of a chunked generation's progress mark.
-pub const PROGRESS_FORMAT: u32 = 1;
+pub const PROGRESS_FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,21 +66,29 @@ pub struct Adopted {
     pub replaced_digest: String,
 }
 
-/// Where a chunked generation's copy stands: the plan item it is in and the
-/// last key it emitted there (each key column's output text, `None` for a
-/// NULL).
+/// Where a chunked generation's copy stands. Plan items are taken in key
+/// order by the copy's lanes (tables copied at once): every item up to
+/// `issued` that no lane is in was copied whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChunkCursor {
-    /// The plan item's key; `None`: before the first item.
+    /// The key of the last plan item a lane took; `None`: none yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item: Option<String>,
-    /// The last key emitted in `item`; `None`: none yet.
+    pub issued: Option<String>,
+    /// The items the lanes are in (in key order), each with the last key
+    /// emitted there.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<LaneCursor>,
+}
+
+/// One lane's item and the last key it emitted there (each key column's
+/// output text, `None` for a NULL; `after` is `None` before its first row).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneCursor {
+    pub item: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Vec<Option<String>>>,
-    /// Every row of `item` was emitted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub item_done: bool,
 }
 
 /// A chunked generation's progress, carried by every stream position the
@@ -980,9 +988,10 @@ mod order_tests {
     fn a_malformed_or_unknown_progress_mark_is_refused() {
         let x = progress(20, "c", 4, 10, 3);
         for bad in [
-            br#"{"p":1,"snapshot_progress":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
-            br#"{"p":1,"snapshot_progress":{"format":1,"snapshot_chain":"c","generation":1,"anchor":1,"cursor":{}}}"#.to_vec(),
-            br#"{"p":1,"snapshot_completed":1,"snapshot_progress":{"format":1,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_progress":{"format":3,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_progress":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_completed":1,"snapshot_progress":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_progress":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{"item":"x"}}}"#.to_vec(),
         ] {
             assert!(classify::<u64>(&bad).is_err());
             assert_eq!(order(&T, &x, &bad), Incomparable);

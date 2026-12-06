@@ -1328,6 +1328,16 @@ fn spawn_writer(
     keys: i64,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<Result<u64>> {
+    spawn_writer_on(dsn, "t", keys, stop)
+}
+
+/// [`spawn_writer`] against table `table`.
+fn spawn_writer_on(
+    dsn: String,
+    table: &'static str,
+    keys: i64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Result<u64>> {
     tokio::spawn(async move {
         let (client, conn) =
             tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
@@ -1342,22 +1352,27 @@ fn spawn_writer(
                 0..=5 => {
                     client
                         .execute(
-                            "UPDATE t SET v = $2 WHERE id = $1",
+                            &format!("UPDATE {table} SET v = $2 WHERE id = $1"),
                             &[&id, &v],
                         )
                         .await?;
                 }
                 6 => {
                     client
-                        .execute("DELETE FROM t WHERE id = $1", &[&id])
+                        .execute(
+                            &format!("DELETE FROM {table} WHERE id = $1"),
+                            &[&id],
+                        )
                         .await?;
                 }
                 7 => {
                     // Back, if deleted, with a newer state.
                     client
                         .execute(
-                            "INSERT INTO t (id, v) VALUES ($1, $2) \
-                             ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                            &format!(
+                                "INSERT INTO {table} (id, v) VALUES ($1, $2) \
+                                 ON CONFLICT (id) DO UPDATE SET v = excluded.v"
+                            ),
                             &[&id, &v],
                         )
                         .await?;
@@ -1365,7 +1380,9 @@ fn spawn_writer(
                 8 => {
                     client
                         .execute(
-                            "INSERT INTO t (id, v) VALUES ($1, $2)",
+                            &format!(
+                                "INSERT INTO {table} (id, v) VALUES ($1, $2)"
+                            ),
                             &[&next_id, &v],
                         )
                         .await?;
@@ -1376,8 +1393,8 @@ fn spawn_writer(
                         1 + (rand::random::<u64>() % keys as u64) as i64;
                     client
                         .batch_execute(&format!(
-                            "BEGIN; UPDATE t SET v = {v} WHERE id = {id}; \
-                             UPDATE t SET v = {} WHERE id = {other}; COMMIT",
+                            "BEGIN; UPDATE {table} SET v = {v} WHERE id = {id}; \
+                             UPDATE {table} SET v = {} WHERE id = {other}; COMMIT",
                             v + 1
                         ))
                         .await?;
@@ -1603,6 +1620,366 @@ async fn an_interrupted_chunked_snapshot_resumes_at_its_progress() -> Result<()>
         second.reads < 20000 - first.reads + 100,
         "run 2 copied {} rows: it started over",
         second.reads
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+async fn table_rows_of(
+    client: &tokio_postgres::Client,
+    table: &str,
+) -> Result<std::collections::BTreeMap<i64, i64>> {
+    Ok(client
+        .query(&format!("SELECT id::bigint, v FROM {table}"), &[])
+        .await?
+        .iter()
+        .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+        .collect())
+}
+
+/// [`Model`] per table, and when each table's rows were read (the order
+/// of the read events).
+#[derive(Default)]
+struct Tables {
+    models: std::collections::BTreeMap<String, Model>,
+    read_span: std::collections::BTreeMap<String, (usize, usize)>,
+    reads: usize,
+}
+
+impl Tables {
+    fn apply(&mut self, ev: &Event) {
+        let table = ev.source.table.clone();
+        if ev.op == Op::Read {
+            self.reads += 1;
+            let n = self.reads;
+            let span = self.read_span.entry(table.clone()).or_insert((n, n));
+            span.1 = n;
+        }
+        self.models.entry(table).or_default().apply(ev);
+    }
+
+    /// Whether two tables' reads interleave (copied at once).
+    fn overlapped(&self) -> bool {
+        let spans: Vec<(usize, usize)> =
+            self.read_span.values().copied().collect();
+        spans
+            .iter()
+            .enumerate()
+            .any(|(i, a)| spans[i + 1..].iter().any(|b| a.0 < b.1 && b.0 < a.1))
+    }
+}
+
+const LANE_TABLES: [&str; 4] = ["t1", "t2", "t3", "t4"];
+
+async fn lane_tables(client: &tokio_postgres::Client, rows: i64) -> Result<()> {
+    for t in LANE_TABLES {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+                 INSERT INTO {t} SELECT g, 0 FROM generate_series(1, {rows}) g"
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Several tables copied at once (lanes) while each is written to: the
+/// copies interleave, no key ever goes back to an older state, and the
+/// consumer ends with every table's state.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn chunked_tables_are_copied_at_once_and_never_go_back() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_chunked_lanes").await?;
+    lane_tables(&client, 1000).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_chunked_lanes",
+        &["public.t*"],
+        chunked_cfg(25),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dsn = pg_admin_dsn(&db).await;
+    let mut writers: Vec<_> = LANE_TABLES
+        .iter()
+        .map(|t| spawn_writer_on(dsn.clone(), t, 1000, Arc::clone(&stop)))
+        .collect();
+    let mut seen = Tables::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        match item {
+            Ok(Some(SourceItem::Event(ev))) => seen.apply(&ev),
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => break,
+        }
+        // Writes run while the first half is copied.
+        if !writers.is_empty() && seen.reads >= 2000 {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            for w in writers.drain(..) {
+                assert!(w.await?? > 0);
+            }
+        }
+        let completed =
+            snapshot_state(&src.backend, &src.id).await.map(|s| s.0)
+                == Some("completed".into());
+        if writers.is_empty() && completed && quiet {
+            let mut at_source = true;
+            for t in LANE_TABLES {
+                let want = table_rows_of(&client, t).await?;
+                at_source &= seen.models.get(t).map(|m| &m.rows) == Some(&want);
+            }
+            if at_source {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the consumer never reached the tables' state (completed: \
+             {completed}, reads: {})",
+            seen.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    for (t, m) in &seen.models {
+        assert!(m.regressions.is_empty(), "{t}: {:#?}", m.regressions);
+    }
+    assert!(
+        seen.overlapped(),
+        "the tables were copied one after another: {:?}",
+        seen.read_span
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A copy of several tables stopped while several lanes are part way
+/// through theirs resumes every lane at its progress: no row is lost and no
+/// table starts over.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_interrupted_copy_resumes_every_lane_at_its_progress() -> Result<()>
+{
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_chunked_lanes_resume").await?;
+    let rows = 3000i64;
+    lane_tables(&client, rows).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_chunked_lanes_resume",
+        &["public.t*"],
+        chunked_cfg(20),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+
+    // Run 1: until part of the copy is done.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut first = Tables::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while first.reads < 4000 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => first.apply(&ev),
+            Ok(Some(_)) => {}
+            _ => panic!("run 1 ended after {} rows", first.reads),
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    while let Some(item) = rx.recv().await {
+        if let SourceItem::Event(ev) = item {
+            first.apply(&ev);
+        }
+    }
+    let part_way = first
+        .models
+        .values()
+        .filter(|m| m.reads > 0 && (m.reads as i64) < rows)
+        .count();
+    assert!(
+        part_way >= 2,
+        "fewer than two lanes were part way when the copy stopped: {:?}",
+        first
+            .models
+            .iter()
+            .map(|(t, m)| (t, m.reads))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        snapshot_state(&backend, &src.id).await,
+        Some(("running".into(), 1))
+    );
+
+    // Run 2: the same generation, from the sink's progress.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut second = Tables::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) => second.apply(&ev),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("run 2 ended after {} rows", second.reads),
+            Err(_) => {
+                if snapshot_state(&backend, &src.id).await
+                    == Some(("completed".into(), 1))
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run 2 never completed"
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    let want: std::collections::BTreeSet<i64> = (1..=rows).collect();
+    for t in LANE_TABLES {
+        let keys = |m: &Tables| -> std::collections::BTreeSet<i64> {
+            m.models
+                .get(t)
+                .map(|m| m.rows.keys().copied().collect())
+                .unwrap_or_default()
+        };
+        let copied: std::collections::BTreeSet<i64> =
+            keys(&first).union(&keys(&second)).copied().collect();
+        let missing: Vec<i64> = want.difference(&copied).copied().collect();
+        assert!(
+            missing.is_empty() && copied.len() == want.len(),
+            "{t}: missing {} ({:?}..{:?})",
+            missing.len(),
+            missing.first(),
+            missing.last()
+        );
+    }
+    // Run 2 copies what run 1 did not, and at most one chunk per lane again.
+    let total = rows as usize * LANE_TABLES.len();
+    assert!(
+        second.reads <= total - first.reads + LANE_TABLES.len() * 20,
+        "run 2 copied {} rows after run 1's {}: a table started over",
+        second.reads,
+        first.reads
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// The plan resolves a discovery page's identity column types in one query:
+/// each table's own columns, domains to their base type, and a table whose
+/// key type has no stable identity stops the snapshot before any row,
+/// named, whatever else the page holds.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_page_with_an_unusable_key_type_stops_before_any_row() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_key_types").await?;
+    client
+        .batch_execute(
+            "CREATE DOMAIN uid AS uuid; \
+             CREATE TABLE k1 (a INT, b TEXT, v INT, PRIMARY KEY (b, a)); \
+             CREATE TABLE k2 (id uid PRIMARY KEY, v INT); \
+             CREATE TABLE k3 (r int4range PRIMARY KEY, v INT); \
+             INSERT INTO k1 VALUES (1, 'x', 0); \
+             INSERT INTO k2 VALUES ('11111111-1111-1111-1111-111111111111', 0); \
+             INSERT INTO k3 VALUES ('[1,2)', 0);",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_key_types",
+        &["public.k*"],
+        chunked_cfg(10),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let ended = tokio::time::timeout(Duration::from_secs(60), handle.join())
+        .await
+        .expect("the source stops");
+    let err = format!("{:#}", ended.expect_err("the snapshot is refused"));
+    assert!(
+        err.contains("\"r\"")
+            && err.contains("unsupported for stable identity"),
+        "{err}"
+    );
+    while let Ok(item) = rx.try_recv() {
+        if let SourceItem::Event(ev) = item {
+            assert_ne!(ev.op, Op::Read, "a row before the refusal");
+        }
+    }
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+
+    // Without the range-keyed table, the page's other tables are copied:
+    // the composite key in its key order, the domain as its base type.
+    let (db, client) = pg_setup("snap_key_types_ok").await?;
+    client
+        .batch_execute(
+            "CREATE DOMAIN uid AS uuid; \
+             CREATE TABLE k1 (a INT, b TEXT, v INT, PRIMARY KEY (b, a)); \
+             CREATE TABLE k2 (id uid PRIMARY KEY, v INT); \
+             INSERT INTO k1 VALUES (1, 'x', 0); \
+             INSERT INTO k2 VALUES ('11111111-1111-1111-1111-111111111111', 0);",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_key_types_ok",
+        &["public.k*"],
+        chunked_cfg(10),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut tables = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while tables.len() < 2 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => {
+                tables.insert(ev.source.table.clone());
+            }
+            Ok(Some(_)) => {}
+            other => panic!("copied {tables:?}, then {:?}", other.is_ok()),
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert_eq!(
+        tables.into_iter().collect::<Vec<_>>(),
+        vec!["k1".to_string(), "k2".to_string()]
     );
 
     drop_slot(&client, &src).await;

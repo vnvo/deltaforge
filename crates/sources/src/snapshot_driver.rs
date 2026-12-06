@@ -1260,9 +1260,11 @@ mod tests {
             anchor: 100u64,
             seq,
             cursor: crate::snapshot_position::ChunkCursor {
-                item: Some(table.into()),
-                after: Some(vec![Some(after.into())]),
-                item_done: false,
+                issued: Some(table.into()),
+                lanes: vec![crate::snapshot_position::LaneCursor {
+                    item: table.into(),
+                    after: Some(vec![Some(after.into())]),
+                }],
             },
         };
         format!("{{\"p\":{p}{}}}", mark.members()).into_bytes()
@@ -1325,7 +1327,7 @@ mod tests {
         assert_eq!(control.generation, 1);
         let r = chunked_resume(&input(&q, &ck), &control).await.unwrap();
         assert_eq!(r.from.as_deref(), Some(low.as_slice()));
-        assert_eq!(r.cursor.after, Some(vec![Some("30".to_string())]));
+        assert_eq!(r.cursor.lanes[0].after, Some(vec![Some("30".to_string())]));
         assert_eq!(r.hold.as_deref(), Some(high.as_slice()));
         assert_eq!(r.seq, 5);
         // A sink still at the generation's start: the stream resumes at

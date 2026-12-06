@@ -397,42 +397,60 @@ impl PostgresSchemaLoader {
         Ok(from_registry)
     }
 
-    /// Resolve `schema.table` from the catalog as `client`'s session sees it
-    /// (the snapshot preparation's repeatable-read session), register it and
-    /// cache it. Never answered from the cache or another connection, so a
-    /// plan prepared on one session uses one coherent catalog view.
-    pub(crate) async fn load_schema_on(
+    /// Resolve many tables from the catalog as `client`'s session sees it
+    /// (the snapshot preparation's repeatable-read session), register and
+    /// cache them: one lineage proof and one batched catalog read (three
+    /// queries whatever the count), then the registrations in atomic
+    /// groups. Never answered from the cache or another connection, so a
+    /// plan prepared on one session uses one coherent catalog view. In
+    /// `tables`' order; a table missing from the catalog is an error.
+    pub(crate) async fn load_schemas_on(
         &self,
         client: &tokio_postgres::Client,
-        schema: &str,
-        table: &str,
-    ) -> SourceResult<LoadedSchema> {
-        let key = (schema.to_string(), table.to_string());
-        for _ in 0..SCOPE_ATTEMPTS {
+        tables: &[(String, String)],
+    ) -> SourceResult<Vec<LoadedSchema>> {
+        'attempt: for _ in 0..SCOPE_ATTEMPTS {
             let scope = self.current_scope()?;
-            let pg_schema = match self
-                .fetch_live_on(client, &scope, schema, table)
-                .await?
-            {
-                Live::Found(s) => s,
-                Live::Missing => {
+            if let Some(live) = self.other_lineage_on(client, &scope).await? {
+                self.lineage_moved(&scope, live)?;
+                continue;
+            }
+            let refs: Vec<(&str, &str)> = tables
+                .iter()
+                .map(|(s, t)| (s.as_str(), t.as_str()))
+                .collect();
+            let mut found = fetch_tables_on(client, &refs).await?;
+            self.live_fetches.fetch_add(
+                tables.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let mut schemas = Vec::with_capacity(tables.len());
+            for (schema, table) in tables {
+                let key = (schema.clone(), table.clone());
+                let Some(pg_schema) = found.remove(&key) else {
                     return Err(SourceError::Schema {
                         details: format!("table {schema}.{table} not found")
                             .into(),
                     });
-                }
-                Live::OtherLineage(live) => {
-                    self.lineage_moved(&scope, live)?;
-                    continue;
-                }
-            };
-            crate::snapshot_probe::record_registry_read();
-            let loaded = self
-                .register(&scope, schema, table, pg_schema, None)
-                .await?;
-            if self.cache_insert(&scope, key.clone(), loaded.clone()).await {
-                return Ok(loaded);
+                };
+                schemas.push(pg_schema);
             }
+            let mut loaded = Vec::with_capacity(tables.len());
+            let mut schemas = schemas.into_iter();
+            for group in tables.chunks(REGISTER_GROUP) {
+                let part: Vec<PostgresTableSchema> =
+                    schemas.by_ref().take(group.len()).collect();
+                for l in self.register_many(&scope, group, part).await? {
+                    loaded.push(l);
+                }
+            }
+            for ((schema, table), l) in tables.iter().zip(&loaded) {
+                let key = (schema.clone(), table.clone());
+                if !self.cache_insert(&scope, key, l.clone()).await {
+                    continue 'attempt;
+                }
+            }
+            return Ok(loaded);
         }
         Err(self.scope_changed())
     }
@@ -520,6 +538,154 @@ impl PostgresSchemaLoader {
             return Ok(loaded);
         }
         Err(self.scope_changed())
+    }
+
+    /// [`Self::register`] for many tables in one atomic state-store batch,
+    /// numbered as one registration each would be: planned from batched
+    /// reads, a version registered before read back and verified, retried
+    /// on a conflict or after repairing a key's indexes.
+    async fn register_many(
+        &self,
+        scope: &RegistryScope,
+        tables: &[(String, String)],
+        schemas: Vec<PostgresTableSchema>,
+    ) -> SourceResult<Vec<LoadedSchema>> {
+        use storage::adapters::{RegistrationPlanning, RegistrationRequest};
+        use storage::{AtomicBatch, CommitResult, commit_atomic};
+        let other = |e: anyhow::Error| SourceError::Other(e);
+        let fingerprints: Vec<String> =
+            schemas.iter().map(|s| s.fingerprint()).collect();
+        let reqs = tables
+            .iter()
+            .zip(&schemas)
+            .zip(&fingerprints)
+            .map(|(((schema, table), s), fp)| {
+                Ok(RegistrationRequest {
+                    key: scope.key(schema, table),
+                    hash: fp.clone(),
+                    schema_json: serde_json::to_value(s)
+                        .map_err(|e| other(e.into()))?,
+                    checkpoint: None,
+                })
+            })
+            .collect::<SourceResult<Vec<_>>>()?;
+        for _ in 0..REGISTER_ATTEMPTS {
+            let (preconditions, regs) = match self
+                .registry
+                .plan_registrations(&reqs, chrono::Utc::now())
+                .await
+                .map_err(RegistryError::Storage)?
+            {
+                RegistrationPlanning::Planned {
+                    preconditions,
+                    registrations,
+                } => (preconditions, registrations),
+                RegistrationPlanning::NeedsRepair(broken) => {
+                    for k in &broken {
+                        self.registry
+                            .repair_key(k)
+                            .await
+                            .map_err(RegistryError::Storage)?;
+                    }
+                    continue;
+                }
+            };
+            let existing: Vec<_> = regs
+                .iter()
+                .filter(|r| r.entry_op.is_none())
+                .map(|r| (r.key.clone(), r.version))
+                .collect();
+            let mut stored = self
+                .registry
+                .get_versions(&existing)
+                .await
+                .map_err(RegistryError::Storage)?
+                .into_iter();
+            let mut batch = AtomicBatch {
+                preconditions,
+                ops: Vec::new(),
+            };
+            // Per table: its entry's op (a new version) or its stored
+            // sequence.
+            let mut at: Vec<Result<usize, u64>> =
+                Vec::with_capacity(regs.len());
+            for (reg, fp) in regs.iter().zip(&fingerprints) {
+                let base = batch.push_group(reg.ops.clone());
+                at.push(match reg.entry_op {
+                    Some(e) => Ok(base + e),
+                    None => {
+                        let v = stored.next().flatten().ok_or_else(|| {
+                            SourceError::Schema {
+                                details: format!(
+                                    "schema registry: version {} of {} is \
+                                     missing though its hash is indexed",
+                                    reg.version,
+                                    reg.key.backend_key()
+                                )
+                                .into(),
+                            }
+                        })?;
+                        if &v.hash != fp {
+                            return Err(SourceError::Schema {
+                                details: format!(
+                                    "schema registry: version {} of {} has \
+                                     fingerprint {} instead of {fp}",
+                                    reg.version,
+                                    reg.key.backend_key(),
+                                    v.hash
+                                )
+                                .into(),
+                            });
+                        }
+                        Err(v.sequence)
+                    }
+                });
+            }
+            let seqs = match commit_atomic(
+                self.registry.backend().as_ref(),
+                &batch,
+                REGISTER_ATTEMPTS,
+            )
+            .await
+            .map_err(RegistryError::Storage)?
+            {
+                CommitResult::Committed(seqs) => seqs,
+                CommitResult::Conflict(_) => continue,
+            };
+            let mut loaded = Vec::with_capacity(regs.len());
+            for ((reg, at), s) in regs.iter().zip(at).zip(schemas.iter()) {
+                crate::snapshot_probe::record_registry_read();
+                let sequence = match at {
+                    Ok(op) => {
+                        let seq = seqs.get(op).copied().flatten().ok_or_else(
+                            || {
+                                other(anyhow::anyhow!(
+                                    "schema registry: no sequence for a \
+                                     committed entry"
+                                ))
+                            },
+                        )?;
+                        self.registry.admit_committed(reg, seq);
+                        seq
+                    }
+                    Err(seq) => seq,
+                };
+                loaded.push(LoadedSchema {
+                    schema: Arc::new(s.clone()),
+                    registry_version: reg.version,
+                    fingerprint: reg.hash.clone().into(),
+                    sequence,
+                    column_names: Arc::new(
+                        s.columns.iter().map(|c| c.name.clone()).collect(),
+                    ),
+                });
+            }
+            return Ok(loaded);
+        }
+        Err(SourceError::Other(anyhow::anyhow!(
+            "schema registry: {} registrations kept conflicting",
+            tables.len()
+        )))
     }
 
     /// Register a freshly fetched schema under `scope` (not cached here).
@@ -645,7 +811,28 @@ impl PostgresSchemaLoader {
     ) -> SourceResult<Live> {
         self.live_fetches
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(live) = self.other_lineage_on(client, scope).await? {
+            return Ok(Live::OtherLineage(live));
+        }
+        let mut found =
+            fetch_tables_on(client, &[(schema_name, table_name)]).await?;
+        Ok(
+            match found
+                .remove(&(schema_name.to_string(), table_name.to_string()))
+            {
+                Some(schema) => Live::Found(schema),
+                None => Live::Missing,
+            },
+        )
+    }
 
+    /// Whether `client`'s server and database are not `scope`'s lineage
+    /// (`Some`: what it is instead).
+    async fn other_lineage_on(
+        &self,
+        client: &tokio_postgres::Client,
+        scope: &RegistryScope,
+    ) -> SourceResult<Option<String>> {
         let live = client
             .query_opt(
                 "SELECT s.system_identifier, d.oid::int8 \
@@ -663,20 +850,7 @@ impl PostgresSchemaLoader {
                 Some((sysid, dboid)),
             ) if *system_identifier == sysid && *database_oid == dboid
         );
-        if !same {
-            return Ok(Live::OtherLineage(format!("{live:?}")));
-        }
-
-        let mut found =
-            fetch_tables_on(client, &[(schema_name, table_name)]).await?;
-        Ok(
-            match found
-                .remove(&(schema_name.to_string(), table_name.to_string()))
-            {
-                Some(schema) => Live::Found(schema),
-                None => Live::Missing,
-            },
-        )
+        Ok((!same).then(|| format!("{live:?}")))
     }
 
     /// Get column names only (for backward compatibility).
@@ -702,6 +876,11 @@ impl PostgresSchemaLoader {
             .unwrap_or_default()
     }
 }
+
+/// Tables registered in one atomic state-store batch.
+const REGISTER_GROUP: usize = 256;
+/// Plans (and commits) of one registration batch before giving up.
+const REGISTER_ATTEMPTS: usize = 5;
 
 /// Build PostgresColumn from query row.
 /// The registered schema model of each of `tables` that exists, read on

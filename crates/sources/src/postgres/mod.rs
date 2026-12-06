@@ -73,7 +73,7 @@ pub use postgres_event_id::pg_row_event_id;
 pub mod postgres_identity;
 pub use postgres_identity::{
     PgIdentityError, PgIdentityRaw, pg_identity_cell, pg_identity_kind,
-    quote_ident, resolve_identity_kinds,
+    quote_ident, resolve_identity_kinds_many,
 };
 
 pub mod postgres_table_schema;
@@ -821,9 +821,11 @@ impl PostgresSource {
             crate::snapshot_probe::record_discovery_time(t.elapsed());
             let page = discovery.accept(rows)?;
             crate::snapshot_probe::after_discovery_page().await;
-            for (schema, table) in page {
-                let loaded =
-                    loader.load_schema_on(&client, &schema, &table).await?;
+            // The page's schemas in one batched catalog read, their
+            // identity column types in one more query.
+            let loaded = loader.load_schemas_on(&client, &page).await?;
+            let mut columns = Vec::with_capacity(page.len());
+            for ((schema, table), loaded) in page.iter().zip(&loaded) {
                 let s = &loaded.schema;
                 let col_names: Vec<String> =
                     s.columns.iter().map(|c| c.name.clone()).collect();
@@ -837,23 +839,29 @@ impl PostgresSource {
                     unique_constraints: &[],
                 };
                 let resolved = resolve_identity(
-                    &schema,
-                    &table,
+                    schema,
+                    table,
                     &view,
                     opts.and_then(|o| o.identity_columns.as_deref()),
                     opts.map(|o| o.assume_unique).unwrap_or(false),
                 )
                 .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
-                // Resolve + validate the identity column types from the
-                // catalog (rejects unsupported types before any row).
-                let kinds = resolve_identity_kinds(
-                    &client,
-                    &schema,
-                    &table,
-                    &resolved.columns,
-                )
+                columns.push(resolved.columns);
+            }
+            // Resolve + validate the identity column types from the catalog
+            // (rejects unsupported types before any row).
+            let asked: Vec<(&str, &str, &[String])> = page
+                .iter()
+                .zip(&columns)
+                .map(|((s, t), c)| (s.as_str(), t.as_str(), c.as_slice()))
+                .collect();
+            let all_kinds = resolve_identity_kinds_many(&client, &asked)
                 .await
                 .map_err(SourceError::Other)?;
+            for (((schema, table), loaded), kinds) in
+                page.into_iter().zip(loaded).zip(all_kinds)
+            {
+                let s = &loaded.schema;
                 let identity: Vec<IdentitySpec> = kinds
                     .into_iter()
                     .map(|(name, kind)| IdentitySpec { name, kind })
@@ -1560,23 +1568,26 @@ fn stored_lsn(raw: &[u8]) -> SourceResult<Lsn> {
 }
 
 impl PostgresSource {
-    /// The connections a chunked generation reads with (the reader), taken
-    /// before anything else; cancellable while queued.
+    /// The connections a chunked generation reads with, taken before
+    /// anything else (cancellable while queued): the base, whose reader is
+    /// the first lane's; each further lane takes one more when one is free.
     async fn chunked_permits(
         &self,
         cancel: &CancellationToken,
     ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {
         use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
         let cap = self.snapshot_cfg.snapshot_connection_cap();
-        validate(
-            global_cap(),
-            cap,
-            PG_BASE_SNAPSHOT_CONNECTIONS,
-            PG_BASE_SNAPSHOT_CONNECTIONS,
+        let most = u32::try_from(
+            self.snapshot_cfg
+                .max_parallel_tables
+                .max(1)
+                .saturating_add(2),
         )
-        .map_err(|e| SourceError::Incompatible {
-            details: format!("source {}: {e}", self.id).into(),
-        })?;
+        .unwrap_or(u32::MAX);
+        validate(global_cap(), cap, PG_BASE_SNAPSHOT_CONNECTIONS, most)
+            .map_err(|e| SourceError::Incompatible {
+                details: format!("source {}: {e}", self.id).into(),
+            })?;
         Ok(Arc::new(
             SnapshotPermits::acquire(
                 &self.pipeline,
@@ -2422,6 +2433,7 @@ impl PostgresSource {
                     chunk_size: self.snapshot_cfg.chunk_size,
                     max_window_keys: self.snapshot_cfg.max_window_keys,
                     page_size: self.snapshot_cfg.discovery_page_size,
+                    lanes: self.snapshot_cfg.max_parallel_tables,
                     reader: postgres_chunked::Reader {
                         dsn: self.dsn.clone(),
                         loader: ctx.schema.clone(),
