@@ -287,6 +287,7 @@ impl Serialize for SanitizedPgCfg<'_> {
             "activation_capture_concurrency",
             &c.activation_capture_concurrency,
         )?;
+        st.serialize_field("idle_checkpoint_secs", &c.idle_checkpoint_secs)?;
         st.end()
     }
 }

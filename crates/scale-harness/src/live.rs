@@ -527,6 +527,8 @@ fn source(
             activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+            idle_checkpoint_secs:
+                deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
             id: SOURCE.into(),
             dsn: pg_dsn(db.port).into(),
             slot: "scale_slot".into(),

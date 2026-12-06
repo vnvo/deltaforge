@@ -150,6 +150,8 @@ async fn next_event(
             Ok(Some(SourceItem::Event(e))) => return Some(*e),
             Ok(Some(SourceItem::TxBegin { .. })) => continue,
             Ok(Some(SourceItem::TxCommit { .. })) => continue,
+            // Row-less progress (idle checkpoints) between transactions.
+            Ok(Some(SourceItem::Boundary { .. })) => continue,
             _ => return None,
         }
     }
@@ -241,6 +243,7 @@ async fn make_source(
         max_message_size: None,
         activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+        idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
@@ -1711,6 +1714,8 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
             activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+            idle_checkpoint_secs:
+                deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
             backend: backend.clone(),
             ..src
         };
@@ -1754,6 +1759,8 @@ async fn postgres_cdc_checkpoint_resume() -> Result<()> {
             activation_capture_concurrency: 0,
             max_stream_relations:
                 deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+            idle_checkpoint_secs:
+                deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
             backend: backend.clone(),
             ..src
         };
@@ -2689,6 +2696,218 @@ async fn pg_idle_acknowledgement_reaches_the_slot_promptly() -> Result<()> {
         .ok();
     sources::postgres::postgres_publication::fixtures::release_all(&client)
         .await?;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// While the captured tables are idle, WAL written elsewhere (an unpublished
+/// table in the same database and a table in another database) must not stay
+/// retained by the slot: confirmed_flush_lsn keeps up with the server. A
+/// captured transaction left open across that period, and a captured row
+/// written later, are both delivered after a restart, the open one complete.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
+    let (db, client) = pg_setup("idle_wal").await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE orders (id INT PRIMARY KEY, name TEXT); \
+             ALTER TABLE orders REPLICA IDENTITY FULL; \
+             GRANT SELECT ON orders TO {PG_CDC_USER}; \
+             CREATE TABLE noise (id BIGSERIAL PRIMARY KEY, pad TEXT);"
+        ))
+        .await?;
+    sources::postgres::postgres_publication::fixtures::recreate_registered(
+        &client,
+        "idle_wal_pub",
+        &["orders"],
+    )
+    .await?;
+    let (admin, admin_conn) = tokio_postgres::connect(
+        &pg_admin_dsn("postgres").await,
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    tokio::spawn(async move {
+        admin_conn.await.ok();
+    });
+    admin
+        .batch_execute(
+            "DROP TABLE IF EXISTS df_idle_wal_noise; \
+             CREATE TABLE df_idle_wal_noise (id BIGSERIAL PRIMARY KEY, pad TEXT);",
+        )
+        .await?;
+
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let src = make_source(
+        "idle-wal",
+        &db,
+        "slot_idle_wal",
+        "idle_wal_pub",
+        vec!["public.orders".into()],
+        AllowList::default(),
+    )
+    .await;
+    let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    // Readiness: a probe row delivered and its commit acknowledged.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut probe = 1000;
+    let commit = 'ready: loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no probe row was delivered within 60 s: {}",
+            slot_diagnostics(&admin, "slot_idle_wal").await
+        );
+        probe += 1;
+        client
+            .execute(
+                "INSERT INTO orders (id, name) VALUES ($1, 'probe')",
+                &[&probe],
+            )
+            .await?;
+        let mut saw_probe = false;
+        while let Ok(Some(item)) =
+            timeout(Duration::from_secs(2), rx.recv()).await
+        {
+            match item {
+                SourceItem::Event(e) if has_id(&e, probe) => saw_probe = true,
+                SourceItem::TxCommit { boundary, .. } if saw_probe => {
+                    break 'ready boundary.checkpoint;
+                }
+                _ => {}
+            }
+        }
+    };
+    ckpt.put_raw(&src.id, commit.as_bytes()).await?;
+
+    // A captured transaction opened now stays open across the idle period.
+    let (open_tx, open_conn) = tokio_postgres::connect(
+        &pg_admin_dsn(&db).await,
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    tokio::spawn(async move {
+        open_conn.await.ok();
+    });
+    open_tx
+        .batch_execute(
+            "BEGIN; INSERT INTO orders (id, name) VALUES (3, 'open'); \
+             INSERT INTO orders (id, name) VALUES (4, 'open');",
+        )
+        .await?;
+
+    // Captured tables stay idle; about 100 MB of WAL is written elsewhere.
+    for _ in 0..4 {
+        client
+            .batch_execute(
+                "INSERT INTO noise (pad) \
+                 SELECT repeat(md5(g::text), 6) FROM generate_series(1, 60000) g",
+            )
+            .await?;
+        admin
+            .batch_execute(
+                "INSERT INTO df_idle_wal_noise (pad) \
+                 SELECT repeat(md5(g::text), 6) FROM generate_series(1, 60000) g",
+            )
+            .await?;
+    }
+    let noise_end =
+        query_lsn(&admin, "SELECT pg_current_wal_insert_lsn()::text")
+            .await?
+            .expect("wal position");
+
+    let slot_lsn = "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
+                    WHERE slot_name = 'slot_idle_wal'";
+    // The sink acknowledges whatever the source hands over: row-less idle
+    // boundaries carry the checkpoint that releases the WAL.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut idle_boundaries = 0;
+    loop {
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                SourceItem::Boundary { boundary } => {
+                    idle_boundaries += 1;
+                    ckpt.put_raw(&src.id, boundary.checkpoint.as_bytes())
+                        .await?;
+                }
+                SourceItem::Event(e) => {
+                    panic!("no captured row was written, got {e:?}")
+                }
+                _ => {}
+            }
+        }
+        if query_lsn(&admin, slot_lsn)
+            .await?
+            .is_some_and(|l| l >= noise_end)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "confirmed_flush_lsn stayed behind WAL written outside the captured \
+             tables for 30 s while they were idle ({idle_boundaries} idle \
+             boundaries): {}",
+            slot_diagnostics(&admin, "slot_idle_wal").await
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    // Restart on the same checkpoint store: a captured row written after the
+    // idle period is delivered.
+    handle.stop();
+    let _ = timeout(Duration::from_secs(5), handle.join()).await;
+    drop(rx);
+    open_tx.batch_execute("COMMIT").await?;
+    client
+        .execute("INSERT INTO orders (id, name) VALUES (2, 'after')", &[])
+        .await?;
+    // The same state store, as a restarted process has.
+    let mut src2 = make_source(
+        "idle-wal",
+        &db,
+        "slot_idle_wal",
+        "idle_wal_pub",
+        vec!["public.orders".into()],
+        AllowList::default(),
+    )
+    .await;
+    src2.registry = Arc::clone(&src.registry);
+    src2.backend = src.backend.clone();
+    let (tx2, mut rx2) =
+        test_common::acked_channel(&src2, &ckpt, &src2.id, 128);
+    let handle2 = src2.run(tx2, Arc::clone(&ckpt)).await;
+    let mut delivered = Vec::new();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < deadline && !delivered.contains(&2) {
+        if let Some(ev) = next_event(&mut rx2, Duration::from_secs(2)).await {
+            delivered
+                .extend([2, 3, 4].into_iter().filter(|&id| has_id(&ev, id)));
+        }
+    }
+    assert_eq!(
+        delivered,
+        vec![3, 4, 2],
+        "after the restart the transaction open across the idle period and \
+         the row written later were not each delivered once, in commit \
+         order: {}",
+        slot_diagnostics(&admin, "slot_idle_wal").await
+    );
+    info!("✓ idle captured tables did not retain other WAL");
+
+    handle2.stop();
+    let _ = timeout(Duration::from_secs(5), handle2.join()).await;
+    client
+        .batch_execute("SELECT pg_drop_replication_slot('slot_idle_wal')")
+        .await
+        .ok();
+    sources::postgres::postgres_publication::fixtures::release_all(&client)
+        .await?;
+    admin
+        .batch_execute("DROP TABLE IF EXISTS df_idle_wal_noise")
+        .await
+        .ok();
     pg_drop_db(&db).await;
     Ok(())
 }
@@ -4292,6 +4511,7 @@ async fn make_snap_source(
         max_message_size: None,
         activation_capture_concurrency: 0,
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
+        idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: id.into(),
         dsn: pg_cdc_dsn(db).await.into(),
         slot: slot.into(),
