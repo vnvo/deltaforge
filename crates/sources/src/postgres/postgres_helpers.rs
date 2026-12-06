@@ -82,7 +82,10 @@ pub(super) async fn prepare_replication_client(
     let incomplete_snapshot =
         matches!(resume, Some(super::PgResumePosition::Snapshot { .. }));
     let last_checkpoint = match resume {
-        Some(super::PgResumePosition::Stream(cp)) => Some(cp),
+        Some(
+            super::PgResumePosition::Stream(cp)
+            | super::PgResumePosition::Progress(cp),
+        ) => Some(cp),
         _ => None,
     };
 
@@ -277,7 +280,8 @@ impl StreamProof {
                     })?;
                     return Ok(Some(Checkpoint { lsn, chain }));
                 }
-                super::PgResumePosition::Stream(cp) => cp,
+                super::PgResumePosition::Stream(cp)
+                | super::PgResumePosition::Progress(cp) => cp,
             };
         let lsn = Lsn::parse(&checkpoint.lsn).map_err(|e| {
             SourceError::Checkpoint {

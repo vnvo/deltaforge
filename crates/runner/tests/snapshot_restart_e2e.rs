@@ -756,11 +756,24 @@ fn hooks_yaml(hooks: &[(&str, &str, bool)]) -> String {
     y
 }
 
-/// A PostgreSQL pipeline with `snapshot` settings appended to the defaults,
+/// A PostgreSQL pipeline with `snapshot` settings appended to the defaults
+/// (the anchor strategy, whose generation lifecycle these tests check),
 /// `sinks` and an optional commit policy.
 fn pg_spec_with(
     name: &str,
     port: u16,
+    snapshot: &str,
+    sinks: &str,
+    commit: &str,
+) -> deltaforge_config::PipelineSpec {
+    pg_spec_as(name, port, "anchor", snapshot, sinks, commit)
+}
+
+/// [`pg_spec_with`] with snapshot strategy `strategy`.
+fn pg_spec_as(
+    name: &str,
+    port: u16,
+    strategy: &str,
     snapshot: &str,
     sinks: &str,
     commit: &str,
@@ -783,6 +796,7 @@ spec:
       tables: [public.orders]
       snapshot:
         mode: initial
+        strategy: {strategy}
         chunk_size: 10
         max_parallel_tables: 1
 {snapshot}
@@ -856,6 +870,47 @@ async fn postgres_on_sqlite_an_interrupted_generation_is_replaced() -> Result<()
     assert_eq!(done.replaced, Some(first.generation));
 
     restart(&mgr, "pgsqlite").await;
+    let reads = hook.snapshot_reads();
+    pg_insert(port, ROWS + 1).await;
+    hook.until_accepted(ROWS + 1).await;
+    assert_eq!(hook.snapshot_reads(), reads, "no snapshot row again");
+    assert_eq!(control(&backend, "pg-src").await, Some(done));
+    Ok(())
+}
+
+/// PostgreSQL source over a SQLite store, chunked: an interrupted
+/// generation resumes (the same generation) at the sink's progress, every
+/// row arrives, and a later restart streams without copying.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn postgres_on_sqlite_an_interrupted_chunked_generation_resumes()
+-> Result<()> {
+    let (_pg, port) = start_postgres().await;
+    let (_dir, backend) = sqlite();
+    let hook = Hook::start().await;
+    let mgr = manager_over(backend.clone()).await;
+    hook.answer(Answer::AcceptThenFail(3));
+    mgr.start_pipeline(pg_spec_as(
+        "pgchunked",
+        port,
+        "chunked",
+        "",
+        &hooks_yaml(&[("hook", &hook.url, true)]),
+        "",
+    ))
+    .await?;
+    until_status(&mgr, "pgchunked", "failed").await;
+    let first = control(&backend, "pg-src").await.expect("a generation");
+    assert!(!completed(&first), "interrupted");
+
+    hook.answer(Answer::Accept);
+    mgr.resume("pgchunked").await.unwrap();
+    every_row_arrives(&mgr, "pgchunked", &hook).await;
+    let done = until_control(&backend, "pg-src", completed).await;
+    assert_eq!(done.snapshot_chain, first.snapshot_chain, "one chain");
+    assert_eq!(done.generation, first.generation, "resumed, not replaced");
+
+    restart(&mgr, "pgchunked").await;
     let reads = hook.snapshot_reads();
     pg_insert(port, ROWS + 1).await;
     hook.until_accepted(ROWS + 1).await;

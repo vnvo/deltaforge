@@ -1480,6 +1480,12 @@ pub(crate) fn encode_slot_cursor(
     format!("{SLOT_CURSOR_TAG}{}:{}", to_hex(&sum), to_hex(&payload))
 }
 
+/// The `slot_list` cursor of the scan over `ns` and `prefix` that continues
+/// strictly after `key` (as if a page had ended at `key`).
+pub fn slot_cursor_after(ns: &str, prefix: Option<&str>, key: &str) -> String {
+    encode_slot_cursor(ns, prefix.unwrap_or(""), key)
+}
+
 /// Decode and validate a `slot_list` cursor against the current `(ns, normalized
 /// prefix)`, returning the exclusive last key. A token that does not parse or whose
 /// checksum fails is [`SlotError::MalformedCursor`]; a well-formed token bound to a

@@ -219,7 +219,8 @@ pub(crate) fn classify_mysql_checkpoint(
 ) -> Result<MyResumePosition, String> {
     match crate::snapshot_position::classify::<MySqlCheckpoint>(raw)? {
         crate::snapshot_position::Classified::Incomplete(_)
-        | crate::snapshot_position::Classified::Adopted(_) => {
+        | crate::snapshot_position::Classified::Adopted(_)
+        | crate::snapshot_position::Classified::Progress(_) => {
             return Ok(MyResumePosition::Snapshot);
         }
         crate::snapshot_position::Classified::Stream => {}
@@ -628,6 +629,17 @@ impl MySqlSource {
                     version,
                     control: Box::new(control),
                 }
+            }
+            // MySQL seals anchor generations only.
+            crate::snapshot_driver::Decided::Resume { control, .. } => {
+                return Err(SourceError::Incompatible {
+                    details: format!(
+                        "source {}: snapshot generation {} is a chunked one, \
+                         which this MySQL source does not run",
+                        self.id, control.generation
+                    )
+                    .into(),
+                });
             }
         };
         Ok((start, Some(inputs)))
@@ -4357,7 +4369,7 @@ mod my_completion_tests {
     fn a_completion_is_bound_to_its_chain_and_exact_anchor() {
         let anchor = at("1-5");
         let state = |raw: &[u8]| {
-            sink_state(&MyOrder, Some(raw), "ch", 4, Some(&anchor))
+            sink_state(&MyOrder, Some(raw), "ch", 4, Some(&anchor), false)
         };
         assert_eq!(state(&marked("1-5", "ch", 4)), SinkState::AtOrPast);
         assert_eq!(state(&marked("1-5", "ch", 3)), SinkState::Behind);

@@ -153,7 +153,7 @@ fn migrate_log_indexes(conn: &Connection) -> Result<bool> {
         return Ok(false);
     }
     let started = std::time::Instant::now();
-    let tx = conn.unchecked_transaction()?;
+    let tx = write_tx(conn)?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS df_log_stream ON df_log(ns, key, seq, capture_id);
          DROP INDEX IF EXISTS df_log_capture_long;",
@@ -219,6 +219,17 @@ fn migrate_df_log_columns(conn: &Connection) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A transaction that may write: it takes the write lock when it begins.
+/// SQLite waits (`busy_timeout`) for a lock another connection holds (the
+/// checkpointer's WAL restart) only for a transaction that holds none yet; a
+/// deferred transaction that read first fails at once when it writes.
+fn write_tx(conn: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(
+        conn,
+        rusqlite::TransactionBehavior::Immediate,
+    )
 }
 
 /// Lazily create the metadata row for a stream, initializing `head_seq` from the
@@ -1039,7 +1050,7 @@ impl StorageBackend for SqliteStorageBackend {
         let key = key.to_string();
         let value = value.to_vec();
         db!(self, move |conn: &Connection| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_tx(conn)?;
             tx.execute(
                 "INSERT INTO df_log(ns, key, val, ts, ts_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
                 params![ns, key, value, now_secs(), now_ms()],
@@ -1124,7 +1135,7 @@ impl StorageBackend for SqliteStorageBackend {
         let value = value.to_vec();
         db!(self, move |conn: &Connection| {
             let digest = content_digest(&value);
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_tx(conn)?;
             ensure_log_meta(&tx, &ns, &key)?;
             let existing = find_capture(&tx, &ns, &key, &capture_id)?;
             if let Some((seq, val, ch)) = existing {
@@ -1170,7 +1181,7 @@ impl StorageBackend for SqliteStorageBackend {
         let key = key.to_string();
         let fail_flag = Arc::clone(&self.fail_truncate_after_delete);
         db!(self, move |conn: &Connection| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_tx(conn)?;
             ensure_log_meta(&tx, &ns, &key)?;
 
             // (seq, byte_len, ts_ms) ascending by seq. ts_ms falls back to ts*1000
@@ -1278,7 +1289,7 @@ impl StorageBackend for SqliteStorageBackend {
         let ns = ns.to_string();
         let key = key.to_string();
         db!(self, move |conn: &Connection| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = write_tx(conn)?;
             ensure_log_meta(&tx, &ns, &key)?;
             let (mvfs, head): (i64, i64) = tx.query_row(
                 "SELECT min_valid_from_seq, head_seq FROM df_log_meta WHERE ns=?1 AND key=?2",
@@ -1966,6 +1977,35 @@ mod tests {
         .unwrap();
         ensure_log_meta(&conn, "n", "k").unwrap();
         assert_eq!(row(&conn), (2, 9), "an existing row is untouched");
+    }
+
+    /// A transaction that reads, then writes, waits for another connection's
+    /// write lock (the checkpointer's WAL restart holds it) instead of
+    /// failing at once: SQLite does not wait on behalf of a transaction that
+    /// already read.
+    #[tokio::test]
+    async fn a_read_then_write_waits_for_another_connections_write_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "df_busy_{}_{}.db",
+            now_ms(),
+            std::process::id()
+        ));
+        let be = SqliteStorageBackend::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        // No meta row yet: reading the stream's meta creates it.
+        let meta = be.log_stream_meta("journal", "fresh").await;
+        release.join().unwrap();
+        drop(be);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let meta = meta.unwrap();
+        assert_eq!((meta.head_seq, meta.len), (0, 0));
     }
 
     /// An old-format df_log (no replay columns, no metadata, no capture index) with

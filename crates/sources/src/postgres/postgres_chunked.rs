@@ -1,0 +1,1424 @@
+//! Chunked snapshot generations (PostgreSQL).
+//!
+//! Each planned table is read in key-ordered chunks while the replication
+//! stream runs. A chunk is read in its own short REPEATABLE READ READ ONLY
+//! transaction on the reader's connection: the transaction's snapshot
+//! (`pg_current_snapshot()`), the rows (`key > last key ORDER BY key LIMIT
+//! chunk_size`), then `H`, the WAL position after the read. No lock, no
+//! write and no exported view on the source.
+//!
+//! Before the chunk is asked for, the replication loop opens the chunk's
+//! window on the table: from then on it records, per transaction it decodes,
+//! the keys that transaction changed in the table (by the key columns'
+//! output text, as pgoutput sends them). The chunk is emitted once the
+//! stream stands at a transaction boundary at or past `H`, without the rows
+//! whose keys a transaction invisible to the chunk's snapshot changed:
+//!
+//! - every transaction visible to the snapshot committed before it, so
+//!   before `H`: its effects are in the chunk, and its own events, all
+//!   decoded before the chunk is emitted, carry the same state or an older
+//!   one, which the chunk rows follow;
+//! - every invisible transaction committed after the snapshot, so after the
+//!   window opened: decoded before the chunk is emitted, its keys are
+//!   dropped from the chunk (its events carry the newer state); decoded
+//!   after, its events follow the chunk rows.
+//!
+//! So a consumer never sees a key go back to an older state. A transaction
+//! that changed the table without a usable key (a truncate, a Relation
+//! message, a key column sent unchanged) makes the chunk unusable when it is
+//! invisible: the chunk is read again, as it is when the recorded keys pass
+//! `max_window_keys` or the stream reconnects.
+//!
+//! Every position emitted while the generation runs carries its progress
+//! (`snapshot_progress`: the cursor and the chunk order `seq`), so a restart
+//! resumes at the sinks' lowest progress (see `ChunkedResume`).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use anyhow::{Context, anyhow, bail};
+use deltaforge_core::{
+    Barrier, BarrierKind, CheckpointMeta, Event, SourceBoundary, SourceError,
+    SourceItem,
+};
+use pgwire_replication::Lsn;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use super::postgres_decode::TupleValue;
+use super::postgres_errors::LoopControl;
+use super::postgres_identity::quote_ident;
+use super::postgres_object::RelationColumn;
+use super::postgres_schema_loader::PostgresSchemaLoader;
+use super::postgres_snapshot::{IdentitySpec, RowBuilder, SnapshotRead};
+use super::{PgAnchor, PostgresCheckpoint, RunCtx};
+use crate::durable_checkpoint::{DurableWatermark, WmPos};
+use crate::snapshot_generation::PersistedLineage;
+use crate::snapshot_position::{ChunkCursor, PROGRESS_FORMAT, Progress};
+use crate::snapshot_queue::{PlanItem, QueueStore, State, Stored};
+
+/// One key: each key column's output text (`None`: NULL).
+pub(crate) type Key = Vec<Option<String>>;
+
+/// How often one chunk is read again in a row before a warning.
+const RETRY_WARN_EVERY: u64 = 20;
+
+/// Consecutive reader failures before the source stops.
+const MAX_READER_FAILURES: u32 = 10;
+
+// ============================================================================
+// Visibility
+// ============================================================================
+
+/// A transaction snapshot (`pg_current_snapshot()`): which transactions
+/// were committed for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct XidSnapshot {
+    xmax: u32,
+    xip: HashSet<u32>,
+}
+
+impl XidSnapshot {
+    /// Parse `xmin:xmax:xip,...` (64-bit transaction ids; the stream
+    /// carries their low 32 bits).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.trim().splitn(3, ':');
+        let _xmin: u64 = parts.next()?.parse().ok()?;
+        let xmax: u64 = parts.next()?.parse().ok()?;
+        let xip = match parts.next()? {
+            "" => HashSet::new(),
+            list => list
+                .split(',')
+                .map(|x| x.parse::<u64>().ok().map(|x| x as u32))
+                .collect::<Option<HashSet<u32>>>()?,
+        };
+        Some(Self {
+            xmax: xmax as u32,
+            xip,
+        })
+    }
+
+    /// Whether the decoded transaction `xid` (committed: the stream decodes
+    /// committed transactions only) is visible in this snapshot: before
+    /// `xmax`, modulo 2^32, and not in progress when it was taken.
+    pub(crate) fn visible(&self, xid: u32) -> bool {
+        (xid.wrapping_sub(self.xmax) as i32) < 0 && !self.xip.contains(&xid)
+    }
+}
+
+// ============================================================================
+// The window
+// ============================================================================
+
+/// What the stream changed in one table while a chunk of it was open.
+#[derive(Debug)]
+pub(crate) struct Window {
+    id: u64,
+    schema: String,
+    table: String,
+    key_cols: Vec<String>,
+    /// Per transaction: the keys it changed (`None`: it changed the table
+    /// without a usable key).
+    touched: HashMap<u32, Option<HashSet<Key>>>,
+    recorded: usize,
+    max_keys: usize,
+    /// More keys than `max_keys`, or a change outside any transaction.
+    unusable: bool,
+    /// Once the chunk was read: transactions visible to it are not recorded.
+    snapshot: Option<XidSnapshot>,
+}
+
+impl Window {
+    pub(crate) fn new(
+        id: u64,
+        schema: &str,
+        table: &str,
+        key_cols: Vec<String>,
+        max_keys: usize,
+    ) -> Self {
+        Self {
+            id,
+            schema: schema.to_string(),
+            table: table.to_string(),
+            key_cols,
+            touched: HashMap::new(),
+            recorded: 0,
+            max_keys,
+            unusable: false,
+            snapshot: None,
+        }
+    }
+
+    fn is(&self, schema: &str, table: &str) -> bool {
+        self.schema == schema && self.table == table
+    }
+
+    /// Transaction `xid` changed `key` (`None`: without a usable key).
+    pub(crate) fn note(&mut self, xid: Option<u32>, key: Option<Key>) {
+        let Some(xid) = xid else {
+            self.unusable = true;
+            return;
+        };
+        if self.snapshot.as_ref().is_some_and(|s| s.visible(xid)) {
+            return;
+        }
+        let entry = self
+            .touched
+            .entry(xid)
+            .or_insert_with(|| Some(HashSet::new()));
+        match (entry, key) {
+            (Some(keys), Some(key)) => {
+                if keys.insert(key) {
+                    self.recorded += 1;
+                    if self.recorded > self.max_keys {
+                        self.unusable = true;
+                    }
+                }
+            }
+            (entry, None) => *entry = None,
+            (None, Some(_)) => {}
+        }
+    }
+
+    /// The chunk was read with `snapshot`: forget what it already shows.
+    fn read_with(&mut self, snapshot: &XidSnapshot) {
+        self.touched.retain(|xid, _| !snapshot.visible(*xid));
+        self.snapshot = Some(snapshot.clone());
+    }
+
+    /// Which of the chunk's rows (by key, in order) may be emitted: `None`
+    /// when the chunk cannot be kept and is read again.
+    pub(crate) fn keep(
+        &self,
+        snapshot: &XidSnapshot,
+        keys: &[Key],
+    ) -> Option<Vec<bool>> {
+        if self.unusable {
+            return None;
+        }
+        let mut dropped: HashSet<&Key> = HashSet::new();
+        for (xid, changed) in &self.touched {
+            if snapshot.visible(*xid) {
+                continue;
+            }
+            dropped.extend(changed.as_ref()?.iter());
+        }
+        Some(keys.iter().map(|k| !dropped.contains(k)).collect())
+    }
+}
+
+/// The key of a decoded tuple, by the relation's column names: `None` when
+/// a key column is missing or not sent as text.
+fn tuple_key(
+    columns: &[RelationColumn],
+    values: &[TupleValue<'_>],
+    key_cols: &[String],
+) -> Option<Key> {
+    key_cols
+        .iter()
+        .map(|k| {
+            let i = columns.iter().position(|c| c.name == *k)?;
+            match values.get(i)? {
+                TupleValue::Null => Some(None),
+                TupleValue::Text(b) => {
+                    Some(Some(String::from_utf8(b.to_vec()).ok()?))
+                }
+                TupleValue::Unchanged | TupleValue::Binary => None,
+            }
+        })
+        .collect()
+}
+
+/// A row change the stream decoded: record its keys in the open window of
+/// its table.
+pub(crate) fn note_change(
+    ctx: &mut RunCtx,
+    relation_id: u32,
+    tuples: &[&[TupleValue<'_>]],
+) {
+    let Some(driver) = ctx.chunked.as_mut() else {
+        return;
+    };
+    let Some(window) = driver.window_mut() else {
+        return;
+    };
+    let Some(relation) = ctx.relation_map.get(&relation_id) else {
+        return;
+    };
+    if !window.is(&relation.schema, &relation.table) {
+        return;
+    }
+    let xid = ctx.current_tx_id;
+    for values in tuples {
+        let key = tuple_key(&relation.columns, values, &window.key_cols);
+        window.note(xid, key);
+    }
+}
+
+/// The stream changed table `schema.table` in a way no key describes (a
+/// truncate, a changed Relation).
+pub(crate) fn note_table(ctx: &mut RunCtx, schema: &str, table: &str) {
+    let xid = ctx.current_tx_id;
+    if let Some(window) = ctx.chunked.as_mut().and_then(|d| d.window_mut())
+        && window.is(schema, table)
+    {
+        window.note(xid, None);
+    }
+}
+
+// ============================================================================
+// The reader
+// ============================================================================
+
+/// One chunk to read.
+pub(crate) struct ChunkRequest {
+    id: u64,
+    item: PlanItem,
+    after: Option<Key>,
+    limit: usize,
+}
+
+/// What the reader answered.
+pub(crate) struct ChunkResult {
+    id: u64,
+    outcome: Result<ChunkRead, anyhow::Error>,
+}
+
+/// What a failed read means for the generation.
+enum ReadFailure {
+    /// A classified failure (an incident, such as a value its type cannot
+    /// decode): reading again meets it again, so the source stops with it.
+    Stop(SourceError),
+    /// Anything else (a lost connection, a statement error): read again.
+    Retry(String),
+}
+
+fn read_failure(e: anyhow::Error) -> ReadFailure {
+    match e.downcast::<SourceError>() {
+        Ok(e) => ReadFailure::Stop(e),
+        Err(e) => ReadFailure::Retry(format!("{e:#}")),
+    }
+}
+
+/// One chunk, read.
+pub(crate) struct ChunkRead {
+    rows: Vec<Event>,
+    keys: Vec<Key>,
+    snapshot: XidSnapshot,
+    /// The WAL position after the read.
+    h: Lsn,
+    /// The key of the last row read (`None`: no row).
+    last: Option<Key>,
+    /// Fewer rows than asked: the table's end.
+    end: bool,
+}
+
+/// How one table is read, while its catalog stays the same.
+struct TableRead {
+    schema: String,
+    table: String,
+    /// The table's columns as `name:type oid:type modifier` (what the
+    /// builder decodes with).
+    columns: String,
+    builder: RowBuilder,
+    /// Each key column's payload position and type.
+    keys: Vec<(usize, String)>,
+}
+
+/// What the reader task needs.
+pub(crate) struct Reader {
+    pub dsn: crate::credentials::ProtectedDsn,
+    pub loader: PostgresSchemaLoader,
+    pub source_id: String,
+    pub pipeline: String,
+    pub tenant: String,
+    pub generation: u64,
+    pub lineage: PersistedLineage,
+    pub type_mapping: deltaforge_core::TypeMapping,
+}
+
+/// The catalog fingerprint of one table, as of the transaction's snapshot
+/// (empty: the table is gone).
+const COLUMNS_SQL: &str = "SELECT coalesce(string_agg(a.attname || ':' || \
+     a.atttypid::text || ':' || a.atttypmod::text, ',' ORDER BY a.attnum), '') \
+     FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 \
+     AND NOT a.attisdropped";
+
+/// The WAL position after a read: the insert position on a primary, the
+/// replay position on a standby (a transaction visible there is replayed).
+const H_SQL: &str = "SELECT (CASE WHEN pg_is_in_recovery() \
+     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_insert_lsn() END)::text";
+
+fn columns_of(schema: &super::PostgresTableSchema) -> String {
+    schema
+        .columns
+        .iter()
+        .map(|c| {
+            format!(
+                "{}:{}:{}",
+                c.name,
+                c.type_oid.unwrap_or_default(),
+                c.type_modifier.unwrap_or(-1)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl Reader {
+    /// Answer requests until the driver goes away.
+    pub(crate) async fn run(
+        self,
+        mut requests: mpsc::Receiver<ChunkRequest>,
+        results: mpsc::Sender<ChunkResult>,
+    ) {
+        let mut client: Option<tokio_postgres::Client> = None;
+        let mut database: Option<String> = None;
+        let mut table: Option<TableRead> = None;
+        while let Some(req) = requests.recv().await {
+            let outcome = self
+                .read(&mut client, &mut database, &mut table, &req)
+                .await;
+            if outcome.is_err() {
+                // A fresh connection next time.
+                client = None;
+            }
+            if results
+                .send(ChunkResult {
+                    id: req.id,
+                    outcome,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    async fn connect(&self) -> anyhow::Result<tokio_postgres::Client> {
+        let (client, conn) =
+            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
+                .await
+                .context("connect the chunk reader")?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                debug!(error = %e, "chunk reader connection ended");
+            }
+        });
+        // Values are read as their output text under the settings
+        // pgoutput's session pins too.
+        client
+            .batch_execute(&super::postgres_decode::pinned_session_sql())
+            .await
+            .context("pin the chunk reader's session")?;
+        Ok(client)
+    }
+
+    /// Load `item`'s table as it is now: its columns, decoder and keys.
+    async fn load(
+        &self,
+        client: &tokio_postgres::Client,
+        database: &str,
+        item: &PlanItem,
+    ) -> anyhow::Result<Option<TableRead>> {
+        let regclass = format!(
+            "{}.{}",
+            quote_ident(&item.qualifier),
+            quote_ident(&item.table)
+        );
+        let before: String =
+            client.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
+        if before.is_empty() {
+            return Ok(None);
+        }
+        let loaded = self
+            .loader
+            .reload_schema(&item.qualifier, &item.table)
+            .await
+            .map_err(|e| anyhow!("load the schema of {regclass}: {e}"))?;
+        let after: String =
+            client.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
+        let columns = columns_of(&loaded.schema);
+        if before != after || columns != after {
+            // Changed while it loaded: the next chunk loads it again.
+            return Ok(Some(TableRead {
+                schema: item.qualifier.clone(),
+                table: item.table.clone(),
+                columns: String::new(),
+                builder: self.builder(database, item, &loaded)?,
+                keys: Vec::new(),
+            }));
+        }
+        let identity: Vec<IdentitySpec> =
+            serde_json::from_value(item.identity.clone())
+                .context("the plan item's identity columns")?;
+        let mut keys = Vec::with_capacity(identity.len());
+        for spec in &identity {
+            let i = loaded
+                .schema
+                .columns
+                .iter()
+                .position(|c| c.name == spec.name)
+                .ok_or_else(|| {
+                    anyhow!("key column {:?} of {regclass} is gone", spec.name)
+                })?;
+            keys.push((i, loaded.schema.columns[i].data_type.clone()));
+        }
+        Ok(Some(TableRead {
+            schema: item.qualifier.clone(),
+            table: item.table.clone(),
+            columns,
+            builder: self.builder(database, item, &loaded)?,
+            keys,
+        }))
+    }
+
+    fn builder(
+        &self,
+        database: &str,
+        item: &PlanItem,
+        loaded: &super::postgres_schema_loader::LoadedSchema,
+    ) -> anyhow::Result<RowBuilder> {
+        Ok(RowBuilder {
+            read: Arc::new(SnapshotRead::of(&loaded.schema).with_context(
+                || format!("read plan for {}.{}", item.qualifier, item.table),
+            )?),
+            source_id: self.source_id.clone(),
+            type_mapping: self.type_mapping,
+            version: Some((loaded.fingerprint.to_string(), loaded.sequence)),
+            database: database.to_string(),
+            schema: item.qualifier.clone(),
+            table: item.table.clone(),
+            pipeline: self.pipeline.clone(),
+            tenant: self.tenant.clone(),
+            generation: self.generation,
+            lineage: self.lineage.clone(),
+            identity: serde_json::from_value(item.identity.clone())
+                .context("the plan item's identity columns")?,
+        })
+    }
+
+    async fn read(
+        &self,
+        client: &mut Option<tokio_postgres::Client>,
+        database: &mut Option<String>,
+        table: &mut Option<TableRead>,
+        req: &ChunkRequest,
+    ) -> anyhow::Result<ChunkRead> {
+        if client.is_none() {
+            *client = Some(self.connect().await?);
+        }
+        let c = client.as_ref().expect("connected");
+        if database.is_none() {
+            *database = Some(
+                c.query_one("SELECT current_database()::text", &[])
+                    .await?
+                    .get(0),
+            );
+        }
+        let db = database.as_deref().expect("read");
+        let regclass = format!(
+            "{}.{}",
+            quote_ident(&req.item.qualifier),
+            quote_ident(&req.item.table)
+        );
+        for _ in 0..5 {
+            let current = table.as_ref().filter(|t| {
+                t.schema == req.item.qualifier && t.table == req.item.table
+            });
+            if current.is_none() {
+                match self.load(c, db, &req.item).await? {
+                    Some(t) => *table = Some(t),
+                    // Dropped: nothing more to read.
+                    None => return gone(c).await,
+                }
+            }
+            let t = table.as_ref().expect("loaded");
+            c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
+            let read = self.read_in_transaction(c, t, &regclass, req).await;
+            match read {
+                Ok(Some(chunk)) => {
+                    c.batch_execute("COMMIT").await?;
+                    return Ok(chunk);
+                }
+                Ok(None) => {
+                    // The table's columns changed: load it again.
+                    c.batch_execute("ROLLBACK").await?;
+                    *table = None;
+                }
+                Err(e) => {
+                    let _ = c.batch_execute("ROLLBACK").await;
+                    return Err(e);
+                }
+            }
+        }
+        bail!("the columns of {regclass} keep changing while it is read")
+    }
+
+    /// In the open transaction: the snapshot, the table's columns as of it
+    /// (`Ok(None)`: not the ones `t` reads), the rows and `H`.
+    async fn read_in_transaction(
+        &self,
+        c: &tokio_postgres::Client,
+        t: &TableRead,
+        regclass: &str,
+        req: &ChunkRequest,
+    ) -> anyhow::Result<Option<ChunkRead>> {
+        let snapshot: String = c
+            .query_one("SELECT pg_current_snapshot()::text", &[])
+            .await?
+            .get(0);
+        let snapshot = XidSnapshot::parse(&snapshot)
+            .ok_or_else(|| anyhow!("unreadable snapshot {snapshot:?}"))?;
+        let columns: String =
+            c.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
+        if columns.is_empty() {
+            let h = h(c).await?;
+            return Ok(Some(ChunkRead {
+                rows: Vec::new(),
+                keys: Vec::new(),
+                snapshot,
+                h,
+                last: None,
+                end: true,
+            }));
+        }
+        if columns != t.columns {
+            return Ok(None);
+        }
+        let key_names: Vec<String> = t
+            .builder
+            .identity
+            .iter()
+            .map(|s| format!("t.{}", quote_ident(&s.name)))
+            .collect();
+        let order = key_names.join(", ");
+        let inner_order: Vec<String> = t
+            .builder
+            .identity
+            .iter()
+            .map(|s| quote_ident(&s.name))
+            .collect();
+        let (filter, params): (String, Vec<String>) = match &req.after {
+            None => (String::new(), Vec::new()),
+            Some(after) => {
+                let mut values = Vec::with_capacity(after.len());
+                let mut casts = Vec::with_capacity(after.len());
+                for (n, (v, (_, ty))) in after.iter().zip(&t.keys).enumerate() {
+                    let v = v.clone().ok_or_else(|| {
+                        anyhow!(
+                            "{regclass}: a NULL key column cannot order the \
+                             chunked snapshot (use strategy anchor)"
+                        )
+                    })?;
+                    values.push(v);
+                    casts.push(format!("${}::text::{ty}", n + 1));
+                }
+                (
+                    format!(
+                        "WHERE ({}) > ({})",
+                        inner_order.join(", "),
+                        casts.join(", ")
+                    ),
+                    values,
+                )
+            }
+        };
+        let sql = format!(
+            "SELECT {}{} FROM (SELECT * FROM {regclass} {filter} ORDER BY {} \
+             LIMIT {}) t ORDER BY {order}",
+            t.builder.read.payload,
+            t.builder.identity_suffix(),
+            inner_order.join(", "),
+            req.limit,
+        );
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+            .iter()
+            .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+            .collect();
+        let rows = c
+            .query(&sql, &refs)
+            .await
+            .with_context(|| format!("read a chunk of {regclass}"))?;
+        let h = h(c).await?;
+        let mut events = Vec::with_capacity(rows.len());
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let key = t
+                .keys
+                .iter()
+                .map(|(i, _)| {
+                    row.try_get::<_, Option<&str>>(*i)
+                        .map(|v| v.map(str::to_string))
+                })
+                .collect::<Result<Key, _>>()
+                .context("read the key columns")?;
+            events.push(t.builder.build_event(row)?);
+            keys.push(key);
+        }
+        Ok(Some(ChunkRead {
+            end: rows.len() < req.limit,
+            last: keys.last().cloned(),
+            rows: events,
+            keys,
+            snapshot,
+            h,
+        }))
+    }
+}
+
+async fn h(c: &tokio_postgres::Client) -> anyhow::Result<Lsn> {
+    let text: Option<String> = c.query_one(H_SQL, &[]).await?.get(0);
+    let text = text.ok_or_else(|| anyhow!("no WAL position"))?;
+    Lsn::parse(&text).map_err(|e| anyhow!("WAL position {text:?}: {e}"))
+}
+
+/// A dropped table: an empty last chunk, at the current position.
+async fn gone(c: &tokio_postgres::Client) -> anyhow::Result<ChunkRead> {
+    c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let snapshot: String = c
+        .query_one("SELECT pg_current_snapshot()::text", &[])
+        .await?
+        .get(0);
+    let h = h(c).await?;
+    c.batch_execute("COMMIT").await?;
+    Ok(ChunkRead {
+        rows: Vec::new(),
+        keys: Vec::new(),
+        snapshot: XidSnapshot::parse(&snapshot)
+            .ok_or_else(|| anyhow!("unreadable snapshot {snapshot:?}"))?,
+        h,
+        last: None,
+        end: true,
+    })
+}
+
+// ============================================================================
+// The driver
+// ============================================================================
+
+enum Phase {
+    /// No chunk asked for.
+    Idle,
+    /// A chunk asked for; its window open.
+    Waiting(Window),
+    /// A chunk read; emitted once the stream passes its `H`.
+    Ready(Window, ChunkRead),
+}
+
+/// What the driver starts from.
+pub(crate) struct ChunkedStart {
+    pub queue: QueueStore,
+    pub chain: String,
+    pub generation: u64,
+    pub run: String,
+    pub lineage: PersistedLineage,
+    pub anchor: PgAnchor,
+    pub cursor: ChunkCursor,
+    pub seq: u64,
+    /// No chunk is emitted before the stream reaches it.
+    pub hold: Lsn,
+    pub chunk_size: usize,
+    pub max_window_keys: usize,
+    pub page_size: usize,
+    pub reader: Reader,
+    /// Held while the generation reads (its connections).
+    pub permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+    /// Run once the rows are produced and the terminal is sent (the
+    /// completion watch).
+    pub on_terminal: Box<dyn FnOnce() + Send>,
+}
+
+/// A running chunked generation, driven by the replication loop.
+pub(crate) struct ChunkDriver {
+    queue: QueueStore,
+    chain: String,
+    generation: u64,
+    run: String,
+    lineage: PersistedLineage,
+    anchor: PgAnchor,
+    anchor_lsn: u64,
+    cursor: ChunkCursor,
+    seq: u64,
+    hold: Lsn,
+    chunk_size: usize,
+    max_window_keys: usize,
+    page_size: usize,
+    requests: mpsc::Sender<ChunkRequest>,
+    next_id: u64,
+    phase: Phase,
+    /// The plan item being read, and the ones after it (paged).
+    current: Option<(String, PlanItem)>,
+    pending: VecDeque<(String, PlanItem)>,
+    page_after: Option<String>,
+    pages_done: bool,
+    plan_started: bool,
+    retries: u64,
+    reader_failures: u32,
+    reader: tokio::task::JoinHandle<()>,
+    _permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+    /// Behind a mutex only so the driver is `Sync`.
+    on_terminal: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    rows: u64,
+    done: bool,
+}
+
+impl Drop for ChunkDriver {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+impl ChunkDriver {
+    /// Start the reader; the results come on the returned receiver, which
+    /// the replication loop hands to [`on_result`].
+    pub(crate) fn start(
+        s: ChunkedStart,
+    ) -> anyhow::Result<(Self, mpsc::Receiver<ChunkResult>)> {
+        let anchor_lsn = crate::durable_checkpoint::parse_lsn(&s.anchor.lsn)
+            .ok_or_else(|| anyhow!("invalid anchor {:?}", s.anchor.lsn))?;
+        let (req_tx, req_rx) = mpsc::channel(1);
+        let (res_tx, res_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(s.reader.run(req_rx, res_tx));
+        Ok((
+            Self {
+                queue: s.queue,
+                chain: s.chain,
+                generation: s.generation,
+                run: s.run,
+                lineage: s.lineage,
+                anchor: s.anchor,
+                anchor_lsn,
+                cursor: s.cursor,
+                seq: s.seq,
+                hold: s.hold,
+                chunk_size: s.chunk_size.max(1),
+                max_window_keys: s.max_window_keys.max(1),
+                page_size: s.page_size.max(1),
+                requests: req_tx,
+                next_id: 0,
+                phase: Phase::Idle,
+                current: None,
+                pending: VecDeque::new(),
+                page_after: None,
+                pages_done: false,
+                plan_started: false,
+                retries: 0,
+                reader_failures: 0,
+                reader,
+                _permits: s.permits,
+                on_terminal: std::sync::Mutex::new(Some(s.on_terminal)),
+                rows: 0,
+                done: false,
+            },
+            res_rx,
+        ))
+    }
+
+    fn window_mut(&mut self) -> Option<&mut Window> {
+        match &mut self.phase {
+            Phase::Waiting(w) | Phase::Ready(w, _) => Some(w),
+            Phase::Idle => None,
+        }
+    }
+
+    /// The progress members every position carries while the generation
+    /// runs.
+    pub(crate) fn members(&self) -> Arc<str> {
+        Arc::from(
+            Progress {
+                format: PROGRESS_FORMAT,
+                snapshot_chain: self.chain.clone(),
+                generation: self.generation,
+                anchor: self.anchor.clone(),
+                seq: self.seq,
+                cursor: self.cursor.clone(),
+            }
+            .members(),
+        )
+    }
+
+    /// The watermark of a position at `lsn` of this generation.
+    pub(crate) fn watermark(&self, lsn: Lsn, completed: bool) -> Arc<[u8]> {
+        self.watermark_at(lsn, self.seq, completed)
+    }
+
+    fn watermark_at(&self, lsn: Lsn, seq: u64, completed: bool) -> Arc<[u8]> {
+        Arc::from(
+            DurableWatermark::new(
+                self.lineage.clone(),
+                WmPos::PgSnapshotProgress {
+                    snapshot_chain: self.chain.clone(),
+                    generation: self.generation,
+                    anchor: self.anchor_lsn,
+                    lsn: lsn.as_u64(),
+                    seq,
+                    completed,
+                },
+            )
+            .to_bytes(),
+        )
+    }
+
+    /// The next plan item to read, from the cursor on the first call.
+    async fn next_item(
+        &mut self,
+    ) -> anyhow::Result<Option<(String, PlanItem)>> {
+        if !self.plan_started {
+            self.plan_started = true;
+            if let Some(key) = self.cursor.item.clone() {
+                self.page_after =
+                    Some(self.queue.items_after(self.generation, &key));
+                if !self.cursor.item_done {
+                    let item =
+                        self.queue.item(&key).await?.ok_or_else(|| {
+                            anyhow!("the plan item {key} of the cursor is gone")
+                        })?;
+                    return Ok(Some((key, item)));
+                }
+            }
+        }
+        if self.pending.is_empty() && !self.pages_done {
+            let (items, next) = self
+                .queue
+                .items_page(
+                    self.generation,
+                    self.page_after.as_deref(),
+                    self.page_size,
+                )
+                .await?;
+            self.pages_done = next.is_none() || items.is_empty();
+            self.page_after = next;
+            self.pending.extend(items);
+        }
+        Ok(self.pending.pop_front())
+    }
+
+    fn after(&self, key: &str) -> Option<Key> {
+        match &self.cursor {
+            ChunkCursor {
+                item: Some(k),
+                after,
+                item_done: false,
+            } if k == key => after.clone(),
+            _ => None,
+        }
+    }
+
+    /// Ask for the next chunk, opening its window first.
+    fn request(&mut self) -> anyhow::Result<()> {
+        let (key, item) = self.current.clone().expect("an item is current");
+        let identity: Vec<IdentitySpec> =
+            serde_json::from_value(item.identity.clone())
+                .context("the plan item's identity columns")?;
+        self.next_id += 1;
+        let window = Window::new(
+            self.next_id,
+            &item.qualifier,
+            &item.table,
+            identity.into_iter().map(|s| s.name).collect(),
+            self.max_window_keys,
+        );
+        let req = ChunkRequest {
+            id: self.next_id,
+            after: self.after(&key),
+            item,
+            limit: self.chunk_size,
+        };
+        match self.requests.try_send(req) {
+            Ok(()) => {
+                self.phase = Phase::Waiting(window);
+                Ok(())
+            }
+            // The reader still has an earlier (stale) request: asked again
+            // at the next step.
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(anyhow!("the chunk reader stopped"))
+            }
+        }
+    }
+
+    /// A reconnect: the open chunk is read again (its result, if any, is
+    /// stale by its id).
+    pub(crate) fn discard(&mut self) {
+        if !matches!(self.phase, Phase::Idle) {
+            self.retries += 1;
+        }
+        self.phase = Phase::Idle;
+    }
+}
+
+/// The next reader result, if a generation runs (never otherwise).
+pub(crate) async fn recv(
+    rx: &mut Option<mpsc::Receiver<ChunkResult>>,
+) -> Option<ChunkResult> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn fail(e: impl std::fmt::Display) -> LoopControl {
+    LoopControl::Fail(SourceError::Other(anyhow!("chunked snapshot: {e}")))
+}
+
+/// A reader result.
+pub(crate) async fn on_result(
+    ctx: &mut RunCtx,
+    result: ChunkResult,
+) -> Result<(), LoopControl> {
+    let Some(d) = ctx.chunked.as_mut() else {
+        return Ok(());
+    };
+    let phase = std::mem::replace(&mut d.phase, Phase::Idle);
+    match phase {
+        Phase::Waiting(mut window) if window.id == result.id => {
+            match result.outcome {
+                Ok(read) => {
+                    debug!(
+                        source_id = %ctx.source_id,
+                        rows = read.rows.len(),
+                        h = %read.h,
+                        end = read.end,
+                        "chunk read"
+                    );
+                    d.reader_failures = 0;
+                    window.read_with(&read.snapshot);
+                    d.phase = Phase::Ready(window, read);
+                }
+                Err(e) => {
+                    let e = match read_failure(e) {
+                        ReadFailure::Stop(e) => {
+                            return Err(LoopControl::Fail(e));
+                        }
+                        ReadFailure::Retry(e) => e,
+                    };
+                    d.reader_failures += 1;
+                    if d.reader_failures >= MAX_READER_FAILURES {
+                        return Err(fail(format!(
+                            "the chunk reader failed {} times in a row: {e}",
+                            d.reader_failures
+                        )));
+                    }
+                    warn!(
+                        source_id = %ctx.source_id,
+                        error = %e,
+                        "chunk read failed; reading it again"
+                    );
+                }
+            }
+        }
+        other => d.phase = other,
+    }
+    step(ctx).await
+}
+
+/// Drive the generation: ask for a chunk when none is open, emit a read one
+/// once the stream passed it, finish after the last. Emits and finishes
+/// only at a transaction boundary.
+pub(crate) async fn step(ctx: &mut RunCtx) -> Result<(), LoopControl> {
+    let Some(mut d) = ctx.chunked.take() else {
+        return Ok(());
+    };
+    let r = drive(&mut d, ctx).await;
+    if !d.done {
+        ctx.chunked = Some(d);
+    } else {
+        ctx.progress_members = None;
+        ctx.refresh_stamp();
+    }
+    r
+}
+
+async fn drive(
+    d: &mut ChunkDriver,
+    ctx: &mut RunCtx,
+) -> Result<(), LoopControl> {
+    loop {
+        match &d.phase {
+            Phase::Waiting(_) => return Ok(()),
+            Phase::Idle => {
+                if d.current.is_none() {
+                    d.current = d.next_item().await.map_err(fail)?;
+                }
+                if d.current.is_some() {
+                    // Waiting, or still idle when the reader is busy.
+                    d.request().map_err(fail)?;
+                    return Ok(());
+                }
+                // Every item read: the terminal, at a boundary.
+                if !super::at_tx_boundary(ctx) {
+                    return Ok(());
+                }
+                return finish(d, ctx).await;
+            }
+            Phase::Ready(_, read) => {
+                if !super::at_tx_boundary(ctx) {
+                    return Ok(());
+                }
+                let pos = ctx.resume_lsn.max(ctx.sent_lsn);
+                if pos < read.h || pos < d.hold {
+                    debug!(
+                        source_id = %ctx.source_id,
+                        position = %pos,
+                        h = %read.h,
+                        hold = %d.hold,
+                        "chunk waits for the stream"
+                    );
+                    return Ok(());
+                }
+                let Phase::Ready(window, read) =
+                    std::mem::replace(&mut d.phase, Phase::Idle)
+                else {
+                    unreachable!("matched above");
+                };
+                emit(d, ctx, pos, &window, read).await?;
+            }
+        }
+    }
+}
+
+/// The control record must still show this run's running generation.
+async fn check_owner(d: &ChunkDriver) -> Result<(), LoopControl> {
+    match d.queue.read().await {
+        Ok(Some(Stored::Current { control, .. }))
+            if control.snapshot_chain == d.chain
+                && control.generation == d.generation
+                && control.run.as_deref() == Some(d.run.as_str())
+                && control.blocked.is_none()
+                && control.state == State::Running =>
+        {
+            Ok(())
+        }
+        Ok(other) => Err(LoopControl::Fail(SourceError::Incompatible {
+            details: format!(
+                "snapshot generation {} is no longer this run's: {other:?}",
+                d.generation
+            )
+            .into(),
+        })),
+        Err(e) => Err(fail(format!("read the snapshot control record: {e}"))),
+    }
+}
+
+/// The checkpoint of a position at `pos` (the stream's stamp and the
+/// generation's progress).
+fn checkpoint_at(ctx: &RunCtx, pos: Lsn) -> CheckpointMeta {
+    super::postgres_helpers::make_checkpoint_meta(
+        &pos,
+        None,
+        &ctx.stamp_members,
+    )
+}
+
+async fn emit(
+    d: &mut ChunkDriver,
+    ctx: &mut RunCtx,
+    pos: Lsn,
+    window: &Window,
+    read: ChunkRead,
+) -> Result<(), LoopControl> {
+    let Some(keep) = window.keep(&read.snapshot, &read.keys) else {
+        d.retries += 1;
+        if d.retries.is_multiple_of(RETRY_WARN_EVERY) {
+            warn!(
+                source_id = %ctx.source_id,
+                table = %format!("{}.{}", window.schema, window.table),
+                retries = d.retries,
+                "chunk changed while it was read; reading it again"
+            );
+        }
+        metrics::counter!(
+            "deltaforge_snapshot_chunk_retries_total",
+            "pipeline" => ctx.pipeline.clone(),
+            "source" => ctx.source_id.clone(),
+        )
+        .increment(1);
+        return Ok(());
+    };
+    check_owner(d).await?;
+    // Everything up to `pos` was received (a keepalive's position at a
+    // boundary): the stream resumes there.
+    if pos > ctx.resume_lsn {
+        ctx.resume_lsn = pos;
+    }
+    let (key, _) = d.current.clone().expect("an item is current");
+    d.seq += 1;
+    d.cursor = ChunkCursor {
+        item: Some(key),
+        after: read.last.clone().or_else(|| d.after_of_current()),
+        item_done: read.end,
+    };
+    ctx.progress_members = Some(d.members());
+    ctx.refresh_stamp();
+    let boundary = SourceBoundary {
+        checkpoint: checkpoint_at(ctx, pos),
+        durable_watermark: Some(d.watermark(pos, false)),
+    };
+    let mut rows: Vec<Event> = read
+        .rows
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(ev, k)| k.then_some(ev))
+        .collect();
+    let kept = rows.len() as u64;
+    let send = |item| async { ctx.tx.send(item).await };
+    match rows.pop() {
+        None => send(SourceItem::Boundary { boundary }).await,
+        Some(mut last) => {
+            last.set_boundary(boundary);
+            let mut r = Ok(());
+            for ev in rows {
+                r = send(SourceItem::event(ev)).await;
+                if r.is_err() {
+                    break;
+                }
+            }
+            if r.is_ok() {
+                r = send(SourceItem::event(last)).await;
+            }
+            r
+        }
+    }
+    .map_err(|_| fail("the output channel closed"))?;
+    d.rows += kept;
+    metrics::counter!(
+        "deltaforge_snapshot_rows_total",
+        deltaforge_core::table_metrics::with_table(
+            vec![metrics::Label::new("pipeline", ctx.pipeline.clone())],
+            deltaforge_core::table_metrics::for_pipeline(&ctx.pipeline)
+                .label(&format!("{}.{}", window.schema, window.table))
+                .as_ref(),
+        )
+    )
+    .increment(kept);
+    if read.end {
+        info!(
+            source_id = %ctx.source_id,
+            table = %format!("{}.{}", window.schema, window.table),
+            "snapshot table copied"
+        );
+        d.current = None;
+    }
+    Ok(())
+}
+
+impl ChunkDriver {
+    fn after_of_current(&self) -> Option<Key> {
+        let key = self.current.as_ref().map(|(k, _)| k.as_str())?;
+        self.after(key)
+    }
+}
+
+/// Every item read: `rows_produced`, then the terminal at the stream's
+/// position, then the completion watch.
+async fn finish(
+    d: &mut ChunkDriver,
+    ctx: &mut RunCtx,
+) -> Result<(), LoopControl> {
+    let (version, control) = match d.queue.read().await {
+        Ok(Some(Stored::Current { version, control })) => (version, *control),
+        other => {
+            return Err(fail(format!(
+                "the snapshot control record changed: {other:?}"
+            )));
+        }
+    };
+    let (_, produced) = d
+        .queue
+        .rows_produced(version, &control, &d.run)
+        .await
+        .map_err(|e| {
+            LoopControl::Fail(SourceError::Incompatible {
+                details: format!(
+                    "record the rows produced of snapshot generation {}: {e}",
+                    d.generation
+                )
+                .into(),
+            })
+        })?;
+    let pos = ctx.resume_lsn.max(ctx.sent_lsn);
+    if pos > ctx.resume_lsn {
+        ctx.resume_lsn = pos;
+    }
+    let stamp = ctx.active_stamp();
+    let completing = serde_json::to_vec(&PostgresCheckpoint {
+        lsn: pos.to_string(),
+        tx_id: None,
+        timeline: stamp.as_ref().map(|s| s.timeline),
+        chain: stamp.as_ref().map(|s| s.chain_id.clone()),
+        transition: stamp.as_ref().map(|s| s.transition),
+        snapshot_completed: Some(produced.generation),
+        snapshot_chain: Some(produced.snapshot_chain.clone()),
+    })
+    .expect("a checkpoint always serializes");
+    let boundary = SourceBoundary {
+        checkpoint: CheckpointMeta::from_vec(completing),
+        durable_watermark: Some(d.watermark_at(pos, d.seq + 1, true)),
+    };
+    ctx.tx
+        .send(SourceItem::Barrier {
+            barrier: Barrier {
+                kind: BarrierKind::Terminal,
+                boundary,
+            },
+        })
+        .await
+        .map_err(|_| fail("the output channel closed"))?;
+    info!(
+        source_id = %ctx.source_id,
+        generation = d.generation,
+        rows = d.rows,
+        position = %pos,
+        "chunked snapshot rows produced"
+    );
+    let f = d.on_terminal.lock().expect("not poisoned").take();
+    if let Some(f) = f {
+        f();
+    }
+    d.done = true;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(k: &str) -> Key {
+        vec![Some(k.to_string())]
+    }
+
+    fn snap(text: &str) -> XidSnapshot {
+        XidSnapshot::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_classified_read_failure_stops_and_others_are_read_again() {
+        let decode =
+            anyhow::Error::new(crate::incident_drafts::source_decode_failed(
+                "s", "public.t", "c", "int4[]", "bounds",
+            ))
+            .context("read chunk");
+        match read_failure(decode) {
+            ReadFailure::Stop(e) => assert!(
+                format!("{e:?}").contains("SourceDecodeFailed"),
+                "{e:?}"
+            ),
+            ReadFailure::Retry(e) => panic!("retried: {e}"),
+        }
+        match read_failure(anyhow!("connection reset")) {
+            ReadFailure::Retry(e) => assert!(e.contains("connection reset")),
+            ReadFailure::Stop(e) => panic!("stopped: {e:?}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_tells_committed_transactions_from_later_ones() {
+        let s = snap("100:105:101,103");
+        for (xid, visible) in [
+            (90, true),
+            (100, true),
+            (101, false),
+            (102, true),
+            (103, false),
+            (104, true),
+            (105, false),
+            (200, false),
+        ] {
+            assert_eq!(s.visible(xid), visible, "xid {xid}");
+        }
+        assert_eq!(snap("7:7:").xip.len(), 0);
+        assert!(XidSnapshot::parse("x:1:").is_none());
+        // 64-bit ids compare by their low 32 bits across the wrap.
+        let wrapped =
+            snap(&format!("{}:{}:", (1u64 << 32) + 5, (1u64 << 32) + 10));
+        assert!(wrapped.visible(9));
+        assert!(!wrapped.visible(10));
+        let near =
+            snap(&format!("{}:{}:", u32::MAX as u64 - 2, (1u64 << 32) + 2));
+        assert!(near.visible(u32::MAX - 1));
+        assert!(near.visible(1));
+        assert!(!near.visible(2));
+    }
+
+    #[test]
+    fn keys_changed_by_invisible_transactions_are_dropped() {
+        let mut w = Window::new(1, "public", "t", vec!["id".into()], 100);
+        // Before the read: one transaction the chunk sees, one it does not.
+        w.note(Some(102), Some(key("1")));
+        w.note(Some(110), Some(key("2")));
+        let s = snap("100:105:");
+        w.read_with(&s);
+        // After the read: only later transactions are recorded.
+        w.note(Some(103), Some(key("3")));
+        w.note(Some(111), Some(key("4")));
+        let keep = w
+            .keep(&s, &[key("1"), key("2"), key("3"), key("4"), key("5")])
+            .unwrap();
+        assert_eq!(keep, [true, false, true, false, true]);
+    }
+
+    #[test]
+    fn a_change_without_a_key_keeps_the_chunk_only_when_visible() {
+        let s = snap("100:105:101");
+        let mut w = Window::new(1, "public", "t", vec!["id".into()], 100);
+        w.note(Some(102), None);
+        assert!(w.keep(&s, &[key("1")]).is_some());
+        let mut w = Window::new(1, "public", "t", vec!["id".into()], 100);
+        w.note(Some(101), Some(key("1")));
+        w.note(Some(101), None);
+        assert!(w.keep(&s, &[key("1")]).is_none());
+        // Outside any transaction: never usable.
+        let mut w = Window::new(1, "public", "t", vec!["id".into()], 100);
+        w.note(None, Some(key("1")));
+        assert!(w.keep(&s, &[key("1")]).is_none());
+    }
+
+    #[test]
+    fn too_many_recorded_keys_read_the_chunk_again() {
+        let s = snap("100:100:");
+        let mut w = Window::new(1, "public", "t", vec!["id".into()], 2);
+        w.note(Some(200), Some(key("1")));
+        w.note(Some(200), Some(key("1")));
+        w.note(Some(201), Some(key("2")));
+        assert!(w.keep(&s, &[]).is_some());
+        w.note(Some(201), Some(key("3")));
+        assert!(w.keep(&s, &[]).is_none());
+    }
+
+    #[test]
+    fn a_tuple_key_is_its_key_columns_text() {
+        let cols = vec![
+            RelationColumn {
+                name: "a".into(),
+                type_oid: 23,
+                type_modifier: -1,
+                flags: 1,
+            },
+            RelationColumn {
+                name: "b".into(),
+                type_oid: 25,
+                type_modifier: -1,
+                flags: 0,
+            },
+        ];
+        let values = [TupleValue::Text(b"7"), TupleValue::Null];
+        let names =
+            |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            tuple_key(&cols, &values, &names(&["a"])),
+            Some(vec![Some("7".into())])
+        );
+        assert_eq!(
+            tuple_key(&cols, &values, &names(&["b", "a"])),
+            Some(vec![None, Some("7".into())])
+        );
+        let unchanged = [TupleValue::Unchanged, TupleValue::Null];
+        assert_eq!(tuple_key(&cols, &unchanged, &names(&["a"])), None);
+        assert_eq!(tuple_key(&cols, &values, &names(&["c"])), None);
+    }
+}

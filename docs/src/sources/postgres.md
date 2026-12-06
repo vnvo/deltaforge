@@ -323,10 +323,41 @@ Checkpoints are stored using the `id` field as the key.
 
 ## Snapshot (Initial Load)
 
+Two strategies ([Initial Snapshots](../snapshots.md#strategies)): `chunked`
+(the default) reads each table in chunks while logical replication runs;
+`anchor` reads every table in one exported snapshot before logical replication
+starts.
+
+### Chunked (default)
+
+The slot is created and the stream starts at its consistent point at once.
+Tables are read one at a time, in primary-key order, `chunk_size` rows per
+chunk, each chunk in its own `REPEATABLE READ READ ONLY` transaction on one
+reader connection: the transaction's snapshot (`pg_current_snapshot()`), the
+rows after the last key, then the WAL position after the read. No lock, no write
+and no exported snapshot is held on the source.
+
+The source holds a chunk until the stream reaches that WAL position at a
+transaction boundary, then emits its rows as `Op::Read` events, without every
+row whose key a transaction not visible to the chunk's snapshot changed (that
+transaction's own events carry the newer state). Changes the chunk already
+shows are delivered before its rows; later ones after them. So a consumer
+applying events in order never sees a row go back to an older state. A chunk
+whose table was truncated or changed in schema by such a transaction, or that
+saw more changed keys than `max_window_keys`, is read again.
+
+Every checkpoint carries the snapshot's progress (the table and the last key
+emitted), so the slot's WAL is released as the sinks commit, and a restart
+resumes at the last emitted chunk. Rows are compared by the key columns' text,
+which a NULL key cannot give: a table whose identity columns hold a NULL needs
+`strategy: anchor`.
+
+### Anchor
+
 DeltaForge performs a consistent initial snapshot using PostgreSQL's exported
 snapshot mechanism before starting logical replication.
 
-### How it works
+#### How it works
 
 DeltaForge anchors CDC at the replication slot's **consistent point** `C` - the
 LSN `pg_create_logical_replication_slot` returns when the slot is created - rather
@@ -361,18 +392,21 @@ source:
       - public.orders
     snapshot:
       mode: initial           # initial | always | never (default: never)
-      max_parallel_tables: 8  # tables snapshotted concurrently
-      chunk_size: 10000       # rows per chunk for integer-PK tables
+      strategy: chunked       # chunked | anchor (default: chunked)
+      chunk_size: 10000       # rows per chunk
+      max_parallel_tables: 8  # anchor: tables snapshotted concurrently
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `mode` | `never` | `initial`: run once if no checkpoint exists; `always`: re-snapshot on every restart; `never`: skip |
-| `max_parallel_tables` | `8` | Tables snapshotted concurrently |
-| `chunk_size` | `10000` | Rows per range chunk (integer PK tables only; others use ctid chunking) |
+| `strategy` | `chunked` | `chunked`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart |
+| `chunk_size` | `10000` | Rows per chunk (anchor: integer PK tables only; others use ctid chunking) |
+| `max_window_keys` | `100000` | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
+| `max_parallel_tables` | `8` | Anchor: tables snapshotted concurrently (chunked reads one table at a time) |
 | `discovery_page_size` | `1000` | Tables read per catalog query during discovery; also the most plan entries held in memory |
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
-| `max_anchor_age_secs` | `86400` | How long a generation may hold its anchor; blocks at the limit |
+| `max_anchor_age_secs` | `86400` | Anchor: how long a generation may hold its anchor; blocks at the limit |
 | `max_plan_bytes` / `max_plan_items` | 256 MiB / `1000000` | Bounds of the durable plan; blocks before sealing at either limit |
 
 ### Snapshot events
@@ -406,8 +440,12 @@ Re-snapshotting under this version records the safe anchor and resets the gauge 
 
 ### Resume after interruption
 
-An interrupted snapshot is **copied again in full** on the next restart, as a
-new [snapshot generation](../snapshots.md#generations) with a new anchor; it is
+A chunked snapshot **resumes** on the next restart in the same generation: the
+stream at the lowest sink's position, the copy after the last chunk that sink
+committed ([Restarts](../snapshots.md#restarts)).
+
+An anchor snapshot is **copied again in full** on the next restart, as a new
+[snapshot generation](../snapshots.md#generations) with a new anchor; it is
 never resumed table by table. When DeltaForge can prove it owns the now-inactive
 slot, it **re-anchors** (drops and recreates its slot for a fresh `C`).
 

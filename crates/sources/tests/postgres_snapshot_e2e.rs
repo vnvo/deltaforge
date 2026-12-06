@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use anyhow::Result;
 use checkpoints::{CheckpointStore, MemCheckpointStore};
-use deltaforge_config::{SnapshotCfg, SnapshotMode};
+use deltaforge_config::{SnapshotCfg, SnapshotMode, SnapshotStrategy};
 use deltaforge_core::{Event, Op, Source, SourceItem};
 
 mod test_common;
 use test_common::{
-    TEST_SINK, acked_channel, pg_admin_dsn, pg_drop_db, pg_setup,
-    snapshot_state,
+    TEST_SINK, acked_channel, committing_channel, pg_admin_dsn, pg_drop_db,
+    pg_setup, snapshot_state,
 };
 
 use ctor::dtor;
@@ -38,9 +38,12 @@ fn cleanup() {
 // Helpers
 // ============================================================================
 
+/// The anchor strategy (one read view at the slot's consistent point): the
+/// tests below that do not name a strategy test it.
 fn initial_cfg() -> SnapshotCfg {
     SnapshotCfg {
         mode: SnapshotMode::Initial,
+        strategy: SnapshotStrategy::Anchor,
         ..Default::default()
     }
 }
@@ -289,9 +292,8 @@ async fn pg_snapshot_parallel_tables() -> Result<()> {
         "snap_parallel",
         &["public.*"],
         SnapshotCfg {
-            mode: SnapshotMode::Initial,
             max_parallel_tables: 3,
-            ..Default::default()
+            ..initial_cfg()
         },
         test_common::make_storage_backend().await,
     )
@@ -337,10 +339,9 @@ async fn an_interrupted_generation_is_replaced_and_copied_in_full() -> Result<()
 
     let backend = test_common::make_storage_backend().await;
     let cfg = SnapshotCfg {
-        mode: SnapshotMode::Initial,
         max_parallel_tables: 1,
         chunk_size: 10,
-        ..Default::default()
+        ..initial_cfg()
     };
     let src = pg_source(
         &db,
@@ -1235,6 +1236,375 @@ async fn a_proven_hardened_legacy_snapshot_is_upgraded_in_place() -> Result<()>
         ckpt.get_raw(&progress_key(&src.id)).await?.is_none(),
         "the legacy progress is retired"
     );
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+// ============================================================================
+// Chunked strategy
+// ============================================================================
+
+fn chunked_cfg(chunk_size: usize) -> SnapshotCfg {
+    SnapshotCfg {
+        mode: SnapshotMode::Initial,
+        strategy: SnapshotStrategy::Chunked,
+        chunk_size,
+        ..Default::default()
+    }
+}
+
+/// An integer column of a row event's image.
+fn int_of(
+    row: Option<&deltaforge_core::CanonicalRow>,
+    col: &str,
+) -> Option<i64> {
+    let v = test_common::row_view(row?).get(col)?.clone();
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|x| x.parse().ok()))
+}
+
+/// What a consumer applying the events in order holds per key, and whether
+/// a key ever went back to an older state: every write gives its key a
+/// larger `v` than any before, so a state never follows a newer one, and a
+/// deleted key comes back only with a newer one.
+#[derive(Default)]
+struct Model {
+    rows: std::collections::BTreeMap<i64, i64>,
+    seen: std::collections::HashMap<i64, (i64, bool)>,
+    regressions: Vec<String>,
+    reads: usize,
+}
+
+impl Model {
+    fn apply(&mut self, ev: &Event) {
+        let key = int_of(ev.after.as_ref(), "id")
+            .or_else(|| int_of(ev.before.as_ref(), "id"));
+        let Some(id) = key else { return };
+        match ev.op {
+            Op::Delete => {
+                self.rows.remove(&id);
+                let e = self.seen.entry(id).or_insert((i64::MIN, true));
+                e.1 = true;
+            }
+            Op::Read | Op::Create | Op::Update => {
+                if ev.op == Op::Read {
+                    self.reads += 1;
+                }
+                let v = int_of(ev.after.as_ref(), "v").expect("v");
+                if let Some((max, deleted)) = self.seen.get(&id).copied()
+                    && (v < max || (v == max && deleted))
+                {
+                    self.regressions.push(format!(
+                        "{:?} of id {id} with v {v} after v {max} (deleted: \
+                         {deleted})",
+                        ev.op
+                    ));
+                }
+                let e = self.seen.entry(id).or_insert((v, false));
+                *e = (e.0.max(v), false);
+                self.rows.insert(id, v);
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn table_rows(
+    client: &tokio_postgres::Client,
+) -> Result<std::collections::BTreeMap<i64, i64>> {
+    Ok(client
+        .query("SELECT id::bigint, v FROM t", &[])
+        .await?
+        .iter()
+        .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
+        .collect())
+}
+
+/// Writes against `t` until stopped, each with a larger `v`: updates,
+/// deletes, inserts and multi-row transactions.
+fn spawn_writer(
+    dsn: String,
+    keys: i64,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<Result<u64>> {
+    tokio::spawn(async move {
+        let (client, conn) =
+            tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await?;
+        tokio::spawn(conn);
+        let mut writes = 0u64;
+        let mut v = 1_000_000i64;
+        let mut next_id = keys + 1;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            v += 1;
+            let id = 1 + (rand::random::<u64>() % keys as u64) as i64;
+            match rand::random::<u8>() % 10 {
+                0..=5 => {
+                    client
+                        .execute(
+                            "UPDATE t SET v = $2 WHERE id = $1",
+                            &[&id, &v],
+                        )
+                        .await?;
+                }
+                6 => {
+                    client
+                        .execute("DELETE FROM t WHERE id = $1", &[&id])
+                        .await?;
+                }
+                7 => {
+                    // Back, if deleted, with a newer state.
+                    client
+                        .execute(
+                            "INSERT INTO t (id, v) VALUES ($1, $2) \
+                             ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                            &[&id, &v],
+                        )
+                        .await?;
+                }
+                8 => {
+                    client
+                        .execute(
+                            "INSERT INTO t (id, v) VALUES ($1, $2)",
+                            &[&next_id, &v],
+                        )
+                        .await?;
+                    next_id += 1;
+                }
+                _ => {
+                    let other =
+                        1 + (rand::random::<u64>() % keys as u64) as i64;
+                    client
+                        .batch_execute(&format!(
+                            "BEGIN; UPDATE t SET v = {v} WHERE id = {id}; \
+                             UPDATE t SET v = {} WHERE id = {other}; COMMIT",
+                            v + 1
+                        ))
+                        .await?;
+                    v += 1;
+                }
+            }
+            writes += 1;
+        }
+        Ok(writes)
+    })
+}
+
+/// A table copied in chunks while it is updated, deleted from and inserted
+/// into: a consumer applying the events in order ends with every key at the
+/// table's state, and no key ever goes back to an older state.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_chunked_snapshot_never_goes_back_and_ends_at_the_source_state()
+-> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_chunked").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_chunked",
+        &["public.t"],
+        chunked_cfg(50),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = spawn_writer(pg_admin_dsn(&db).await, 2000, Arc::clone(&stop));
+    let mut model = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut writer = Some(writer);
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        match item {
+            Ok(Some(SourceItem::Event(ev))) => model.apply(&ev),
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => break,
+        }
+        // Writes run while the first half is copied.
+        if writer.is_some() && model.reads >= 1000 {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let writes = writer.take().unwrap().await??;
+            assert!(writes > 0);
+        }
+        let completed =
+            snapshot_state(&src.backend, &src.id).await.map(|s| s.0)
+                == Some("completed".into());
+        if writer.is_none()
+            && completed
+            && quiet
+            && model.rows == table_rows(&client).await?
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the consumer never reached the table's state (completed: \
+             {completed}, reads: {})",
+            model.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
+    assert_eq!(model.rows, table_rows(&client).await?);
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A chunked snapshot stopped part way resumes at the sink's progress in the
+/// same generation (no copy from the start), and the slot's WAL is released
+/// while it runs.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_interrupted_chunked_snapshot_resumes_at_its_progress() -> Result<()>
+{
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_chunked_resume").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 20000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_chunked_resume",
+        &["public.t"],
+        chunked_cfg(20),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let slot_flush = || async {
+        let lsn: Option<String> = client
+            .query_one(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots \
+                 WHERE slot_name = $1",
+                &[&src.slot],
+            )
+            .await
+            .ok()?
+            .get(0);
+        lsn
+    };
+
+    // Run 1: part of the table, with commits to the table while it runs,
+    // until the slot's position moved.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut first = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut start_flush = None;
+    let mut moved = false;
+    while first.reads < 600 || !moved {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => first.apply(&ev),
+            Ok(Some(_)) => {}
+            _ => panic!("run 1 ended after {} rows", first.reads),
+        }
+        if start_flush.is_none() {
+            start_flush = slot_flush().await;
+        }
+        if first.reads % 100 == 0 {
+            client
+                .execute("UPDATE t SET v = v + 1 WHERE id = 20000", &[])
+                .await?;
+            if let (Some(now), Some(start)) = (slot_flush().await, &start_flush)
+            {
+                moved = sources::durable_checkpoint::parse_lsn(&now)
+                    > sources::durable_checkpoint::parse_lsn(start);
+            }
+        }
+        assert!(
+            first.reads < 15_000,
+            "the slot's WAL is not released while the snapshot runs"
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    // What the channel still holds was delivered (its checkpoints may be
+    // committed): the consumer applies it too.
+    while let Some(item) = rx.recv().await {
+        if let SourceItem::Event(ev) = item {
+            first.apply(&ev);
+        }
+    }
+    assert_eq!(
+        snapshot_state(&backend, &src.id).await,
+        Some(("running".into(), 1))
+    );
+
+    // Run 2: the same generation, from the sink's progress.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut second = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) => second.apply(&ev),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("run 2 ended after {} rows", second.reads),
+            Err(_) => {
+                if snapshot_state(&backend, &src.id).await
+                    == Some(("completed".into(), 1))
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run 2 never completed"
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    let copied: std::collections::BTreeSet<i64> = first
+        .rows
+        .keys()
+        .chain(second.rows.keys())
+        .copied()
+        .collect();
+    let want: std::collections::BTreeSet<i64> = (1..=20000).collect();
+    let missing: Vec<i64> = want.difference(&copied).copied().collect();
+    let extra: Vec<i64> = copied.difference(&want).copied().collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "missing {} ({:?}..{:?}), extra {:?}; run 1 read {} (max id {:?}), \
+         run 2 read {} (min id {:?})",
+        missing.len(),
+        missing.first(),
+        missing.last(),
+        extra,
+        first.reads,
+        first.rows.keys().last(),
+        second.reads,
+        second.rows.keys().next()
+    );
+    assert!(
+        second.reads < 20000 - first.reads + 100,
+        "run 2 copied {} rows: it started over",
+        second.reads
+    );
+
     drop_slot(&client, &src).await;
     pg_drop_db(&db).await;
     Ok(())

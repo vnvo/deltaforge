@@ -276,8 +276,11 @@ fn pg_rotation_cfg(
         table_options: Default::default(),
         start_position: Default::default(),
         outbox: None,
+        // The anchor strategy: no snapshot row reaches the stream once it
+        // runs, so a test that stops reading leaves the stream unblocked.
         snapshot: SnapshotCfg {
             mode: SnapshotMode::Initial,
+            strategy: deltaforge_config::SnapshotStrategy::Anchor,
             ..Default::default()
         },
         on_schema_drift: OnSchemaDrift::Adapt,
@@ -426,8 +429,11 @@ async fn start_rotation_harness(
         registry_scope: sources::registry_scope::SharedRegistryScope::default(),
         backend: make_storage_backend().await,
         outbox_prefixes: AllowList::default(),
+        // The anchor strategy: no snapshot row reaches the stream once it
+        // runs, so a test that stops reading leaves the stream unblocked.
         snapshot_cfg: SnapshotCfg {
             mode: SnapshotMode::Initial,
+            strategy: deltaforge_config::SnapshotStrategy::Anchor,
             ..Default::default()
         },
         on_schema_drift: OnSchemaDrift::Adapt,

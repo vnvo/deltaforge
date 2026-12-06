@@ -100,6 +100,10 @@ pub const WATERMARK_VERSION_SNAPSHOT_CHAIN: u16 = 2;
 /// (`Incomparable`, the sink fails closed) rather than trusted.
 pub const WATERMARK_VERSION_MYSQL_GTID: u16 = 3;
 
+/// The version of chunked-snapshot watermarks ([`WmPos::PgSnapshotProgress`]):
+/// a release that does not know them refuses them.
+pub const WATERMARK_VERSION_CHUNKED: u16 = 4;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -146,6 +150,19 @@ pub enum WmPos {
     SnapshotSeq {
         snapshot_chain: String,
         generation: u64,
+        seq: u64,
+        completed: bool,
+    },
+    /// A position of a chunked PostgreSQL snapshot generation (its chunks
+    /// read while the stream runs): the stream position `lsn` (a commit or
+    /// keepalive boundary) and `seq`, the order of the chunks emitted at one
+    /// stream position. `anchor` is the generation's stream start;
+    /// `completed` marks its terminal.
+    PgSnapshotProgress {
+        snapshot_chain: String,
+        generation: u64,
+        anchor: u64,
+        lsn: u64,
         seq: u64,
         completed: bool,
     },
@@ -296,6 +313,7 @@ fn version_of(pos: &WmPos) -> u16 {
             WATERMARK_VERSION_SNAPSHOT_CHAIN
         }
         WmPos::MysqlGtid { .. } => WATERMARK_VERSION_MYSQL_GTID,
+        WmPos::PgSnapshotProgress { .. } => WATERMARK_VERSION_CHUNKED,
         _ => WATERMARK_VERSION,
     }
 }
@@ -698,6 +716,122 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
                 ..
             },
         ) => flip(start_vs_generation(cb, *start, ca, *g)),
+        (
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                anchor: aa,
+                lsn: la,
+                seq: sa,
+                completed: da,
+            },
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                anchor: ab,
+                lsn: lb,
+                seq: sb,
+                completed: db,
+            },
+        ) => {
+            if ca != cb {
+                return CheckpointOrder::Incomparable;
+            }
+            match ga.cmp(gb) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+                // One generation has one anchor.
+                std::cmp::Ordering::Equal if aa != ab => {
+                    CheckpointOrder::Incomparable
+                }
+                std::cmp::Ordering::Equal => match (la, sa).cmp(&(lb, sb)) {
+                    std::cmp::Ordering::Equal if da == db => {
+                        CheckpointOrder::Equal
+                    }
+                    std::cmp::Ordering::Equal => CheckpointOrder::Incomparable,
+                    std::cmp::Ordering::Less => CheckpointOrder::Before,
+                    std::cmp::Ordering::Greater => CheckpointOrder::After,
+                },
+            }
+        }
+        (
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: ca,
+                generation: start,
+                ..
+            },
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: cb,
+                generation: g,
+                ..
+            },
+        ) => start_vs_generation(ca, *start, cb, *g),
+        (
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: ca,
+                generation: g,
+                ..
+            },
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: cb,
+                generation: start,
+                ..
+            },
+        ) => flip(start_vs_generation(cb, *start, ca, *g)),
+        // Generations of one chain, whichever strategy copied them.
+        (
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::SnapshotSeq {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::SnapshotSeq {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::PgSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        // Every position between a chunked generation's anchor and its
+        // terminal is a progress position: a CDC position strictly after
+        // the anchor (incomplete) or after the terminal (completed) follows.
+        (
+            WmPos::PgSnapshotProgress {
+                anchor,
+                lsn,
+                completed,
+                ..
+            },
+            WmPos::PgLsn {
+                lsn: x,
+                commit_boundary: true,
+                ..
+            },
+        ) => progress_vs_cdc(*anchor, *lsn, *completed, *x),
+        (
+            WmPos::PgLsn {
+                lsn: x,
+                commit_boundary: true,
+                ..
+            },
+            WmPos::PgSnapshotProgress {
+                anchor,
+                lsn,
+                completed,
+                ..
+            },
+        ) => flip(progress_vs_cdc(*anchor, *lsn, *completed, *x)),
         // A completed chain generation precedes CDC of its lineage; an
         // incomplete one is never ordered against CDC.
         (WmPos::SnapshotSeq { completed, .. }, cdc) if is_cdc(cdc) => {
@@ -735,6 +869,38 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
         }
         // Any other cross-variant pairing cannot be ordered.
         _ => CheckpointOrder::Incomparable,
+    }
+}
+
+/// Positions of generations `ga` and `gb` of chains `ca` and `cb` copied by
+/// different strategies: ordered by generation within one chain; one
+/// generation has one strategy.
+fn chain_generations(ca: &str, ga: u64, cb: &str, gb: u64) -> CheckpointOrder {
+    if ca != cb {
+        return CheckpointOrder::Incomparable;
+    }
+    match ga.cmp(&gb) {
+        std::cmp::Ordering::Less => CheckpointOrder::Before,
+        std::cmp::Ordering::Greater => CheckpointOrder::After,
+        std::cmp::Ordering::Equal => CheckpointOrder::Incomparable,
+    }
+}
+
+/// A chunked generation's position (at `lsn`, anchored at `anchor`)
+/// against the CDC commit position `x`.
+fn progress_vs_cdc(
+    anchor: u64,
+    lsn: u64,
+    completed: bool,
+    x: u64,
+) -> CheckpointOrder {
+    let after = if completed { lsn } else { anchor.max(lsn) };
+    if x > after {
+        CheckpointOrder::Before
+    } else if completed && x < lsn {
+        CheckpointOrder::After
+    } else {
+        CheckpointOrder::Incomparable
     }
 }
 
@@ -809,6 +975,11 @@ pub fn generation_start(
     };
     match &prev.pos {
         WmPos::SnapshotSeq {
+            snapshot_chain,
+            generation: g,
+            ..
+        }
+        | WmPos::PgSnapshotProgress {
             snapshot_chain,
             generation: g,
             ..
@@ -1036,6 +1207,22 @@ pub fn watermark_identity(
         } => (
             "snapshot_generation_adopted",
             format!("chain {snapshot_chain} generation {generation}"),
+        ),
+        WmPos::PgSnapshotProgress {
+            snapshot_chain,
+            generation,
+            lsn,
+            seq,
+            completed,
+            ..
+        } => (
+            "pg_snapshot_progress",
+            format!(
+                "chain {snapshot_chain} generation {generation} lsn {:X}/{:X} \
+                 seq {seq} completed {completed}",
+                lsn >> 32,
+                lsn & 0xffff_ffff
+            ),
         ),
     };
     let canonical = deltaforge_core::canonical_json::canonical_json_bytes(
@@ -1888,6 +2075,101 @@ mod snapshot_chain_watermark_tests {
     }
 
     use CheckpointOrder::*;
+
+    fn progress(g: u64, lsn: u64, seq: u64, completed: bool) -> WmPos {
+        WmPos::PgSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: g,
+            anchor: 10,
+            lsn,
+            seq,
+            completed,
+        }
+    }
+
+    /// Both directions, checking antisymmetry.
+    fn o(a: &WmPos, b: &WmPos) -> CheckpointOrder {
+        let ab = order_positions(a, b);
+        assert_eq!(order_positions(b, a), flip(ab), "antisymmetric");
+        ab
+    }
+
+    #[test]
+    fn chunked_progress_orders_by_stream_position_then_seq() {
+        let x = progress(4, 20, 3, false);
+        assert_eq!(o(&x, &progress(4, 20, 3, false)), Equal);
+        assert_eq!(o(&x, &progress(4, 20, 4, false)), Before);
+        assert_eq!(o(&x, &progress(4, 21, 3, false)), Before);
+        assert_eq!(o(&x, &progress(4, 19, 9, false)), After);
+        assert_eq!(o(&x, &progress(4, 20, 3, true)), Incomparable);
+        assert_eq!(o(&x, &progress(4, 30, 4, true)), Before);
+        assert_eq!(o(&x, &progress(5, 1, 0, false)), Before);
+        // Another anchor of one generation, another chain.
+        let other_anchor = WmPos::PgSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: 4,
+            anchor: 11,
+            lsn: 20,
+            seq: 3,
+            completed: false,
+        };
+        assert_eq!(o(&x, &other_anchor), Incomparable);
+        let other_chain = WmPos::PgSnapshotProgress {
+            snapshot_chain: "d".into(),
+            generation: 4,
+            anchor: 10,
+            lsn: 20,
+            seq: 3,
+            completed: false,
+        };
+        assert_eq!(o(&x, &other_chain), Incomparable);
+    }
+
+    #[test]
+    fn chunked_progress_follows_its_start_and_precedes_cdc_after_it() {
+        let x = progress(4, 20, 3, false);
+        assert_eq!(o(&start("c", 4), &x), Before);
+        assert_eq!(o(&start("c", 5), &x), After);
+        assert_eq!(o(&start("d", 4), &x), Incomparable);
+        assert_eq!(o(&seq("c", 3, 9, true), &x), Before);
+        assert_eq!(o(&seq("c", 5, 0, false), &x), After);
+        assert_eq!(o(&seq("c", 4, 0, false), &x), Incomparable);
+        // Incomplete: CDC strictly after both the anchor and the position.
+        assert_eq!(o(&x, &cdc(21)), Before);
+        assert_eq!(o(&x, &cdc(20)), Incomparable);
+        assert_eq!(o(&x, &cdc(5)), Incomparable);
+        // The terminal: CDC after it follows, CDC before it precedes.
+        let t = progress(4, 30, 4, true);
+        assert_eq!(o(&t, &cdc(31)), Before);
+        assert_eq!(o(&t, &cdc(30)), Incomparable);
+        assert_eq!(o(&t, &cdc(25)), After);
+        // A sink in progress of a generation is in it.
+        let w = |pos: WmPos| DurableWatermark::new(lineage(), pos);
+        assert_eq!(
+            generation_start(Some(&w(x.clone())), &lineage(), "c", 4, None),
+            StartDecision::Already
+        );
+        assert_eq!(
+            generation_start(Some(&w(x)), &lineage(), "c", 5, None),
+            StartDecision::Move
+        );
+    }
+
+    #[test]
+    fn a_chunked_watermark_round_trips_with_its_own_version() {
+        let w = DurableWatermark::new(lineage(), progress(4, 20, 3, false));
+        assert_eq!(w.version, WATERMARK_VERSION_CHUNKED);
+        let raw = w.to_bytes();
+        assert_eq!(DurableWatermark::parse(&raw), Some(w));
+        let identity = watermark_identity(&raw).unwrap();
+        assert_eq!(identity.kind, "pg_snapshot_progress");
+        let mut v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        v["version"] = serde_json::json!(1);
+        assert_eq!(
+            DurableWatermark::parse(&serde_json::to_vec(&v).unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn a_chain_orders_its_generations_and_their_publish_order() {

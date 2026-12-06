@@ -141,7 +141,7 @@ impl SnapshotRead {
         })
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.decoder.columns.len()
     }
 }
@@ -944,18 +944,22 @@ impl TableWorker {
 
     fn reader(&self) -> RangeReader {
         RangeReader {
-            read: Arc::clone(self.read.as_ref().expect("set before any scan")),
-            source_id: self.source_id.clone(),
-            type_mapping: self.type_mapping,
-            version: self.version.clone(),
-            database: self.database.clone(),
-            schema: self.schema.clone(),
-            table: self.table.clone(),
-            pipeline: self.pipeline.clone(),
-            tenant: self.tenant.clone(),
-            generation: self.generation,
-            lineage: self.lineage.clone(),
-            identity: self.identity.clone(),
+            rows: RowBuilder {
+                read: Arc::clone(
+                    self.read.as_ref().expect("set before any scan"),
+                ),
+                source_id: self.source_id.clone(),
+                type_mapping: self.type_mapping,
+                version: self.version.clone(),
+                database: self.database.clone(),
+                schema: self.schema.clone(),
+                table: self.table.clone(),
+                pipeline: self.pipeline.clone(),
+                tenant: self.tenant.clone(),
+                generation: self.generation,
+                lineage: self.lineage.clone(),
+                identity: self.identity.clone(),
+            },
             publisher: Arc::clone(&self.publisher),
             cancel: self.cancel.clone(),
         }
@@ -1032,23 +1036,37 @@ impl TableWorker {
     }
 }
 
+/// Builds one table's snapshot events from scanned rows.
+pub(crate) struct RowBuilder {
+    pub(crate) read: Arc<SnapshotRead>,
+    pub(crate) source_id: String,
+    pub(crate) type_mapping: deltaforge_core::TypeMapping,
+    /// The registered schema version rows are read with (fingerprint,
+    /// registry sequence).
+    pub(crate) version: Option<(String, u64)>,
+    /// The database the table belongs to (`source.db`).
+    pub(crate) database: String,
+    pub(crate) schema: String,
+    pub(crate) table: String,
+    pub(crate) pipeline: String,
+    pub(crate) tenant: String,
+    pub(crate) generation: u64,
+    pub(crate) lineage: PersistedLineage,
+    pub(crate) identity: Vec<IdentitySpec>,
+}
+
 /// Reads PK ranges of one table and publishes each as a chunk.
 struct RangeReader {
-    read: Arc<SnapshotRead>,
-    source_id: String,
-    type_mapping: deltaforge_core::TypeMapping,
-    version: Option<(String, u64)>,
-    /// The database the table belongs to (`source.db`).
-    database: String,
-    schema: String,
-    table: String,
-    pipeline: String,
-    tenant: String,
-    generation: u64,
-    lineage: PersistedLineage,
-    identity: Vec<IdentitySpec>,
+    rows: RowBuilder,
     publisher: Arc<GenerationPublisher>,
     cancel: CancellationToken,
+}
+
+impl std::ops::Deref for RangeReader {
+    type Target = RowBuilder;
+    fn deref(&self) -> &RowBuilder {
+        &self.rows
+    }
 }
 
 impl RangeReader {
@@ -1116,12 +1134,20 @@ impl RangeReader {
 
 // Utility functions
 
-impl RangeReader {
+impl RowBuilder {
+    /// The `, t."col"...` identity columns a scan selects after the payload.
+    pub(crate) fn identity_suffix(&self) -> String {
+        identity_select_suffix(&self.identity)
+    }
+
     /// Build one snapshot event from a scanned row: its payload columns
     /// decoded by the schema version's decoder, its identity from the
     /// explicit native identity columns (never ctid). Shared by the table
     /// worker and its intra-table chunk tasks.
-    fn build_event(&self, row: &tokio_postgres::Row) -> Result<Event> {
+    pub(crate) fn build_event(
+        &self,
+        row: &tokio_postgres::Row,
+    ) -> Result<Event> {
         let width = self.read.width();
         let id = provisional_snapshot_id(
             row,

@@ -19,9 +19,14 @@ pub enum SnapshotMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum SnapshotStrategy {
-    /// One anchor: the tables are copied in read views opened at it, and
-    /// the stream continues from it. The only strategy.
+    /// Each table is read in key-ordered chunks, each in its own short read
+    /// view, while the change stream runs; every chunk is checked against
+    /// the stream before its rows are emitted. An interrupted snapshot
+    /// resumes at its last chunk. The default.
     #[default]
+    Chunked,
+    /// One anchor: the tables are copied in read views opened at it, and
+    /// the stream continues from it. An interrupted snapshot starts again.
     Anchor,
 }
 
@@ -32,10 +37,15 @@ pub struct SnapshotCfg {
     #[serde(default)]
     pub mode: SnapshotMode,
 
-    /// How the snapshot meets the change stream (`anchor`, the default and
-    /// only strategy).
+    /// How the snapshot meets the change stream: `chunked` (default) or
+    /// `anchor`.
     #[serde(default)]
     pub strategy: SnapshotStrategy,
+
+    /// Chunked strategy: the most row keys one chunk's check against the
+    /// stream may record. Past it the chunk is read again.
+    #[serde(default = "default_max_window_keys")]
+    pub max_window_keys: usize,
 
     /// Max tables snapshotted concurrently.
     /// Default: 8 (or table count if smaller).
@@ -110,6 +120,7 @@ impl Default for SnapshotCfg {
             intra_table_parallel: false,
             max_parallel_chunks: default_parallel_chunks(),
             strategy: SnapshotStrategy::default(),
+            max_window_keys: default_max_window_keys(),
             anchor_timeout_secs: default_anchor_timeout_secs(),
             discovery_page_size: default_discovery_page_size(),
             max_snapshot_connections: None,
@@ -143,6 +154,9 @@ fn default_chunk_size() -> usize {
 }
 fn default_parallel_chunks() -> usize {
     4
+}
+fn default_max_window_keys() -> usize {
+    100_000
 }
 fn default_anchor_timeout_secs() -> u64 {
     10
@@ -205,14 +219,14 @@ mod tests {
     }
 
     #[test]
-    fn the_strategy_is_anchor_and_nothing_else() {
+    fn the_strategy_is_chunked_unless_anchor_is_chosen() {
         let cfg: SnapshotCfg = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.strategy, SnapshotStrategy::Anchor);
+        assert_eq!(cfg.strategy, SnapshotStrategy::Chunked);
         let cfg: SnapshotCfg =
             serde_json::from_str(r#"{"strategy": "anchor"}"#).unwrap();
         assert_eq!(cfg.strategy, SnapshotStrategy::Anchor);
         assert!(
-            serde_json::from_str::<SnapshotCfg>(r#"{"strategy": "chunked"}"#)
+            serde_json::from_str::<SnapshotCfg>(r#"{"strategy": "other"}"#)
                 .is_err()
         );
     }

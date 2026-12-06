@@ -133,6 +133,16 @@ fn boundary_for_pg_commit(
     }
 }
 
+/// While a chunked snapshot generation runs, a commit or idle boundary's
+/// watermark is a position of that generation (lineage unknown: none).
+fn chunked_watermark(ctx: &RunCtx, boundary: &mut SourceBoundary, lsn: Lsn) {
+    if let Some(d) = &ctx.chunked
+        && boundary.durable_watermark.is_some()
+    {
+        boundary.durable_watermark = Some(d.watermark(lsn, false));
+    }
+}
+
 /// Whether a keepalive at `wal_end` becomes an idle checkpoint: enabled, the
 /// interval since the last one elapsed, the stream at a transaction boundary
 /// (everything received already handed to the coordinator) and the server
@@ -164,12 +174,13 @@ pub(super) fn idle_checkpoint_due(
 /// tables.
 async fn emit_idle_checkpoint(ctx: &mut RunCtx, wal_end: Lsn) {
     let checkpoint = make_checkpoint_meta(&wal_end, None, &ctx.stamp_members);
-    let boundary = boundary_for_pg_commit(
+    let mut boundary = boundary_for_pg_commit(
         ctx.system_identifier,
         &wal_end,
         None,
         checkpoint,
     );
+    chunked_watermark(ctx, &mut boundary, wal_end);
     if ctx.tx.send(SourceItem::Boundary { boundary }).await.is_ok() {
         ctx.resume_lsn = wal_end;
         counter!(
@@ -384,6 +395,12 @@ pub(super) async fn dispatch_event(
             if wal_end > ctx.last_lsn {
                 ctx.last_lsn = wal_end;
             }
+            // At a boundary, every transaction committed at or before the
+            // keepalive's position was received.
+            if super::at_tx_boundary(ctx) && wal_end > ctx.sent_lsn {
+                ctx.sent_lsn = wal_end;
+            }
+            super::postgres_chunked::step(ctx).await?;
             let now = std::time::Instant::now();
             if idle_checkpoint_due(
                 ctx.idle_checkpoint_interval,
@@ -436,12 +453,13 @@ pub(super) async fn dispatch_event(
                     ctx.current_tx_id,
                     &ctx.stamp_members,
                 );
-                let boundary = boundary_for_pg_commit(
+                let mut boundary = boundary_for_pg_commit(
                     ctx.system_identifier,
                     &end_lsn,
                     ctx.current_tx_id,
                     checkpoint,
                 );
+                chunked_watermark(ctx, &mut boundary, end_lsn);
                 let _ = ctx
                     .tx
                     .send(SourceItem::TxCommit {
@@ -456,6 +474,7 @@ pub(super) async fn dispatch_event(
             ctx.message_ordinal = 0;
             ctx.open_tx_events = 0;
             ctx.resume_lsn = end_lsn;
+            super::postgres_chunked::step(ctx).await?;
         }
         ReplicationEvent::StoppedAt { reached } => {
             info!(reached = %reached, "replication stopped at target LSN");
@@ -732,6 +751,9 @@ async fn handle_relation(
     else {
         return Ok(());
     };
+    // A Relation inside a chunk's window: the table's rows may be read
+    // under another schema than the stream's.
+    super::postgres_chunked::note_table(ctx, &schema, &table);
 
     if replica_identity != 'f' {
         warn!(
@@ -1254,6 +1276,13 @@ async fn handle_insert(
     let loaded = resolve_event_schema(ctx, relation_id).await?;
 
     let (values, _) = tuple(ctx, &qualified_name, &payload[5..])?;
+    if ctx.chunked.is_some() {
+        super::postgres_chunked::note_change(
+            ctx,
+            relation_id,
+            &[values.as_slice()],
+        );
+    }
     let after = decoder
         .decode_tuple(&values, Image::Other)
         .map_err(|e| decode_failed(ctx, &qualified_name, e))?;
@@ -1372,6 +1401,13 @@ async fn handle_update(
     };
 
     let loaded = resolve_event_schema(ctx, relation_id).await?;
+    if ctx.chunked.is_some() {
+        let mut changed: Vec<&[TupleValue<'_>]> = vec![after_vals.as_slice()];
+        if let Some((old, _)) = &before_values {
+            changed.push(old.as_slice());
+        }
+        super::postgres_chunked::note_change(ctx, relation_id, &changed);
+    }
 
     // The old row is PostgreSQL's full image ('O' under REPLICA IDENTITY
     // FULL), the source of unchanged TOAST values.
@@ -1491,6 +1527,13 @@ async fn handle_delete(
     let loaded = resolve_event_schema(ctx, relation_id).await?;
 
     let (values, _) = tuple(ctx, &qualified_name, &payload[5..])?;
+    if ctx.chunked.is_some() {
+        super::postgres_chunked::note_change(
+            ctx,
+            relation_id,
+            &[values.as_slice()],
+        );
+    }
     let image = if tuple_marker == b'K' {
         Image::KeyOnly
     } else {
@@ -1586,6 +1629,9 @@ async fn handle_truncate(
     }
 
     info!(tables = ?tables, cascade, restart_identity, lsn = %wal_lsn, "truncate received");
+    for (_, schema, table) in &tables {
+        super::postgres_chunked::note_table(ctx, schema, table);
+    }
 
     let timestamp_ms = chrono::Utc::now().timestamp_millis();
 
