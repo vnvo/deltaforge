@@ -58,9 +58,11 @@ impl Counts {
     }
 }
 
+/// The anchor strategy, whose structure these tests measure.
 fn cfg() -> SnapshotCfg {
     SnapshotCfg {
         mode: SnapshotMode::Initial,
+        strategy: deltaforge_config::SnapshotStrategy::Anchor,
         discovery_page_size: PAGE,
         max_parallel_tables: 3,
         ..Default::default()

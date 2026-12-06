@@ -40,12 +40,15 @@ pub enum SinkState {
 
 /// Classify one sink's stored checkpoint against generation `generation` of
 /// `chain`, anchored at `anchor` (`None` before the anchor is taken).
+/// `chunked`: the generation is a chunked one, whose completing position is
+/// where its stream stood after its last chunk, at or after its anchor.
 pub fn sink_state<E: EngineOrder>(
     engine: &E,
     raw: Option<&[u8]>,
     chain: &str,
     generation: u64,
     anchor: Option<&E::Anchor>,
+    chunked: bool,
 ) -> SinkState {
     use SinkState::*;
     let Some(raw) = raw else {
@@ -73,16 +76,29 @@ pub fn sink_state<E: EngineOrder>(
                 _ => Foreign,
             }
         }
+        Some(Classified::Progress(p)) => {
+            if p.snapshot_chain != chain {
+                return Foreign;
+            }
+            match p.generation.cmp(&generation) {
+                std::cmp::Ordering::Less => Behind,
+                std::cmp::Ordering::Equal => match anchor {
+                    Some(a) if *a != p.anchor => Foreign,
+                    _ => Behind,
+                },
+                std::cmp::Ordering::Greater => Foreign,
+            }
+        }
         Some(Classified::Stream) => match engine.completion_mark(raw) {
             Some((Some(c), g)) if c == chain => {
+                let at = |a: &E::Anchor| match engine.anchor_vs_stream(a, raw) {
+                    deltaforge_core::CheckpointOrder::Equal => true,
+                    deltaforge_core::CheckpointOrder::Before => chunked,
+                    _ => false,
+                };
                 match (g.cmp(&generation), anchor) {
                     (std::cmp::Ordering::Less, _) => Behind,
-                    (std::cmp::Ordering::Equal, Some(a))
-                        if engine.anchor_vs_stream(a, raw)
-                            == deltaforge_core::CheckpointOrder::Equal =>
-                    {
-                        AtOrPast
-                    }
+                    (std::cmp::Ordering::Equal, Some(a)) if at(a) => AtOrPast,
                     _ => Foreign,
                 }
             }
@@ -222,6 +238,29 @@ pub enum StartOutcome {
         control: GenerationControl,
         why: Allocation,
     },
+    /// Resume chunked generation `control` (`running`, another run's) at
+    /// its sinks' progress.
+    Resume {
+        version: u64,
+        control: GenerationControl,
+    },
+}
+
+/// Where a resumed chunked generation continues, from its cohort's stored
+/// positions (each in the generation: its start, or a progress position).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkedResume {
+    /// The lowest sink position: the stream resumes there (`None`: a sink
+    /// is still at the generation's start, so the stream resumes at the
+    /// anchor), and the copy at its cursor.
+    pub from: Option<Vec<u8>>,
+    pub cursor: crate::snapshot_position::ChunkCursor,
+    /// The highest sink position: no chunk is emitted before the stream
+    /// reaches it, so a sink ahead never takes a chunk read again for one
+    /// it already holds.
+    pub hold: Option<Vec<u8>>,
+    /// The highest `seq` any sink holds: chunks continue above it.
+    pub seq: u64,
 }
 
 /// What a start knows besides the stored state.
@@ -251,7 +290,11 @@ impl<E: EngineOrder> StartInput<'_, E> {
             let raw = self.stored(&sink.id).await?;
             if matches!(
                 raw.as_deref().map(|r| classify_stored(self.engine, r)),
-                Some(Some(Classified::Incomplete(_) | Classified::Adopted(_)))
+                Some(Some(
+                    Classified::Incomplete(_)
+                        | Classified::Adopted(_)
+                        | Classified::Progress(_)
+                ))
             ) {
                 return Ok(Some(sink.id.clone()));
             }
@@ -279,6 +322,32 @@ impl<E: EngineOrder> StartInput<'_, E> {
             .map_err(|e| DriverError::Checkpoint(e.to_string()))
     }
 
+    /// Whether chunked generation `control` (`running`, or `rows_produced`
+    /// and not covered) resumes rather than being replaced: it holds no read
+    /// view, so it resumes where its sinks are once its whole cohort entered
+    /// it, unless what it froze is no longer the source's, or a sink took
+    /// its terminal (it cannot take later progress positions).
+    async fn resumes(
+        &self,
+        control: &GenerationControl,
+    ) -> Result<bool, DriverError> {
+        if control.strategy
+            != crate::snapshot_queue::GenerationStrategy::Chunked
+            || control.adoption != crate::snapshot_queue::Adoption::Done
+            || control.policy.digest != self.policy.digest
+            || control.config_fingerprint != self.config_fingerprint
+            || !control.lineage.stable_matches(&self.lineage)
+            || control.anchor.is_none()
+            || control.blocked.is_some()
+        {
+            return Ok(false);
+        }
+        let states = self
+            .states(control, control.policy.sinks.iter().map(|s| s.id.as_str()))
+            .await?;
+        Ok(states.iter().all(|(_, s, _)| *s == SinkState::Behind))
+    }
+
     /// Every listed sink's state against `control`.
     async fn states(
         &self,
@@ -295,6 +364,7 @@ impl<E: EngineOrder> StartInput<'_, E> {
                 &control.snapshot_chain,
                 control.generation,
                 anchor.as_ref(),
+                !control.strategy.is_anchor(),
             );
             if state == SinkState::Foreign {
                 return Err(DriverError::Foreign {
@@ -438,6 +508,83 @@ pub fn frontier<E: EngineOrder>(
     }))
 }
 
+/// Where resumed chunked generation `control` continues (see
+/// [`ChunkedResume`]), from every sink of its frozen cohort. Fails closed:
+/// a sink outside the generation, or two positions not ordered.
+pub async fn chunked_resume<E: EngineOrder>(
+    input: &StartInput<'_, E>,
+    control: &GenerationControl,
+) -> Result<ChunkedResume, DriverError> {
+    use deltaforge_core::CheckpointOrder;
+    let mut at_start = false;
+    let mut held: Vec<(
+        String,
+        Vec<u8>,
+        crate::snapshot_position::ChunkCursor,
+    )> = Vec::new();
+    let mut seq = 0u64;
+    for sink in &control.policy.sinks {
+        let raw = input.stored(&sink.id).await?;
+        let foreign = || DriverError::Foreign {
+            sink: sink.id.clone(),
+            chain: control.snapshot_chain.clone(),
+        };
+        match raw.as_deref().map(|r| classify_stored(input.engine, r)) {
+            Some(Some(Classified::Adopted(d)))
+                if d.snapshot_chain == control.snapshot_chain
+                    && d.generation == control.generation =>
+            {
+                at_start = true;
+            }
+            Some(Some(Classified::Progress(p)))
+                if p.snapshot_chain == control.snapshot_chain
+                    && p.generation == control.generation =>
+            {
+                seq = seq.max(p.seq);
+                held.push((
+                    sink.id.clone(),
+                    raw.expect("classified bytes"),
+                    p.cursor,
+                ));
+            }
+            _ => return Err(foreign()),
+        }
+    }
+    let order = |a: &[u8], b: &[u8]| {
+        crate::snapshot_position::order(input.engine, a, b)
+    };
+    let mut low: Option<usize> = None;
+    let mut high: Option<usize> = None;
+    for (i, (sink, raw, _)) in held.iter().enumerate() {
+        for (other, other_raw, _) in &held[i + 1..] {
+            if order(raw, other_raw) == CheckpointOrder::Incomparable {
+                return Err(DriverError::IncomparableAcks {
+                    first: sink.clone(),
+                    second: other.clone(),
+                });
+            }
+        }
+        if low.is_none_or(|l| order(raw, &held[l].1) == CheckpointOrder::Before)
+        {
+            low = Some(i);
+        }
+        if high.is_none_or(|h| order(raw, &held[h].1) == CheckpointOrder::After)
+        {
+            high = Some(i);
+        }
+    }
+    let (from, cursor) = match (at_start, low) {
+        (false, Some(l)) => (Some(held[l].1.clone()), held[l].2.clone()),
+        _ => (None, crate::snapshot_position::ChunkCursor::default()),
+    };
+    Ok(ChunkedResume {
+        from,
+        cursor,
+        hold: high.map(|h| held[h].1.clone()),
+        seq,
+    })
+}
+
 /// Decide what a start does (design section 4).
 pub async fn decide_start<E: EngineOrder>(
     input: &StartInput<'_, E>,
@@ -559,6 +706,14 @@ pub async fn decide_start<E: EngineOrder>(
                 None if never => Err(DriverError::NeverIncomplete {
                     generation: control.generation,
                 }),
+                // A chunked generation whose terminal no sink took yet
+                // produces its rows again from the sinks' progress.
+                None if input.resumes(control).await? => {
+                    Ok(StartOutcome::Resume {
+                        version: *version,
+                        control: (**control).clone(),
+                    })
+                }
                 None => {
                     input
                         .replace(
@@ -575,6 +730,13 @@ pub async fn decide_start<E: EngineOrder>(
             if never {
                 return Err(DriverError::NeverIncomplete {
                     generation: control.generation,
+                });
+            }
+            if control.state == State::Running && input.resumes(control).await?
+            {
+                return Ok(StartOutcome::Resume {
+                    version: *version,
+                    control: (**control).clone(),
                 });
             }
             // A recovery allocation nothing has run yet is this start's to
@@ -624,9 +786,11 @@ pub fn legacy_state<E: EngineOrder>(
     };
     match classify_stored(engine, raw) {
         None => SinkState::Foreign,
-        Some(Classified::Incomplete(_) | Classified::Adopted(_)) => {
-            SinkState::Behind
-        }
+        Some(
+            Classified::Incomplete(_)
+            | Classified::Adopted(_)
+            | Classified::Progress(_),
+        ) => SinkState::Behind,
         Some(Classified::Stream) => {
             let order = engine.anchor_vs_stream(anchor, raw);
             let proven = match engine.completion_mark(raw) {
@@ -953,7 +1117,7 @@ mod tests {
             .unwrap()
     }
     fn st(raw: Option<&[u8]>) -> SinkState {
-        sink_state(&T, raw, "c", 4, Some(&100))
+        sink_state(&T, raw, "c", 4, Some(&100), false)
     }
 
     fn forked(p: u64, b: &str) -> Vec<u8> {
@@ -1085,6 +1249,222 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// A stream position at `p` with chunked progress of generation 1.
+    fn progress_at(p: u64, seq: u64, table: &str, after: &str) -> Vec<u8> {
+        let mark = crate::snapshot_position::Progress {
+            format: crate::snapshot_position::PROGRESS_FORMAT,
+            snapshot_chain: String::new(),
+            generation: 1,
+            anchor: 100u64,
+            seq,
+            cursor: crate::snapshot_position::ChunkCursor {
+                item: Some(table.into()),
+                after: Some(vec![Some(after.into())]),
+                item_done: false,
+            },
+        };
+        format!("{{\"p\":{p}{}}}", mark.members()).into_bytes()
+    }
+
+    /// A chunked generation, sealed and running under `run`, its cohort
+    /// entered.
+    async fn chunked(q: &QueueStore, run: &str) -> (u64, GenerationControl) {
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let mut plan = crate::snapshot_queue::PlanDigest::default();
+        plan.add("k", b"i");
+        let (v, c) = q
+            .seal_and_run_as(
+                v,
+                &c,
+                plan.seal(),
+                EngineAnchor::Postgres {
+                    lsn: "100".into(),
+                    timeline: None,
+                    chain: None,
+                    transition: None,
+                },
+                run,
+                0,
+                crate::snapshot_queue::GenerationStrategy::Chunked,
+            )
+            .await
+            .unwrap();
+        q.adoption_done(v, &c).await.unwrap()
+    }
+
+    /// An interrupted chunked generation resumes at its sinks' lowest
+    /// progress, holding chunks until the highest; the chain is the
+    /// control record's.
+    #[tokio::test]
+    async fn an_interrupted_chunked_generation_resumes_at_its_sinks() {
+        let ck = MemCheckpointStore::new().unwrap();
+        let q = QueueStore::new(mem(), "src");
+        let (_, c) = chunked(&q, "r1").await;
+        let chain = c.snapshot_chain.clone();
+        let at = |p: u64, seq: u64, after: &str| {
+            String::from_utf8(progress_at(p, seq, "t", after))
+                .unwrap()
+                .replace(
+                    r#""snapshot_chain":"""#,
+                    &format!(r#""snapshot_chain":"{chain}""#),
+                )
+                .into_bytes()
+        };
+        let (low, high) = (at(150, 3, "30"), at(180, 5, "50"));
+        ck.put_raw(&sink_key("src", "s3"), &low).await.unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &high).await.unwrap();
+        let control = match decide_start(&input(&q, &ck)).await.unwrap() {
+            StartOutcome::Resume { control, .. } => control,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(control.generation, 1);
+        let r = chunked_resume(&input(&q, &ck), &control).await.unwrap();
+        assert_eq!(r.from.as_deref(), Some(low.as_slice()));
+        assert_eq!(r.cursor.after, Some(vec![Some("30".to_string())]));
+        assert_eq!(r.hold.as_deref(), Some(high.as_slice()));
+        assert_eq!(r.seq, 5);
+        // A sink still at the generation's start: the stream resumes at
+        // the anchor, the copy at its beginning.
+        let start = crate::snapshot_position::encode_adopted(&chain, 1, "d");
+        ck.put_raw(&sink_key("src", "s3"), &start).await.unwrap();
+        let r = chunked_resume(&input(&q, &ck), &control).await.unwrap();
+        assert_eq!((r.from, r.cursor), (None, Default::default()));
+        // A sink outside the generation fails closed.
+        ck.put_raw(&sink_key("src", "s3"), br#"{"p":170}"#)
+            .await
+            .unwrap();
+        assert!(matches!(
+            chunked_resume(&input(&q, &ck), &control).await,
+            Err(DriverError::Foreign { .. })
+        ));
+        // A changed configuration replaces it.
+        let mut i = input(&q, &ck);
+        i.config_fingerprint = "other";
+        assert!(matches!(
+            decide_start(&i).await.unwrap(),
+            StartOutcome::Snapshot { .. }
+        ));
+    }
+
+    /// Interrupted after its rows were produced and before completion: it
+    /// resumes while no sink took its terminal, else it is replaced.
+    #[tokio::test]
+    async fn a_chunked_generation_past_its_rows_resumes_until_a_sink_took_its_terminal()
+     {
+        let ck = MemCheckpointStore::new().unwrap();
+        let q = QueueStore::new(mem(), "src");
+        let (v, c) = chunked(&q, "r1").await;
+        let (_, c) = q.rows_produced(v, &c, "r1").await.unwrap();
+        let chain = c.snapshot_chain.clone();
+        let behind = String::from_utf8(progress_at(150, 3, "t", "30"))
+            .unwrap()
+            .replace(
+                r#""snapshot_chain":"""#,
+                &format!(r#""snapshot_chain":"{chain}""#),
+            )
+            .into_bytes();
+        ck.put_raw(&sink_key("src", "s3"), &behind).await.unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &behind)
+            .await
+            .unwrap();
+        assert!(matches!(
+            decide_start(&input(&q, &ck)).await.unwrap(),
+            StartOutcome::Resume { .. }
+        ));
+        // The optional sink took the terminal; the required one did not.
+        let terminal = serde_json::to_vec(&serde_json::json!({
+            "p": 200, "mark": [chain, 1]
+        }))
+        .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &terminal)
+            .await
+            .unwrap();
+        assert!(matches!(
+            decide_start(&input(&q, &ck)).await.unwrap(),
+            StartOutcome::Snapshot {
+                why: Allocation::ViewLost,
+                ..
+            }
+        ));
+    }
+
+    /// Before its cohort entered it, or as an anchor generation, an
+    /// interrupted generation is replaced.
+    #[tokio::test]
+    async fn only_an_entered_chunked_generation_resumes() {
+        let ck = MemCheckpointStore::new().unwrap();
+        let q = QueueStore::new(mem(), "src");
+        running(&q, "r1").await;
+        assert!(matches!(
+            decide_start(&input(&q, &ck)).await.unwrap(),
+            StartOutcome::Snapshot {
+                why: Allocation::ViewLost,
+                ..
+            }
+        ));
+        let q = QueueStore::new(mem(), "src");
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let mut plan = crate::snapshot_queue::PlanDigest::default();
+        plan.add("k", b"i");
+        q.seal_and_run_as(
+            v,
+            &c,
+            plan.seal(),
+            EngineAnchor::Postgres {
+                lsn: "100".into(),
+                timeline: None,
+                chain: None,
+                transition: None,
+            },
+            "r1",
+            0,
+            crate::snapshot_queue::GenerationStrategy::Chunked,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            decide_start(&input(&q, &ck)).await.unwrap(),
+            StartOutcome::Snapshot {
+                why: Allocation::ViewLost,
+                ..
+            }
+        ));
+    }
+
+    /// A chunked generation's completing position stands where its stream
+    /// was after the last chunk, at or after the anchor; its progress is
+    /// behind it.
+    #[test]
+    fn a_chunked_completion_is_at_or_after_its_anchor() {
+        let chunked =
+            |raw: &[u8]| sink_state(&T, Some(raw), "c", 4, Some(&100), true);
+        assert_eq!(chunked(&marked(100, "c", 4)), SinkState::AtOrPast);
+        assert_eq!(chunked(&marked(250, "c", 4)), SinkState::AtOrPast);
+        assert_eq!(chunked(&marked(90, "c", 4)), SinkState::Foreign);
+        assert_eq!(st(Some(&marked(250, "c", 4))), SinkState::Foreign);
+        let progress = |g: u64, anchor: u64| {
+            let mark = crate::snapshot_position::Progress {
+                format: crate::snapshot_position::PROGRESS_FORMAT,
+                snapshot_chain: "c".to_string(),
+                generation: g,
+                anchor,
+                seq: 1,
+                cursor: Default::default(),
+            };
+            format!("{{\"p\":150{}}}", mark.members()).into_bytes()
+        };
+        assert_eq!(chunked(&progress(4, 100)), SinkState::Behind);
+        assert_eq!(chunked(&progress(3, 50)), SinkState::Behind);
+        assert_eq!(chunked(&progress(4, 101)), SinkState::Foreign);
+        assert_eq!(chunked(&progress(5, 100)), SinkState::Foreign);
     }
 
     /// A blocked generation replaced by recovery (`resnapshot`): the next
@@ -1715,6 +2095,11 @@ pub async fn report_start(
                 _ => {}
             }
         }
+        StartOutcome::Resume { control, .. } => tracing::info!(
+            source_id,
+            generation = control.generation,
+            "resuming the chunked snapshot generation at its sinks' progress"
+        ),
     }
     for draft in drafts {
         if let Err(e) = store.raise(&draft, 1).await {
@@ -1964,6 +2349,12 @@ pub enum Decided {
         version: u64,
         control: GenerationControl,
     },
+    /// Resume this chunked generation (`running`, its run not yet this
+    /// one's).
+    Resume {
+        version: u64,
+        control: GenerationControl,
+    },
 }
 
 /// Decide a start (design section 4) and act on the decision: raise its
@@ -1984,13 +2375,15 @@ pub async fn decide<E: EngineOrder>(
                 _ => None,
             },
         },
-        StartOutcome::Snapshot { .. } => None,
+        StartOutcome::Snapshot { .. } | StartOutcome::Resume { .. } => None,
     };
     report_start(incidents, &inputs.source_id, &outcome, completed.as_ref())
         .await;
     let exclusions = match &outcome {
         StartOutcome::Stream { .. } => resume_exclusions(&input).await?,
-        StartOutcome::Snapshot { .. } => Vec::new(),
+        StartOutcome::Snapshot { .. } | StartOutcome::Resume { .. } => {
+            Vec::new()
+        }
     };
     shared
         .lock()
@@ -2008,6 +2401,9 @@ pub async fn decide<E: EngineOrder>(
                 "snapshot generation allocated"
             );
             Decided::Generation { version, control }
+        }
+        StartOutcome::Resume { version, control } => {
+            Decided::Resume { version, control }
         }
     })
 }

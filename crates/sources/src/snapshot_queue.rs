@@ -295,6 +295,28 @@ pub struct GenerationControl {
     /// planned yet is run in place instead of being replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<AllocationMark>,
+    /// How the generation copies its rows, set when it is sealed: an anchor
+    /// generation lives and dies with its read view; a chunked one resumes
+    /// at its sinks' progress.
+    #[serde(default, skip_serializing_if = "GenerationStrategy::is_anchor")]
+    pub strategy: GenerationStrategy,
+}
+
+/// See [`GenerationControl::strategy`].
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationStrategy {
+    #[default]
+    Anchor,
+    Chunked,
+}
+
+impl GenerationStrategy {
+    pub fn is_anchor(&self) -> bool {
+        *self == GenerationStrategy::Anchor
+    }
 }
 
 /// See [`GenerationControl::allocation`].
@@ -342,6 +364,7 @@ pub fn recovery_successor(
         adoption: Adoption::Pending,
         replaced: Some(control.generation),
         allocation: Some(AllocationMark::Recovery),
+        strategy: GenerationStrategy::Anchor,
     }
 }
 
@@ -373,6 +396,7 @@ pub fn recovery_first(
         adoption: Adoption::Pending,
         replaced: None,
         allocation: Some(AllocationMark::Recovery),
+        strategy: GenerationStrategy::Anchor,
     }
 }
 
@@ -623,6 +647,7 @@ impl QueueStore {
             adoption: Adoption::Pending,
             replaced: None,
             allocation: None,
+            strategy: GenerationStrategy::Anchor,
         };
         let version = self.create(&control).await?;
         Ok((version, control))
@@ -690,6 +715,7 @@ impl QueueStore {
                         adoption: Adoption::Pending,
                         replaced: Some(control.generation),
                         allocation: None,
+                        strategy: GenerationStrategy::Anchor,
                     },
                 )
             }
@@ -721,6 +747,7 @@ impl QueueStore {
                         adoption: Adoption::Pending,
                         replaced: Some(record.generation),
                         allocation: None,
+                        strategy: GenerationStrategy::Anchor,
                     },
                 )
             }
@@ -774,6 +801,7 @@ impl QueueStore {
             adoption: Adoption::None,
             replaced: None,
             allocation: None,
+            strategy: GenerationStrategy::Anchor,
         };
         let version = self.cas(*version, &control).await?;
         Ok((version, control))
@@ -853,6 +881,39 @@ impl QueueStore {
         Ok((items, page.next_cursor))
     }
 
+    /// The [`QueueStore::items_page`] cursor continuing after the item
+    /// stored under `key` of `generation`.
+    pub fn items_after(&self, generation: u64, key: &str) -> String {
+        storage::slot_cursor_after(
+            PLAN_NS,
+            Some(&self.item_prefix(generation)),
+            key,
+        )
+    }
+
+    /// The plan item stored under `key` (a key [`QueueStore::items_page`]
+    /// returned), if any.
+    pub async fn item(&self, key: &str) -> Result<Option<PlanItem>> {
+        let Some((_, value)) = self
+            .backend
+            .slot_get(PLAN_NS, key)
+            .await
+            .map_err(store_err)?
+        else {
+            return Ok(None);
+        };
+        let item: PlanItem = serde_json::from_slice(&value).map_err(|e| {
+            QueueError::Corrupt(format!("plan item {key}: {e}"))
+        })?;
+        if item.item_format != ITEM_FORMAT {
+            return Err(QueueError::UnsupportedFormat(format!(
+                "plan item {key} of format {}",
+                item.item_format
+            )));
+        }
+        Ok(Some(item))
+    }
+
     /// `allocated` to `running`: the sealed plan, the anchor and the run that
     /// owns the generation.
     pub async fn seal_and_run(
@@ -863,6 +924,30 @@ impl QueueStore {
         anchor: EngineAnchor,
         run: &str,
         now_ms: i64,
+    ) -> Result<(u64, GenerationControl)> {
+        self.seal_and_run_as(
+            version,
+            control,
+            plan,
+            anchor,
+            run,
+            now_ms,
+            GenerationStrategy::Anchor,
+        )
+        .await
+    }
+
+    /// [`QueueStore::seal_and_run`] for a generation of `strategy`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn seal_and_run_as(
+        &self,
+        version: u64,
+        control: &GenerationControl,
+        plan: PlanSummary,
+        anchor: EngineAnchor,
+        run: &str,
+        now_ms: i64,
+        strategy: GenerationStrategy,
     ) -> Result<(u64, GenerationControl)> {
         if control.state != State::Allocated || control.blocked.is_some() {
             return Err(QueueError::InvalidTransition(format!(
@@ -881,6 +966,39 @@ impl QueueStore {
             anchor: Some(anchor),
             anchored_at_ms: Some(now_ms),
             run: Some(run.to_string()),
+            strategy,
+            ..control.clone()
+        };
+        let version = self.cas(version, &next).await?;
+        Ok((version, next))
+    }
+
+    /// A chunked generation interrupted in `running`, or in
+    /// `rows_produced` before any sink took its terminal, continues under
+    /// run `run`: back to `running`, its plan, anchor and start barrier
+    /// kept, its terminal cleared (the source produces it again). The
+    /// caller checks the sinks: one holding the terminal cannot take later
+    /// progress positions.
+    pub async fn resume_run(
+        &self,
+        version: u64,
+        control: &GenerationControl,
+        run: &str,
+    ) -> Result<(u64, GenerationControl)> {
+        if control.strategy != GenerationStrategy::Chunked
+            || !matches!(control.state, State::Running | State::RowsProduced)
+            || control.blocked.is_some()
+            || control.anchor.is_none()
+        {
+            return Err(QueueError::InvalidTransition(format!(
+                "resume a {:?} generation from {:?}",
+                control.strategy, control.state
+            )));
+        }
+        let next = GenerationControl {
+            state: State::Running,
+            run: Some(run.to_string()),
+            terminal: None,
             ..control.clone()
         };
         let version = self.cas(version, &next).await?;
@@ -1555,6 +1673,92 @@ mod tests {
                 .unwrap();
         let prefix = format!("pg{}", uuid::Uuid::new_v4().simple());
         contract::all(backend, &prefix).await;
+    }
+
+    /// A plan page continues after any stored item's key.
+    #[tokio::test]
+    async fn plan_pages_continue_after_an_item_key() {
+        let q = QueueStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "src",
+        );
+        let (_, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        for t in ["a", "b", "c"] {
+            q.put_item(&c, &contract::item(t)).await.unwrap();
+        }
+        let (all, _) = q.items_page(c.generation, None, 10).await.unwrap();
+        let after = q.items_after(c.generation, &all[1].0);
+        let (rest, _) =
+            q.items_page(c.generation, Some(&after), 10).await.unwrap();
+        assert_eq!(rest, all[2..].to_vec());
+        assert_eq!(q.item(&all[0].0).await.unwrap(), Some(all[0].1.clone()));
+    }
+
+    /// A chunked generation is taken over by a new run in `running` or
+    /// `rows_produced` (back to `running`, its terminal cleared); an anchor
+    /// generation never is.
+    #[tokio::test]
+    async fn only_a_chunked_generation_resumes_under_a_new_run() {
+        let q = QueueStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "src",
+        );
+        let anchor = EngineAnchor::Postgres {
+            lsn: "0/10".into(),
+            timeline: None,
+            chain: None,
+            transition: None,
+        };
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let mut plan = PlanDigest::default();
+        plan.add("k", b"i");
+        let (v, c) = q
+            .seal_and_run_as(
+                v,
+                &c,
+                plan.seal(),
+                anchor.clone(),
+                "r1",
+                0,
+                GenerationStrategy::Chunked,
+            )
+            .await
+            .unwrap();
+        assert_eq!(c.strategy, GenerationStrategy::Chunked);
+        let (v, c) = q.resume_run(v, &c, "r2").await.unwrap();
+        assert_eq!((c.state, c.run.as_deref()), (State::Running, Some("r2")));
+        assert_eq!(c.anchor, Some(anchor.clone()));
+        let (v, c) = q.rows_produced(v, &c, "r2").await.unwrap();
+        assert!(c.terminal.is_some());
+        let (_, c) = q.resume_run(v, &c, "r3").await.unwrap();
+        assert_eq!((c.state, c.run.as_deref()), (State::Running, Some("r3")));
+        assert!(c.terminal.is_none());
+
+        let q = QueueStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "src",
+        );
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let mut plan = PlanDigest::default();
+        plan.add("k", b"i");
+        let (v, c) = q
+            .seal_and_run(v, &c, plan.seal(), anchor, "r1", 0)
+            .await
+            .unwrap();
+        assert!(c.strategy.is_anchor());
+        assert!(matches!(
+            q.resume_run(v, &c, "r2").await,
+            Err(QueueError::InvalidTransition(_))
+        ));
     }
 
     /// Reopening the SQLite file after each step finds the same state.

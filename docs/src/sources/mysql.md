@@ -368,7 +368,7 @@ source:
       - shop.orders
     snapshot:
       mode: initial           # initial | always | never (default: never)
-      strategy: anchor        # how the snapshot meets the stream (anchor only)
+      strategy: anchor        # MySQL snapshots use anchor whatever is set
       max_parallel_tables: 8  # tables snapshotted concurrently (also the workers opened at the anchor)
       chunk_size: 10000       # rows per chunk for integer-PK tables
       anchor_timeout_secs: 10 # bound on opening the workers' snapshots at the anchor
@@ -377,7 +377,7 @@ source:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `mode` | `never` | `initial`: run once if no checkpoint exists; `always`: re-snapshot on every restart; `never`: skip |
-| `strategy` | `anchor` | How the snapshot meets the change stream: `anchor`, one position the stream continues from (the only strategy) |
+| `strategy` | `chunked` | How the snapshot meets the change stream. MySQL snapshots use `anchor` (one position the stream continues from) whatever is set; `chunked` is PostgreSQL's for now |
 | `max_parallel_tables` | `8` | Tables snapshotted concurrently; also the worker connections opened at the anchor |
 | `anchor_timeout_secs` | `10` | Upper bound on opening the workers' consistent snapshots at the anchor; the snapshot fails closed if exceeded. `lock_timeout_secs` is the earlier name, still accepted |
 | `chunk_size` | `10000` | Rows per range chunk (integer single-column PK tables only; others do a full scan) |

@@ -31,6 +31,8 @@ pub const SNAPSHOT_POSITION_FORMAT: u32 = 1;
 pub const SNAPSHOT_POSITION_FORMAT_CHAINED: u32 = 2;
 /// The generation start position's format.
 pub const ADOPTION_POSITION_FORMAT: u32 = 1;
+/// The format of a chunked generation's progress mark.
+pub const PROGRESS_FORMAT: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +64,50 @@ pub struct Adopted {
     pub snapshot_chain: String,
     pub generation: u64,
     pub replaced_digest: String,
+}
+
+/// Where a chunked generation's copy stands: the plan item it is in and the
+/// last key it emitted there (each key column's output text, `None` for a
+/// NULL).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkCursor {
+    /// The plan item's key; `None`: before the first item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+    /// The last key emitted in `item`; `None`: none yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Vec<Option<String>>>,
+    /// Every row of `item` was emitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub item_done: bool,
+}
+
+/// A chunked generation's progress, carried by every stream position the
+/// source emits while the generation runs (`snapshot_progress`): the
+/// generation, its anchor (where its stream started), the publish order
+/// `seq` of its chunks and the copy's cursor. Such a position is never a
+/// completed snapshot: only the terminal's completing position is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Progress<A> {
+    pub format: u32,
+    pub snapshot_chain: String,
+    pub generation: u64,
+    pub anchor: A,
+    pub seq: u64,
+    pub cursor: ChunkCursor,
+}
+
+impl<A: Serialize> Progress<A> {
+    /// The mark as the JSON members appended to a stream checkpoint
+    /// (`,"snapshot_progress":{...}`).
+    pub fn members(&self) -> String {
+        format!(
+            ",\"snapshot_progress\":{}",
+            serde_json::to_string(self).expect("a progress mark serializes")
+        )
+    }
 }
 
 /// The incomplete-snapshot position of `generation` with its `anchor`
@@ -130,6 +176,8 @@ pub struct Incomplete<A> {
 pub enum Classified<A> {
     Incomplete(Incomplete<A>),
     Adopted(Adopted),
+    /// A stream position of a running chunked generation.
+    Progress(Progress<A>),
     /// Not a snapshot or adoption position: the engine's stream position (or
     /// whatever the engine's own parsing makes of it).
     Stream,
@@ -156,6 +204,28 @@ pub fn classify<A: DeserializeOwned>(
         let p: AdoptionPosition = serde_json::from_slice(raw)
             .map_err(|e| format!("malformed adoption position: {e}"))?;
         return Ok(Classified::Adopted(p.snapshot_adopted));
+    }
+    if let Some(progress) = map.get("snapshot_progress") {
+        let format = progress.get("format").and_then(serde_json::Value::as_u64);
+        if format != Some(u64::from(PROGRESS_FORMAT)) {
+            return Err(format!(
+                "snapshot progress of format {format:?}, which this release \
+                 does not know"
+            ));
+        }
+        // A progress mark never completes a generation, and is never an
+        // incomplete-snapshot position.
+        if map.contains_key("snapshot")
+            || map.contains_key("snapshot_completed")
+            || map.contains_key("snapshot_chain")
+        {
+            return Err("malformed snapshot progress: it carries another \
+                        snapshot mark"
+                .to_string());
+        }
+        let p: Progress<A> = serde_json::from_value(progress.clone())
+            .map_err(|e| format!("malformed snapshot progress: {e}"))?;
+        return Ok(Classified::Progress(p));
     }
     let Some(mark) = map.get("snapshot") else {
         return Ok(Classified::Stream);
@@ -200,7 +270,9 @@ pub fn decode<A: DeserializeOwned>(
                 .expect("a decoded position records its generation"),
             i.anchor,
         ))),
-        Classified::Adopted(_) | Classified::Stream => Ok(None),
+        Classified::Adopted(_)
+        | Classified::Progress(_)
+        | Classified::Stream => Ok(None),
     }
 }
 
@@ -328,6 +400,101 @@ pub fn order<E: EngineOrder>(
         },
         (Incomplete(i), Stream) => incomplete_vs_stream(engine, &i, b),
         (Stream, Incomplete(i)) => flip(incomplete_vs_stream(engine, &i, a)),
+        (Progress(x), Progress(y)) => progress_pair(engine, &x, a, &y, b),
+        (Adopted(d), Progress(p)) => {
+            start_vs(&d, &p.snapshot_chain, p.generation)
+        }
+        (Progress(p), Adopted(d)) => {
+            flip(start_vs(&d, &p.snapshot_chain, p.generation))
+        }
+        (Incomplete(i), Progress(p)) => incomplete_vs_progress(&i, &p),
+        (Progress(p), Incomplete(i)) => flip(incomplete_vs_progress(&i, &p)),
+        (Progress(p), Stream) => progress_vs_stream(engine, &p, a, b),
+        (Stream, Progress(p)) => flip(progress_vs_stream(engine, &p, b, a)),
+    }
+}
+
+/// Two progress positions: one generation's order by stream position,
+/// then by `seq` (chunks emitted at one stream position).
+fn progress_pair<E: EngineOrder>(
+    engine: &E,
+    x: &Progress<E::Anchor>,
+    a: &[u8],
+    y: &Progress<E::Anchor>,
+    b: &[u8],
+) -> CheckpointOrder {
+    use CheckpointOrder::*;
+    if x.snapshot_chain != y.snapshot_chain {
+        return Incomparable;
+    }
+    match x.generation.cmp(&y.generation) {
+        std::cmp::Ordering::Less => Before,
+        std::cmp::Ordering::Greater => After,
+        // One generation has one anchor.
+        std::cmp::Ordering::Equal if x.anchor != y.anchor => Incomparable,
+        std::cmp::Ordering::Equal => match engine.stream_order(a, b) {
+            Equal => scalar(x.seq, y.seq),
+            other => other,
+        },
+    }
+}
+
+/// An anchor generation's incomplete position against a chunked one's
+/// progress: only generations of one chain order, never one generation's.
+fn incomplete_vs_progress<A>(
+    i: &Incomplete<A>,
+    p: &Progress<A>,
+) -> CheckpointOrder {
+    match (&i.snapshot_chain, i.generation) {
+        (Some(c), Some(g)) if *c == p.snapshot_chain => {
+            match g.cmp(&p.generation) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+                std::cmp::Ordering::Equal => CheckpointOrder::Incomparable,
+            }
+        }
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
+/// A progress position (`a`) against a stream position (`stream`): before
+/// a completion of its generation at or after it, and of later generations
+/// of the chain; after completions of earlier ones. An unmarked stream
+/// position follows it only when strictly after both its anchor and it:
+/// every position between a chunked generation's anchor and its terminal
+/// carries the mark, so such a position is after the terminal.
+fn progress_vs_stream<E: EngineOrder>(
+    engine: &E,
+    p: &Progress<E::Anchor>,
+    a: &[u8],
+    stream: &[u8],
+) -> CheckpointOrder {
+    use CheckpointOrder::*;
+    match engine.completion_mark(stream) {
+        Some((Some(c), g)) if c == p.snapshot_chain => {
+            match g.cmp(&p.generation) {
+                std::cmp::Ordering::Greater => Before,
+                std::cmp::Ordering::Less => After,
+                std::cmp::Ordering::Equal => {
+                    if matches!(engine.stream_order(a, stream), Before | Equal)
+                    {
+                        Before
+                    } else {
+                        Incomparable
+                    }
+                }
+            }
+        }
+        Some(_) => Incomparable,
+        None => {
+            if engine.anchor_vs_stream(&p.anchor, stream) == Before
+                && engine.stream_order(a, stream) == Before
+            {
+                Before
+            } else {
+                Incomparable
+            }
+        }
     }
 }
 
@@ -457,6 +624,9 @@ pub fn generation_start<E: EngineOrder>(
     match classify_with(engine, prev) {
         Err(()) => Refuse,
         Ok(Classified::Adopted(d)) => in_chain(&d.snapshot_chain, d.generation),
+        Ok(Classified::Progress(p)) => {
+            in_chain(&p.snapshot_chain, p.generation)
+        }
         Ok(Classified::Incomplete(i)) => {
             match (&i.snapshot_chain, i.generation) {
                 (Some(c), Some(g)) => in_chain(c, g),
@@ -739,6 +909,88 @@ mod order_tests {
         assert_eq!(o(&i, &stream(11)), Before);
         assert_eq!(o(&i, &stream(10)), Incomparable);
         assert_eq!(o(&i, &stream(9)), Incomparable);
+    }
+
+    /// A stream position at `p` carrying the progress of chunked
+    /// generation `g` of chain `c` (anchor `a`, publish order `seq`).
+    fn progress(p: u64, c: &str, g: u64, a: u64, seq: u64) -> Vec<u8> {
+        let mark = Progress {
+            format: PROGRESS_FORMAT,
+            snapshot_chain: c.to_string(),
+            generation: g,
+            anchor: a,
+            seq,
+            cursor: ChunkCursor::default(),
+        };
+        format!("{{\"p\":{p}{}}}", mark.members()).into_bytes()
+    }
+
+    #[test]
+    fn progress_orders_by_stream_position_then_by_seq() {
+        let x = progress(20, "c", 4, 10, 3);
+        assert_eq!(o(&x, &progress(20, "c", 4, 10, 3)), Equal);
+        // Chunks emitted at one stream position, in publish order.
+        assert_eq!(o(&x, &progress(20, "c", 4, 10, 4)), Before);
+        // A commit after the chunk carries the same seq.
+        assert_eq!(o(&x, &progress(21, "c", 4, 10, 3)), Before);
+        assert_eq!(o(&x, &progress(19, "c", 4, 10, 4)), After);
+        // Generations of one chain; never another chain or another anchor
+        // of one generation.
+        assert_eq!(o(&x, &progress(5, "c", 5, 3, 0)), Before);
+        assert_eq!(o(&x, &progress(50, "c", 3, 40, 9)), After);
+        assert_eq!(o(&x, &progress(20, "d", 4, 10, 3)), Incomparable);
+        assert_eq!(o(&x, &progress(20, "c", 4, 11, 3)), Incomparable);
+    }
+
+    #[test]
+    fn progress_precedes_its_completion_and_what_follows_the_terminal() {
+        let x = progress(20, "c", 4, 10, 3);
+        // The terminal at or after it.
+        assert_eq!(o(&x, &marked(20, Some("c"), 4)), Before);
+        assert_eq!(o(&x, &marked(30, Some("c"), 4)), Before);
+        assert_eq!(o(&x, &marked(19, Some("c"), 4)), Incomparable);
+        assert_eq!(o(&x, &marked(5, Some("c"), 5)), Before);
+        assert_eq!(o(&x, &marked(50, Some("c"), 3)), After);
+        assert_eq!(o(&x, &marked(30, Some("d"), 4)), Incomparable);
+        assert_eq!(o(&x, &marked(30, None, 4)), Incomparable);
+        // Unmarked: only strictly after both the anchor and the position.
+        assert_eq!(o(&x, &stream(21)), Before);
+        assert_eq!(o(&x, &stream(20)), Incomparable);
+        assert_eq!(o(&x, &stream(15)), Incomparable);
+        assert_eq!(o(&x, &stream(9)), Incomparable);
+    }
+
+    #[test]
+    fn progress_follows_its_generation_start_and_orders_by_generation() {
+        let x = progress(20, "c", 4, 10, 3);
+        assert_eq!(o(&encode_adopted("c", 4, "d"), &x), Before);
+        assert_eq!(o(&encode_adopted("c", 5, "d"), &x), After);
+        assert_eq!(o(&encode_adopted("d", 4, "d"), &x), Incomparable);
+        assert_eq!(o(&encode_chained("c", 3, 10u64), &x), Before);
+        assert_eq!(o(&encode_chained("c", 5, 10u64), &x), After);
+        assert_eq!(o(&encode_chained("c", 4, 10u64), &x), Incomparable);
+        assert_eq!(o(&encode(3, 10u64), &x), Incomparable);
+        // A sink in progress of a generation: in it.
+        assert_eq!(start(Some(&x), 4, None), StartDecision::Already);
+        assert_eq!(start(Some(&x), 5, None), StartDecision::Move);
+        assert_eq!(start(Some(&x), 3, None), StartDecision::Refuse);
+    }
+
+    #[test]
+    fn a_malformed_or_unknown_progress_mark_is_refused() {
+        let x = progress(20, "c", 4, 10, 3);
+        for bad in [
+            br#"{"p":1,"snapshot_progress":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_progress":{"format":1,"snapshot_chain":"c","generation":1,"anchor":1,"cursor":{}}}"#.to_vec(),
+            br#"{"p":1,"snapshot_completed":1,"snapshot_progress":{"format":1,"snapshot_chain":"c","generation":1,"anchor":1,"seq":0,"cursor":{}}}"#.to_vec(),
+        ] {
+            assert!(classify::<u64>(&bad).is_err());
+            assert_eq!(order(&T, &x, &bad), Incomparable);
+        }
+        assert!(matches!(
+            classify::<u64>(&x),
+            Ok(Classified::Progress(Progress { seq: 3, .. }))
+        ));
     }
 
     #[test]

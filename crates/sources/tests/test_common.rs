@@ -134,6 +134,58 @@ pub fn acked_channel_dyn(
     (tx_in, rx_out)
 }
 
+/// [`acked_channel`] that also commits, as a sink would once delivered,
+/// every boundary's checkpoint (a row's, a commit's, a row-less one's) to
+/// the sink's checkpoint key and to the source's own key (the resume and
+/// WAL feedback position of a store without per-sink checkpoints).
+#[allow(dead_code)]
+pub fn committing_channel<S>(
+    source: &S,
+    ckpt: &std::sync::Arc<dyn checkpoints::CheckpointStore>,
+    source_id: &str,
+    cap: usize,
+) -> (
+    tokio::sync::mpsc::Sender<deltaforge_core::SourceItem>,
+    tokio::sync::mpsc::Receiver<deltaforge_core::SourceItem>,
+)
+where
+    S: deltaforge_core::Source + Clone + 'static,
+{
+    use deltaforge_core::SourceItem;
+    let (tx, mut acked) = acked_channel(source, ckpt, source_id, cap);
+    let (tx_out, rx_out) = tokio::sync::mpsc::channel(cap);
+    let ckpt = std::sync::Arc::clone(ckpt);
+    let keys = [
+        format!("{source_id}::sink::{TEST_SINK}"),
+        source_id.to_string(),
+    ];
+    tokio::spawn(async move {
+        while let Some(item) = acked.recv().await {
+            let cp = match &item {
+                SourceItem::Event(ev) => {
+                    ev.boundary.as_ref().map(|b| b.checkpoint.clone())
+                }
+                SourceItem::TxCommit { boundary, .. }
+                | SourceItem::Boundary { boundary } => {
+                    Some(boundary.checkpoint.clone())
+                }
+                _ => None,
+            };
+            if tx_out.send(item).await.is_err() {
+                return;
+            }
+            if let Some(cp) = cp {
+                for key in &keys {
+                    if ckpt.put_raw(key, cp.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    (tx, rx_out)
+}
+
 /// The stored snapshot control record of `source_id`: `(state, generation)`.
 pub async fn snapshot_state(
     backend: &ArcStorageBackend,

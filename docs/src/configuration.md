@@ -147,7 +147,9 @@ source:
 | `snapshot.mode` | string | `never` (default), `initial` - run once if no checkpoint exists, `always` - re-snapshot on every restart |
 | `snapshot.max_parallel_tables` | int | Tables snapshotted concurrently (default: `8`) |
 | `snapshot.discovery_page_size` | int | Tables read per catalog query while discovering the tables a snapshot copies (default: `1000`, allowed `1`-`10000`) |
-| `snapshot.chunk_size` | int | Rows per range chunk (default: `10000`) |
+| `snapshot.strategy` | string | `chunked` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
+| `snapshot.chunk_size` | int | Rows per chunk (default: `10000`) |
+| `snapshot.max_window_keys` | int | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
 | `snapshot.max_snapshot_connections` | int | This source's share of the process-wide snapshot connection cap (default: `max_parallel_tables x max_parallel_chunks + 2`; the process cap is `--max-snapshot-connections`, default `64`) |
 | `snapshot.max_anchor_age_secs` | int | How long a snapshot generation may hold its anchor before it blocks (default: `86400`) |
 | `snapshot.max_plan_bytes` / `snapshot.max_plan_items` | int | Bounds of a generation's durable table plan; discovery blocks before sealing at either (default: 256 MiB / `1000000`). See [Initial Snapshots](snapshots.md#bounds-and-blocking) |

@@ -56,6 +56,7 @@ pub mod postgres_publication;
 mod postgres_activation_window;
 mod postgres_builtin_types;
 mod postgres_catalog_capture;
+mod postgres_chunked;
 pub mod postgres_decode;
 pub mod postgres_event_schema;
 mod postgres_relation_binding;
@@ -255,6 +256,9 @@ pub(crate) enum PgResumePosition {
     /// A stream position (CDC, or the completing snapshot boundary at its
     /// anchor).
     Stream(PostgresCheckpoint),
+    /// A stream position of a running chunked generation: the stream
+    /// resumes at it, and the generation at its cursor.
+    Progress(PostgresCheckpoint),
 }
 
 /// Classify stored checkpoint bytes; anything else fails closed.
@@ -273,6 +277,11 @@ pub(crate) fn classify_pg_checkpoint(
         }
         crate::snapshot_position::Classified::Adopted(_) => {
             return Ok(PgResumePosition::Started);
+        }
+        crate::snapshot_position::Classified::Progress(_) => {
+            return serde_json::from_slice::<PostgresCheckpoint>(raw)
+                .map(PgResumePosition::Progress)
+                .map_err(|e| format!("malformed snapshot progress: {e}"));
         }
         crate::snapshot_position::Classified::Stream => {}
     }
@@ -467,17 +476,30 @@ pub(crate) struct RunCtx {
     /// The next window's capture, started before the current window's
     /// admission (`postgres_activation_window`).
     pub(crate) ahead: Option<postgres_activation_window::Ahead>,
+    /// The running chunked snapshot generation, if any.
+    pub(crate) chunked: Option<Box<postgres_chunked::ChunkDriver>>,
+    /// Its progress, carried by every checkpoint while it runs.
+    pub(crate) progress_members: Option<Arc<str>>,
+    /// The highest keepalive position received at a transaction boundary:
+    /// every transaction committed at or before it was received.
+    pub(crate) sent_lsn: Lsn,
 }
 
 impl RunCtx {
-    /// Take the stamp of the stream that just became authoritative.
+    /// Take the stamp of the stream that just became authoritative (and
+    /// the running chunked generation's progress).
     pub(crate) fn refresh_stamp(&mut self) {
-        self.stamp_members = self
+        let stamp = self
             .stamp
             .read()
             .expect("not poisoned")
             .as_ref()
-            .map_or(Arc::from(""), |s| Arc::from(s.checkpoint_members()));
+            .map(|s| s.checkpoint_members());
+        self.stamp_members = match (stamp, &self.progress_members) {
+            (None, None) => Arc::from(""),
+            (Some(s), None) => Arc::from(s),
+            (s, Some(p)) => Arc::from(format!("{}{p}", s.unwrap_or_default())),
+        };
     }
 
     /// A second catalog session, for the window captured ahead.
@@ -595,6 +617,11 @@ enum PgStart {
     Stream { completed_anchor: Option<Lsn> },
     /// Run this generation (allocated, its start barrier pending).
     Generation {
+        version: u64,
+        control: Box<crate::snapshot_queue::GenerationControl>,
+    },
+    /// Resume this chunked generation at its sinks' progress.
+    Resume {
         version: u64,
         control: Box<crate::snapshot_queue::GenerationControl>,
     },
@@ -718,6 +745,12 @@ impl PostgresSource {
                     crate::snapshot_probe::FixedOp::GenerationAllocation,
                 );
                 PgStart::Generation {
+                    version,
+                    control: Box::new(control),
+                }
+            }
+            crate::snapshot_driver::Decided::Resume { version, control } => {
+                PgStart::Resume {
                     version,
                     control: Box::new(control),
                 }
@@ -1170,7 +1203,10 @@ impl PostgresSource {
             .map_err(other)?;
         let stream_position = match chkpt_store.get_raw(&self.id).await {
             Ok(Some(raw)) => match classify_pg_checkpoint(&raw) {
-                Ok(PgResumePosition::Stream(cp)) => Some(cp.chain.is_some()),
+                Ok(
+                    PgResumePosition::Stream(cp)
+                    | PgResumePosition::Progress(cp),
+                ) => Some(cp.chain.is_some()),
                 _ => None,
             },
             Ok(None) => None,
@@ -1499,6 +1535,277 @@ impl PostgresSource {
     }
 }
 
+/// A chunked generation, ready for its stream: anchored, sealed, its
+/// cohort entered (`postgres_chunked`).
+pub(crate) struct ChunkedPrep {
+    control: crate::snapshot_queue::GenerationControl,
+    run: String,
+    anchor: PgAnchor,
+    anchor_lsn: Lsn,
+    cursor: crate::snapshot_position::ChunkCursor,
+    seq: u64,
+    hold: Lsn,
+    permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+}
+
+/// The LSN of a stored stream position.
+fn stored_lsn(raw: &[u8]) -> SourceResult<Lsn> {
+    let cp: PostgresCheckpoint =
+        serde_json::from_slice(raw).map_err(|e| SourceError::Checkpoint {
+            details: format!("read a sink's snapshot progress: {e}").into(),
+        })?;
+    Lsn::parse(&cp.lsn).map_err(|e| SourceError::Checkpoint {
+        details: format!("invalid checkpoint LSN '{}': {e}", cp.lsn).into(),
+    })
+}
+
+impl PostgresSource {
+    /// The connections a chunked generation reads with (the reader), taken
+    /// before anything else; cancellable while queued.
+    async fn chunked_permits(
+        &self,
+        cancel: &CancellationToken,
+    ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {
+        use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
+        let cap = self.snapshot_cfg.snapshot_connection_cap();
+        validate(
+            global_cap(),
+            cap,
+            PG_BASE_SNAPSHOT_CONNECTIONS,
+            PG_BASE_SNAPSHOT_CONNECTIONS,
+        )
+        .map_err(|e| SourceError::Incompatible {
+            details: format!("source {}: {e}", self.id).into(),
+        })?;
+        Ok(Arc::new(
+            SnapshotPermits::acquire(
+                &self.pipeline,
+                cap,
+                PG_BASE_SNAPSHOT_CONNECTIONS,
+                cancel,
+            )
+            .await
+            .map_err(|_| SourceError::Cancelled)?,
+        ))
+    }
+
+    /// Start chunked generation `control`: the slot anchor (where its
+    /// stream starts) with its continuity stamp, the paged plan, the seal,
+    /// and the start barrier. No read view is held: the rows are read in
+    /// chunks while the stream runs.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_chunked_generation(
+        &self,
+        version: u64,
+        control: crate::snapshot_queue::GenerationControl,
+        inputs: &PgGenerationInputs,
+        loader: &PostgresSchemaLoader,
+        chkpt_store: &Arc<dyn CheckpointStore>,
+        tx: &mpsc::Sender<SourceItem>,
+        cancel: &CancellationToken,
+    ) -> SourceResult<ChunkedPrep> {
+        let other = |e: anyhow::Error| SourceError::Other(e);
+        let queue = &inputs.queue;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let permits = self.chunked_permits(cancel).await?;
+
+        let facts = |what: &'static str| async move {
+            let (client, conn) = tokio_postgres::connect(
+                self.dsn.expose(),
+                tokio_postgres::NoTls,
+            )
+            .await
+            .map_err(|e| SourceError::Connect {
+                details: format!("{what}: {e}").into(),
+            })?;
+            let task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let facts = postgres_continuity::anchor_facts(&client).await;
+            task.abort();
+            facts.map_err(SourceError::Other)
+        };
+        let before = facts("snapshot anchor").await?;
+        let anchor_lsn = prepare_snapshot_slot_anchor(
+            self.dsn.expose(),
+            &self.slot,
+            &self.pipeline,
+            &self.id,
+            chkpt_store,
+            &self.backend,
+            control.generation,
+        )
+        .await?;
+        let after = facts("snapshot anchor").await?;
+        let record = postgres_continuity::load_record(&self.backend, &self.id)
+            .await
+            .map_err(other)?;
+        let stream_position = match chkpt_store.get_raw(&self.id).await {
+            Ok(Some(raw)) => match classify_pg_checkpoint(&raw) {
+                Ok(PgResumePosition::Stream(cp)) => Some(cp.chain.is_some()),
+                _ => None,
+            },
+            Ok(None) => None,
+            Err(e) => {
+                return Err(SourceError::Checkpoint {
+                    details: format!("read the resume checkpoint: {e}").into(),
+                });
+            }
+        };
+        let (stamp, new_record) = postgres_continuity::anchor_stamp(
+            record.as_ref(),
+            before,
+            after,
+            stream_position,
+            &postgres_continuity::new_chain_id(),
+        )
+        .map_err(|why| SourceError::Incompatible {
+            details: format!(
+                "source {}: the snapshot anchor's continuity: {why}",
+                self.id
+            )
+            .into(),
+        })?;
+        if let Some(r) = &new_record {
+            postgres_continuity::store_record(&self.backend, &self.id, r)
+                .await
+                .map_err(other)?;
+        }
+        let anchor = PgAnchor::new(anchor_lsn, Some(&stamp));
+
+        let plan = self.plan_generation(loader, version, &control).await?;
+        let (version, control) = queue
+            .seal_and_run_as(
+                version,
+                &control,
+                plan,
+                crate::snapshot_queue::EngineAnchor::Postgres {
+                    lsn: anchor.lsn.clone(),
+                    timeline: anchor.timeline,
+                    chain: anchor.chain.clone(),
+                    transition: anchor.transition,
+                },
+                &run,
+                chrono::Utc::now().timestamp_millis(),
+                crate::snapshot_queue::GenerationStrategy::Chunked,
+            )
+            .await
+            .map_err(|e| {
+                other(anyhow::anyhow!("seal the snapshot plan: {e}"))
+            })?;
+        let _ = version;
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            anchor = %anchor.lsn,
+            tables = control.plan.items,
+            "chunked snapshot generation running"
+        );
+
+        // The start barrier: no row before the whole cohort entered it.
+        let publisher = crate::snapshot_publish::GenerationPublisher::new(
+            queue.clone(),
+            tx.clone(),
+            control.clone(),
+            &run,
+            Vec::new(),
+        );
+        if let Err(e) = publisher.start().await {
+            return Err(self
+                .concurrent_owner(queue, control.generation, &run)
+                .await
+                .unwrap_or_else(|| other(e.into())));
+        }
+        if let Err(e) =
+            crate::snapshot_driver::await_adoption(&inputs.input(), cancel)
+                .await
+        {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            return Err(self
+                .concurrent_owner(queue, control.generation, &run)
+                .await
+                .unwrap_or_else(|| {
+                    other(anyhow::anyhow!("snapshot start barrier: {e}"))
+                }));
+        }
+        Ok(ChunkedPrep {
+            control,
+            run,
+            anchor,
+            anchor_lsn,
+            cursor: Default::default(),
+            seq: 0,
+            hold: anchor_lsn,
+            permits,
+        })
+    }
+
+    /// Take over chunked generation `control` (another run's, interrupted)
+    /// under a new run, where its sinks stand (`resume`).
+    async fn resume_chunked_generation(
+        &self,
+        version: u64,
+        control: crate::snapshot_queue::GenerationControl,
+        resume: crate::snapshot_driver::ChunkedResume,
+        inputs: &PgGenerationInputs,
+        cancel: &CancellationToken,
+    ) -> SourceResult<ChunkedPrep> {
+        let permits = self.chunked_permits(cancel).await?;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let (_, control) = inputs
+            .queue
+            .resume_run(version, &control, &run)
+            .await
+            .map_err(|e| SourceError::Incompatible {
+                details: format!(
+                    "source {}: resume snapshot generation {}: {e}",
+                    self.id, control.generation
+                )
+                .into(),
+            })?;
+        let anchor = control
+            .anchor
+            .as_ref()
+            .and_then(pg_anchor_of)
+            .ok_or_else(|| SourceError::Checkpoint {
+                details: "a chunked generation records no PostgreSQL anchor"
+                    .into(),
+            })?;
+        let anchor_lsn =
+            Lsn::parse(&anchor.lsn).map_err(|e| SourceError::Checkpoint {
+                details: format!(
+                    "invalid snapshot anchor '{}': {e}",
+                    anchor.lsn
+                )
+                .into(),
+            })?;
+        let hold = match &resume.hold {
+            Some(raw) => stored_lsn(raw)?,
+            None => anchor_lsn,
+        };
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            cursor = ?resume.cursor,
+            seq = resume.seq,
+            hold = %hold,
+            "chunked snapshot generation resumed"
+        );
+        Ok(ChunkedPrep {
+            control,
+            run,
+            anchor,
+            anchor_lsn,
+            cursor: resume.cursor,
+            seq: resume.seq,
+            hold,
+            permits,
+        })
+    }
+}
+
 impl PostgresSource {
     /// Whether unfinished legacy snapshot progress is ambiguous: among the
     /// tables the configured patterns expand to now (paged discovery, the
@@ -1617,8 +1924,43 @@ impl PostgresSource {
             self.decide_snapshot(&chkpt_store).await?;
         let mut startup_retry = RetryPolicy::default();
         let needs_snapshot = matches!(start, PgStart::Generation { .. });
+        // A chunked generation resumes where its sinks stand: the stream at
+        // the lowest one (the anchor while a sink is at its start).
+        let chunked_resume = match &start {
+            PgStart::Resume { control, .. } => Some(
+                crate::snapshot_driver::chunked_resume(
+                    &generation_inputs
+                        .as_ref()
+                        .expect("a generation has its inputs")
+                        .input(),
+                    control,
+                )
+                .await
+                .map_err(|e| {
+                    crate::snapshot_driver::source_error(&self.id, e)
+                })?,
+            ),
+            _ => None,
+        };
         let resume = match &start {
             PgStart::Generation { .. } => None,
+            PgStart::Resume { control, .. } => {
+                let from =
+                    chunked_resume.as_ref().and_then(|r| r.from.as_deref());
+                Some(match from {
+                    Some(raw) => stored_lsn(raw)?,
+                    None => control
+                        .anchor
+                        .as_ref()
+                        .and_then(pg_anchor_of)
+                        .and_then(|a| Lsn::parse(&a.lsn).ok())
+                        .ok_or_else(|| SourceError::Checkpoint {
+                            details: "a chunked generation records no \
+                                      PostgreSQL anchor"
+                                .into(),
+                        })?,
+                })
+            }
             PgStart::Stream { completed_anchor } => last_checkpoint
                 .as_ref()
                 .map(|_| config.start_lsn)
@@ -1764,7 +2106,44 @@ impl PostgresSource {
         // per-Relation replica-identity warning covers what the startup loop
         // used to report.
 
+        let chunked_strategy = self.snapshot_cfg.strategy
+            == deltaforge_config::SnapshotStrategy::Chunked;
+        let mut chunked_prep: Option<ChunkedPrep> = None;
         let start_lsn = match start {
+            PgStart::Generation { version, control } if chunked_strategy => {
+                info!(source_id = %self.id, "starting the chunked snapshot generation");
+                let prep = self
+                    .start_chunked_generation(
+                        version,
+                        *control,
+                        generation_inputs
+                            .as_ref()
+                            .expect("a generation has its inputs"),
+                        &schema_loader,
+                        &chkpt_store,
+                        &tx,
+                        &cancel,
+                    )
+                    .await?;
+                let lsn = prep.anchor_lsn;
+                chunked_prep = Some(prep);
+                lsn
+            }
+            PgStart::Resume { version, control } => {
+                chunked_prep = Some(
+                    self.resume_chunked_generation(
+                        version,
+                        *control,
+                        chunked_resume.expect("a resume has its positions"),
+                        generation_inputs
+                            .as_ref()
+                            .expect("a generation has its inputs"),
+                        &cancel,
+                    )
+                    .await?,
+                );
+                start_lsn
+            }
             PgStart::Generation { version, control } => {
                 info!(source_id = %self.id, "starting the snapshot generation");
                 self.run_generation(
@@ -1953,6 +2332,9 @@ impl PostgresSource {
             stream_relations_epoch: 0,
             catalog_ahead: None,
             ahead: None,
+            chunked: None,
+            progress_members: None,
+            sent_lsn: start_lsn,
         };
         if self.activation_capture_concurrency > 0 {
             ctx.catalog_ahead = Some(ctx.ahead_session());
@@ -1992,8 +2374,9 @@ impl PostgresSource {
         // The capture boundary: durable (the slot, and the start checkpoint
         // for every sink). A generation's anchor is published only once the
         // generation is durably completed; until then a failure replaces it.
+        let in_generation = needs_snapshot || chunked_prep.is_some();
         let capture_start = CaptureStart::Postgres {
-            origin: if needs_snapshot {
+            origin: if in_generation {
                 CaptureOrigin::Snapshot
             } else if maintenance {
                 CaptureOrigin::Maintenance
@@ -2013,7 +2396,56 @@ impl PostgresSource {
             slot: self.slot.clone(),
             lsn: start_lsn.to_string(),
         };
-        if needs_snapshot {
+        let mut chunk_rx = None;
+        if let Some(prep) = chunked_prep.take() {
+            // The completion watch starts once the rows are produced.
+            let watch = (
+                generation_inputs
+                    .clone()
+                    .expect("a generation has its inputs"),
+                self.incidents(),
+                Arc::clone(&self.snapshot_cohort),
+                ctx.cancel.clone(),
+                (boundary.clone(), capture_start.clone()),
+            );
+            let (driver, rx) = postgres_chunked::ChunkDriver::start(
+                postgres_chunked::ChunkedStart {
+                    queue: self.queue(),
+                    chain: prep.control.snapshot_chain.clone(),
+                    generation: prep.control.generation,
+                    run: prep.run,
+                    lineage: prep.control.lineage.clone(),
+                    anchor: prep.anchor,
+                    cursor: prep.cursor,
+                    seq: prep.seq,
+                    hold: prep.hold,
+                    chunk_size: self.snapshot_cfg.chunk_size,
+                    max_window_keys: self.snapshot_cfg.max_window_keys,
+                    page_size: self.snapshot_cfg.discovery_page_size,
+                    reader: postgres_chunked::Reader {
+                        dsn: self.dsn.clone(),
+                        loader: ctx.schema.clone(),
+                        source_id: self.id.clone(),
+                        pipeline: self.pipeline.clone(),
+                        tenant: self.tenant.clone(),
+                        generation: prep.control.generation,
+                        lineage: prep.control.lineage.clone(),
+                        type_mapping: self.type_mapping,
+                    },
+                    permits: prep.permits,
+                    on_terminal: Box::new(move || {
+                        crate::snapshot_driver::spawn_completion_watch(
+                            watch.0, watch.1, watch.2, watch.3, watch.4,
+                        )
+                    }),
+                },
+            )
+            .map_err(SourceError::Other)?;
+            ctx.progress_members = Some(driver.members());
+            ctx.refresh_stamp();
+            ctx.chunked = Some(Box::new(driver));
+            chunk_rx = Some(rx);
+        } else if needs_snapshot {
             crate::snapshot_driver::spawn_completion_watch(
                 generation_inputs
                     .clone()
@@ -2049,7 +2481,7 @@ impl PostgresSource {
         ready.mark();
         // A stream start's boundary is durable and its stream open: the
         // pipeline may report running. No data event is awaited.
-        if !needs_snapshot {
+        if !in_generation {
             boundary.publish(capture_start);
         }
         info!("entering replication loop");
@@ -2076,6 +2508,18 @@ impl PostgresSource {
             }
             if was_paused {
                 wal_feedback.invalidate();
+            }
+
+            // The chunked generation: ask for its next chunk, emit a read one
+            // the stream passed, or finish.
+            if ctx.chunked.is_none() {
+                chunk_rx = None;
+            }
+            if let Err(c) = postgres_chunked::step(&mut ctx).await {
+                match c {
+                    LoopControl::Fail(e) => return Err(e),
+                    _ => continue,
+                }
             }
 
             // Rotation: schedule Stage-A preflight concurrently with the stream,
@@ -2160,6 +2604,9 @@ impl PostgresSource {
                         },
                         _ = rt.wait_activity() => continue,
                         _ = wal_feedback.wait_due() => continue,
+                        Some(r) = postgres_chunked::recv(&mut chunk_rx) => {
+                            postgres_chunked::on_result(&mut ctx, r).await
+                        }
                     }
                 }
                 None => {
@@ -2175,6 +2622,9 @@ impl PostgresSource {
                             Err(ctrl) => Err(ctrl),
                         },
                         _ = wal_feedback.wait_due() => continue,
+                        Some(r) = postgres_chunked::recv(&mut chunk_rx) => {
+                            postgres_chunked::on_result(&mut ctx, r).await
+                        }
                     }
                 }
             } };
@@ -2315,6 +2765,13 @@ impl PostgresSource {
                         ctx.current_final_lsn = None;
                     }
                     ctx.last_lsn = ctx.resume_lsn;
+                    // The new stream sends everything after `resume_lsn`
+                    // again: nothing after it counts as received, and an
+                    // open chunk is read again.
+                    ctx.sent_lsn = ctx.resume_lsn;
+                    if let Some(d) = ctx.chunked.as_mut() {
+                        d.discard();
+                    }
                     // The current credentials (a rotation may have replaced
                     // the ones the source started with).
                     let reconnect_config = postgres_helpers::build_replication_config(
@@ -2765,11 +3222,14 @@ pub fn compare_pg_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
 }
 
 /// Whether stored bytes are a PostgreSQL snapshot position (incomplete, a
-/// bare legacy anchor, or a generation start), not a stream position.
+/// bare legacy anchor, a generation start, or a running chunked
+/// generation's progress), not a completed stream position.
 pub fn pg_checkpoint_is_snapshot(raw: &[u8]) -> bool {
     matches!(
         classify_pg_checkpoint(raw),
-        Ok(PgResumePosition::Snapshot { .. } | PgResumePosition::Started)
+        Ok(PgResumePosition::Snapshot { .. }
+            | PgResumePosition::Started
+            | PgResumePosition::Progress(_))
     )
 }
 
@@ -5323,8 +5783,9 @@ mod pg_anchor_tests {
     fn a_completion_is_bound_to_the_exact_anchor_and_stamp() {
         let s = stamp(1, 2);
         let a = at("0/500", Some(&s));
-        let state =
-            |raw: &[u8]| sink_state(&PgOrder, Some(raw), "ch", 4, Some(&a));
+        let state = |raw: &[u8]| {
+            sink_state(&PgOrder, Some(raw), "ch", 4, Some(&a), false)
+        };
         assert_eq!(state(&a.completing("ch", 4)), SinkState::AtOrPast);
         assert_eq!(state(&a.completing("ch", 3)), SinkState::Behind);
         assert_eq!(state(&a.completing("other", 4)), SinkState::Foreign);
