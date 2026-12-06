@@ -2148,6 +2148,41 @@ impl PipelineManager {
         })
     }
 
+    /// The table job store of PostgreSQL source `source` of pipeline
+    /// `name`, with its table patterns.
+    fn job_store(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<(sources::snapshot_jobs::JobStore, Vec<String>), PipelineAPIError>
+    {
+        let guard = self.pipelines.read();
+        let runtime = guard
+            .get(name)
+            .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
+        match &runtime.spec.spec.source {
+            deltaforge_config::SourceCfg::Postgres(c) if c.id == source => {
+                Ok((
+                    sources::snapshot_jobs::JobStore::new(
+                        self.backend.clone(),
+                        &c.id,
+                    ),
+                    c.tables.clone(),
+                ))
+            }
+            deltaforge_config::SourceCfg::Postgres(_) => {
+                Err(PipelineAPIError::NotFound(format!(
+                    "source {source} of pipeline {name}"
+                )))
+            }
+            deltaforge_config::SourceCfg::Mysql(_) => {
+                Err(PipelineAPIError::BadRequest(
+                    "table jobs are available for PostgreSQL sources".into(),
+                ))
+            }
+        }
+    }
+
     /// Start a replay job for a pipeline: create the durable job, then spawn a controller to
     /// drive it (historical delivery, catch-up, handoff). Returns the new job id. The store
     /// rejects a second active job, so callers get `AlreadyActive` rather than two runners.
@@ -3040,6 +3075,85 @@ impl PipelineController for PipelineManager {
         dlq.purge().await.map_err(PipelineAPIError::Failed)
     }
 
+    async fn snapshot_job_create(
+        &self,
+        name: &str,
+        source: &str,
+        req: rest_api::pipelines::SnapshotJobRequest,
+    ) -> Result<serde_json::Value, PipelineAPIError> {
+        let (jobs, patterns) = self.job_store(name, source)?;
+        let allow = common::AllowList::new(&patterns);
+        for t in &req.tables {
+            match t.split_once('.') {
+                Some((s, n)) if !s.is_empty() && !n.is_empty() => {
+                    if !allow.matches(s, n) {
+                        return Err(PipelineAPIError::BadRequest(format!(
+                            "table {t} is not captured by source {source}"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(PipelineAPIError::BadRequest(format!(
+                        "{t:?} is not schema.table"
+                    )));
+                }
+            }
+        }
+        let request_id = req
+            .request_id
+            .unwrap_or_else(sources::snapshot_jobs::new_request_id);
+        let (job, _) = jobs
+            .create(
+                &request_id,
+                sources::snapshot_jobs::JobOrigin::Rest,
+                req.tables,
+            )
+            .await
+            .map_err(job_error)?;
+        Ok(serde_json::to_value(job).expect("a job record serializes"))
+    }
+
+    async fn snapshot_jobs(
+        &self,
+        name: &str,
+        source: &str,
+    ) -> Result<serde_json::Value, PipelineAPIError> {
+        let (jobs, _) = self.job_store(name, source)?;
+        let list = jobs
+            .list(None, sources::snapshot_jobs::FINISHED_KEPT + 64)
+            .await
+            .map_err(job_error)?;
+        Ok(serde_json::to_value(list).expect("job records serialize"))
+    }
+
+    async fn snapshot_job(
+        &self,
+        name: &str,
+        source: &str,
+        id: u64,
+    ) -> Result<serde_json::Value, PipelineAPIError> {
+        let (jobs, _) = self.job_store(name, source)?;
+        match jobs.get(id).await.map_err(job_error)? {
+            Some((_, job)) => {
+                Ok(serde_json::to_value(job).expect("a job record serializes"))
+            }
+            None => Err(PipelineAPIError::NotFound(format!(
+                "snapshot job {id} of source {source}"
+            ))),
+        }
+    }
+
+    async fn snapshot_job_cancel(
+        &self,
+        name: &str,
+        source: &str,
+        id: u64,
+    ) -> Result<serde_json::Value, PipelineAPIError> {
+        let (jobs, _) = self.job_store(name, source)?;
+        let job = jobs.cancel(id).await.map_err(job_error)?;
+        Ok(serde_json::to_value(job).expect("a job record serializes"))
+    }
+
     async fn checkpoints(
         &self,
         name: &str,
@@ -3237,6 +3351,20 @@ fn merge_values(base: &mut Value, patch: Value) {
 #[cfg(test)]
 pub(crate) fn tests_support_spec(name: &str) -> PipelineSpec {
     tests::sample_spec(name)
+}
+
+fn job_error(e: sources::snapshot_jobs::JobError) -> PipelineAPIError {
+    use sources::snapshot_jobs::JobError as E;
+    match e {
+        E::Invalid(m) => PipelineAPIError::BadRequest(m),
+        E::NotFound(id) => {
+            PipelineAPIError::NotFound(format!("snapshot job {id}"))
+        }
+        e @ (E::State { .. } | E::Conflict) => {
+            PipelineAPIError::Conflict(e.to_string())
+        }
+        e => PipelineAPIError::Failed(anyhow::anyhow!(e)),
+    }
 }
 
 #[cfg(test)]

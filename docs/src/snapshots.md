@@ -58,6 +58,16 @@ A sink that **lags**, failing or missing a batch of the generation, does not hol
 
 A sink added after completion starts behind it and is treated the same way.
 
+## On-demand table snapshots
+
+A **table job** copies some of a source's tables again while the pipeline keeps streaming (PostgreSQL). It is asked for through the REST API (`POST /pipelines/{name}/sources/{source}/snapshots`, see the [API reference](apireference.md#table-snapshots-postgresql)) or by a signal on the source (a row in the signal table or a logical decoding message, see [PostgreSQL](sources/postgres.md#on-demand-table-snapshots)).
+
+- Its tables are copied with the chunked method (keys in order, chunk by chunk, each checked against the stream), as `Op::Read` events, while the stream continues: a consumer applying events in order never sees a row go back to an older state.
+- Jobs run one at a time per source, in the order they were asked for, and never while the source's own snapshot generation is unfinished.
+- Every position emitted while a job runs carries its progress, so a restart resumes the job where its sinks stand (no table starts over).
+- A job is `done` once every sink took its last rows; `cancel` stops a running job after its current chunks.
+- A table job is not a snapshot generation: it does not change the source's generation or its completion.
+
 ## Bounds and blocking
 
 Every generation runs inside explicit bounds. Crossing 80% of a bound raises a non-blocking `snapshot_bound_warning`. Crossing the bound stops the generation **before** anything is lost:

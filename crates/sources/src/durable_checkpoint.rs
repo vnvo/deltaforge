@@ -104,6 +104,10 @@ pub const WATERMARK_VERSION_MYSQL_GTID: u16 = 3;
 /// a release that does not know them refuses them.
 pub const WATERMARK_VERSION_CHUNKED: u16 = 4;
 
+/// The version of table-job watermarks ([`WmPos::PgJob`]): a release that
+/// does not know them refuses them.
+pub const WATERMARK_VERSION_PG_JOB: u16 = 5;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -165,6 +169,16 @@ pub enum WmPos {
         lsn: u64,
         seq: u64,
         completed: bool,
+    },
+    /// A PostgreSQL stream position emitted while a table job copies tables
+    /// again (or at that position once its last chunk is out): `job` is the
+    /// job's number, `seq` its publish order, `done` its last mark. At one
+    /// stream position: an unmarked position, then by job, seq and done.
+    PgJob {
+        lsn: u64,
+        job: u64,
+        seq: u64,
+        done: bool,
     },
     /// A sink's own start of `generation` of a snapshot chain (the
     /// generation start barrier): it orders before every position of that
@@ -314,6 +328,7 @@ fn version_of(pos: &WmPos) -> u16 {
         }
         WmPos::MysqlGtid { .. } => WATERMARK_VERSION_MYSQL_GTID,
         WmPos::PgSnapshotProgress { .. } => WATERMARK_VERSION_CHUNKED,
+        WmPos::PgJob { .. } => WATERMARK_VERSION_PG_JOB,
         _ => WATERMARK_VERSION,
     }
 }
@@ -570,6 +585,12 @@ pub fn order_against(a: &WmPos, b: &ParsedPos) -> CheckpointOrder {
 /// schema activation selection. Fail-closed: any doubt, including positions of
 /// different kinds (GTID set vs binlog coordinate), is `Incomparable`.
 pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
+    if let (Some(ka), Some(kb)) = (job_key(a), job_key(b))
+        && (matches!(a, WmPos::PgJob { .. })
+            || matches!(b, WmPos::PgJob { .. }))
+    {
+        return cmp_key(ka, kb);
+    }
     match (a, b) {
         (
             WmPos::PgLsn {
@@ -832,6 +853,16 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
                 ..
             },
         ) => flip(progress_vs_cdc(*anchor, *lsn, *completed, *x)),
+        // A completed generation's terminal precedes every table job at or
+        // after its stream position (jobs run only after it completed).
+        (
+            WmPos::PgSnapshotProgress { lsn, completed, .. },
+            WmPos::PgJob { lsn: x, .. },
+        ) => progress_vs_job(*lsn, *completed, *x),
+        (
+            WmPos::PgJob { lsn: x, .. },
+            WmPos::PgSnapshotProgress { lsn, completed, .. },
+        ) => flip(progress_vs_job(*lsn, *completed, *x)),
         // A completed chain generation precedes CDC of its lineage; an
         // incomplete one is never ordered against CDC.
         (WmPos::SnapshotSeq { completed, .. }, cdc) if is_cdc(cdc) => {
@@ -1001,10 +1032,49 @@ pub fn generation_start(
     }
 }
 
+/// The order key of a PostgreSQL stream position at a commit boundary or
+/// of a table job (an unmarked position before every job mark at its LSN).
+fn job_key(p: &WmPos) -> Option<(u64, u64, u64, bool)> {
+    match p {
+        WmPos::PgLsn {
+            lsn,
+            commit_boundary: true,
+            ..
+        } => Some((*lsn, 0, 0, false)),
+        WmPos::PgJob {
+            lsn,
+            job,
+            seq,
+            done,
+        } => Some((*lsn, *job, *seq, *done)),
+        _ => None,
+    }
+}
+
+fn cmp_key<K: Ord>(a: K, b: K) -> CheckpointOrder {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => CheckpointOrder::Before,
+        std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+        std::cmp::Ordering::Greater => CheckpointOrder::After,
+    }
+}
+
+/// A chunked generation's position at `lsn` against a table job's at `x`:
+/// a completed generation's terminal precedes jobs at or after it; nothing
+/// else is ordered (no job runs while a generation does).
+fn progress_vs_job(lsn: u64, completed: bool, x: u64) -> CheckpointOrder {
+    if completed && x >= lsn {
+        CheckpointOrder::Before
+    } else {
+        CheckpointOrder::Incomparable
+    }
+}
+
 fn is_cdc(p: &WmPos) -> bool {
     matches!(
         p,
         WmPos::PgLsn { .. }
+            | WmPos::PgJob { .. }
             | WmPos::MysqlGtid { .. }
             | WmPos::MysqlBinlog { .. }
     )
@@ -1207,6 +1277,19 @@ pub fn watermark_identity(
         } => (
             "snapshot_generation_adopted",
             format!("chain {snapshot_chain} generation {generation}"),
+        ),
+        WmPos::PgJob {
+            lsn,
+            job,
+            seq,
+            done,
+        } => (
+            "pg_job",
+            format!(
+                "job {job} lsn {:X}/{:X} seq {seq} done {done}",
+                lsn >> 32,
+                lsn & 0xffff_ffff
+            ),
         ),
         WmPos::PgSnapshotProgress {
             snapshot_chain,
@@ -2153,6 +2236,45 @@ mod snapshot_chain_watermark_tests {
             generation_start(Some(&w(x)), &lineage(), "c", 5, None),
             StartDecision::Move
         );
+    }
+
+    fn job(lsn: u64, id: u64, seq: u64, done: bool) -> WmPos {
+        WmPos::PgJob {
+            lsn,
+            job: id,
+            seq,
+            done,
+        }
+    }
+
+    /// A table job's positions at one stream position: after an unmarked
+    /// one, in publish order, its done mark last, a later job after it; a
+    /// completed generation's terminal before them.
+    #[test]
+    fn job_watermarks_order_at_one_stream_position() {
+        let o = order_positions;
+        let chain = [
+            cdc(10),
+            job(10, 1, 1, false),
+            job(10, 1, 2, false),
+            job(10, 1, 2, true),
+            job(10, 2, 1, false),
+            cdc(11),
+        ];
+        for w in chain.windows(2) {
+            assert_eq!(o(&w[0], &w[1]), Before, "{:?} {:?}", w[0], w[1]);
+            assert_eq!(o(&w[1], &w[0]), After);
+        }
+        assert_eq!(o(&job(10, 1, 2, false), &job(10, 1, 2, false)), Equal);
+        assert_eq!(o(&progress(4, 10, 9, true), &job(10, 1, 1, false)), Before);
+        assert_eq!(o(&job(10, 1, 1, false), &progress(4, 10, 9, true)), After);
+        assert_eq!(
+            o(&progress(4, 10, 9, false), &job(12, 1, 1, false)),
+            Incomparable
+        );
+        let w = DurableWatermark::new(lineage(), job(10, 1, 1, false));
+        assert_eq!(w.version, WATERMARK_VERSION_PG_JOB);
+        assert_eq!(DurableWatermark::parse(&w.to_bytes()), Some(w));
     }
 
     #[test]

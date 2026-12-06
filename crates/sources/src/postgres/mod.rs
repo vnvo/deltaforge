@@ -59,8 +59,10 @@ mod postgres_catalog_capture;
 mod postgres_chunked;
 pub mod postgres_decode;
 pub mod postgres_event_schema;
+mod postgres_jobs;
 mod postgres_relation_binding;
 mod postgres_schema_loader;
+mod postgres_signal;
 pub use postgres_schema_loader::{LoadedSchema, PostgresSchemaLoader};
 
 mod postgres_event;
@@ -120,6 +122,33 @@ pub struct PostgresCheckpoint {
     pub snapshot_completed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_chain: Option<String>,
+    /// On a position emitted while a table job runs (and, once its last
+    /// chunk is out, on positions still at that stream position): the job,
+    /// its publish order and cursor. Orders positions at one stream position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_job: Option<PgJobMark>,
+}
+
+/// A table job's mark on a stream position (see [`PostgresCheckpoint`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PgJobMark {
+    /// The job's number (rising per source).
+    pub id: u64,
+    /// The job's publish order: one more per chunk emitted.
+    pub seq: u64,
+    /// Every chunk of the job was emitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    pub cursor: crate::snapshot_position::ChunkCursor,
+}
+
+impl PgJobMark {
+    /// The order of positions at one stream position: unmarked first, then
+    /// by job, publish order, and the done mark last.
+    fn key(mark: Option<&Self>) -> (u64, u64, bool) {
+        mark.map_or((0, 0, false), |m| (m.id, m.seq, m.done))
+    }
 }
 
 /// A snapshot generation's anchor: the slot's consistent point and the
@@ -217,6 +246,7 @@ impl PgAnchor {
             transition: self.transition,
             snapshot_completed: Some(generation),
             snapshot_chain: Some(snapshot_chain.to_string()),
+            snapshot_job: None,
         })
         .expect("a checkpoint always serializes")
     }
@@ -483,6 +513,11 @@ pub(crate) struct RunCtx {
     /// The highest keepalive position received at a transaction boundary:
     /// every transaction committed at or before it was received.
     pub(crate) sent_lsn: Lsn,
+    /// This source's table jobs (signals queue them).
+    pub(crate) jobs: crate::snapshot_jobs::JobStore,
+    /// The signal table (`schema`, `table`) and message prefix.
+    pub(crate) signal_table: Option<(String, String)>,
+    pub(crate) signal_prefix: String,
 }
 
 impl RunCtx {
@@ -591,6 +626,9 @@ pub type PgPlannedTable = crate::snapshot_plan::PlannedTable<Vec<IdentitySpec>>;
 /// the coordinator (catalog, slot and exported view), the WAL guard's
 /// session and one table worker.
 const PG_BASE_SNAPSHOT_CONNECTIONS: u32 = 3;
+
+/// How often the replication loop looks for a table job to take.
+const JOB_POLL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A control record's anchor as a PostgreSQL anchor.
 fn pg_anchor_of(a: &crate::snapshot_queue::EngineAnchor) -> Option<PgAnchor> {
@@ -759,6 +797,75 @@ impl PostgresSource {
         Ok((start, Some(inputs)))
     }
 
+    /// Prepare `tables` for a copy, on `client`'s catalog session: their
+    /// schemas in one batched catalog read (registered), identity columns
+    /// resolved and their types in one more query. Keyless tables and
+    /// unsupported identity types fail here, before any row.
+    async fn prepare_tables(
+        &self,
+        loader: &PostgresSchemaLoader,
+        client: &tokio_postgres::Client,
+        tables: Vec<(String, String)>,
+    ) -> SourceResult<Vec<crate::snapshot_queue::PlanItem>> {
+        use crate::identity_resolution::{
+            IdentitySchemaView, resolve_identity,
+        };
+        let loaded = loader.load_schemas_on(client, &tables).await?;
+        let mut columns = Vec::with_capacity(tables.len());
+        for ((schema, table), loaded) in tables.iter().zip(&loaded) {
+            let s = &loaded.schema;
+            let col_names: Vec<String> =
+                s.columns.iter().map(|c| c.name.clone()).collect();
+            let fqn = format!("{schema}.{table}");
+            let opts = self.table_options.get(&fqn);
+            let view = IdentitySchemaView {
+                columns: &col_names,
+                primary_key: &s.primary_key,
+                // Unique constraints are not captured in the schema today;
+                // non-PK identity columns require assume_unique.
+                unique_constraints: &[],
+            };
+            let resolved = resolve_identity(
+                schema,
+                table,
+                &view,
+                opts.and_then(|o| o.identity_columns.as_deref()),
+                opts.map(|o| o.assume_unique).unwrap_or(false),
+            )
+            .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
+            columns.push(resolved.columns);
+        }
+        let asked: Vec<(&str, &str, &[String])> = tables
+            .iter()
+            .zip(&columns)
+            .map(|((s, t), c)| (s.as_str(), t.as_str(), c.as_slice()))
+            .collect();
+        let all_kinds = resolve_identity_kinds_many(client, &asked)
+            .await
+            .map_err(SourceError::Other)?;
+        let mut items = Vec::with_capacity(tables.len());
+        for (((schema, table), loaded), kinds) in
+            tables.into_iter().zip(loaded).zip(all_kinds)
+        {
+            let s = &loaded.schema;
+            let identity: Vec<IdentitySpec> = kinds
+                .into_iter()
+                .map(|(name, kind)| IdentitySpec { name, kind })
+                .collect();
+            items.push(crate::snapshot_queue::PlanItem {
+                item_format: crate::snapshot_queue::ITEM_FORMAT,
+                qualifier: schema,
+                table,
+                identity: serde_json::to_value(&identity)
+                    .map_err(|e| SourceError::Other(e.into()))?,
+                cursor_kind: postgres_snapshot::pg_cursor_kind(s),
+                schema_version: loaded.registry_version as u64,
+                signature: postgres_snapshot::pg_schema_signature(s),
+            });
+        }
+        Ok(items)
+    }
+
     /// Discover the tables to copy (keyset pages of the catalog, filtered by
     /// the CDC matcher) in one catalog snapshot, prepare each exactly once
     /// (schema, identity columns and their types, cursor kind) and store it
@@ -772,9 +879,6 @@ impl PostgresSource {
         version: u64,
         control: &crate::snapshot_queue::GenerationControl,
     ) -> SourceResult<crate::snapshot_queue::PlanSummary> {
-        use crate::identity_resolution::{
-            IdentitySchemaView, resolve_identity,
-        };
         use crate::snapshot_driver::incidents as drafts;
         use tokio_postgres::NoTls;
 
@@ -821,61 +925,7 @@ impl PostgresSource {
             crate::snapshot_probe::record_discovery_time(t.elapsed());
             let page = discovery.accept(rows)?;
             crate::snapshot_probe::after_discovery_page().await;
-            // The page's schemas in one batched catalog read, their
-            // identity column types in one more query.
-            let loaded = loader.load_schemas_on(&client, &page).await?;
-            let mut columns = Vec::with_capacity(page.len());
-            for ((schema, table), loaded) in page.iter().zip(&loaded) {
-                let s = &loaded.schema;
-                let col_names: Vec<String> =
-                    s.columns.iter().map(|c| c.name.clone()).collect();
-                let fqn = format!("{schema}.{table}");
-                let opts = self.table_options.get(&fqn);
-                let view = IdentitySchemaView {
-                    columns: &col_names,
-                    primary_key: &s.primary_key,
-                    // Unique constraints are not captured in the schema
-                    // today; non-PK identity columns require assume_unique.
-                    unique_constraints: &[],
-                };
-                let resolved = resolve_identity(
-                    schema,
-                    table,
-                    &view,
-                    opts.and_then(|o| o.identity_columns.as_deref()),
-                    opts.map(|o| o.assume_unique).unwrap_or(false),
-                )
-                .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
-                columns.push(resolved.columns);
-            }
-            // Resolve + validate the identity column types from the catalog
-            // (rejects unsupported types before any row).
-            let asked: Vec<(&str, &str, &[String])> = page
-                .iter()
-                .zip(&columns)
-                .map(|((s, t), c)| (s.as_str(), t.as_str(), c.as_slice()))
-                .collect();
-            let all_kinds = resolve_identity_kinds_many(&client, &asked)
-                .await
-                .map_err(SourceError::Other)?;
-            for (((schema, table), loaded), kinds) in
-                page.into_iter().zip(loaded).zip(all_kinds)
-            {
-                let s = &loaded.schema;
-                let identity: Vec<IdentitySpec> = kinds
-                    .into_iter()
-                    .map(|(name, kind)| IdentitySpec { name, kind })
-                    .collect();
-                let item = crate::snapshot_queue::PlanItem {
-                    item_format: crate::snapshot_queue::ITEM_FORMAT,
-                    qualifier: schema,
-                    table,
-                    identity: serde_json::to_value(&identity)
-                        .map_err(|e| SourceError::Other(e.into()))?,
-                    cursor_kind: postgres_snapshot::pg_cursor_kind(s),
-                    schema_version: loaded.registry_version as u64,
-                    signature: postgres_snapshot::pg_schema_signature(s),
-                };
+            for item in self.prepare_tables(loader, &client, page).await? {
                 let (key, item_bytes) =
                     queue.put_item(control, &item).await.map_err(|e| {
                         SourceError::Other(anyhow::anyhow!("plan item: {e}"))
@@ -2346,6 +2396,11 @@ impl PostgresSource {
             chunked: None,
             progress_members: None,
             sent_lsn: start_lsn,
+            jobs: self.jobs(),
+            signal_table: postgres_jobs::split_table(
+                &self.snapshot_cfg.signal_table,
+            ),
+            signal_prefix: self.snapshot_cfg.signal_message_prefix.clone(),
         };
         if self.activation_capture_concurrency > 0 {
             ctx.catalog_ahead = Some(ctx.ahead_session());
@@ -2421,12 +2476,19 @@ impl PostgresSource {
             );
             let (driver, rx) = postgres_chunked::ChunkDriver::start(
                 postgres_chunked::ChunkedStart {
-                    queue: self.queue(),
-                    chain: prep.control.snapshot_chain.clone(),
-                    generation: prep.control.generation,
+                    owner: postgres_chunked::Owner::Generation {
+                        queue: self.queue(),
+                        chain: prep.control.snapshot_chain.clone(),
+                        generation: prep.control.generation,
+                        anchor: prep.anchor,
+                        on_terminal: Box::new(move || {
+                            crate::snapshot_driver::spawn_completion_watch(
+                                watch.0, watch.1, watch.2, watch.3, watch.4,
+                            )
+                        }),
+                    },
                     run: prep.run,
                     lineage: prep.control.lineage.clone(),
-                    anchor: prep.anchor,
                     cursor: prep.cursor,
                     seq: prep.seq,
                     hold: prep.hold,
@@ -2445,11 +2507,6 @@ impl PostgresSource {
                         type_mapping: self.type_mapping,
                     },
                     permits: prep.permits,
-                    on_terminal: Box::new(move || {
-                        crate::snapshot_driver::spawn_completion_watch(
-                            watch.0, watch.1, watch.2, watch.3, watch.4,
-                        )
-                    }),
                 },
             )
             .map_err(SourceError::Other)?;
@@ -2510,6 +2567,8 @@ impl PostgresSource {
         // rotation runtime cancelled+joined before teardown, on both the normal and
         // fatal exit paths. A fatal result (including gate-6 rotation failures) is
         // re-propagated after join and before the teardown checkpoint put.
+        let job_run = format!("{:032x}", rand::random::<u128>());
+        let mut job_poll = std::time::Instant::now();
         let loop_result: SourceResult<()> = async {
         loop {
             let was_paused = ctx.paused.load(std::sync::atomic::Ordering::SeqCst);
@@ -2531,6 +2590,21 @@ impl PostgresSource {
                 match c {
                     LoopControl::Fail(e) => return Err(e),
                     _ => continue,
+                }
+            }
+            // Table jobs: with no copy running, at a transaction boundary,
+            // take the next one (or settle a copied one).
+            if ctx.chunked.is_none()
+                && at_tx_boundary(&ctx)
+                && job_poll.elapsed() >= JOB_POLL
+            {
+                job_poll = std::time::Instant::now();
+                match self.poll_jobs(&mut ctx, &job_run, &chkpt_store).await {
+                    Ok(Some(rx)) => chunk_rx = Some(rx),
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(source_id = %self.id, error = %e, "snapshot jobs not polled");
+                    }
                 }
             }
 
@@ -3299,6 +3373,8 @@ fn compare_pg_stream_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
         chain: Option<String>,
         #[serde(default)]
         transition: Option<u64>,
+        #[serde(default)]
+        snapshot_job: Option<PgJobMark>,
     }
 
     /// Whether two checkpoints share a proven continuity (see above).
@@ -3378,7 +3454,10 @@ fn compare_pg_stream_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
             CheckpointOrder::After
         };
     }
-    match la.cmp(&lb) {
+    // At one stream position, a table job's marks order the positions.
+    let ka = (la, PgJobMark::key(a.snapshot_job.as_ref()));
+    let kb = (lb, PgJobMark::key(b.snapshot_job.as_ref()));
+    match ka.cmp(&kb) {
         std::cmp::Ordering::Less => CheckpointOrder::Before,
         std::cmp::Ordering::Equal => CheckpointOrder::Equal,
         std::cmp::Ordering::Greater => CheckpointOrder::After,
@@ -5847,5 +5926,41 @@ mod short_capture_stream_tests {
                 "{ns} is not on the state store's per-table list"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pg_job_order_tests {
+    use super::compare_pg_stream_checkpoints as o;
+    use deltaforge_core::CheckpointOrder::{After, Before, Equal};
+
+    fn at(lsn: &str, job: Option<(u64, u64, bool)>) -> Vec<u8> {
+        match job {
+            None => format!(r#"{{"lsn":"{lsn}","tx_id":null}}"#),
+            Some((id, seq, done)) => format!(
+                r#"{{"lsn":"{lsn}","tx_id":null,"snapshot_job":{{"id":{id},"seq":{seq},"done":{done},"cursor":{{}}}}}}"#
+            ),
+        }
+        .into_bytes()
+    }
+
+    /// At one stream position: an unmarked position (before the job), the
+    /// job's chunks in publish order, its done mark, then a later job; the
+    /// stream position decides first.
+    #[test]
+    fn job_positions_order_at_one_stream_position() {
+        let plain = at("0/10", None);
+        let c1 = at("0/10", Some((1, 1, false)));
+        let c2 = at("0/10", Some((1, 2, false)));
+        let done = at("0/10", Some((1, 2, true)));
+        let next = at("0/10", Some((2, 1, false)));
+        for (a, b) in [(&plain, &c1), (&c1, &c2), (&c2, &done), (&done, &next)]
+        {
+            assert_eq!(o(a, b), Before);
+            assert_eq!(o(b, a), After);
+        }
+        assert_eq!(o(&c2, &at("0/10", Some((1, 2, false)))), Equal);
+        assert_eq!(o(&done, &at("0/11", None)), Before);
+        assert_eq!(o(&at("0/F", Some((9, 9, true))), &plain), Before);
     }
 }

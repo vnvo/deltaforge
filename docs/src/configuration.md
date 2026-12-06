@@ -150,6 +150,8 @@ source:
 | `snapshot.strategy` | string | `chunked` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
 | `snapshot.chunk_size` | int | Rows per chunk (default: `10000`) |
 | `snapshot.max_window_keys` | int | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
+| `snapshot.signal_table` | string | PostgreSQL: table whose inserted rows ask for a table job; never delivered (default: `public.deltaforge_signal`). See [On-demand table snapshots](snapshots.md#on-demand-table-snapshots) |
+| `snapshot.signal_message_prefix` | string | PostgreSQL: prefix of logical decoding messages that ask for a table job; never delivered (default: `deltaforge_signal`) |
 | `snapshot.max_snapshot_connections` | int | This source's share of the process-wide snapshot connection cap (default: `max_parallel_tables x max_parallel_chunks + 2`; the process cap is `--max-snapshot-connections`, default `64`) |
 | `snapshot.max_anchor_age_secs` | int | How long a snapshot generation may hold its anchor before it blocks (default: `86400`) |
 | `snapshot.max_plan_bytes` / `snapshot.max_plan_items` | int | Bounds of a generation's durable table plan; discovery blocks before sealing at either (default: 256 MiB / `1000000`). See [Initial Snapshots](snapshots.md#bounds-and-blocking) |
