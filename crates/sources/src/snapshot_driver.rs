@@ -40,7 +40,7 @@ pub enum SinkState {
 
 /// Classify one sink's stored checkpoint against generation `generation` of
 /// `chain`, anchored at `anchor` (`None` before the anchor is taken).
-/// `chunked`: the generation is a chunked one, whose completing position is
+/// `chunked`: the generation is an online one, whose completing position is
 /// where its stream stood after its last chunk, at or after its anchor.
 pub fn sink_state<E: EngineOrder>(
     engine: &E,
@@ -238,7 +238,7 @@ pub enum StartOutcome {
         control: GenerationControl,
         why: Allocation,
     },
-    /// Resume chunked generation `control` (`running`, another run's) at
+    /// Resume online generation `control` (`running`, another run's) at
     /// its sinks' progress.
     Resume {
         version: u64,
@@ -246,7 +246,7 @@ pub enum StartOutcome {
     },
 }
 
-/// Where a resumed chunked generation continues, from its cohort's stored
+/// Where a resumed online generation continues, from its cohort's stored
 /// positions (each in the generation: its start, or a progress position).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChunkedResume {
@@ -322,7 +322,7 @@ impl<E: EngineOrder> StartInput<'_, E> {
             .map_err(|e| DriverError::Checkpoint(e.to_string()))
     }
 
-    /// Whether chunked generation `control` (`running`, or `rows_produced`
+    /// Whether online generation `control` (`running`, or `rows_produced`
     /// and not covered) resumes rather than being replaced: it holds no read
     /// view, so it resumes where its sinks are once its whole cohort entered
     /// it, unless what it froze is no longer the source's, or a sink took
@@ -331,8 +331,7 @@ impl<E: EngineOrder> StartInput<'_, E> {
         &self,
         control: &GenerationControl,
     ) -> Result<bool, DriverError> {
-        if control.strategy
-            != crate::snapshot_queue::GenerationStrategy::Chunked
+        if control.strategy != crate::snapshot_queue::GenerationStrategy::Online
             || control.adoption != crate::snapshot_queue::Adoption::Done
             || control.policy.digest != self.policy.digest
             || control.config_fingerprint != self.config_fingerprint
@@ -364,7 +363,7 @@ impl<E: EngineOrder> StartInput<'_, E> {
                 &control.snapshot_chain,
                 control.generation,
                 anchor.as_ref(),
-                !control.strategy.is_anchor(),
+                !control.strategy.is_point_in_time(),
             );
             if state == SinkState::Foreign {
                 return Err(DriverError::Foreign {
@@ -508,7 +507,7 @@ pub fn frontier<E: EngineOrder>(
     }))
 }
 
-/// Where resumed chunked generation `control` continues (see
+/// Where resumed online generation `control` continues (see
 /// [`ChunkedResume`]), from every sink of its frozen cohort. Fails closed:
 /// a sink outside the generation, or two positions not ordered.
 pub async fn chunked_resume<E: EngineOrder>(
@@ -706,7 +705,7 @@ pub async fn decide_start<E: EngineOrder>(
                 None if never => Err(DriverError::NeverIncomplete {
                     generation: control.generation,
                 }),
-                // A chunked generation whose terminal no sink took yet
+                // An online generation whose terminal no sink took yet
                 // produces its rows again from the sinks' progress.
                 None if input.resumes(control).await? => {
                     Ok(StartOutcome::Resume {
@@ -1251,7 +1250,7 @@ mod tests {
         .unwrap()
     }
 
-    /// A stream position at `p` with chunked progress of generation 1.
+    /// A stream position at `p` with online progress of generation 1.
     fn progress_at(p: u64, seq: u64, table: &str, after: &str) -> Vec<u8> {
         let mark = crate::snapshot_position::Progress {
             format: crate::snapshot_position::PROGRESS_FORMAT,
@@ -1270,7 +1269,7 @@ mod tests {
         format!("{{\"p\":{p}{}}}", mark.members()).into_bytes()
     }
 
-    /// A chunked generation, sealed and running under `run`, its cohort
+    /// An online generation, sealed and running under `run`, its cohort
     /// entered.
     async fn chunked(q: &QueueStore, run: &str) -> (u64, GenerationControl) {
         let (v, c) = q
@@ -1292,14 +1291,14 @@ mod tests {
                 },
                 run,
                 0,
-                crate::snapshot_queue::GenerationStrategy::Chunked,
+                crate::snapshot_queue::GenerationStrategy::Online,
             )
             .await
             .unwrap();
         q.adoption_done(v, &c).await.unwrap()
     }
 
-    /// An interrupted chunked generation resumes at its sinks' lowest
+    /// An interrupted online generation resumes at its sinks' lowest
     /// progress, holding chunks until the highest; the chain is the
     /// control record's.
     #[tokio::test]
@@ -1395,7 +1394,7 @@ mod tests {
         ));
     }
 
-    /// Before its cohort entered it, or as an anchor generation, an
+    /// Before its cohort entered it, or as a point-in-time generation, an
     /// interrupted generation is replaced.
     #[tokio::test]
     async fn only_an_entered_chunked_generation_resumes() {
@@ -1428,7 +1427,7 @@ mod tests {
             },
             "r1",
             0,
-            crate::snapshot_queue::GenerationStrategy::Chunked,
+            crate::snapshot_queue::GenerationStrategy::Online,
         )
         .await
         .unwrap();
@@ -1441,7 +1440,7 @@ mod tests {
         ));
     }
 
-    /// A chunked generation's completing position stands where its stream
+    /// An online generation's completing position stands where its stream
     /// was after the last chunk, at or after the anchor; its progress is
     /// behind it.
     #[test]
@@ -2100,7 +2099,7 @@ pub async fn report_start(
         StartOutcome::Resume { control, .. } => tracing::info!(
             source_id,
             generation = control.generation,
-            "resuming the chunked snapshot generation at its sinks' progress"
+            "resuming the online snapshot generation at its sinks' progress"
         ),
     }
     for draft in drafts {
@@ -2351,7 +2350,7 @@ pub enum Decided {
         version: u64,
         control: GenerationControl,
     },
-    /// Resume this chunked generation (`running`, its run not yet this
+    /// Resume this online generation (`running`, its run not yet this
     /// one's).
     Resume {
         version: u64,

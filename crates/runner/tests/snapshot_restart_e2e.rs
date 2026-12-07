@@ -757,7 +757,7 @@ fn hooks_yaml(hooks: &[(&str, &str, bool)]) -> String {
 }
 
 /// A PostgreSQL pipeline with `snapshot` settings appended to the defaults
-/// (the anchor strategy, whose generation lifecycle these tests check),
+/// (the point-in-time strategy, whose generation lifecycle these tests check),
 /// `sinks` and an optional commit policy.
 fn pg_spec_with(
     name: &str,
@@ -766,7 +766,7 @@ fn pg_spec_with(
     sinks: &str,
     commit: &str,
 ) -> deltaforge_config::PipelineSpec {
-    pg_spec_as(name, port, "anchor", snapshot, sinks, commit)
+    pg_spec_as(name, port, "point_in_time", snapshot, sinks, commit)
 }
 
 /// [`pg_spec_with`] with snapshot strategy `strategy`.
@@ -893,7 +893,7 @@ async fn postgres_on_sqlite_an_interrupted_chunked_generation_resumes()
     mgr.start_pipeline(pg_spec_as(
         "pgchunked",
         port,
-        "chunked",
+        "online",
         "",
         &hooks_yaml(&[("hook", &hook.url, true)]),
         "",
@@ -934,7 +934,7 @@ async fn postgres_a_table_job_copies_a_table_again_through_the_api()
     mgr.start_pipeline(pg_spec_as(
         "pgjob",
         port,
-        "chunked",
+        "online",
         "",
         &hooks_yaml(&[("hook", &hook.url, true)]),
         "",

@@ -1,4 +1,4 @@
-//! Chunked snapshot generations (PostgreSQL).
+//! Online snapshot generations (PostgreSQL).
 //!
 //! Each planned table is read in key-ordered chunks while the replication
 //! stream runs. A chunk is read in its own short REPEATABLE READ READ ONLY
@@ -585,7 +585,7 @@ impl Reader {
                     let v = v.clone().ok_or_else(|| {
                         anyhow!(
                             "{regclass}: a NULL key column cannot order the \
-                             chunked snapshot (use strategy anchor)"
+                             online snapshot (use strategy point_in_time)"
                         )
                     })?;
                     values.push(v);
@@ -1212,7 +1212,7 @@ pub(crate) async fn recv(
 }
 
 fn fail(e: impl std::fmt::Display) -> LoopControl {
-    LoopControl::Fail(SourceError::Other(anyhow!("chunked snapshot: {e}")))
+    LoopControl::Fail(SourceError::Other(anyhow!("online snapshot: {e}")))
 }
 
 /// A reader result.
@@ -1657,7 +1657,7 @@ async fn finish_generation(
         generation,
         rows = d.rows,
         position = %pos,
-        "chunked snapshot rows produced"
+        "online snapshot rows produced"
     );
     let f = on_terminal.lock().expect("not poisoned").take();
     if let Some(f) = f {

@@ -133,7 +133,7 @@ fn boundary_for_pg_commit(
     }
 }
 
-/// While a chunked snapshot generation runs, a commit or idle boundary's
+/// While an online snapshot generation runs, a commit or idle boundary's
 /// watermark is a position of that generation (lineage unknown: none).
 fn chunked_watermark(ctx: &RunCtx, boundary: &mut SourceBoundary, lsn: Lsn) {
     if let Some(d) = &ctx.chunked

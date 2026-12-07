@@ -1,6 +1,6 @@
 //! Table jobs of a PostgreSQL source (see `crate::snapshot_jobs`): the
 //! replication loop takes the next unfinished job when no copy runs,
-//! prepares its tables and copies them with the chunked driver while the
+//! prepares its tables and copies them with the online driver while the
 //! stream continues; a copied job is done once every sink holds its done
 //! mark.
 

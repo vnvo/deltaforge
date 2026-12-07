@@ -31,7 +31,7 @@ pub const SNAPSHOT_POSITION_FORMAT: u32 = 1;
 pub const SNAPSHOT_POSITION_FORMAT_CHAINED: u32 = 2;
 /// The generation start position's format.
 pub const ADOPTION_POSITION_FORMAT: u32 = 1;
-/// The format of a chunked generation's progress mark.
+/// The format of an online generation's progress mark.
 pub const PROGRESS_FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +66,7 @@ pub struct Adopted {
     pub replaced_digest: String,
 }
 
-/// Where a chunked generation's copy stands. Plan items are taken in key
+/// Where an online generation's copy stands. Plan items are taken in key
 /// order by the copy's lanes (tables copied at once): every item up to
 /// `issued` that no lane is in was copied whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +91,7 @@ pub struct LaneCursor {
     pub after: Option<Vec<Option<String>>>,
 }
 
-/// A chunked generation's progress, carried by every stream position the
+/// An online generation's progress, carried by every stream position the
 /// source emits while the generation runs (`snapshot_progress`): the
 /// generation, its anchor (where its stream started), the publish order
 /// `seq` of its chunks and the copy's cursor. Such a position is never a
@@ -184,7 +184,7 @@ pub struct Incomplete<A> {
 pub enum Classified<A> {
     Incomplete(Incomplete<A>),
     Adopted(Adopted),
-    /// A stream position of a running chunked generation.
+    /// A stream position of a running online generation.
     Progress(Progress<A>),
     /// Not a snapshot or adoption position: the engine's stream position (or
     /// whatever the engine's own parsing makes of it).
@@ -447,7 +447,7 @@ fn progress_pair<E: EngineOrder>(
     }
 }
 
-/// An anchor generation's incomplete position against a chunked one's
+/// A point-in-time generation's incomplete position against an online one's
 /// progress: only generations of one chain order, never one generation's.
 fn incomplete_vs_progress<A>(
     i: &Incomplete<A>,
@@ -469,7 +469,7 @@ fn incomplete_vs_progress<A>(
 /// a completion of its generation at or after it, and of later generations
 /// of the chain; after completions of earlier ones. An unmarked stream
 /// position follows it only when strictly after both its anchor and it:
-/// every position between a chunked generation's anchor and its terminal
+/// every position between an online generation's anchor and its terminal
 /// carries the mark, so such a position is after the terminal.
 fn progress_vs_stream<E: EngineOrder>(
     engine: &E,
@@ -919,7 +919,7 @@ mod order_tests {
         assert_eq!(o(&i, &stream(9)), Incomparable);
     }
 
-    /// A stream position at `p` carrying the progress of chunked
+    /// A stream position at `p` carrying the progress of online
     /// generation `g` of chain `c` (anchor `a`, publish order `seq`).
     fn progress(p: u64, c: &str, g: u64, a: u64, seq: u64) -> Vec<u8> {
         let mark = Progress {
