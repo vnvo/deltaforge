@@ -439,6 +439,126 @@ impl MySqlSchemaLoader {
         self.load_schema_at_checkpoint(db, table, None).await
     }
 
+    /// The schemas of many tables, in `tables`' order: cached ones as
+    /// cached (a pinned one through [`Self::load_schema`]); the rest read
+    /// from INFORMATION_SCHEMA in one batch on one connection proven to be
+    /// the scope's lineage, registered in atomic groups and cached. A table
+    /// missing from the catalog is an error.
+    pub async fn load_schemas(
+        &self,
+        tables: &[(String, String)],
+    ) -> SourceResult<Vec<Arc<LoadedSchema>>> {
+        'attempt: for _ in 0..SCOPE_ATTEMPTS {
+            let scope = self.current_scope()?;
+            let mut out: Vec<Option<Arc<LoadedSchema>>> =
+                vec![None; tables.len()];
+            let mut missing: Vec<usize> = Vec::new();
+            {
+                let cache = self.cache.read().await;
+                for (i, key) in tables.iter().enumerate() {
+                    if let Some(c) = cache.get(scope.generation(), key) {
+                        out[i] = Some(c);
+                    } else if cache.pinned(scope.generation(), key).is_none() {
+                        missing.push(i);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let storage::adapters::LineageDescriptor::Mysql { server_uuid } =
+                    &scope.lineage().descriptor
+                else {
+                    self.lineage_moved(&scope, "a non-MySQL lineage".into())?;
+                    continue;
+                };
+                let mut conn = self.catalog_conn(server_uuid).await?;
+                let live_uuid: Option<String> = conn
+                    .query_first("SELECT @@global.server_uuid")
+                    .await
+                    .map_err(|e| SourceError::Other(e.into()))?;
+                if !live_uuid.as_deref().is_some_and(|live| {
+                    server_uuid.eq_ignore_ascii_case(live.trim())
+                }) {
+                    self.lineage_moved(&scope, format!("{live_uuid:?}"))?;
+                    continue;
+                }
+                let refs: Vec<(&str, &str)> = missing
+                    .iter()
+                    .map(|&i| (tables[i].0.as_str(), tables[i].1.as_str()))
+                    .collect();
+                let mut found =
+                    fetch_table_schemas_on(&mut conn, &refs).await?;
+                conn.release().await;
+                self.live_fetches.fetch_add(
+                    missing.len() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                for group in
+                    missing.chunks(crate::schema_loader::REGISTER_GROUP)
+                {
+                    let mut reqs = Vec::with_capacity(group.len());
+                    let mut schemas = Vec::with_capacity(group.len());
+                    for &i in group {
+                        let (db, table) = &tables[i];
+                        let schema = found
+                            .remove(&(db.clone(), table.clone()))
+                            .ok_or_else(|| {
+                                SourceError::Other(anyhow::anyhow!(
+                                    "table {db}.{table} not found or has no \
+                                     columns"
+                                ))
+                            })?;
+                        reqs.push(storage::adapters::RegistrationRequest {
+                            key: scope.key(db, table),
+                            hash: schema.fingerprint().to_string(),
+                            schema_json: serde_json::to_value(&schema)
+                                .map_err(|e| SourceError::Other(e.into()))?,
+                            checkpoint: None,
+                        });
+                        schemas.push(schema);
+                    }
+                    let registered = crate::schema_loader::register_batch(
+                        &self.registry,
+                        &reqs,
+                    )
+                    .await?;
+                    for (((&i, (version, sequence)), req), schema) in
+                        group.iter().zip(registered).zip(reqs).zip(schemas)
+                    {
+                        let loaded = Arc::new(LoadedSchema::new(
+                            schema,
+                            version,
+                            req.hash.into(),
+                            sequence,
+                        ));
+                        if !self
+                            .cache_insert(
+                                &scope,
+                                tables[i].clone(),
+                                Arc::clone(&loaded),
+                            )
+                            .await
+                        {
+                            continue 'attempt;
+                        }
+                        out[i] = Some(loaded);
+                    }
+                }
+            }
+            let mut loaded = Vec::with_capacity(tables.len());
+            for (i, l) in out.into_iter().enumerate() {
+                loaded.push(match l {
+                    Some(l) => l,
+                    // Pinned: rebuilt from its pinned version.
+                    None => {
+                        self.load_schema(&tables[i].0, &tables[i].1).await?
+                    }
+                });
+            }
+            return Ok(loaded);
+        }
+        Err(self.scope_changed())
+    }
+
     /// Load schema with optional checkpoint for registry correlation.
     ///
     /// The schema is fetched from INFORMATION_SCHEMA on a connection that proves

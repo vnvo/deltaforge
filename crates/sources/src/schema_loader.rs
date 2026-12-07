@@ -175,3 +175,130 @@ pub(crate) async fn load_registered_version(
 
 /// Arc-wrapped schema loader.
 pub type ArcSchemaLoader = Arc<dyn SourceSchemaLoader>;
+
+/// Tables registered in one atomic state-store batch.
+pub(crate) const REGISTER_GROUP: usize = 256;
+/// Plans (and commits) of one registration batch before giving up.
+const REGISTER_ATTEMPTS: usize = 5;
+
+/// Register many schema versions in one atomic state-store batch, numbered
+/// as one registration each would be: planned from batched reads, a version
+/// registered before read back and verified against its hash, retried on a
+/// conflict or after repairing a key's indexes. Per request, in order: its
+/// version and that version's own sequence. At most [`REGISTER_GROUP`]
+/// requests keep the batch well inside the state store's operation bound.
+pub(crate) async fn register_batch(
+    registry: &storage::DurableSchemaRegistry,
+    reqs: &[storage::adapters::RegistrationRequest],
+) -> deltaforge_core::SourceResult<Vec<(i32, u64)>> {
+    use crate::registry_scope::RegistryError;
+    use deltaforge_core::SourceError;
+    use storage::adapters::RegistrationPlanning;
+    use storage::{AtomicBatch, CommitResult, commit_atomic};
+    let other = |e: anyhow::Error| SourceError::Other(e);
+    for _ in 0..REGISTER_ATTEMPTS {
+        let (preconditions, regs) = match registry
+            .plan_registrations(reqs, chrono::Utc::now())
+            .await
+            .map_err(RegistryError::Storage)?
+        {
+            RegistrationPlanning::Planned {
+                preconditions,
+                registrations,
+            } => (preconditions, registrations),
+            RegistrationPlanning::NeedsRepair(broken) => {
+                for k in &broken {
+                    registry
+                        .repair_key(k)
+                        .await
+                        .map_err(RegistryError::Storage)?;
+                }
+                continue;
+            }
+        };
+        let existing: Vec<_> = regs
+            .iter()
+            .filter(|r| r.entry_op.is_none())
+            .map(|r| (r.key.clone(), r.version))
+            .collect();
+        let mut stored = registry
+            .get_versions(&existing)
+            .await
+            .map_err(RegistryError::Storage)?
+            .into_iter();
+        let mut batch = AtomicBatch {
+            preconditions,
+            ops: Vec::new(),
+        };
+        // Per request: its entry's op (a new version) or its stored sequence.
+        let mut at: Vec<std::result::Result<usize, u64>> =
+            Vec::with_capacity(regs.len());
+        for (reg, req) in regs.iter().zip(reqs) {
+            let base = batch.push_group(reg.ops.clone());
+            at.push(match reg.entry_op {
+                Some(e) => Ok(base + e),
+                None => {
+                    let v = stored.next().flatten().ok_or_else(|| {
+                        SourceError::Schema {
+                            details: format!(
+                                "schema registry: version {} of {} is missing \
+                                 though its hash is indexed",
+                                reg.version,
+                                reg.key.backend_key()
+                            )
+                            .into(),
+                        }
+                    })?;
+                    if v.hash != req.hash {
+                        return Err(SourceError::Schema {
+                            details: format!(
+                                "schema registry: version {} of {} has \
+                                 fingerprint {} instead of {}",
+                                reg.version,
+                                reg.key.backend_key(),
+                                v.hash,
+                                req.hash
+                            )
+                            .into(),
+                        });
+                    }
+                    Err(v.sequence)
+                }
+            });
+        }
+        let seqs = match commit_atomic(
+            registry.backend().as_ref(),
+            &batch,
+            REGISTER_ATTEMPTS,
+        )
+        .await
+        .map_err(RegistryError::Storage)?
+        {
+            CommitResult::Committed(seqs) => seqs,
+            CommitResult::Conflict(_) => continue,
+        };
+        let mut out = Vec::with_capacity(regs.len());
+        for (reg, at) in regs.iter().zip(at) {
+            let sequence = match at {
+                Ok(op) => {
+                    let seq =
+                        seqs.get(op).copied().flatten().ok_or_else(|| {
+                            other(anyhow::anyhow!(
+                                "schema registry: no sequence for a committed \
+                                 entry"
+                            ))
+                        })?;
+                    registry.admit_committed(reg, seq);
+                    seq
+                }
+                Err(seq) => seq,
+            };
+            out.push((reg.version, sequence));
+        }
+        return Ok(out);
+    }
+    Err(SourceError::Other(anyhow::anyhow!(
+        "schema registry: {} registrations kept conflicting",
+        reqs.len()
+    )))
+}
