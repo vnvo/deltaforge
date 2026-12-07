@@ -2480,7 +2480,10 @@ impl PostgresSource {
                         queue: self.queue(),
                         chain: prep.control.snapshot_chain.clone(),
                         generation: prep.control.generation,
-                        anchor: prep.anchor,
+                        anchor: postgres_chunked::PgOnlineAnchor::new(
+                            prep.anchor,
+                        )
+                        .map_err(SourceError::Other)?,
                         on_terminal: Box::new(move || {
                             crate::snapshot_driver::spawn_completion_watch(
                                 watch.0, watch.1, watch.2, watch.3, watch.4,
