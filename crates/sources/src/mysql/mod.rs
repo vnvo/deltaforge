@@ -706,8 +706,10 @@ impl MySqlSource {
                 .await?;
             }
             loader.warm_from_registry(&page).await?;
-            for (db, table) in page {
-                let loaded = loader.load_schema(&db, &table).await?;
+            // The page's schemas: one batched catalog read and grouped
+            // registrations for those the registry did not have.
+            let all_loaded = loader.load_schemas(&page).await?;
+            for ((db, table), loaded) in page.into_iter().zip(all_loaded) {
                 let schema = &loaded.schema;
                 let col_names: Vec<String> =
                     schema.columns.iter().map(|c| c.name.clone()).collect();

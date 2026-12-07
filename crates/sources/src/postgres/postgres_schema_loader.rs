@@ -540,152 +540,43 @@ impl PostgresSchemaLoader {
         Err(self.scope_changed())
     }
 
-    /// [`Self::register`] for many tables in one atomic state-store batch,
-    /// numbered as one registration each would be: planned from batched
-    /// reads, a version registered before read back and verified, retried
-    /// on a conflict or after repairing a key's indexes.
+    /// [`Self::register`] for many tables in one atomic state-store batch
+    /// (see [`crate::schema_loader::register_batch`]).
     async fn register_many(
         &self,
         scope: &RegistryScope,
         tables: &[(String, String)],
         schemas: Vec<PostgresTableSchema>,
     ) -> SourceResult<Vec<LoadedSchema>> {
-        use storage::adapters::{RegistrationPlanning, RegistrationRequest};
-        use storage::{AtomicBatch, CommitResult, commit_atomic};
-        let other = |e: anyhow::Error| SourceError::Other(e);
-        let fingerprints: Vec<String> =
-            schemas.iter().map(|s| s.fingerprint()).collect();
-        let reqs = tables
-            .iter()
-            .zip(&schemas)
-            .zip(&fingerprints)
-            .map(|(((schema, table), s), fp)| {
-                Ok(RegistrationRequest {
-                    key: scope.key(schema, table),
-                    hash: fp.clone(),
-                    schema_json: serde_json::to_value(s)
-                        .map_err(|e| other(e.into()))?,
-                    checkpoint: None,
-                })
-            })
-            .collect::<SourceResult<Vec<_>>>()?;
-        for _ in 0..REGISTER_ATTEMPTS {
-            let (preconditions, regs) = match self
-                .registry
-                .plan_registrations(&reqs, chrono::Utc::now())
-                .await
-                .map_err(RegistryError::Storage)?
-            {
-                RegistrationPlanning::Planned {
-                    preconditions,
-                    registrations,
-                } => (preconditions, registrations),
-                RegistrationPlanning::NeedsRepair(broken) => {
-                    for k in &broken {
-                        self.registry
-                            .repair_key(k)
-                            .await
-                            .map_err(RegistryError::Storage)?;
-                    }
-                    continue;
-                }
-            };
-            let existing: Vec<_> = regs
-                .iter()
-                .filter(|r| r.entry_op.is_none())
-                .map(|r| (r.key.clone(), r.version))
-                .collect();
-            let mut stored = self
-                .registry
-                .get_versions(&existing)
-                .await
-                .map_err(RegistryError::Storage)?
-                .into_iter();
-            let mut batch = AtomicBatch {
-                preconditions,
-                ops: Vec::new(),
-            };
-            // Per table: its entry's op (a new version) or its stored
-            // sequence.
-            let mut at: Vec<Result<usize, u64>> =
-                Vec::with_capacity(regs.len());
-            for (reg, fp) in regs.iter().zip(&fingerprints) {
-                let base = batch.push_group(reg.ops.clone());
-                at.push(match reg.entry_op {
-                    Some(e) => Ok(base + e),
-                    None => {
-                        let v = stored.next().flatten().ok_or_else(|| {
-                            SourceError::Schema {
-                                details: format!(
-                                    "schema registry: version {} of {} is \
-                                     missing though its hash is indexed",
-                                    reg.version,
-                                    reg.key.backend_key()
-                                )
-                                .into(),
-                            }
-                        })?;
-                        if &v.hash != fp {
-                            return Err(SourceError::Schema {
-                                details: format!(
-                                    "schema registry: version {} of {} has \
-                                     fingerprint {} instead of {fp}",
-                                    reg.version,
-                                    reg.key.backend_key(),
-                                    v.hash
-                                )
-                                .into(),
-                            });
-                        }
-                        Err(v.sequence)
-                    }
-                });
-            }
-            let seqs = match commit_atomic(
-                self.registry.backend().as_ref(),
-                &batch,
-                REGISTER_ATTEMPTS,
-            )
-            .await
-            .map_err(RegistryError::Storage)?
-            {
-                CommitResult::Committed(seqs) => seqs,
-                CommitResult::Conflict(_) => continue,
-            };
-            let mut loaded = Vec::with_capacity(regs.len());
-            for ((reg, at), s) in regs.iter().zip(at).zip(schemas.iter()) {
-                crate::snapshot_probe::record_registry_read();
-                let sequence = match at {
-                    Ok(op) => {
-                        let seq = seqs.get(op).copied().flatten().ok_or_else(
-                            || {
-                                other(anyhow::anyhow!(
-                                    "schema registry: no sequence for a \
-                                     committed entry"
-                                ))
-                            },
-                        )?;
-                        self.registry.admit_committed(reg, seq);
-                        seq
-                    }
-                    Err(seq) => seq,
-                };
-                loaded.push(LoadedSchema {
-                    schema: Arc::new(s.clone()),
-                    registry_version: reg.version,
-                    fingerprint: reg.hash.clone().into(),
-                    sequence,
-                    column_names: Arc::new(
-                        s.columns.iter().map(|c| c.name.clone()).collect(),
-                    ),
-                });
-            }
-            return Ok(loaded);
+        let mut reqs = Vec::with_capacity(tables.len());
+        for ((schema, table), s) in tables.iter().zip(&schemas) {
+            reqs.push(storage::adapters::RegistrationRequest {
+                key: scope.key(schema, table),
+                hash: s.fingerprint(),
+                schema_json: serde_json::to_value(s)
+                    .map_err(|e| SourceError::Other(e.into()))?,
+                checkpoint: None,
+            });
         }
-        Err(SourceError::Other(anyhow::anyhow!(
-            "schema registry: {} registrations kept conflicting",
-            tables.len()
-        )))
+        let registered =
+            crate::schema_loader::register_batch(&self.registry, &reqs).await?;
+        for _ in &registered {
+            crate::snapshot_probe::record_registry_read();
+        }
+        Ok(registered
+            .into_iter()
+            .zip(reqs)
+            .zip(schemas)
+            .map(|(((version, sequence), req), s)| LoadedSchema {
+                column_names: Arc::new(
+                    s.columns.iter().map(|c| c.name.clone()).collect(),
+                ),
+                schema: Arc::new(s),
+                registry_version: version,
+                fingerprint: req.hash.into(),
+                sequence,
+            })
+            .collect())
     }
 
     /// Register a freshly fetched schema under `scope` (not cached here).
@@ -878,9 +769,7 @@ impl PostgresSchemaLoader {
 }
 
 /// Tables registered in one atomic state-store batch.
-const REGISTER_GROUP: usize = 256;
-/// Plans (and commits) of one registration batch before giving up.
-const REGISTER_ATTEMPTS: usize = 5;
+const REGISTER_GROUP: usize = crate::schema_loader::REGISTER_GROUP;
 
 /// Build PostgresColumn from query row.
 /// The registered schema model of each of `tables` that exists, read on
