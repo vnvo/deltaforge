@@ -17,10 +17,15 @@
 //!   before `H`: its effects are in the chunk, and its own events, all
 //!   decoded before the chunk is emitted, carry the same state or an older
 //!   one, which the chunk rows follow;
-//! - every invisible transaction committed after the snapshot, so after the
-//!   window opened: decoded before the chunk is emitted, its keys are
-//!   dropped from the chunk (its events carry the newer state); decoded
-//!   after, its events follow the chunk rows.
+//! - every invisible transaction was received after the window opened: a
+//!   transaction is sent once its commit is flushed, before it is visible
+//!   (a commit waiting for a synchronous standby is sent, not yet visible),
+//!   so the chunk is read only once every transaction the stream received
+//!   before it was asked for is visible to its snapshot (the request's
+//!   `seen`; the reader reads again with a later snapshot until it is).
+//!   Received before the chunk is emitted, its keys are dropped from the
+//!   chunk (its events carry the newer state); received after, its events
+//!   follow the chunk rows.
 //!
 //! A transaction that changed the table without a usable key (a truncate, a
 //! Relation message, a key column sent unchanged) makes the chunk unusable
@@ -58,7 +63,7 @@ pub(crate) type ChunkDriver = online_snapshot::ChunkDriver<Pg>;
 pub(crate) type ChunkResult = online_snapshot::ChunkResult<Pg>;
 pub(crate) type ChunkedStart = online_snapshot::ChunkedStart<Pg>;
 pub(crate) type Owner = online_snapshot::Owner<Pg>;
-type ChunkRequest = online_snapshot::ChunkRequest;
+type ChunkRequest = online_snapshot::ChunkRequest<Pg>;
 type ChunkRead = online_snapshot::ChunkRead<Pg>;
 
 // ============================================================================
@@ -151,6 +156,12 @@ pub(crate) struct Reader {
     pub lineage: PersistedLineage,
     pub type_mapping: deltaforge_core::TypeMapping,
 }
+
+/// How long a chunk waits for the transactions the stream received to be
+/// visible before its read fails (and is asked again), and how often it
+/// looks.
+const UNSEEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const UNSEEN_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The catalog fingerprint of one table, as of the transaction's snapshot
 /// (empty: the table is gone).
@@ -347,7 +358,9 @@ impl Reader {
             quote_ident(&req.item.qualifier),
             quote_ident(&req.item.table)
         );
-        for _ in 0..5 {
+        let deadline = tokio::time::Instant::now() + UNSEEN_WAIT;
+        let mut reloads = 0;
+        loop {
             let current = table.as_ref().filter(|t| {
                 t.schema == req.item.qualifier && t.table == req.item.table
             });
@@ -363,14 +376,35 @@ impl Reader {
                 .await?;
             let read = self.read_in_transaction(c, t, &regclass, req).await;
             match read {
-                Ok(Some(chunk)) => {
+                Ok(Attempt::Read(chunk)) => {
                     c.batch_execute("COMMIT").await?;
                     return Ok(chunk);
                 }
-                Ok(None) => {
+                Ok(Attempt::Changed) => {
                     // The table's columns changed: load it again.
                     c.batch_execute("ROLLBACK").await?;
                     *table = None;
+                    reloads += 1;
+                    if reloads >= 5 {
+                        bail!(
+                            "the columns of {regclass} keep changing while \
+                             it is read"
+                        );
+                    }
+                }
+                Ok(Attempt::Unseen) => {
+                    // A received transaction is not visible yet (its commit
+                    // still ends, such as one waiting for a synchronous
+                    // standby): read with a later snapshot.
+                    c.batch_execute("ROLLBACK").await?;
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!(
+                            "a transaction the stream received is still not \
+                             visible after {}s",
+                            UNSEEN_WAIT.as_secs()
+                        );
+                    }
+                    tokio::time::sleep(UNSEEN_RETRY).await;
                 }
                 Err(e) => {
                     let _ = c.batch_execute("ROLLBACK").await;
@@ -378,29 +412,32 @@ impl Reader {
                 }
             }
         }
-        bail!("the columns of {regclass} keep changing while it is read")
     }
 
-    /// In the open transaction: the snapshot, the table's columns as of it
-    /// (`Ok(None)`: not the ones `t` reads), the rows and `H`.
+    /// In the open transaction: the snapshot (it must show every
+    /// transaction of `req.seen`), the table's columns as of it (they must
+    /// be the ones `t` reads), the rows and `H`.
     async fn read_in_transaction(
         &self,
         c: &tokio_postgres::Client,
         t: &TableRead,
         regclass: &str,
         req: &ChunkRequest,
-    ) -> anyhow::Result<Option<ChunkRead>> {
+    ) -> anyhow::Result<Attempt> {
         let snapshot: String = c
             .query_one("SELECT pg_current_snapshot()::text", &[])
             .await?
             .get(0);
         let snapshot = XidSnapshot::parse(&snapshot)
             .ok_or_else(|| anyhow!("unreadable snapshot {snapshot:?}"))?;
+        if req.seen.iter().any(|x| !snapshot.visible(*x)) {
+            return Ok(Attempt::Unseen);
+        }
         let columns: String =
             c.query_one(COLUMNS_SQL, &[&regclass]).await?.get(0);
         if columns.is_empty() {
             let h = h(c).await?;
-            return Ok(Some(ChunkRead {
+            return Ok(Attempt::Read(ChunkRead {
                 rows: Vec::new(),
                 keys: Vec::new(),
                 view: snapshot,
@@ -410,7 +447,7 @@ impl Reader {
             }));
         }
         if columns != t.columns {
-            return Ok(None);
+            return Ok(Attempt::Changed);
         }
         let key_names: Vec<String> = t
             .builder
@@ -482,7 +519,7 @@ impl Reader {
             events.push(t.builder.build_event(row)?);
             keys.push(key);
         }
-        Ok(Some(ChunkRead {
+        Ok(Attempt::Read(ChunkRead {
             end: rows.len() < req.limit,
             last: keys.last().cloned(),
             rows: events,
@@ -491,6 +528,15 @@ impl Reader {
             h,
         }))
     }
+}
+
+/// One try at a chunk, in its transaction.
+enum Attempt {
+    Read(ChunkRead),
+    /// The table's columns are not the ones it was loaded with.
+    Changed,
+    /// A transaction the stream received is not visible to the snapshot.
+    Unseen,
 }
 
 async fn h(c: &tokio_postgres::Client) -> anyhow::Result<Lsn> {
@@ -549,6 +595,7 @@ impl Engine for Pg {
     type Pos = Lsn;
     type Anchor = PgOnlineAnchor;
     type Reader = Reader;
+    type Seen = Vec<u32>;
 
     fn visible(view: &XidSnapshot, tx: &u32) -> bool {
         view.visible(*tx)
@@ -652,6 +699,10 @@ impl online_snapshot::Stream<Pg> for PgStream<'_> {
         self.0.resume_lsn.max(self.0.sent_lsn)
     }
 
+    fn seen(&self) -> Vec<u32> {
+        self.0.unseen.iter().copied().collect()
+    }
+
     fn received(&mut self, pos: &Lsn) {
         if *pos > self.0.resume_lsn {
             self.0.resume_lsn = *pos;
@@ -712,6 +763,9 @@ pub(crate) fn note_change(
     let Some(driver) = ctx.chunked.as_mut() else {
         return;
     };
+    if let Some(xid) = ctx.current_tx_id {
+        ctx.unseen.insert(xid);
+    }
     let Some(relation) = ctx.relation_map.get(&relation_id) else {
         return;
     };
@@ -730,6 +784,11 @@ pub(crate) fn note_change(
 /// truncate, a changed Relation).
 pub(crate) fn note_table(ctx: &mut RunCtx, schema: &str, table: &str) {
     let xid = ctx.current_tx_id;
+    if let Some(xid) = xid
+        && ctx.chunked.is_some()
+    {
+        ctx.unseen.insert(xid);
+    }
     if let Some(window) = ctx
         .chunked
         .as_mut()
@@ -751,6 +810,10 @@ pub(crate) async fn on_result(
     ctx: &mut RunCtx,
     result: ChunkResult,
 ) -> Result<(), LoopControl> {
+    if let Ok(read) = &result.outcome {
+        // Visible to this read, so to every later one.
+        ctx.unseen.retain(|x| !read.view.visible(*x));
+    }
     if let Some(d) = ctx.chunked.as_mut() {
         online_snapshot::accept(d, &ctx.source_id, result)
             .map_err(LoopControl::Fail)?;
@@ -768,6 +831,7 @@ pub(crate) async fn step(ctx: &mut RunCtx) -> Result<(), LoopControl> {
         ctx.chunked = Some(d);
     } else {
         ctx.progress_members = None;
+        ctx.unseen.clear();
         ctx.refresh_stamp();
     }
     r.map_err(LoopControl::Fail)

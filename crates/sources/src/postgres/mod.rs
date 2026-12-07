@@ -510,6 +510,9 @@ pub(crate) struct RunCtx {
     pub(crate) chunked: Option<Box<postgres_chunked::ChunkDriver>>,
     /// Its progress, carried by every checkpoint while it runs.
     pub(crate) progress_members: Option<Arc<str>>,
+    /// Transactions the stream received while it runs that no chunk read
+    /// has seen visible yet (a chunk is read only once they are).
+    pub(crate) unseen: std::collections::HashSet<u32>,
     /// The highest keepalive position received at a transaction boundary:
     /// every transaction committed at or before it was received.
     pub(crate) sent_lsn: Lsn,
@@ -2395,6 +2398,7 @@ impl PostgresSource {
             ahead: None,
             chunked: None,
             progress_members: None,
+            unseen: Default::default(),
             sent_lsn: start_lsn,
             jobs: self.jobs(),
             signal_table: postgres_jobs::split_table(
