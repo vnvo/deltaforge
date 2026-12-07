@@ -139,7 +139,7 @@ fn chunked_watermark(ctx: &RunCtx, boundary: &mut SourceBoundary, lsn: Lsn) {
     if let Some(d) = &ctx.chunked
         && boundary.durable_watermark.is_some()
     {
-        boundary.durable_watermark = Some(d.watermark(lsn, false));
+        boundary.durable_watermark = Some(d.watermark(&lsn, false));
     }
 }
 
