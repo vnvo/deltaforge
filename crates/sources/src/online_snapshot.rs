@@ -9,8 +9,11 @@
 //! bound `H` (a stream position every transaction the read could see is at
 //! or before). It is emitted once the stream stands at a transaction
 //! boundary past `H`, without the rows whose keys a transaction its view
-//! did not see changed: their own events carry the newer state. So a
-//! consumer never sees a key go back to an older state.
+//! did not see changed: their own events carry the newer state. A chunk is
+//! read only once everything the stream received before it was asked for
+//! is visible to the read (a transaction can be sent before it is visible,
+//! and its keys were recorded in no window). So a consumer never sees a key
+//! go back to an older state.
 //!
 //! An engine ([`Engine`]) gives the transaction identity, the view and its
 //! visibility rule, stream positions, its reader and its position marks;
@@ -63,6 +66,10 @@ pub(crate) trait Engine: Sized + Send + Sync + 'static {
     type Anchor: Clone + Send + Sync;
     /// What a lane's reader task needs.
     type Reader: Clone + Send + 'static;
+    /// What the stream received before a chunk was asked for: the chunk is
+    /// read only once all of it is visible (a transaction is sent before it
+    /// is visible, and its keys were not recorded in the chunk's window).
+    type Seen: Clone + Send + 'static;
 
     /// Whether transaction `tx`, decoded by the stream, is visible in
     /// `view` (its effects are in the chunk).
@@ -75,7 +82,7 @@ pub(crate) trait Engine: Sized + Send + Sync + 'static {
     /// driver goes away.
     fn spawn_reader(
         reader: Self::Reader,
-        requests: mpsc::Receiver<ChunkRequest>,
+        requests: mpsc::Receiver<ChunkRequest<Self>>,
         results: mpsc::Sender<ChunkResult<Self>>,
     ) -> tokio::task::JoinHandle<()>;
 
@@ -119,6 +126,8 @@ pub(crate) trait Stream<E: Engine>: Send {
     fn at_tx_boundary(&self) -> bool;
     /// Where the stream stands: everything up to it was received.
     fn position(&self) -> E::Pos;
+    /// What the stream received that a chunk asked for now must see.
+    fn seen(&self) -> E::Seen;
     /// The stream resumes at `pos` (everything up to it was received).
     fn received(&mut self, pos: &E::Pos);
     /// The progress members positions carry from now on (`None`: none).
@@ -251,11 +260,13 @@ impl<E: Engine> Window<E> {
 // ============================================================================
 
 /// One chunk to read.
-pub(crate) struct ChunkRequest {
+pub(crate) struct ChunkRequest<E: Engine> {
     pub id: u64,
     pub item: PlanItem,
     pub after: Option<Key>,
     pub limit: usize,
+    /// Read only once all of it is visible.
+    pub seen: E::Seen,
 }
 
 /// What a reader answered.
@@ -383,7 +394,7 @@ struct Work<E: Engine> {
 
 /// One lane: its reader (own connection) and the table it copies.
 struct Lane<E: Engine> {
-    requests: mpsc::Sender<ChunkRequest>,
+    requests: mpsc::Sender<ChunkRequest<E>>,
     reader: tokio::task::JoinHandle<()>,
     /// The connection permit of a lane above the first.
     _permit: Option<crate::snapshot_permits::ExtraPermit>,
@@ -709,7 +720,7 @@ impl<E: Engine> ChunkDriver<E> {
     }
 
     /// Ask for lane `i`'s next chunk, opening its window first.
-    fn request(&mut self, i: usize) -> anyhow::Result<()> {
+    fn request(&mut self, i: usize, seen: E::Seen) -> anyhow::Result<()> {
         let (item, after) = {
             let w = self.lanes[i].work.as_ref().expect("a lane with work");
             (w.item.clone(), w.after.clone())
@@ -730,6 +741,7 @@ impl<E: Engine> ChunkDriver<E> {
             after,
             item,
             limit: self.chunk_size,
+            seen,
         };
         match self.lanes[i].requests.try_send(req) {
             Ok(()) => {
@@ -852,7 +864,7 @@ pub(crate) async fn drive<E: Engine, S: Stream<E>>(
                 .as_ref()
                 .is_some_and(|w| matches!(w.phase, Phase::Idle))
             {
-                d.request(i).map_err(fail)?;
+                d.request(i, s.seen()).map_err(fail)?;
             }
         }
         if !s.at_tx_boundary() {
@@ -1203,6 +1215,7 @@ mod tests {
         type Pos = u64;
         type Anchor = ();
         type Reader = ();
+        type Seen = ();
 
         fn visible(view: &u32, tx: &u32) -> bool {
             tx <= view
@@ -1212,7 +1225,7 @@ mod tests {
         }
         fn spawn_reader(
             _: (),
-            _: mpsc::Receiver<ChunkRequest>,
+            _: mpsc::Receiver<ChunkRequest<Self>>,
             _: mpsc::Sender<ChunkResult<Self>>,
         ) -> tokio::task::JoinHandle<()> {
             unreachable!("no reader in these tests")

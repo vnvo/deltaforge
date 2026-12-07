@@ -1483,6 +1483,138 @@ async fn a_chunked_snapshot_never_goes_back_and_ends_at_the_source_state()
     Ok(())
 }
 
+/// A transaction the stream received before a chunk's window opened, but not
+/// yet visible when the chunk is read (its commit waits for a synchronous
+/// standby: the WAL is flushed and sent, the snapshot still shows it
+/// running): the chunk is read once it is visible, so its key never goes
+/// back to the state before it.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_received_transaction_not_yet_visible_holds_the_chunk() -> Result<()>
+{
+    // Synchronous replication settings apply to the whole server.
+    let _probe = PROBED_RUN.write().await;
+    let (db, client) = pg_setup("snap_unseen").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_unseen",
+        &["public.t"],
+        chunked_cfg(50),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    // A small channel: the copy stops while the test does not receive.
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 8);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    let mut model = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while model.reads < 100 {
+        assert!(tokio::time::Instant::now() < deadline, "no copy");
+        if let Ok(Some(SourceItem::Event(ev))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            model.apply(&ev);
+        }
+    }
+
+    // Commits wait for a standby that never answers; only the writer's.
+    let writer_dsn = pg_admin_dsn(&db).await;
+    let (admin, conn) =
+        tokio_postgres::connect(&writer_dsn, tokio_postgres::NoTls).await?;
+    tokio::spawn(conn);
+    // ALTER SYSTEM runs outside a transaction block: one statement each.
+    for sql in [
+        "ALTER SYSTEM SET synchronous_commit = 'local'",
+        "SELECT pg_reload_conf()",
+        "ALTER SYSTEM SET synchronous_standby_names = 'nobody'",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(sql).await?;
+    }
+    let (wc, conn) =
+        tokio_postgres::connect(&writer_dsn, tokio_postgres::NoTls).await?;
+    tokio::spawn(conn);
+    let pid: i32 = wc.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
+    let held = tokio::spawn(async move {
+        wc.batch_execute(
+            "SET synchronous_commit = on; UPDATE t SET v = 1 WHERE id = 1900",
+        )
+        .await
+    });
+
+    // The stream receives the update; the copy then reaches its key while
+    // the update is still invisible.
+    let mut received = None;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "no update");
+        if let Ok(Some(SourceItem::Event(ev))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            if ev.op == Op::Update {
+                received = Some(tokio::time::Instant::now());
+            }
+            model.apply(&ev);
+        }
+        if received.is_some_and(|t| t.elapsed() > Duration::from_secs(3)) {
+            break;
+        }
+    }
+    assert!(!held.is_finished(), "the update's commit did not wait");
+    // The commit is local already: cancelling its wait makes it visible.
+    admin
+        .execute("SELECT pg_cancel_backend($1)", &[&pid])
+        .await?;
+    let _ = held.await;
+    for sql in [
+        "ALTER SYSTEM RESET synchronous_standby_names",
+        "ALTER SYSTEM RESET synchronous_commit",
+        "SELECT pg_reload_conf()",
+    ] {
+        admin.batch_execute(sql).await?;
+    }
+
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        if let Ok(Some(SourceItem::Event(ev))) = item {
+            model.apply(&ev);
+        }
+        let completed =
+            snapshot_state(&src.backend, &src.id).await.map(|s| s.0)
+                == Some("completed".into());
+        if !model.regressions.is_empty()
+            || completed && quiet && model.rows == table_rows(&client).await?
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the consumer never reached the table's state (completed: \
+             {completed}, reads: {})",
+            model.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
+    assert_eq!(model.rows.get(&1900), Some(&1));
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// An online snapshot stopped part way resumes at the sink's progress in the
 /// same generation (no copy from the start), and the slot's WAL is released
 /// while it runs.
