@@ -286,7 +286,7 @@ pub(crate) enum PgResumePosition {
     /// A stream position (CDC, or the completing snapshot boundary at its
     /// anchor).
     Stream(PostgresCheckpoint),
-    /// A stream position of a running chunked generation: the stream
+    /// A stream position of a running online generation: the stream
     /// resumes at it, and the generation at its cursor.
     Progress(PostgresCheckpoint),
 }
@@ -506,7 +506,7 @@ pub(crate) struct RunCtx {
     /// The next window's capture, started before the current window's
     /// admission (`postgres_activation_window`).
     pub(crate) ahead: Option<postgres_activation_window::Ahead>,
-    /// The running chunked snapshot generation, if any.
+    /// The running online snapshot generation, if any.
     pub(crate) chunked: Option<Box<postgres_chunked::ChunkDriver>>,
     /// Its progress, carried by every checkpoint while it runs.
     pub(crate) progress_members: Option<Arc<str>>,
@@ -522,7 +522,7 @@ pub(crate) struct RunCtx {
 
 impl RunCtx {
     /// Take the stamp of the stream that just became authoritative (and
-    /// the running chunked generation's progress).
+    /// the running online generation's progress).
     pub(crate) fn refresh_stamp(&mut self) {
         let stamp = self
             .stamp
@@ -658,7 +658,7 @@ enum PgStart {
         version: u64,
         control: Box<crate::snapshot_queue::GenerationControl>,
     },
-    /// Resume this chunked generation at its sinks' progress.
+    /// Resume this online generation at its sinks' progress.
     Resume {
         version: u64,
         control: Box<crate::snapshot_queue::GenerationControl>,
@@ -1593,7 +1593,7 @@ impl PostgresSource {
     }
 }
 
-/// A chunked generation, ready for its stream: anchored, sealed, its
+/// An online generation, ready for its stream: anchored, sealed, its
 /// cohort entered (`postgres_chunked`).
 pub(crate) struct ChunkedPrep {
     control: crate::snapshot_queue::GenerationControl,
@@ -1618,7 +1618,7 @@ fn stored_lsn(raw: &[u8]) -> SourceResult<Lsn> {
 }
 
 impl PostgresSource {
-    /// The connections a chunked generation reads with, taken before
+    /// The connections an online generation reads with, taken before
     /// anything else (cancellable while queued): the base, whose reader is
     /// the first lane's; each further lane takes one more when one is free.
     async fn chunked_permits(
@@ -1650,7 +1650,7 @@ impl PostgresSource {
         ))
     }
 
-    /// Start chunked generation `control`: the slot anchor (where its
+    /// Start online generation `control`: the slot anchor (where its
     /// stream starts) with its continuity stamp, the paged plan, the seal,
     /// and the start barrier. No read view is held: the rows are read in
     /// chunks while the stream runs.
@@ -1748,7 +1748,7 @@ impl PostgresSource {
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
-                crate::snapshot_queue::GenerationStrategy::Chunked,
+                crate::snapshot_queue::GenerationStrategy::Online,
             )
             .await
             .map_err(|e| {
@@ -1760,7 +1760,7 @@ impl PostgresSource {
             generation = control.generation,
             anchor = %anchor.lsn,
             tables = control.plan.items,
-            "chunked snapshot generation running"
+            "online snapshot generation running"
         );
 
         // The start barrier: no row before the whole cohort entered it.
@@ -1803,7 +1803,7 @@ impl PostgresSource {
         })
     }
 
-    /// Take over chunked generation `control` (another run's, interrupted)
+    /// Take over online generation `control` (another run's, interrupted)
     /// under a new run, where its sinks stand (`resume`).
     async fn resume_chunked_generation(
         &self,
@@ -1831,7 +1831,7 @@ impl PostgresSource {
             .as_ref()
             .and_then(pg_anchor_of)
             .ok_or_else(|| SourceError::Checkpoint {
-                details: "a chunked generation records no PostgreSQL anchor"
+                details: "an online generation records no PostgreSQL anchor"
                     .into(),
             })?;
         let anchor_lsn =
@@ -1852,7 +1852,7 @@ impl PostgresSource {
             cursor = ?resume.cursor,
             seq = resume.seq,
             hold = %hold,
-            "chunked snapshot generation resumed"
+            "online snapshot generation resumed"
         );
         Ok(ChunkedPrep {
             control,
@@ -1985,7 +1985,7 @@ impl PostgresSource {
             self.decide_snapshot(&chkpt_store).await?;
         let mut startup_retry = RetryPolicy::default();
         let needs_snapshot = matches!(start, PgStart::Generation { .. });
-        // A chunked generation resumes where its sinks stand: the stream at
+        // An online generation resumes where its sinks stand: the stream at
         // the lowest one (the anchor while a sink is at its start).
         let chunked_resume = match &start {
             PgStart::Resume { control, .. } => Some(
@@ -2016,7 +2016,7 @@ impl PostgresSource {
                         .and_then(pg_anchor_of)
                         .and_then(|a| Lsn::parse(&a.lsn).ok())
                         .ok_or_else(|| SourceError::Checkpoint {
-                            details: "a chunked generation records no \
+                            details: "an online generation records no \
                                       PostgreSQL anchor"
                                 .into(),
                         })?,
@@ -2168,11 +2168,11 @@ impl PostgresSource {
         // used to report.
 
         let chunked_strategy = self.snapshot_cfg.strategy
-            == deltaforge_config::SnapshotStrategy::Chunked;
+            == deltaforge_config::SnapshotStrategy::Online;
         let mut chunked_prep: Option<ChunkedPrep> = None;
         let start_lsn = match start {
             PgStart::Generation { version, control } if chunked_strategy => {
-                info!(source_id = %self.id, "starting the chunked snapshot generation");
+                info!(source_id = %self.id, "starting the online snapshot generation");
                 let prep = self
                     .start_chunked_generation(
                         version,
@@ -2581,7 +2581,7 @@ impl PostgresSource {
                 wal_feedback.invalidate();
             }
 
-            // The chunked generation: ask for its next chunk, emit a read one
+            // The online generation: ask for its next chunk, emit a read one
             // the stream passed, or finish.
             if ctx.chunked.is_none() {
                 chunk_rx = None;
@@ -3308,7 +3308,7 @@ pub fn compare_pg_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
 }
 
 /// Whether stored bytes are a PostgreSQL snapshot position (incomplete, a
-/// bare legacy anchor, a generation start, or a running chunked
+/// bare legacy anchor, a generation start, or a running online
 /// generation's progress), not a completed stream position.
 pub fn pg_checkpoint_is_snapshot(raw: &[u8]) -> bool {
     matches!(

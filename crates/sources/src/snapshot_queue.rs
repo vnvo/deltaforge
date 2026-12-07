@@ -296,9 +296,12 @@ pub struct GenerationControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<AllocationMark>,
     /// How the generation copies its rows, set when it is sealed: an anchor
-    /// generation lives and dies with its read view; a chunked one resumes
+    /// generation lives and dies with its read view; an online one resumes
     /// at its sinks' progress.
-    #[serde(default, skip_serializing_if = "GenerationStrategy::is_anchor")]
+    #[serde(
+        default,
+        skip_serializing_if = "GenerationStrategy::is_point_in_time"
+    )]
     pub strategy: GenerationStrategy,
 }
 
@@ -309,13 +312,13 @@ pub struct GenerationControl {
 #[serde(rename_all = "snake_case")]
 pub enum GenerationStrategy {
     #[default]
-    Anchor,
-    Chunked,
+    PointInTime,
+    Online,
 }
 
 impl GenerationStrategy {
-    pub fn is_anchor(&self) -> bool {
-        *self == GenerationStrategy::Anchor
+    pub fn is_point_in_time(&self) -> bool {
+        *self == GenerationStrategy::PointInTime
     }
 }
 
@@ -364,7 +367,7 @@ pub fn recovery_successor(
         adoption: Adoption::Pending,
         replaced: Some(control.generation),
         allocation: Some(AllocationMark::Recovery),
-        strategy: GenerationStrategy::Anchor,
+        strategy: GenerationStrategy::PointInTime,
     }
 }
 
@@ -396,7 +399,7 @@ pub fn recovery_first(
         adoption: Adoption::Pending,
         replaced: None,
         allocation: Some(AllocationMark::Recovery),
-        strategy: GenerationStrategy::Anchor,
+        strategy: GenerationStrategy::PointInTime,
     }
 }
 
@@ -647,7 +650,7 @@ impl QueueStore {
             adoption: Adoption::Pending,
             replaced: None,
             allocation: None,
-            strategy: GenerationStrategy::Anchor,
+            strategy: GenerationStrategy::PointInTime,
         };
         let version = self.create(&control).await?;
         Ok((version, control))
@@ -715,7 +718,7 @@ impl QueueStore {
                         adoption: Adoption::Pending,
                         replaced: Some(control.generation),
                         allocation: None,
-                        strategy: GenerationStrategy::Anchor,
+                        strategy: GenerationStrategy::PointInTime,
                     },
                 )
             }
@@ -747,7 +750,7 @@ impl QueueStore {
                         adoption: Adoption::Pending,
                         replaced: Some(record.generation),
                         allocation: None,
-                        strategy: GenerationStrategy::Anchor,
+                        strategy: GenerationStrategy::PointInTime,
                     },
                 )
             }
@@ -801,7 +804,7 @@ impl QueueStore {
             adoption: Adoption::None,
             replaced: None,
             allocation: None,
-            strategy: GenerationStrategy::Anchor,
+            strategy: GenerationStrategy::PointInTime,
         };
         let version = self.cas(*version, &control).await?;
         Ok((version, control))
@@ -932,7 +935,7 @@ impl QueueStore {
             anchor,
             run,
             now_ms,
-            GenerationStrategy::Anchor,
+            GenerationStrategy::PointInTime,
         )
         .await
     }
@@ -973,7 +976,7 @@ impl QueueStore {
         Ok((version, next))
     }
 
-    /// A chunked generation interrupted in `running`, or in
+    /// An online generation interrupted in `running`, or in
     /// `rows_produced` before any sink took its terminal, continues under
     /// run `run`: back to `running`, its plan, anchor and start barrier
     /// kept, its terminal cleared (the source produces it again). The
@@ -985,7 +988,7 @@ impl QueueStore {
         control: &GenerationControl,
         run: &str,
     ) -> Result<(u64, GenerationControl)> {
-        if control.strategy != GenerationStrategy::Chunked
+        if control.strategy != GenerationStrategy::Online
             || !matches!(control.state, State::Running | State::RowsProduced)
             || control.blocked.is_some()
             || control.anchor.is_none()
@@ -1697,7 +1700,7 @@ mod tests {
         assert_eq!(q.item(&all[0].0).await.unwrap(), Some(all[0].1.clone()));
     }
 
-    /// A chunked generation is taken over by a new run in `running` or
+    /// An online generation is taken over by a new run in `running` or
     /// `rows_produced` (back to `running`, its terminal cleared); an anchor
     /// generation never is.
     #[tokio::test]
@@ -1726,11 +1729,11 @@ mod tests {
                 anchor.clone(),
                 "r1",
                 0,
-                GenerationStrategy::Chunked,
+                GenerationStrategy::Online,
             )
             .await
             .unwrap();
-        assert_eq!(c.strategy, GenerationStrategy::Chunked);
+        assert_eq!(c.strategy, GenerationStrategy::Online);
         let (v, c) = q.resume_run(v, &c, "r2").await.unwrap();
         assert_eq!((c.state, c.run.as_deref()), (State::Running, Some("r2")));
         assert_eq!(c.anchor, Some(anchor.clone()));
@@ -1754,7 +1757,7 @@ mod tests {
             .seal_and_run(v, &c, plan.seal(), anchor, "r1", 0)
             .await
             .unwrap();
-        assert!(c.strategy.is_anchor());
+        assert!(c.strategy.is_point_in_time());
         assert!(matches!(
             q.resume_run(v, &c, "r2").await,
             Err(QueueError::InvalidTransition(_))

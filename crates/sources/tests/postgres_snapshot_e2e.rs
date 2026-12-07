@@ -38,12 +38,12 @@ fn cleanup() {
 // Helpers
 // ============================================================================
 
-/// The anchor strategy (one read view at the slot's consistent point): the
+/// The point-in-time strategy (one read view at the slot's consistent point): the
 /// tests below that do not name a strategy test it.
 fn initial_cfg() -> SnapshotCfg {
     SnapshotCfg {
         mode: SnapshotMode::Initial,
-        strategy: SnapshotStrategy::Anchor,
+        strategy: SnapshotStrategy::PointInTime,
         ..Default::default()
     }
 }
@@ -1242,13 +1242,13 @@ async fn a_proven_hardened_legacy_snapshot_is_upgraded_in_place() -> Result<()>
 }
 
 // ============================================================================
-// Chunked strategy
+// Online strategy
 // ============================================================================
 
 fn chunked_cfg(chunk_size: usize) -> SnapshotCfg {
     SnapshotCfg {
         mode: SnapshotMode::Initial,
-        strategy: SnapshotStrategy::Chunked,
+        strategy: SnapshotStrategy::Online,
         chunk_size,
         ..Default::default()
     }
@@ -1483,7 +1483,7 @@ async fn a_chunked_snapshot_never_goes_back_and_ends_at_the_source_state()
     Ok(())
 }
 
-/// A chunked snapshot stopped part way resumes at the sink's progress in the
+/// An online snapshot stopped part way resumes at the sink's progress in the
 /// same generation (no copy from the start), and the slot's WAL is released
 /// while it runs.
 #[tokio::test]

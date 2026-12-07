@@ -630,11 +630,11 @@ impl MySqlSource {
                     control: Box::new(control),
                 }
             }
-            // MySQL seals anchor generations only.
+            // MySQL seals point-in-time generations only.
             crate::snapshot_driver::Decided::Resume { control, .. } => {
                 return Err(SourceError::Incompatible {
                     details: format!(
-                        "source {}: snapshot generation {} is a chunked one, \
+                        "source {}: snapshot generation {} is an online one, \
                          which this MySQL source does not run",
                         self.id, control.generation
                     )

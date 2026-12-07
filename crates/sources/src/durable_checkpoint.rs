@@ -100,7 +100,7 @@ pub const WATERMARK_VERSION_SNAPSHOT_CHAIN: u16 = 2;
 /// (`Incomparable`, the sink fails closed) rather than trusted.
 pub const WATERMARK_VERSION_MYSQL_GTID: u16 = 3;
 
-/// The version of chunked-snapshot watermarks ([`WmPos::PgSnapshotProgress`]):
+/// The version of online-snapshot watermarks ([`WmPos::PgSnapshotProgress`]):
 /// a release that does not know them refuses them.
 pub const WATERMARK_VERSION_CHUNKED: u16 = 4;
 
@@ -157,7 +157,7 @@ pub enum WmPos {
         seq: u64,
         completed: bool,
     },
-    /// A position of a chunked PostgreSQL snapshot generation (its chunks
+    /// A position of an online PostgreSQL snapshot generation (its chunks
     /// read while the stream runs): the stream position `lsn` (a commit or
     /// keepalive boundary) and `seq`, the order of the chunks emitted at one
     /// stream position. `anchor` is the generation's stream start;
@@ -824,7 +824,7 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
                 ..
             },
         ) => chain_generations(ca, *ga, cb, *gb),
-        // Every position between a chunked generation's anchor and its
+        // Every position between an online generation's anchor and its
         // terminal is a progress position: a CDC position strictly after
         // the anchor (incomplete) or after the terminal (completed) follows.
         (
@@ -917,7 +917,7 @@ fn chain_generations(ca: &str, ga: u64, cb: &str, gb: u64) -> CheckpointOrder {
     }
 }
 
-/// A chunked generation's position (at `lsn`, anchored at `anchor`)
+/// An online generation's position (at `lsn`, anchored at `anchor`)
 /// against the CDC commit position `x`.
 fn progress_vs_cdc(
     anchor: u64,
@@ -1059,7 +1059,7 @@ fn cmp_key<K: Ord>(a: K, b: K) -> CheckpointOrder {
     }
 }
 
-/// A chunked generation's position at `lsn` against a table job's at `x`:
+/// An online generation's position at `lsn` against a table job's at `x`:
 /// a completed generation's terminal precedes jobs at or after it; nothing
 /// else is ordered (no job runs while a generation does).
 fn progress_vs_job(lsn: u64, completed: bool, x: u64) -> CheckpointOrder {

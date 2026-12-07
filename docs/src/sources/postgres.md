@@ -323,12 +323,12 @@ Checkpoints are stored using the `id` field as the key.
 
 ## Snapshot (Initial Load)
 
-Two strategies ([Initial Snapshots](../snapshots.md#strategies)): `chunked`
+Two strategies ([Initial Snapshots](../snapshots.md#strategies)): `online`
 (the default) reads each table in chunks while logical replication runs;
-`anchor` reads every table in one exported snapshot before logical replication
+`point_in_time` reads every table in one exported snapshot before logical replication
 starts.
 
-### Chunked (default)
+### Online (default)
 
 The slot is created and the stream starts at its consistent point at once.
 Up to `max_parallel_tables` tables are read at once, each on its own reader
@@ -352,9 +352,9 @@ Every checkpoint carries the snapshot's progress (the table and the last key
 emitted), so the slot's WAL is released as the sinks commit, and a restart
 resumes at the last emitted chunk. Rows are compared by the key columns' text,
 which a NULL key cannot give: a table whose identity columns hold a NULL needs
-`strategy: anchor`.
+`strategy: point_in_time`.
 
-### Anchor
+### Point in time
 
 DeltaForge performs a consistent initial snapshot using PostgreSQL's exported
 snapshot mechanism before starting logical replication.
@@ -394,7 +394,7 @@ source:
       - public.orders
     snapshot:
       mode: initial           # initial | always | never (default: never)
-      strategy: chunked       # chunked | anchor (default: chunked)
+      strategy: online        # online | point_in_time (default: online)
       chunk_size: 10000       # rows per chunk
       max_parallel_tables: 8  # tables snapshotted concurrently
 ```
@@ -402,15 +402,15 @@ source:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `mode` | `never` | `initial`: run once if no checkpoint exists; `always`: re-snapshot on every restart; `never`: skip |
-| `strategy` | `chunked` | `chunked`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart |
-| `chunk_size` | `10000` | Rows per chunk (anchor: integer PK tables only; others use ctid chunking) |
-| `max_window_keys` | `100000` | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
+| `strategy` | `online` | `online`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot, copied again in full after a restart |
+| `chunk_size` | `10000` | Rows per chunk (point_in_time: integer PK tables only; others use ctid chunking) |
+| `max_window_keys` | `100000` | Online: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
 | `signal_table` | `public.deltaforge_signal` | Table whose inserted rows ask for a table job (never delivered); see [On-demand table snapshots](#on-demand-table-snapshots) |
 | `signal_message_prefix` | `deltaforge_signal` | Prefix of logical decoding messages that ask for a table job (never delivered) |
-| `max_parallel_tables` | `8` | Tables snapshotted concurrently (chunked: one reader connection each) |
+| `max_parallel_tables` | `8` | Tables snapshotted concurrently (online: one reader connection each) |
 | `discovery_page_size` | `1000` | Tables read per catalog query during discovery; also the most plan entries held in memory |
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
-| `max_anchor_age_secs` | `86400` | Anchor: how long a generation may hold its anchor; blocks at the limit |
+| `max_anchor_age_secs` | `86400` | Point in time: how long a generation may hold its anchor; blocks at the limit |
 | `max_plan_bytes` / `max_plan_items` | 256 MiB / `1000000` | Bounds of the durable plan; blocks before sealing at either limit |
 
 ### Snapshot events
@@ -465,11 +465,11 @@ A malformed signal is logged and ignored. A table the source does not capture fa
 
 ### Resume after interruption
 
-A chunked snapshot **resumes** on the next restart in the same generation: the
+An online snapshot **resumes** on the next restart in the same generation: the
 stream at the lowest sink's position, every table that sink's copy was in after
 the last chunk it committed there ([Restarts](../snapshots.md#restarts)).
 
-An anchor snapshot is **copied again in full** on the next restart, as a new
+A point-in-time snapshot is **copied again in full** on the next restart, as a new
 [snapshot generation](../snapshots.md#generations) with a new anchor; it is
 never resumed table by table. When DeltaForge can prove it owns the now-inactive
 slot, it **re-anchors** (drops and recreates its slot for a fresh `C`).

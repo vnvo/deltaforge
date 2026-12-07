@@ -147,9 +147,9 @@ source:
 | `snapshot.mode` | string | `never` (default), `initial` - run once if no checkpoint exists, `always` - re-snapshot on every restart |
 | `snapshot.max_parallel_tables` | int | Tables snapshotted concurrently (default: `8`) |
 | `snapshot.discovery_page_size` | int | Tables read per catalog query while discovering the tables a snapshot copies (default: `1000`, allowed `1`-`10000`) |
-| `snapshot.strategy` | string | `chunked` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `anchor`: one exported snapshot, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
+| `snapshot.strategy` | string | `online` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
 | `snapshot.chunk_size` | int | Rows per chunk (default: `10000`) |
-| `snapshot.max_window_keys` | int | Chunked: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
+| `snapshot.max_window_keys` | int | Online: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
 | `snapshot.signal_table` | string | PostgreSQL: table whose inserted rows ask for a table job; never delivered (default: `public.deltaforge_signal`). See [On-demand table snapshots](snapshots.md#on-demand-table-snapshots) |
 | `snapshot.signal_message_prefix` | string | PostgreSQL: prefix of logical decoding messages that ask for a table job; never delivered (default: `deltaforge_signal`) |
 | `snapshot.max_snapshot_connections` | int | This source's share of the process-wide snapshot connection cap (default: `max_parallel_tables x max_parallel_chunks + 2`; the process cap is `--max-snapshot-connections`, default `64`) |

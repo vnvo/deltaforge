@@ -4783,8 +4783,8 @@ async fn pg_interrupted_snapshot_is_replaced_by_the_next_generation()
     let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
     let cfg = || deltaforge_config::SnapshotCfg {
         mode: SnapshotMode::Initial,
-        // An anchor generation lives and dies with its read view.
-        strategy: deltaforge_config::SnapshotStrategy::Anchor,
+        // A point-in-time generation lives and dies with its read view.
+        strategy: deltaforge_config::SnapshotStrategy::PointInTime,
         chunk_size: 5,
         ..Default::default()
     };

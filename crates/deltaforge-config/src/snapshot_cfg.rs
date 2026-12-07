@@ -24,10 +24,11 @@ pub enum SnapshotStrategy {
     /// the stream before its rows are emitted. An interrupted snapshot
     /// resumes at its last chunk. The default.
     #[default]
-    Chunked,
-    /// One anchor: the tables are copied in read views opened at it, and
-    /// the stream continues from it. An interrupted snapshot starts again.
-    Anchor,
+    Online,
+    /// One point in time: the tables are copied in read views opened at
+    /// one anchor, and the stream continues from it. An interrupted
+    /// snapshot starts again.
+    PointInTime,
 }
 
 /// Initial snapshot configuration for PostgreSQL and MySQL sources.
@@ -37,12 +38,12 @@ pub struct SnapshotCfg {
     #[serde(default)]
     pub mode: SnapshotMode,
 
-    /// How the snapshot meets the change stream: `chunked` (default) or
-    /// `anchor`.
+    /// How the snapshot meets the change stream: `online` (default) or
+    /// `point_in_time`.
     #[serde(default)]
     pub strategy: SnapshotStrategy,
 
-    /// Chunked strategy: the most row keys one chunk's check against the
+    /// Online strategy: the most row keys one chunk's check against the
     /// stream may record. Past it the chunk is read again.
     #[serde(default = "default_max_window_keys")]
     pub max_window_keys: usize,
@@ -242,10 +243,10 @@ mod tests {
     #[test]
     fn the_strategy_is_chunked_unless_anchor_is_chosen() {
         let cfg: SnapshotCfg = serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.strategy, SnapshotStrategy::Chunked);
+        assert_eq!(cfg.strategy, SnapshotStrategy::Online);
         let cfg: SnapshotCfg =
-            serde_json::from_str(r#"{"strategy": "anchor"}"#).unwrap();
-        assert_eq!(cfg.strategy, SnapshotStrategy::Anchor);
+            serde_json::from_str(r#"{"strategy": "point_in_time"}"#).unwrap();
+        assert_eq!(cfg.strategy, SnapshotStrategy::PointInTime);
         assert!(
             serde_json::from_str::<SnapshotCfg>(r#"{"strategy": "other"}"#)
                 .is_err()
