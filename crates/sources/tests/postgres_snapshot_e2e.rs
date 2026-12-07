@@ -2082,7 +2082,8 @@ async fn an_interrupted_table_job_resumes_at_its_progress() -> Result<()> {
     client
         .batch_execute(
             "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
-             INSERT INTO t SELECT g, 0 FROM generate_series(1, 20000) g",
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 20000) g; \
+             CREATE TABLE noise (id BIGSERIAL PRIMARY KEY)",
         )
         .await?;
     let backend = test_common::make_storage_backend().await;
@@ -2126,12 +2127,20 @@ async fn an_interrupted_table_job_resumes_at_its_progress() -> Result<()> {
     }
     assert_eq!(jobs.get(job.id).await?.unwrap().1.state, JobState::Running);
 
-    // Run 2: the same job, from the sink's progress.
+    // Run 2: the same job, from the sink's progress. Writes outside the
+    // captured tables move the server's WAL meanwhile, so the stream hands
+    // over idle positions before the job is polled again.
+    let noise = "INSERT INTO noise DEFAULT VALUES";
+    client.execute(noise, &[]).await?;
     let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
     let handle = src.run(tx, Arc::clone(&ckpt)).await;
     let mut second = Model::default();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(120);
     loop {
+        if started.elapsed() < Duration::from_secs(4) {
+            client.execute(noise, &[]).await?;
+        }
         match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
         {
             Ok(Some(SourceItem::Event(ev))) => second.apply(&ev),

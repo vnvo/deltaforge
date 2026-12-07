@@ -2568,7 +2568,11 @@ impl PostgresSource {
         // fatal exit paths. A fatal result (including gate-6 rotation failures) is
         // re-propagated after join and before the teardown checkpoint put.
         let job_run = format!("{:032x}", rand::random::<u128>());
-        let mut job_poll = std::time::Instant::now();
+        // `None`: polled at once, before the stream hands over any position.
+        // A job left running by an earlier run resumes from the progress its
+        // sinks hold; a position handed over first would carry none and
+        // replace that progress, and the job would start over.
+        let mut job_poll: Option<std::time::Instant> = None;
         let loop_result: SourceResult<()> = async {
         loop {
             let was_paused = ctx.paused.load(std::sync::atomic::Ordering::SeqCst);
@@ -2596,9 +2600,9 @@ impl PostgresSource {
             // take the next one (or settle a copied one).
             if ctx.chunked.is_none()
                 && at_tx_boundary(&ctx)
-                && job_poll.elapsed() >= JOB_POLL
+                && job_poll.is_none_or(|t| t.elapsed() >= JOB_POLL)
             {
-                job_poll = std::time::Instant::now();
+                job_poll = Some(std::time::Instant::now());
                 match self.poll_jobs(&mut ctx, &job_run, &chkpt_store).await {
                     Ok(Some(rx)) => chunk_rx = Some(rx),
                     Ok(None) => {}
