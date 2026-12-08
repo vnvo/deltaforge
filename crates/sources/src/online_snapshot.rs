@@ -39,10 +39,21 @@ use crate::snapshot_generation::PersistedLineage;
 use crate::snapshot_position::{ChunkCursor, LaneCursor};
 use crate::snapshot_queue::{PlanItem, QueueStore, State, Stored};
 
-/// A key column of a plan item's identity (only its name is read here).
+/// A key column of a plan item's identity (only its name is read here):
+/// an object with its name (PostgreSQL) or the name alone (MySQL).
 #[derive(serde::Deserialize)]
-struct KeyColumn {
-    name: String,
+#[serde(untagged)]
+enum KeyColumn {
+    Spec { name: String },
+    Name(String),
+}
+
+impl KeyColumn {
+    fn name(self) -> String {
+        match self {
+            KeyColumn::Spec { name } | KeyColumn::Name(name) => name,
+        }
+    }
 }
 
 /// One key: each key column's value as text (`None`: NULL).
@@ -194,6 +205,16 @@ impl<E: Engine> Window<E> {
 
     fn is(&self, schema: &str, table: &str) -> bool {
         self.schema == schema && self.table == table
+    }
+
+    /// The table's database (schema).
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// The table's name.
+    pub(crate) fn table(&self) -> &str {
+        &self.table
     }
 
     /// The table's key columns, in key order.
@@ -552,6 +573,18 @@ impl<E: Engine> ChunkDriver<E> {
             })
     }
 
+    /// Every open window.
+    pub(crate) fn windows(&mut self) -> impl Iterator<Item = &mut Window<E>> {
+        self.lanes
+            .iter_mut()
+            .filter_map(|l| match l.work.as_mut()?.phase {
+                Phase::Waiting(ref mut w) | Phase::Ready(ref mut w, _) => {
+                    Some(w)
+                }
+                Phase::Idle => None,
+            })
+    }
+
     /// The copy's cursor: the last item taken and each lane's progress.
     fn cursor(&self) -> ChunkCursor {
         let mut lanes: Vec<LaneCursor> = self
@@ -733,7 +766,7 @@ impl<E: Engine> ChunkDriver<E> {
             self.next_id,
             &item.qualifier,
             &item.table,
-            identity.into_iter().map(|s| s.name).collect(),
+            identity.into_iter().map(KeyColumn::name).collect(),
             self.max_window_keys,
         );
         let req = ChunkRequest {
@@ -1297,6 +1330,24 @@ mod tests {
         assert!(w.keep(&100, &[]).is_some());
         w.note(Some(201), Some(key("3")));
         assert!(w.keep(&100, &[]).is_none());
+    }
+
+    #[test]
+    fn key_columns_are_read_as_objects_or_names() {
+        let names = |v: serde_json::Value| {
+            serde_json::from_value::<Vec<KeyColumn>>(v)
+                .unwrap()
+                .into_iter()
+                .map(KeyColumn::name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(
+                serde_json::json!([{"name": "a", "type": "int4"}, {"name": "b"}])
+            ),
+            ["a", "b"]
+        );
+        assert_eq!(names(serde_json::json!(["a", "b"])), ["a", "b"]);
     }
 
     #[test]

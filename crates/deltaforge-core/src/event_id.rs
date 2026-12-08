@@ -196,6 +196,8 @@ pub enum IdentityKind {
     DateTime,
     /// Enumerated label (declared enum type + label).
     Enum,
+    /// Binary floating point, by its exact value.
+    Float,
 }
 
 impl IdentityKind {
@@ -210,6 +212,7 @@ impl IdentityKind {
             IdentityKind::Bool => 0x07,
             IdentityKind::DateTime => 0x08,
             IdentityKind::Enum => 0x09,
+            IdentityKind::Float => 0x0a,
         }
     }
 }
@@ -285,6 +288,16 @@ pub enum IdentityCell<'a> {
         /// The enum label.
         label: &'a str,
     },
+    /// Binary floating point of `width` bytes (4: single, 8: double), by
+    /// its exact value: the bits of the value as a double (a single widens
+    /// exactly). Encoding makes `-0.0` equal `0.0`, as the database compares
+    /// them.
+    Float {
+        /// The column's width in bytes.
+        width: u8,
+        /// The value.
+        value: f64,
+    },
     /// A null value in a column of the given type category.
     Null(IdentityKind),
 }
@@ -353,6 +366,13 @@ impl IdentityValue<'_> {
                     .u8(1)
                     .str(enum_type)
                     .str(label);
+            }
+            IdentityCell::Float { width, value } => {
+                let value = if *value == 0.0 { 0.0 } else { *value };
+                c.u8(IdentityKind::Float.tag())
+                    .u8(1)
+                    .u8(*width)
+                    .u64(value.to_bits());
             }
             // Presence marker 0 = null; the column's type tag still
             // participates, so a null distinguishes by column type.
@@ -1025,6 +1045,35 @@ mod tests {
     }
 
     #[test]
+    fn a_float_key_is_its_exact_value() {
+        let f = |width, value| {
+            EventId::snapshot(
+                &pg_lineage(),
+                1,
+                "d",
+                "t",
+                &[iv("k", IdentityCell::Float { width, value })],
+            )
+        };
+        // The database compares -0.0 and 0.0 equal: one row, one id.
+        assert_eq!(f(8, -0.0), f(8, 0.0));
+        // Neighbouring doubles are distinct keys.
+        assert_ne!(f(8, 0.1), f(8, 0.1f64.next_up()));
+        // A single and a double of one value are distinct column types.
+        assert_ne!(f(4, 0.5), f(8, 0.5));
+        assert_ne!(
+            f(8, 1.0),
+            EventId::snapshot(
+                &pg_lineage(),
+                1,
+                "d",
+                "t",
+                &[iv("k", IdentityCell::Int(1))],
+            )
+        );
+    }
+
+    #[test]
     fn null_distinguishes_all_extended_kinds() {
         let kinds = [
             IdentityKind::Int,
@@ -1036,6 +1085,7 @@ mod tests {
             IdentityKind::Bool,
             IdentityKind::DateTime,
             IdentityKind::Enum,
+            IdentityKind::Float,
         ];
         let ids: Vec<_> = kinds
             .iter()

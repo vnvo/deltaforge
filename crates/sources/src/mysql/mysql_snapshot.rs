@@ -652,7 +652,7 @@ pub(crate) struct CopyConn {
 }
 
 impl CopyConn {
-    fn new(conn: Conn, source: &str) -> Self {
+    pub(crate) fn new(conn: Conn, source: &str) -> Self {
         Self {
             conn,
             _counted: super::mysql_connections::Counted::new(
@@ -926,26 +926,26 @@ struct TableWorker {
 /// The table a worker reads and what its rows become events with (apart
 /// from the connection, so rows stream while events are built).
 #[derive(Clone)]
-struct RowShape {
-    source_id: String,
-    db: String,
-    table: String,
-    pipeline: String,
-    tenant: String,
+pub(crate) struct RowShape {
+    pub(crate) source_id: String,
+    pub(crate) db: String,
+    pub(crate) table: String,
+    pub(crate) pipeline: String,
+    pub(crate) tenant: String,
     /// Durable snapshot generation for stable-id derivation.
-    generation: u64,
+    pub(crate) generation: u64,
     /// Frozen source lineage.
-    lineage: PersistedLineage,
+    pub(crate) lineage: PersistedLineage,
     /// Resolved identity column names (identity order).
-    identity: Vec<String>,
+    pub(crate) identity: Vec<String>,
     /// Loaded schema version with its decoder, populated in `run` before
     /// any scan.
-    loaded: Option<Arc<super::mysql_schema_loader::LoadedSchema>>,
+    pub(crate) loaded: Option<Arc<super::mysql_schema_loader::LoadedSchema>>,
     /// The type-mapping version stamped on every event.
-    type_mapping: deltaforge_core::TypeMapping,
+    pub(crate) type_mapping: deltaforge_core::TypeMapping,
     /// Its registered version (fingerprint, registry sequence), stamped on
     /// every snapshot event.
-    version: Option<(String, u64)>,
+    pub(crate) version: Option<(String, u64)>,
 }
 
 impl TableWorker {
@@ -1220,13 +1220,13 @@ impl RowShape {
 
     /// The scan's select list: every column of the decoding schema in
     /// order (ENUM and SET as their stored number).
-    fn select_list(&self) -> Result<String> {
+    pub(crate) fn select_list(&self) -> Result<String> {
         Ok(self.loaded()?.decoder.snapshot_select_list())
     }
 
     /// Build snapshot events for a scanned chunk's rows, each decoded by the
     /// schema version's decoder (the one CDC uses).
-    fn rows_to_events(&self, rows: Vec<Row>) -> Result<Vec<Event>> {
+    pub(crate) fn rows_to_events(&self, rows: Vec<Row>) -> Result<Vec<Event>> {
         let loaded = self.loaded()?;
         let mut events = Vec::with_capacity(rows.len());
         for row in rows {

@@ -297,11 +297,50 @@ A checkpoint that claimed such a gap would make the server skip the transactions
 
 ## Snapshot (Initial Load)
 
-DeltaForge can perform a consistent initial snapshot of existing table data before
-starting binlog streaming. This is the recommended approach for migrating existing
-tables without manual backfills.
+Two strategies ([Initial Snapshots](../snapshots.md#strategies)): `online`
+(the default) reads each table in chunks while the binlog streams;
+`point_in_time` reads every table in consistent snapshots opened at one
+anchor before the binlog streams.
 
-### How it works
+### Online (default)
+
+The anchor is the server's executed GTID set, read without any lock, and the
+binlog stream starts there at once. Up to `max_parallel_tables` tables are
+read at once, each on its own reader connection, in primary-key order,
+`chunk_size` rows per chunk. For each chunk the reader reads the executed set
+`L`, then the rows after the last key in a short `START TRANSACTION WITH
+CONSISTENT SNAPSHOT, READ ONLY`, then the chunk's end `H`: the GTIDs owned
+and executed after the read (waiting, without a lock, for owned ones to be
+executed). A reader beyond the first starts only while a connection of the
+source's share (`max_snapshot_connections`) is free. No lock, no write and
+no DDL is run on the source.
+
+The source holds a chunk until the stream has passed `H` at a transaction
+boundary, then emits its rows as `Op::Read` events, without every row whose
+key a transaction outside `L` changed (that transaction's own events carry
+the newer state; with full row images its last event carries the whole row).
+Changes the chunk already shows are delivered before its rows; later ones
+after them. So a consumer applying events in order never sees a row go back
+to an older state. A chunk whose table was changed by a statement without row
+events (DDL, `TRUNCATE`) outside `L`, or that saw more changed keys than
+`max_window_keys`, is read again; so is a chunk whose table's columns changed
+around its read.
+
+Every checkpoint carries the snapshot's progress (the table and the last key
+emitted), so a restart resumes at the last emitted chunk. Keys are compared
+by their exact values, decoded as the binlog's are (a `FLOAT` or `DOUBLE`
+key by its stored bits, `-0` equal to `0`), and the cursor is bound back as
+binary parameters. A composite key is read with `a > ? OR (a = ? AND b > ?)`,
+which every supported version reads as a key range. A key column holding a
+NULL (possible only with `identity_columns`) needs `strategy:
+point_in_time`.
+
+**Requirements (checked when an online generation starts or resumes, fail
+closed with a `snapshot_requirement_unmet` incident naming the setting):**
+`gtid_mode = ON` (required on every source anyway) and `binlog_row_image =
+FULL`. Choose `strategy: point_in_time` where the row image cannot be FULL.
+
+### Point in time
 
 DeltaForge takes the snapshot's anchor **without any lock on the server**:
 
@@ -368,19 +407,20 @@ source:
       - shop.orders
     snapshot:
       mode: initial           # initial | always | never (default: never)
-      strategy: point_in_time # MySQL snapshots use point_in_time whatever is set
-      max_parallel_tables: 8  # tables snapshotted concurrently (also the workers opened at the anchor)
-      chunk_size: 10000       # rows per chunk for integer-PK tables
-      anchor_timeout_secs: 10 # bound on opening the workers' snapshots at the anchor
+      strategy: online        # online | point_in_time
+      max_parallel_tables: 8  # tables snapshotted concurrently
+      chunk_size: 10000       # rows per chunk
+      anchor_timeout_secs: 10 # point_in_time: bound on opening the workers' snapshots
 ```
 
 | Field | Default | Description |
 |-------|---------|-------------|
 | `mode` | `never` | `initial`: run once if no checkpoint exists; `always`: re-snapshot on every restart; `never`: skip |
-| `strategy` | `online` | How the snapshot meets the change stream. MySQL snapshots use `point_in_time` (one position the stream continues from) whatever is set; `online` is PostgreSQL's for now |
-| `max_parallel_tables` | `8` | Tables snapshotted concurrently; also the worker connections opened at the anchor |
-| `anchor_timeout_secs` | `10` | Upper bound on opening the workers' consistent snapshots at the anchor; the snapshot fails closed if exceeded. `lock_timeout_secs` is the earlier name, still accepted |
-| `chunk_size` | `10000` | Rows per range chunk (integer single-column PK tables only; others do a full scan) |
+| `strategy` | `online` | How the snapshot meets the change stream: `online` (chunks read while the binlog streams, resumable) or `point_in_time` (one anchor the stream continues from) |
+| `max_parallel_tables` | `8` | Tables snapshotted concurrently (`point_in_time`: also the worker connections opened at the anchor) |
+| `anchor_timeout_secs` | `10` | `point_in_time`: upper bound on opening the workers' consistent snapshots at the anchor; the snapshot fails closed if exceeded. `lock_timeout_secs` is the earlier name, still accepted |
+| `chunk_size` | `10000` | Rows per chunk (`online`: every table, in key order; `point_in_time`: range chunks of integer single-column PK tables, a full scan of others) |
+| `max_window_keys` | `100000` | `online`: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
 | `discovery_page_size` | `1000` | Tables read per catalog query during discovery; also the most plan entries held in memory |
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
 | `max_anchor_age_secs` | `86400` | How long a generation may hold its anchor; blocks at the limit |
@@ -395,10 +435,15 @@ restart delivers its rows again (at-least-once).
 
 ### Resume after interruption
 
-An interrupted snapshot is **copied again in full** on the next restart, as a
-new [snapshot generation](../snapshots.md#generations) with a new anchor; it is
-never resumed table by table. Losing any worker's consistent-snapshot connection
-loses the generation's read view and replaces it the same way.
+**Online:** a restart resumes the same generation where its sinks stand (the
+stream at the lowest sink's position, each table at its last emitted chunk);
+rows and changes after that position are delivered again (at-least-once).
+
+**Point in time:** an interrupted snapshot is **copied again in full** on the
+next restart, as a new [snapshot generation](../snapshots.md#generations) with
+a new anchor; it is never resumed table by table. Losing any worker's
+consistent-snapshot connection loses the generation's read view and replaces
+it the same way.
 
 A snapshot counts as complete only once its terminal barrier is committed by the
 sinks the commit policy requires; a restart after that completes it without

@@ -437,6 +437,28 @@ pub(crate) fn make_checkpoint_meta(
     CheckpointMeta::from_vec(bytes)
 }
 
+/// `meta` with `members` (more JSON members, each starting with `,`: an
+/// online snapshot's progress) added to its object.
+pub(crate) fn with_members(
+    meta: CheckpointMeta,
+    members: &str,
+) -> CheckpointMeta {
+    if members.is_empty() {
+        return meta;
+    }
+    let bytes = meta.as_bytes();
+    match bytes.iter().rposition(|b| *b == b'}') {
+        Some(end) => {
+            let mut out = Vec::with_capacity(bytes.len() + members.len());
+            out.extend_from_slice(&bytes[..end]);
+            out.extend_from_slice(members.as_bytes());
+            out.extend_from_slice(&bytes[end..]);
+            CheckpointMeta::from_vec(out)
+        }
+        None => meta,
+    }
+}
+
 /// The last checkpoint built, by its inputs. A checkpoint's bytes are a
 /// function of (file, position, GTID set, lineage) alone, and a
 /// transaction's rows resume from the boundary its predecessor's commit
@@ -444,6 +466,9 @@ pub(crate) fn make_checkpoint_meta(
 #[derive(Debug, Default)]
 pub(crate) struct CheckpointMemo {
     last: Option<Memoized>,
+    /// Members every checkpoint carries (an online snapshot's progress;
+    /// empty for none).
+    members: std::sync::Arc<str>,
     /// The checkpoint document of the last file, lineage and GTID mode,
     /// with its position and GTID set open: a commit moves only those.
     template: Option<Template>,
@@ -457,18 +482,27 @@ struct Template {
     file: String,
     lineage: Option<String>,
     gtid_mode: bool,
+    members: std::sync::Arc<str>,
     doc: Option<crate::json_template::JsonTemplate>,
 }
 
 impl Template {
-    fn new(file: &str, lineage: Option<&str>, gtid_mode: bool) -> Self {
+    fn new(
+        file: &str,
+        lineage: Option<&str>,
+        gtid_mode: bool,
+        members: &std::sync::Arc<str>,
+    ) -> Self {
         use crate::json_template::{JsonTemplate, MARK_STR, MARK_U64, Open};
         let gtid = gtid_mode.then(|| MARK_STR.to_string());
-        let marked = make_checkpoint_meta(
-            file,
-            MARK_U64,
-            &gtid,
-            lineage.map(str::to_string),
+        let marked = with_members(
+            make_checkpoint_meta(
+                file,
+                MARK_U64,
+                &gtid,
+                lineage.map(str::to_string),
+            ),
+            members,
         );
         let open: &[Open] = if gtid_mode {
             &[Open::U64("pos"), Open::Str("gtid_set")]
@@ -479,14 +513,22 @@ impl Template {
             file: file.to_string(),
             lineage: lineage.map(str::to_string),
             gtid_mode,
+            members: std::sync::Arc::clone(members),
             doc: JsonTemplate::cut(marked.as_bytes(), open),
         }
     }
 
-    fn of(&self, file: &str, lineage: Option<&str>, gtid_mode: bool) -> bool {
+    fn of(
+        &self,
+        file: &str,
+        lineage: Option<&str>,
+        gtid_mode: bool,
+        members: &str,
+    ) -> bool {
         self.file == file
             && self.lineage.as_deref() == lineage
             && self.gtid_mode == gtid_mode
+            && *self.members == *members
     }
 
     /// The checkpoint at `pos` and `gtid` ([`make_checkpoint_meta`]'s
@@ -513,6 +555,19 @@ struct Memoized {
 }
 
 impl CheckpointMemo {
+    /// The members every checkpoint built from now on carries (`""`: none).
+    pub(crate) fn set_members(&mut self, members: std::sync::Arc<str>) {
+        if *self.members != *members {
+            self.members = members;
+            self.last = None;
+        }
+    }
+
+    /// The members checkpoints carry now.
+    pub(crate) fn members(&self) -> &str {
+        &self.members
+    }
+
     pub(crate) fn get(
         &mut self,
         file: &str,
@@ -532,17 +587,21 @@ impl CheckpointMemo {
         if !self
             .template
             .as_ref()
-            .is_some_and(|t| t.of(file, lineage, gtid_mode))
+            .is_some_and(|t| t.of(file, lineage, gtid_mode, &self.members))
         {
-            self.template = Some(Template::new(file, lineage, gtid_mode));
+            self.template =
+                Some(Template::new(file, lineage, gtid_mode, &self.members));
         }
         let template = self.template.as_ref().expect("just kept");
         let meta = template.fill(pos, gtid).unwrap_or_else(|| {
-            make_checkpoint_meta(
-                file,
-                pos,
-                &gtid.map(str::to_string),
-                lineage.map(str::to_string),
+            with_members(
+                make_checkpoint_meta(
+                    file,
+                    pos,
+                    &gtid.map(str::to_string),
+                    lineage.map(str::to_string),
+                ),
+                &self.members,
             )
         });
         // A commit moves only the position and GTID set: the file and
@@ -633,6 +692,42 @@ mod tests {
     }
 
     const UUID: &str = "37b3bf36-d624-11f1-a18e-0242ac110003";
+
+    /// Progress members ride on every checkpoint the memo builds, and a
+    /// change of them is never answered from the last checkpoint built.
+    #[test]
+    fn the_memo_carries_progress_members() {
+        let members: std::sync::Arc<str> =
+            std::sync::Arc::from(",\"snapshot_progress\":{\"seq\":1}");
+        let gtid = Some(format!("{UUID}:1-5"));
+        let mut memo = CheckpointMemo::default();
+        let plain = memo.get("b.000001", 4, gtid.as_deref(), Some("l"));
+        memo.set_members(std::sync::Arc::clone(&members));
+        let marked = memo.get("b.000001", 4, gtid.as_deref(), Some("l"));
+        let whole = with_members(
+            make_checkpoint_meta("b.000001", 4, &gtid, Some("l".into())),
+            &members,
+        );
+        assert_eq!(marked.as_bytes(), whole.as_bytes());
+        assert_ne!(marked.as_bytes(), plain.as_bytes());
+        let v: serde_json::Value =
+            serde_json::from_slice(marked.as_bytes()).unwrap();
+        assert_eq!(v["snapshot_progress"]["seq"], 1);
+        assert_eq!(v["pos"], 4);
+        let next = memo.get("b.000001", 9, gtid.as_deref(), Some("l"));
+        let v: serde_json::Value =
+            serde_json::from_slice(next.as_bytes()).unwrap();
+        assert_eq!(
+            (v["pos"].as_u64(), v["snapshot_progress"]["seq"].as_u64()),
+            (Some(9), Some(1))
+        );
+        memo.set_members(std::sync::Arc::from(""));
+        assert_eq!(
+            memo.get("b.000001", 4, gtid.as_deref(), Some("l"))
+                .as_bytes(),
+            plain.as_bytes()
+        );
+    }
 
     /// GTID on (MySQL 8.4.9's row): the position and the canonical set.
     #[test]

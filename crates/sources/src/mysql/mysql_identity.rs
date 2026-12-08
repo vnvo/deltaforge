@@ -68,6 +68,7 @@ pub fn mysql_identity_kind(
         | "longblob" => IdentityKind::Bytes,
         "date" | "datetime" | "timestamp" | "time" => IdentityKind::DateTime,
         "enum" => IdentityKind::Enum,
+        "float" | "double" | "real" | "double precision" => IdentityKind::Float,
         _ => {
             return Err(MysqlIdentityError::UnsupportedType {
                 column: col.name.clone(),
@@ -146,6 +147,19 @@ pub fn mysql_identity_cell(
             enum_type: col.column_type.clone(),
             label: e.label.clone(),
         },
+        // Exact: the stored bits (a FLOAT widens to a double exactly).
+        (IdentityKind::Float, DbValue::Float32(f)) => {
+            OwnedIdentityCell::Float {
+                width: 4,
+                bits: f64::from(*f).to_bits(),
+            }
+        }
+        (IdentityKind::Float, DbValue::Float64(f)) => {
+            OwnedIdentityCell::Float {
+                width: 8,
+                bits: f.to_bits(),
+            }
+        }
         // MySQL never maps a column to these kinds.
         (IdentityKind::Uuid | IdentityKind::Bool, _) => {
             return Err(mismatch(col, "unexpected kind for MySQL"));
@@ -308,8 +322,29 @@ mod tests {
             mysql_identity_kind(&c),
             Err(MysqlIdentityError::UnsupportedType { .. })
         ));
-        let f = col("f", "double", "double");
-        assert!(mysql_identity_kind(&f).is_err());
+    }
+
+    #[test]
+    fn float_keys_are_their_stored_values() {
+        let d = col("d", "double", "double");
+        assert_eq!(mysql_identity_kind(&d).unwrap(), IdentityKind::Float);
+        assert_eq!(
+            cell(&d, Value::Double(0.1)).unwrap(),
+            OwnedIdentityCell::Float {
+                width: 8,
+                bits: 0.1f64.to_bits()
+            }
+        );
+        // A FLOAT widens to a double exactly, not to the nearest decimal.
+        let f = col("f", "float", "float");
+        assert_eq!(mysql_identity_kind(&f).unwrap(), IdentityKind::Float);
+        assert_eq!(
+            cell(&f, Value::Float(0.1)).unwrap(),
+            OwnedIdentityCell::Float {
+                width: 4,
+                bits: f64::from(0.1f32).to_bits()
+            }
+        );
     }
 
     #[test]

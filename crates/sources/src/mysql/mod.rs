@@ -45,6 +45,7 @@ mod mysql_failure;
 mod mysql_forward_proof;
 mod mysql_helpers;
 mod mysql_history;
+mod mysql_online;
 mod mysql_proof_scanner;
 mod mysql_proven_index;
 mod mysql_read_ahead;
@@ -449,6 +450,8 @@ pub(crate) struct RunCtx {
     /// watermarks. `None` if lineage could not be resolved (durable mode then
     /// fails closed at the sink; non-durable pipelines are unaffected).
     durable_lineage: Option<PersistedLineage>,
+    /// The online snapshot copy running, if any (`mysql_online`).
+    chunked: Option<Box<mysql_online::ChunkDriver>>,
 }
 
 /// A table of the snapshot plan: its identity column names (in identity
@@ -509,6 +512,11 @@ enum MyStart {
     },
     /// Run this generation (allocated, its start barrier pending).
     Generation {
+        version: u64,
+        control: Box<crate::snapshot_queue::GenerationControl>,
+    },
+    /// Resume this online generation (another run's) where its sinks are.
+    Resume {
         version: u64,
         control: Box<crate::snapshot_queue::GenerationControl>,
     },
@@ -630,16 +638,11 @@ impl MySqlSource {
                     control: Box::new(control),
                 }
             }
-            // MySQL seals point-in-time generations only.
-            crate::snapshot_driver::Decided::Resume { control, .. } => {
-                return Err(SourceError::Incompatible {
-                    details: format!(
-                        "source {}: snapshot generation {} is an online one, \
-                         which this MySQL source does not run",
-                        self.id, control.generation
-                    )
-                    .into(),
-                });
+            crate::snapshot_driver::Decided::Resume { version, control } => {
+                MyStart::Resume {
+                    version,
+                    control: Box::new(control),
+                }
             }
         };
         Ok((start, Some(inputs)))
@@ -1368,6 +1371,298 @@ impl MySqlSource {
     }
 }
 
+/// The connections an online generation cannot start without: its first
+/// lane's reader (further lanes take one more each when one is free).
+const MY_ONLINE_BASE_CONNECTIONS: u32 = 1;
+
+/// An online generation, ready for its stream: anchored, sealed, its cohort
+/// entered (`mysql_online`).
+struct OnlinePrep {
+    control: crate::snapshot_queue::GenerationControl,
+    run: String,
+    anchor: MySqlCheckpoint,
+    cursor: crate::snapshot_position::ChunkCursor,
+    seq: u64,
+    /// No chunk is emitted before the stream reaches it.
+    hold: GtidSet,
+    permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+    /// Where the stream starts: the anchor, or the lowest sink's position.
+    start: MySqlCheckpoint,
+    /// A new generation (not resumed): its tables are proven at the anchor
+    /// before the stream is read.
+    fresh: bool,
+}
+
+/// A stored position's checkpoint (an online generation's progress
+/// position, its members aside).
+fn stored_checkpoint(raw: &[u8]) -> SourceResult<MySqlCheckpoint> {
+    serde_json::from_slice(raw).map_err(|e| SourceError::Checkpoint {
+        details: format!("read a sink's snapshot progress: {e}").into(),
+    })
+}
+
+/// A checkpoint's GTID set.
+fn checkpoint_set(cp: &MySqlCheckpoint) -> SourceResult<GtidSet> {
+    cp.gtid_set
+        .as_deref()
+        .and_then(GtidSet::parse)
+        .ok_or_else(|| SourceError::Checkpoint {
+            details: "an online snapshot position without its GTID set".into(),
+        })
+}
+
+impl MySqlSource {
+    /// The connections an online generation reads with, taken before
+    /// anything else (cancellable while queued).
+    async fn online_permits(
+        &self,
+        cancel: &CancellationToken,
+    ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {
+        use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
+        let cap = self.snapshot_cfg.snapshot_connection_cap();
+        let most = u32::try_from(self.snapshot_cfg.max_parallel_tables.max(1))
+            .unwrap_or(u32::MAX);
+        validate(global_cap(), cap, MY_ONLINE_BASE_CONNECTIONS, most).map_err(
+            |e| SourceError::Incompatible {
+                details: format!("source {}: {e}", self.id).into(),
+            },
+        )?;
+        Ok(Arc::new(
+            SnapshotPermits::acquire(
+                &self.pipeline,
+                cap,
+                MY_ONLINE_BASE_CONNECTIONS,
+                cancel,
+            )
+            .await
+            .map_err(|_| SourceError::Cancelled)?,
+        ))
+    }
+
+    /// What an online generation needs of the server (fail closed, never a
+    /// fall back to another strategy): GTIDs, to tell which changes a chunk
+    /// saw, and full row images, so the last event of a key dropped from a
+    /// chunk carries the whole row.
+    async fn require_online(&self, server_uuid: &str) -> SourceResult<()> {
+        use mysql_async::prelude::Queryable;
+        let mut conn = control_conn(
+            &self.control_pool(),
+            Class::Health,
+            self.dsn.expose(),
+            server_uuid,
+        )
+        .await
+        .map_err(|e| e.into_source_error(server_uuid))?;
+        let row: Option<(String, String)> = conn
+            .query_first("SELECT @@GLOBAL.gtid_mode, @@GLOBAL.binlog_row_image")
+            .await
+            .map_err(|e| SourceError::Other(e.into()))?;
+        conn.release().await;
+        let (gtid_mode, row_image) = row.ok_or_else(|| {
+            SourceError::Other(anyhow::anyhow!(
+                "the server reports no gtid_mode or binlog_row_image"
+            ))
+        })?;
+        for (setting, value, required) in [
+            ("gtid_mode", gtid_mode, "ON"),
+            ("binlog_row_image", row_image, "FULL"),
+        ] {
+            if !value.eq_ignore_ascii_case(required) {
+                return Err(
+                    crate::incident_drafts::snapshot_requirement_unmet(
+                        &self.id, "online", setting, &value, required,
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Start online generation `control`: its requirements, the plan, the
+    /// anchor (the server's position now, read without any lock: every row
+    /// committed before it is read by a chunk, every change after it is
+    /// streamed), the seal and the start barrier. No read view is held:
+    /// the rows are read in chunks while the stream runs.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_online_generation(
+        &self,
+        version: u64,
+        control: crate::snapshot_queue::GenerationControl,
+        inputs: &MyGenerationInputs,
+        loader: &MySqlSchemaLoader,
+        drift: Option<&DriftCheck<'_>>,
+        server_uuid: &str,
+        tx: &mpsc::Sender<SourceItem>,
+        cancel: &CancellationToken,
+    ) -> SourceResult<OnlinePrep> {
+        let other = |e: anyhow::Error| SourceError::Other(e);
+        self.require_online(server_uuid).await?;
+        let queue = &inputs.queue;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let permits = self.online_permits(cancel).await?;
+        let plan = self
+            .plan_generation(loader, drift, version, &control)
+            .await?;
+        let lineage_hash = checkpoint_lineage(&self.registry_scope)
+            .ok_or_else(|| SourceError::Lineage {
+                details: "no registry lineage for the snapshot anchor".into(),
+            })?;
+        let mut conn = control_conn(
+            &self.control_pool(),
+            Class::Position,
+            self.dsn.expose(),
+            server_uuid,
+        )
+        .await
+        .map_err(|e| e.into_source_error(server_uuid))?;
+        let read = mysql_binlog_scan::read_server_status(
+            &mut conn,
+            true,
+            &lineage_hash,
+        )
+        .await;
+        conn.release().await;
+        let mut anchor = read.map_err(|e| {
+            other(anyhow::anyhow!("read the snapshot anchor: {e}"))
+        })?;
+        anchor.lineage = Some(lineage_hash);
+        anchor.snapshot_completed = None;
+        anchor.snapshot_chain = None;
+        let hold = checkpoint_set(&anchor)?;
+        let (_, control) = queue
+            .seal_and_run_as(
+                version,
+                &control,
+                plan,
+                crate::snapshot_queue::EngineAnchor::Mysql {
+                    file: anchor.file.clone(),
+                    pos: anchor.pos,
+                    gtid_set: anchor.gtid_set.clone(),
+                    lineage: anchor.lineage.clone(),
+                },
+                &run,
+                chrono::Utc::now().timestamp_millis(),
+                crate::snapshot_queue::GenerationStrategy::Online,
+            )
+            .await
+            .map_err(|e| {
+                other(anyhow::anyhow!("seal the snapshot plan: {e}"))
+            })?;
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            gtid_set = ?anchor.gtid_set,
+            tables = control.plan.items,
+            "online snapshot generation running"
+        );
+
+        // The start barrier: no row before the whole cohort entered it.
+        let publisher = crate::snapshot_publish::GenerationPublisher::new(
+            queue.clone(),
+            tx.clone(),
+            control.clone(),
+            &run,
+            Vec::new(),
+        );
+        if let Err(e) = publisher.start().await {
+            return Err(self
+                .concurrent_owner(control.generation, &run)
+                .await
+                .unwrap_or_else(|| other(e.into())));
+        }
+        if let Err(e) =
+            crate::snapshot_driver::await_adoption(&inputs.input(), cancel)
+                .await
+        {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            return Err(self
+                .concurrent_owner(control.generation, &run)
+                .await
+                .unwrap_or_else(|| {
+                    other(anyhow::anyhow!("snapshot start barrier: {e}"))
+                }));
+        }
+        Ok(OnlinePrep {
+            control,
+            run,
+            start: anchor.clone(),
+            anchor,
+            cursor: Default::default(),
+            seq: 0,
+            hold,
+            permits,
+            fresh: true,
+        })
+    }
+
+    /// Take over online generation `control` (another run's, interrupted)
+    /// under a new run, where its sinks stand (`resume`).
+    async fn resume_online_generation(
+        &self,
+        version: u64,
+        control: crate::snapshot_queue::GenerationControl,
+        resume: crate::snapshot_driver::ChunkedResume,
+        inputs: &MyGenerationInputs,
+        server_uuid: &str,
+        cancel: &CancellationToken,
+    ) -> SourceResult<OnlinePrep> {
+        self.require_online(server_uuid).await?;
+        let permits = self.online_permits(cancel).await?;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let (_, control) = inputs
+            .queue
+            .resume_run(version, &control, &run)
+            .await
+            .map_err(|e| SourceError::Incompatible {
+                details: format!(
+                    "source {}: resume snapshot generation {}: {e}",
+                    self.id, control.generation
+                )
+                .into(),
+            })?;
+        let anchor = control
+            .anchor
+            .as_ref()
+            .and_then(my_anchor_of)
+            .ok_or_else(|| SourceError::Checkpoint {
+                details: "an online generation records no MySQL anchor".into(),
+            })?;
+        let start = match &resume.from {
+            Some(raw) => stored_checkpoint(raw)?,
+            None => anchor.clone(),
+        };
+        let hold = match &resume.hold {
+            Some(raw) => checkpoint_set(&stored_checkpoint(raw)?)?,
+            None => checkpoint_set(&anchor)?,
+        };
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            cursor = ?resume.cursor,
+            seq = resume.seq,
+            hold = %hold,
+            "online snapshot generation resumed"
+        );
+        Ok(OnlinePrep {
+            control,
+            run,
+            anchor,
+            cursor: resume.cursor,
+            seq: resume.seq,
+            hold,
+            permits,
+            start: MySqlCheckpoint {
+                snapshot_completed: None,
+                snapshot_chain: None,
+                ..start
+            },
+            fresh: false,
+        })
+    }
+}
+
 impl MySqlSource {
     /// Whether unfinished legacy snapshot progress is ambiguous: among the
     /// tables the configured patterns expand to now (paged discovery, the
@@ -1676,10 +1971,42 @@ impl MySqlSource {
                 ..Default::default()
             });
         let mut generation_run: Option<MyGenerationRun> = None;
+        // The online generation this start runs or resumes, if any.
+        let mut online_prep: Option<OnlinePrep> = None;
+        let online = self.snapshot_cfg.strategy
+            == deltaforge_config::SnapshotStrategy::Online;
         // The anchor a snapshot of this start, or the completed generation,
         // leaves the stream at.
         let mut snapshot_start: Option<MySqlCheckpoint> = None;
         match start {
+            MyStart::Resume { version, control } => {
+                let inputs = generation_inputs
+                    .as_ref()
+                    .expect("a generation has its inputs");
+                // An online generation resumes where its sinks stand: the
+                // stream at the lowest one (the anchor while a sink is at
+                // its start).
+                let resume = crate::snapshot_driver::chunked_resume(
+                    &inputs.input(),
+                    &control,
+                )
+                .await
+                .map_err(|e| {
+                    crate::snapshot_driver::source_error(&self.id, e)
+                })?;
+                let prep = self
+                    .resume_online_generation(
+                        version,
+                        *control,
+                        resume,
+                        inputs,
+                        &server_uuid,
+                        &cancel,
+                    )
+                    .await?;
+                snapshot_start = Some(prep.start.clone());
+                online_prep = Some(prep);
+            }
             MyStart::Stream { completed_anchor } => {
                 if stream_resume.is_none() {
                     snapshot_start = completed_anchor.map(|mut a| {
@@ -1732,25 +2059,46 @@ impl MySqlSource {
                     }),
                     None => None,
                 };
-                let ran = self
-                    .run_generation(
-                        version,
-                        *control,
-                        generation_inputs
-                            .as_ref()
-                            .expect("a generation has its inputs"),
-                        &snap_schema_loader,
-                        drift.as_ref(),
-                        &server_uuid,
-                        &tx,
-                        &cancel,
-                    )
-                    .await?;
-                // The stream starts at the anchor. No checkpoint is written
-                // here: only the sinks' commits record what was delivered.
-                snapshot_start = Some(ran.anchor.clone());
-                generation_run = Some(ran);
-                info!(source_id = %self.id, "snapshot rows produced, starting binlog streaming");
+                if online {
+                    let prep = self
+                        .start_online_generation(
+                            version,
+                            *control,
+                            generation_inputs
+                                .as_ref()
+                                .expect("a generation has its inputs"),
+                            &snap_schema_loader,
+                            drift.as_ref(),
+                            &server_uuid,
+                            &tx,
+                            &cancel,
+                        )
+                        .await?;
+                    // The stream starts at the anchor while the rows are
+                    // read in chunks.
+                    snapshot_start = Some(prep.start.clone());
+                    online_prep = Some(prep);
+                } else {
+                    let ran = self
+                        .run_generation(
+                            version,
+                            *control,
+                            generation_inputs
+                                .as_ref()
+                                .expect("a generation has its inputs"),
+                            &snap_schema_loader,
+                            drift.as_ref(),
+                            &server_uuid,
+                            &tx,
+                            &cancel,
+                        )
+                        .await?;
+                    // The stream starts at the anchor. No checkpoint is written
+                    // here: only the sinks' commits record what was delivered.
+                    snapshot_start = Some(ran.anchor.clone());
+                    generation_run = Some(ran);
+                    info!(source_id = %self.id, "snapshot rows produced, starting binlog streaming");
+                }
             }
         }
 
@@ -1963,6 +2311,7 @@ impl MySqlSource {
             on_schema_drift: self.on_schema_drift.clone(),
             // Verified once above, before the stream opens.
             durable_lineage: Some(durable_lineage),
+            chunked: None,
         };
 
         // Resolve the identity BEFORE opening the stream: persist FirstSeen,
@@ -2029,6 +2378,96 @@ impl MySqlSource {
         // record completion once the frozen policy's frontier covers the
         // terminal (completion reclaims the plan). Nothing has been read
         // from the stream yet.
+        // A new online generation's tables are proven at its anchor too,
+        // before the stream is read (a resumed one's were, or are proven
+        // lazily at their first rows); then its copy starts.
+        let mut chunk_rx = None;
+        if let Some(prep) = online_prep.take() {
+            if prep.fresh {
+                let mut plan = mysql_snapshot::PlanPages::new(
+                    self.queue(),
+                    prep.control.generation,
+                    self.snapshot_cfg.discovery_page_size,
+                );
+                let mut page = Vec::new();
+                loop {
+                    let next = plan.next().await.map_err(SourceError::Other)?;
+                    if let Some(t) = next.as_ref() {
+                        page.push((t.qualifier.clone(), t.table.clone()));
+                    }
+                    if page.len()
+                        >= self.snapshot_cfg.discovery_page_size.max(1)
+                        || (next.is_none() && !page.is_empty())
+                    {
+                        mysql_baseline::establish(&ctx, &page).await?;
+                        page.clear();
+                    }
+                    if next.is_none() {
+                        break;
+                    }
+                }
+            }
+            // The completion watch starts once the rows are produced.
+            let watch = (
+                generation_inputs
+                    .clone()
+                    .expect("a generation has its inputs"),
+                self.incidents(),
+                Arc::clone(&self.snapshot_cohort),
+                ctx.cancel.clone(),
+                (boundary.clone(), capture_start.clone()),
+            );
+            let lineage_hash = checkpoint_lineage(&self.registry_scope)
+                .ok_or_else(|| SourceError::Lineage {
+                    details: "no registry lineage for the online snapshot"
+                        .into(),
+                })?;
+            let (driver, rx) =
+                mysql_online::ChunkDriver::start(mysql_online::ChunkedStart {
+                    owner: mysql_online::Owner::Generation {
+                        queue: self.queue(),
+                        chain: prep.control.snapshot_chain.clone(),
+                        generation: prep.control.generation,
+                        anchor: mysql_online::MyOnlineAnchor::new(prep.anchor)
+                            .map_err(SourceError::Other)?,
+                        on_terminal: Box::new(move || {
+                            crate::snapshot_driver::spawn_completion_watch(
+                                watch.0, watch.1, watch.2, watch.3, watch.4,
+                            )
+                        }),
+                    },
+                    run: prep.run,
+                    lineage: prep.control.lineage.clone(),
+                    cursor: prep.cursor,
+                    seq: prep.seq,
+                    hold: prep.hold,
+                    chunk_size: self.snapshot_cfg.chunk_size,
+                    max_window_keys: self.snapshot_cfg.max_window_keys,
+                    page_size: self.snapshot_cfg.discovery_page_size,
+                    lanes: self.snapshot_cfg.max_parallel_tables,
+                    reader: mysql_online::Reader {
+                        dsn: ctx.dsn.clone(),
+                        expected_uuid: server_uuid.clone(),
+                        lineage_hash,
+                        loader: ctx.schema.clone(),
+                        source_id: self.id.clone(),
+                        pipeline: self.pipeline.clone(),
+                        tenant: self.tenant.clone(),
+                        generation: prep.control.generation,
+                        lineage: prep.control.lineage.clone(),
+                        type_mapping: self.type_mapping,
+                        capture_wait: Duration::from_secs(u64::from(
+                            self.proofs.capture_wait_secs.max(1),
+                        )),
+                    },
+                    permits: prep.permits,
+                })
+                .map_err(SourceError::Other)?;
+            ctx.checkpoint_memo.set_members(driver.members());
+            ctx.chunked = Some(Box::new(driver));
+            chunk_rx = Some(rx);
+        }
+
         if let Some(ran) = &generation_run {
             let mut plan = mysql_snapshot::PlanPages::new(
                 self.queue(),
@@ -2098,7 +2537,7 @@ impl MySqlSource {
         ready.mark();
         // A stream start's boundary is durable and its stream open: the
         // pipeline may report running. No data event is awaited.
-        if generation_run.is_none() {
+        if generation_run.is_none() && ctx.chunked.is_none() {
             boundary.publish(capture_start);
         }
         info!("entering binlog read loop");
@@ -2129,6 +2568,19 @@ impl MySqlSource {
                 {
                     info!(source_id=%ctx.source_id, "resuming ..");
                     break;
+                }
+
+                // The online copy: ask for its next chunk, emit a read one
+                // the stream passed, or finish (at a transaction boundary).
+                if ctx.chunked.is_none() {
+                    chunk_rx = None;
+                } else if !lost && !ctx.transaction_open() {
+                    if let Err(c) = mysql_online::step(&mut ctx).await {
+                        match c {
+                            LoopControl::Fail(e) => return Err(e),
+                            _ => continue,
+                        }
+                    }
                 }
 
                 // Rotation: schedule Stage-A preflight concurrently with the stream,
@@ -2189,6 +2641,10 @@ impl MySqlSource {
                             stream = mysql_read_ahead::ReadAhead::spawn(s);
                             lost = false;
                             ctx.mark_transaction_boundary();
+                            // Every open chunk is read again.
+                            if let Some(d) = ctx.chunked.as_mut() {
+                                d.discard();
+                            }
                         }
                         Err(SourceError::Connect { .. })
                         | Err(SourceError::Io(_))
@@ -2235,20 +2691,28 @@ impl MySqlSource {
                             Err(ctrl) => Err(ctrl),
                         },
                         _ = rt.wait_activity() => continue,
+                        Some(r) = mysql_online::recv(&mut chunk_rx) => {
+                            mysql_online::on_result(&mut ctx, r).await
+                        }
                     },
-                    None => match read_next_event(&mut stream, &mut ctx).await {
-                        Ok((header, data)) => match mysql_activation_window::maybe_window(
-                            &mut ctx, &mut stream, &header, &data,
-                        )
-                        .await
-                        {
-                            Ok(head) => {
-                                hand_on(&mut ctx, head, header, data).await?;
-                                Ok(())
-                            }
+                    None => tokio::select! {
+                        r = read_next_event(&mut stream, &mut ctx) => match r {
+                            Ok((header, data)) => match mysql_activation_window::maybe_window(
+                                &mut ctx, &mut stream, &header, &data,
+                            )
+                            .await
+                            {
+                                Ok(head) => {
+                                    hand_on(&mut ctx, head, header, data).await?;
+                                    Ok(())
+                                }
+                                Err(ctrl) => Err(ctrl),
+                            },
                             Err(ctrl) => Err(ctrl),
                         },
-                        Err(ctrl) => Err(ctrl),
+                        Some(r) = mysql_online::recv(&mut chunk_rx) => {
+                            mysql_online::on_result(&mut ctx, r).await
+                        }
                     },
                 };
 

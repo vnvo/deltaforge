@@ -498,6 +498,7 @@ spec:
       tables: [shop.orders]
       snapshot:
         mode: initial
+        strategy: point_in_time
         chunk_size: 10
         max_parallel_tables: 1
   processors: []
@@ -828,6 +829,7 @@ spec:
       tables: [shop.orders]
       snapshot:
         mode: initial
+        strategy: point_in_time
         chunk_size: 10
         max_parallel_tables: 1
 {snapshot}

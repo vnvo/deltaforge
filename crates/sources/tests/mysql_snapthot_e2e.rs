@@ -55,7 +55,12 @@ async fn make_source(
         registry: test_common::registry_on(&shared_store).await,
         registry_scope: sources::registry_scope::SharedRegistryScope::default(),
         outbox_tables: AllowList::default(),
-        snapshot_cfg,
+        // This suite covers the point_in_time strategy
+        // (`mysql_online_snapshot_e2e` covers online).
+        snapshot_cfg: SnapshotCfg {
+            strategy: deltaforge_config::SnapshotStrategy::PointInTime,
+            ..snapshot_cfg
+        },
         backend: shared_store.clone(),
         on_schema_drift: deltaforge_config::OnSchemaDrift::Adapt,
         table_options: Default::default(),
@@ -680,7 +685,12 @@ async fn make_source_on(
         registry: test_common::registry_on(&backend).await,
         registry_scope: sources::registry_scope::SharedRegistryScope::default(),
         outbox_tables: AllowList::default(),
-        snapshot_cfg,
+        // This suite covers the point_in_time strategy
+        // (`mysql_online_snapshot_e2e` covers online).
+        snapshot_cfg: SnapshotCfg {
+            strategy: deltaforge_config::SnapshotStrategy::PointInTime,
+            ..snapshot_cfg
+        },
         backend,
         on_schema_drift: deltaforge_config::OnSchemaDrift::Adapt,
         table_options,

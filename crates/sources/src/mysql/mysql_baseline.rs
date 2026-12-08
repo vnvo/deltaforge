@@ -1526,6 +1526,8 @@ mod tests {
                 outbox_tables: common::AllowList::default(),
                 snapshot_cfg: SnapshotCfg {
                     mode,
+                    // These tests cover the point_in_time anchor's baselines.
+                    strategy: deltaforge_config::SnapshotStrategy::PointInTime,
                     ..Default::default()
                 },
                 on_schema_drift: OnSchemaDrift::Adapt,

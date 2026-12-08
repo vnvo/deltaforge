@@ -762,6 +762,15 @@ async fn handle_rows(
         return Ok(());
     }
     let loaded = super::mysql_selection::select_for_rows(ctx, tm).await?;
+    if ctx.chunked.is_some() {
+        super::mysql_online::note_rows(
+            ctx,
+            &tm.database_name,
+            &tm.table_name,
+            &loaded.decoder,
+            &images,
+        );
+    }
     let (label, code) = match op {
         Op::Update => ("update", "u"),
         Op::Delete => ("delete", "d"),
@@ -1052,8 +1061,16 @@ async fn emit_tx_commit(ctx: &mut RunCtx) {
     let Some(tx_id) = ctx.current_gtid.clone() else {
         return;
     };
-    // Watermark and checkpoint describe the SAME commit boundary.
-    let durable_watermark = build_cdc_watermark_at(ctx, gtid.as_deref());
+    // Watermark and checkpoint describe the SAME commit boundary; while an
+    // online snapshot copies, it is a position of that copy.
+    let durable_watermark = match (
+        build_cdc_watermark_at(ctx, gtid.as_deref()),
+        &ctx.chunked,
+        &ctx.last_gtid,
+    ) {
+        (Some(_), Some(d), Some(set)) => Some(d.watermark(set, false)),
+        (w, _, _) => w,
+    };
     let checkpoint = ctx.boundary_checkpoint(gtid.as_deref());
     let boundary = deltaforge_core::SourceBoundary {
         checkpoint,
@@ -1329,12 +1346,15 @@ async fn emit_ddl_event(
         header.event_length as usize,
     )
     .with_tenant(ctx.tenant.clone())
-    .with_checkpoint(make_checkpoint_meta(
-        &ctx.last_file,
-        ctx.last_pos,
-        // The DDL statement completes its (autocommit) transaction.
-        &ctx.executed_through_current().map(|s| s.to_string()),
-        checkpoint_lineage(&ctx.registry_scope),
+    .with_checkpoint(super::mysql_helpers::with_members(
+        make_checkpoint_meta(
+            &ctx.last_file,
+            ctx.last_pos,
+            // The DDL statement completes its (autocommit) transaction.
+            &ctx.executed_through_current().map(|s| s.to_string()),
+            checkpoint_lineage(&ctx.registry_scope),
+        ),
+        ctx.checkpoint_memo.members(),
     ));
     ev.transaction = ctx.current_gtid.as_ref().map(|gtid| Transaction {
         id: gtid.clone(),
@@ -1509,6 +1529,11 @@ async fn handle_query(
     // decode worker could not decode.
     barrier(ctx).await?;
     record_query(ctx, &q, &classified, credential.is_none()).await?;
+    if ctx.chunked.is_some() {
+        let effect =
+            effective_effect(&classified.effect, ctx.lower_case_table_names);
+        super::mysql_online::note_statement(ctx, &effect);
+    }
 
     // Credential-bearing account statements first: never log or emit their raw
     // SQL (it can carry a password, token, or verifier). Emit a fixed redacted DDL
@@ -2067,6 +2092,7 @@ pub(crate) mod tests {
             registry_backend: Arc::new(storage::MemoryStorageBackend::new()),
             on_schema_drift: deltaforge_config::OnSchemaDrift::Adapt,
             durable_lineage: None,
+            chunked: None,
         }
     }
 

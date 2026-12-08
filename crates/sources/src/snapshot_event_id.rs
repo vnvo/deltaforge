@@ -52,6 +52,14 @@ pub enum OwnedIdentityCell {
         /// The enum label.
         label: String,
     },
+    /// Binary floating point: the column's width in bytes and the value's
+    /// bits as a double.
+    Float {
+        /// The column's width in bytes (4 or 8).
+        width: u8,
+        /// `f64::to_bits` of the value.
+        bits: u64,
+    },
     /// A null value in a column of the given type category.
     Null(IdentityKind),
 }
@@ -93,6 +101,10 @@ impl OwnedIdentityValue {
             OwnedIdentityCell::Enum { enum_type, label } => {
                 IdentityCell::Enum { enum_type, label }
             }
+            OwnedIdentityCell::Float { width, bits } => IdentityCell::Float {
+                width: *width,
+                value: f64::from_bits(*bits),
+            },
             OwnedIdentityCell::Null(k) => IdentityCell::Null(*k),
         };
         IdentityValue {
