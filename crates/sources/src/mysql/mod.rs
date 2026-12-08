@@ -45,12 +45,14 @@ mod mysql_failure;
 mod mysql_forward_proof;
 mod mysql_helpers;
 mod mysql_history;
+mod mysql_jobs;
 mod mysql_online;
 mod mysql_proof_scanner;
 mod mysql_proven_index;
 mod mysql_read_ahead;
 mod mysql_selection;
 mod mysql_session;
+mod mysql_signal;
 mod mysql_signature;
 mod mysql_window_budget;
 mod mysql_window_speculation;
@@ -104,6 +106,7 @@ use crate::mysql::mysql_health::{
 use crate::registry_scope::{
     ScopeChange, SharedRegistryScope, establish_scope, previous_scope,
 };
+use crate::snapshot_jobs::JobMark;
 use storage::adapters::LineageDescriptor;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +283,9 @@ pub(crate) const HEARTBEAT_INTERVAL_SECS: u64 = 15;
 pub(crate) const READ_TIMEOUT: u64 = 90;
 
 pub(crate) struct RunCtx {
+    /// The signal table and this source's table jobs (`None`: no signals,
+    /// as in tests).
+    signals: Option<mysql_signal::Signals>,
     source_id: String,
     pipeline: String,
     /// `deltaforge_source_events_total` handles, labelled by the pipeline's
@@ -648,6 +654,56 @@ impl MySqlSource {
         Ok((start, Some(inputs)))
     }
 
+    /// A table's plan item from its loaded schema: identity resolved, its
+    /// types checked (keyless tables or unsupported identity types fail).
+    fn plan_item(
+        &self,
+        db: String,
+        table: String,
+        loaded: &LoadedSchema,
+    ) -> SourceResult<crate::snapshot_queue::PlanItem> {
+        use crate::identity_resolution::{
+            IdentitySchemaView, resolve_identity,
+        };
+        let schema = &loaded.schema;
+        let col_names: Vec<String> =
+            schema.columns.iter().map(|c| c.name.clone()).collect();
+        let fqn = format!("{db}.{table}");
+        let opts = self.table_options.get(&fqn);
+        let view = IdentitySchemaView {
+            columns: &col_names,
+            primary_key: &schema.primary_key,
+            unique_constraints: &[],
+        };
+        let resolved = resolve_identity(
+            &db,
+            &table,
+            &view,
+            opts.and_then(|o| o.identity_columns.as_deref()),
+            opts.map(|o| o.assume_unique).unwrap_or(false),
+        )
+        .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
+        for name in &resolved.columns {
+            let col = schema.column(name).ok_or_else(|| {
+                SourceError::Other(anyhow::anyhow!(
+                    "identity column {name:?} vanished from schema"
+                ))
+            })?;
+            mysql_identity_kind(col)
+                .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
+        }
+        Ok(crate::snapshot_queue::PlanItem {
+            item_format: crate::snapshot_queue::ITEM_FORMAT,
+            qualifier: db,
+            table,
+            identity: serde_json::to_value(&resolved.columns)
+                .map_err(|e| SourceError::Other(e.into()))?,
+            cursor_kind: mysql_snapshot::mysql_cursor_kind(schema),
+            schema_version: loaded.registry_version as u64,
+            signature: mysql_snapshot::mysql_schema_signature(schema),
+        })
+    }
+
     /// Discover the tables to copy (keyset pages of the catalog, filtered by
     /// the CDC matcher) and prepare each exactly once - after a failover its
     /// drift policy first (before its schema is loaded or registered), then
@@ -663,9 +719,6 @@ impl MySqlSource {
         version: u64,
         control: &crate::snapshot_queue::GenerationControl,
     ) -> SourceResult<crate::snapshot_queue::PlanSummary> {
-        use crate::identity_resolution::{
-            IdentitySchemaView, resolve_identity,
-        };
         use crate::snapshot_driver::incidents as drafts;
 
         let queue = self.queue();
@@ -713,43 +766,7 @@ impl MySqlSource {
             // registrations for those the registry did not have.
             let all_loaded = loader.load_schemas(&page).await?;
             for ((db, table), loaded) in page.into_iter().zip(all_loaded) {
-                let schema = &loaded.schema;
-                let col_names: Vec<String> =
-                    schema.columns.iter().map(|c| c.name.clone()).collect();
-                let fqn = format!("{db}.{table}");
-                let opts = self.table_options.get(&fqn);
-                let view = IdentitySchemaView {
-                    columns: &col_names,
-                    primary_key: &schema.primary_key,
-                    unique_constraints: &[],
-                };
-                let resolved = resolve_identity(
-                    &db,
-                    &table,
-                    &view,
-                    opts.and_then(|o| o.identity_columns.as_deref()),
-                    opts.map(|o| o.assume_unique).unwrap_or(false),
-                )
-                .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
-                for name in &resolved.columns {
-                    let col = schema.column(name).ok_or_else(|| {
-                        SourceError::Other(anyhow::anyhow!(
-                            "identity column {name:?} vanished from schema"
-                        ))
-                    })?;
-                    mysql_identity_kind(col)
-                        .map_err(|e| SourceError::Other(anyhow::anyhow!(e)))?;
-                }
-                let item = crate::snapshot_queue::PlanItem {
-                    item_format: crate::snapshot_queue::ITEM_FORMAT,
-                    qualifier: db,
-                    table,
-                    identity: serde_json::to_value(&resolved.columns)
-                        .map_err(|e| SourceError::Other(e.into()))?,
-                    cursor_kind: mysql_snapshot::mysql_cursor_kind(schema),
-                    schema_version: loaded.registry_version as u64,
-                    signature: mysql_snapshot::mysql_schema_signature(schema),
-                };
+                let item = self.plan_item(db, table, &loaded)?;
                 let (key, item_bytes) =
                     queue.put_item(control, &item).await.map_err(|e| {
                         SourceError::Other(anyhow::anyhow!("plan item: {e}"))
@@ -1370,6 +1387,9 @@ impl MySqlSource {
         Ok(())
     }
 }
+
+/// How often the replication loop looks for a table job to take.
+const JOB_POLL: Duration = Duration::from_secs(2);
 
 /// The connections an online generation cannot start without: its first
 /// lane's reader (further lanes take one more each when one is free).
@@ -2221,6 +2241,14 @@ impl MySqlSource {
         let backend = Arc::clone(&self.backend);
 
         let mut ctx = RunCtx {
+            signals: crate::snapshot_jobs::split_table(
+                &self.snapshot_cfg.signal_table,
+            )
+            .map(|(db, table)| mysql_signal::Signals {
+                db,
+                table,
+                jobs: self.jobs(),
+            }),
             source_id: self.id.clone(),
             pipeline: self.pipeline.clone(),
             event_counters: crate::event_counters::EventCounters::new(
@@ -2545,6 +2573,12 @@ impl MySqlSource {
         // rotation runtime cancelled+joined before teardown, on both the normal and
         // fatal exit paths. A fatal result (including gate-6 rotation failures) is
         // re-propagated after join and before the teardown checkpoint put.
+        let job_run = format!("{:032x}", rand::random::<u128>());
+        // `None`: polled at once, before the stream hands over any position.
+        // A job left running by an earlier run resumes from the progress its
+        // sinks hold; a position handed over first would carry none and
+        // replace that progress, and the job would start over.
+        let mut job_poll: Option<std::time::Instant> = None;
         let loop_result: SourceResult<()> = async {
             // The stream ended and no reconnect has succeeded yet.
             let mut lost = false;
@@ -2579,6 +2613,25 @@ impl MySqlSource {
                         match c {
                             LoopControl::Fail(e) => return Err(e),
                             _ => continue,
+                        }
+                    }
+                }
+                // Table jobs: with no copy running, at a transaction
+                // boundary, take the next one (or settle a copied one).
+                if ctx.chunked.is_none()
+                    && !lost
+                    && !ctx.transaction_open()
+                    && job_poll.is_none_or(|t| t.elapsed() >= JOB_POLL)
+                {
+                    job_poll = Some(std::time::Instant::now());
+                    match self
+                        .poll_jobs(&mut ctx, &job_run, &server_uuid)
+                        .await
+                    {
+                        Ok(Some(rx)) => chunk_rx = Some(rx),
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(source_id = %self.id, error = %e, "snapshot jobs not polled");
                         }
                     }
                 }
@@ -2894,11 +2947,35 @@ fn compare_mysql_stream_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
         return CheckpointOrder::Incomparable;
     }
     match (position(&ca, "a"), position(&cb, "b")) {
-        (Some(a), Some(b)) => {
-            crate::durable_checkpoint::order_positions(&a, &b)
+        (Some(pa), Some(pb)) => {
+            match crate::durable_checkpoint::order_positions(&pa, &pb) {
+                // At one stream position, a table job's marks order the
+                // positions.
+                CheckpointOrder::Equal => match (job_mark(a), job_mark(b)) {
+                    (Ok(ma), Ok(mb)) => match JobMark::key(ma.as_ref())
+                        .cmp(&JobMark::key(mb.as_ref()))
+                    {
+                        std::cmp::Ordering::Less => CheckpointOrder::Before,
+                        std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+                        std::cmp::Ordering::Greater => CheckpointOrder::After,
+                    },
+                    _ => CheckpointOrder::Incomparable,
+                },
+                other => other,
+            }
         }
         _ => CheckpointOrder::Incomparable,
     }
+}
+
+/// The table job mark a stored MySQL position carries, if any.
+pub(crate) fn job_mark(raw: &[u8]) -> serde_json::Result<Option<JobMark>> {
+    #[derive(serde::Deserialize)]
+    struct Marked {
+        #[serde(default)]
+        snapshot_job: Option<JobMark>,
+    }
+    serde_json::from_slice::<Marked>(raw).map(|m| m.snapshot_job)
 }
 
 #[async_trait]
@@ -4365,6 +4442,55 @@ mod compare_checkpoints_tests {
     fn cp(file: &str, pos: u64) -> Vec<u8> {
         format!(r#"{{"file":"{file}","pos":{pos},"gtid_set":null}}"#)
             .into_bytes()
+    }
+
+    /// A GTID position through `1-{through}`, with a table job's mark.
+    fn job_cp(through: u64, mark: Option<(u64, u64, bool)>) -> Vec<u8> {
+        let mut v = serde_json::json!({
+            "file": "bin.000001",
+            "pos": 4,
+            "gtid_set": format!("3e11fa47-71ca-11e1-9e33-c80aa9429562:1-{through}"),
+            "gtid_format": super::GTID_FORMAT,
+        });
+        if let Some((id, seq, done)) = mark {
+            v["snapshot_job"] = serde_json::json!(
+                {"id": id, "seq": seq, "done": done, "cursor": {}}
+            );
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// At one executed set a table job's marks order the positions (an
+    /// unmarked one first, then by job, publish order, done mark); a larger
+    /// set orders after them whatever its mark.
+    #[test]
+    fn job_marks_order_positions_at_one_executed_set() {
+        let chain = [
+            job_cp(10, None),
+            job_cp(10, Some((1, 1, false))),
+            job_cp(10, Some((1, 2, false))),
+            job_cp(10, Some((1, 2, true))),
+            job_cp(10, Some((2, 1, false))),
+            job_cp(11, None),
+            job_cp(12, Some((1, 1, false))),
+        ];
+        for w in chain.windows(2) {
+            assert_eq!(
+                compare_mysql_checkpoints(&w[0], &w[1]),
+                CheckpointOrder::Before
+            );
+            assert_eq!(
+                compare_mysql_checkpoints(&w[1], &w[0]),
+                CheckpointOrder::After
+            );
+        }
+        assert_eq!(
+            compare_mysql_checkpoints(
+                &job_cp(10, Some((1, 2, false))),
+                &job_cp(10, Some((1, 2, false)))
+            ),
+            CheckpointOrder::Equal
+        );
     }
 
     // Regression: the (file, pos) ordering must be preserved exactly through the

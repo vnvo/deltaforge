@@ -60,7 +60,7 @@ A sink added after completion starts behind it and is treated the same way.
 
 ## On-demand table snapshots
 
-A **table job** copies some of a source's tables again while the pipeline keeps streaming (PostgreSQL). It is asked for through the REST API (`POST /pipelines/{name}/sources/{source}/snapshots`, see the [API reference](apireference.md#table-snapshots-postgresql)) or by a signal on the source (a row in the signal table or a logical decoding message, see [PostgreSQL](sources/postgres.md#on-demand-table-snapshots)).
+A **table job** copies some of a source's tables again while the pipeline keeps streaming (PostgreSQL and MySQL). It is asked for through the REST API (`POST /pipelines/{name}/sources/{source}/snapshots`, see the [API reference](apireference.md#table-snapshots)) or by a signal on the source: a row in the signal table (both engines) or, on PostgreSQL, a logical decoding message (see [PostgreSQL](sources/postgres.md#on-demand-table-snapshots) and [MySQL](sources/mysql.md#on-demand-table-snapshots)).
 
 - Its tables are copied with the online method (keys in order, chunk by chunk, each checked against the stream), as `Op::Read` events, while the stream continues: a consumer applying events in order never sees a row go back to an older state.
 - Jobs run one at a time per source, in the order they were asked for, and never while the source's own snapshot generation is unfinished.

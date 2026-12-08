@@ -48,10 +48,11 @@ pub struct SnapshotCfg {
     #[serde(default = "default_max_window_keys")]
     pub max_window_keys: usize,
 
-    /// PostgreSQL: the table on the source whose inserted rows ask for a
-    /// table job (`schema.table`; columns `id`, `kind`, `data`). Its rows
-    /// are acted on once and never delivered. The operator creates it and
-    /// adds it to the source's publication.
+    /// The table on the source whose inserted rows ask for a table job
+    /// (`schema.table` on PostgreSQL, `database.table` on MySQL; columns
+    /// `id`, `kind`, `data`). Its rows are acted on once and never
+    /// delivered. The operator creates it (on PostgreSQL also adds it to the
+    /// source's publication).
     #[serde(default = "default_signal_table")]
     pub signal_table: String,
 

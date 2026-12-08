@@ -758,6 +758,21 @@ async fn handle_rows(
         return Err(super::mysql_errors::unmapped_table_id(table_id));
     };
     let tm: &TableMapEvent = &tm;
+    // The signal table's rows ask for table jobs; they are never delivered.
+    if super::mysql_signal::is_signal_table(
+        ctx,
+        &tm.database_name,
+        &tm.table_name,
+    ) {
+        super::mysql_signal::on_rows(
+            ctx,
+            &tm.database_name,
+            &tm.table_name,
+            &images,
+        )
+        .await;
+        return Ok(());
+    }
     if !ctx.allow.matches(&tm.database_name, &tm.table_name) {
         return Ok(());
     }
@@ -1993,6 +2008,7 @@ pub(crate) mod tests {
         );
 
         RunCtx {
+            signals: None,
             source_id: "unit-test".to_string(),
             pipeline: "test-pipeline".to_string(),
             event_counters: crate::event_counters::EventCounters::new(

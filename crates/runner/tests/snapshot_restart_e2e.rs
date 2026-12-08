@@ -567,6 +567,72 @@ async fn mysql_a_delivered_snapshot_is_not_copied_again() -> Result<()> {
     Ok(())
 }
 
+/// A table job through the pipeline's API on a MySQL source: a table the
+/// source does not capture is refused; a captured one is copied again while
+/// the pipeline streams, and the job is done once the sink took its done
+/// mark; the same request again answers the same job.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn mysql_a_table_job_copies_a_table_again_through_the_api() -> Result<()>
+{
+    let (_my, port) = start_mysql().await;
+    let hook = Hook::start().await;
+    let (mgr, backend) = manager_with_backend().await;
+    mgr.start_pipeline(mysql_spec("myjob", port, &hook.url))
+        .await?;
+    every_row_arrives(&mgr, "myjob", &hook).await;
+    until_checkpoint(&backend, "my-src::sink::hook", |v| {
+        v.get("snapshot_completed").is_some()
+    })
+    .await;
+    let reads = hook.snapshot_reads();
+
+    let request = |tables: &[&str], id: Option<&str>| {
+        rest_api::pipelines::SnapshotJobRequest {
+            tables: tables.iter().map(|t| t.to_string()).collect(),
+            request_id: id.map(str::to_string),
+        }
+    };
+    let refused = mgr
+        .snapshot_job_create("myjob", "my-src", request(&["shop.other"], None))
+        .await;
+    assert!(
+        matches!(refused, Err(rest_api::PipelineAPIError::BadRequest(_))),
+        "{refused:?}"
+    );
+    let job = mgr
+        .snapshot_job_create(
+            "myjob",
+            "my-src",
+            request(&["shop.orders"], Some("again")),
+        )
+        .await?;
+    let id = job["id"].as_u64().expect("a job number");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let job = mgr.snapshot_job("myjob", "my-src", id).await?;
+        if job["state"] == "done" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "job not done: {job}");
+        sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        hook.snapshot_reads(),
+        reads + ROWS as usize,
+        "one copy again"
+    );
+    let again = mgr
+        .snapshot_job_create(
+            "myjob",
+            "my-src",
+            request(&["shop.orders"], Some("again")),
+        )
+        .await?;
+    assert_eq!(again["id"].as_u64(), Some(id));
+    Ok(())
+}
+
 /// A durably completed generation is never reinterpreted: a sink whose
 /// checkpoint falls behind its terminal afterwards (here the completing
 /// checkpoint without its mark: at the anchor, proving nothing) is reported

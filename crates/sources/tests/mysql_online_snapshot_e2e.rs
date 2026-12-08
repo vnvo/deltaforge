@@ -789,3 +789,345 @@ async fn a_row_image_other_than_full_refuses_the_start() -> Result<()> {
     mysql_drop_db(&pool, &db).await;
     Ok(())
 }
+
+/// A source that streams without a snapshot of its own, for table jobs.
+async fn job_source(
+    backend: ArcStorageBackend,
+    id: &str,
+    db: &str,
+    tables: &[&str],
+    chunk_size: usize,
+) -> MySqlSource {
+    source(
+        backend,
+        id,
+        db,
+        tables,
+        SnapshotCfg {
+            mode: SnapshotMode::Never,
+            signal_table: format!("{db}.deltaforge_signal"),
+            ..online_cfg(chunk_size)
+        },
+    )
+    .await
+}
+
+/// A table job copies a table again while it streams and is written to: no
+/// key ever goes back to an older state, the consumer ends at the table's
+/// state, and the job is done once the sink holds its done mark.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_table_job_copies_a_table_again_while_it_streams() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _server = SERVER.read().await;
+    let (db, pool, _) = mysql_setup("online_job").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!(
+        "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)"
+    ))
+    .await?;
+    seed(&mut conn, &db, 3000).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = job_source(backend.clone(), "online-job", &db, &["t"], 40).await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    // The stream runs before the job is asked for.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer =
+        spawn_writer(pool.clone(), db.clone(), 3000, Arc::clone(&stop));
+    let jobs = JobStore::new(backend.clone(), &src.id);
+    let (job, created) = jobs
+        .create("first", JobOrigin::Rest, vec![format!("{db}.t")])
+        .await?;
+    assert!(created);
+
+    let mut model = Model::default();
+    let mut writer = Some(writer);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        match item {
+            Ok(Some(SourceItem::Event(ev))) => model.apply(&ev),
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => anyhow::bail!("the source stopped"),
+        }
+        if writer.is_some() && model.reads >= 1500 {
+            stop.store(true, Ordering::SeqCst);
+            assert!(writer.take().unwrap().await?? > 0);
+        }
+        let state = jobs.get(job.id).await?.map(|(_, r)| r.state);
+        if writer.is_none()
+            && quiet
+            && state == Some(JobState::Done)
+            && model.rows == table_rows(&pool, &db).await?
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {state:?}, reads {}",
+            model.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
+    assert!(model.reads >= 2900, "reads {}", model.reads);
+    let done = jobs.get(job.id).await?.unwrap().1;
+    assert!(done.rows >= 2900 && done.done_at.is_some(), "{done:?}");
+
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
+/// A table job interrupted part way resumes at its sink's progress after a
+/// restart: no row is lost and the copy does not start over, though writes
+/// to an uncaptured table move the stream meanwhile.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_interrupted_table_job_resumes_at_its_progress() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _server = SERVER.read().await;
+    let (db, pool, _) = mysql_setup("online_job_resume").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!(
+        "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+         CREATE TABLE {db}.noise (id BIGINT AUTO_INCREMENT PRIMARY KEY)"
+    ))
+    .await?;
+    seed(&mut conn, &db, 20000).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src =
+        job_source(backend.clone(), "online-job-resume", &db, &["t"], 20).await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let jobs = JobStore::new(backend.clone(), &src.id);
+
+    // Run 1: part of the job.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let (job, _) = jobs
+        .create("resume", JobOrigin::Rest, vec![format!("{db}.t")])
+        .await?;
+    let mut first = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while first.reads < 600 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => first.apply(&ev),
+            Ok(Some(_)) => {}
+            _ => panic!("run 1 ended after {} rows", first.reads),
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    while let Some(item) = rx.recv().await {
+        if let SourceItem::Event(ev) = item {
+            first.apply(&ev);
+        }
+    }
+    assert_eq!(jobs.get(job.id).await?.unwrap().1.state, JobState::Running);
+
+    // Run 2: the same job, from the sink's progress.
+    let noise = format!("INSERT INTO {db}.noise VALUES ()");
+    conn.query_drop(&noise).await?;
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut second = Model::default();
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_secs(120);
+    loop {
+        if started.elapsed() < Duration::from_secs(4) {
+            conn.query_drop(&noise).await?;
+        }
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) => second.apply(&ev),
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("run 2 ended after {} rows", second.reads),
+            Err(_) => {
+                if jobs.get(job.id).await?.unwrap().1.state == JobState::Done {
+                    break;
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run 2 never finished the job"
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    let copied: BTreeSet<i64> = first
+        .rows
+        .keys()
+        .chain(second.rows.keys())
+        .copied()
+        .collect();
+    assert_eq!(copied.len(), 20000, "rows lost");
+    assert!(
+        second.reads < 20000 - first.reads + 100,
+        "run 2 copied {} rows after run 1's {}: the job started over",
+        second.reads,
+        first.reads
+    );
+
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
+/// A row in the signal table queues one table job (acted on once, by id),
+/// which copies the table; the signal row is never delivered, though the
+/// source's patterns capture the signal table too.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn signal_rows_queue_table_jobs_and_are_never_delivered() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _server = SERVER.read().await;
+    let (db, pool, _) = mysql_setup("online_signal").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!(
+        "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+         CREATE TABLE {db}.deltaforge_signal (id VARCHAR(64) PRIMARY KEY, \
+         kind VARCHAR(32) NOT NULL, data JSON)"
+    ))
+    .await?;
+    seed(&mut conn, &db, 500).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = job_source(
+        backend.clone(),
+        "online-signal",
+        &db,
+        &["t", "deltaforge_signal"],
+        50,
+    )
+    .await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = JobStore::new(backend.clone(), &src.id);
+
+    let insert = |id: &str| {
+        format!(
+            "INSERT INTO {db}.deltaforge_signal VALUES ('{id}', 'snapshot', \
+             '{{\"tables\": [\"{db}.t\"]}}')"
+        )
+    };
+    let mut reads = 0usize;
+    let mut leaked = Vec::new();
+    conn.query_drop(insert("s1")).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev))) => {
+                if ev.source.table == "deltaforge_signal" {
+                    leaked.push(format!("{:?}", ev.op));
+                } else if ev.op == Op::Read && ev.ddl.is_none() {
+                    reads += 1;
+                }
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => anyhow::bail!("the source stopped"),
+        }
+        if let Some(job) = jobs.by_request("s1").await?
+            && job.state == JobState::Done
+        {
+            assert_eq!(job.origin, JobOrigin::SignalTable);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "job of s1 not done");
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert_eq!(reads, 500, "one copy of 500 rows");
+    assert!(leaked.is_empty(), "delivered: {leaked:?}");
+    assert_eq!(jobs.list(None, 10).await?.len(), 1);
+
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
+/// Cancelling a running table job stops its copy after its current chunks:
+/// the job ends cancelled and no further rows of it arrive.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_cancelled_table_job_stops_copying() -> Result<()> {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let _server = SERVER.read().await;
+    let (db, pool, _) = mysql_setup("online_job_cancel").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!(
+        "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)"
+    ))
+    .await?;
+    seed(&mut conn, &db, 50000).await?;
+    let backend = test_common::make_storage_backend().await;
+    let src =
+        job_source(backend.clone(), "online-job-cancel", &db, &["t"], 20).await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 64);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = JobStore::new(backend.clone(), &src.id);
+    let (job, _) = jobs
+        .create("cancel", JobOrigin::Rest, vec![format!("{db}.t")])
+        .await?;
+    let mut reads = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while reads < 200 {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev)))
+                if ev.op == Op::Read && ev.ddl.is_none() =>
+            {
+                reads += 1
+            }
+            Ok(Some(_)) => {}
+            _ => panic!("the job copied {reads} rows"),
+        }
+    }
+    jobs.cancel(job.id).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            Ok(Some(SourceItem::Event(ev)))
+                if ev.op == Op::Read && ev.ddl.is_none() =>
+            {
+                reads += 1
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("the source stopped"),
+        }
+        if jobs.get(job.id).await?.unwrap().1.state == JobState::Cancelled {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "not cancelled");
+    }
+    let at_cancel = reads;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    while let Ok(item) = rx.try_recv() {
+        if let SourceItem::Event(ev) = item
+            && ev.op == Op::Read
+            && ev.ddl.is_none()
+        {
+            reads += 1;
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(reads < 50_000, "copied every row ({reads})");
+    assert!(
+        reads - at_cancel <= 8 * 20,
+        "{} rows after cancel",
+        reads - at_cancel
+    );
+
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}

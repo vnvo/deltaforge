@@ -13,6 +13,7 @@
 use serde::{Deserialize, Serialize};
 use storage::ArcStorageBackend;
 use thiserror::Error;
+use tracing::{info, warn};
 
 pub const JOBS_NS: &str = "snapshot_jobs";
 /// The record format this release writes and reads.
@@ -43,6 +44,45 @@ pub enum JobError {
 }
 
 pub type Result<T> = std::result::Result<T, JobError>;
+
+/// Snapshot rows of table jobs are numbered apart from generations'.
+pub(crate) const JOB_GENERATION_BASE: u64 = 1 << 62;
+
+/// A job item's key (orders the job's tables and names them in its cursor).
+pub(crate) fn item_key(item: &crate::snapshot_queue::PlanItem) -> String {
+    format!("{}/{}", hex(&item.qualifier), hex(&item.table))
+}
+
+/// `schema.table` (PostgreSQL) or `database.table` (MySQL) as asked: its
+/// two parts.
+pub(crate) fn split_table(t: &str) -> Option<(String, String)> {
+    let (s, t) = t.trim().split_once('.')?;
+    (!s.is_empty() && !t.is_empty()).then(|| (s.to_string(), t.to_string()))
+}
+
+/// A table job's mark on a stream position: positions emitted while the
+/// job runs (and its last, done mark) carry it. Orders positions at one
+/// stream position.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobMark {
+    /// The job's number (rising per source).
+    pub id: u64,
+    /// The job's publish order: one more per chunk emitted.
+    pub seq: u64,
+    /// Every chunk of the job was emitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    pub cursor: crate::snapshot_position::ChunkCursor,
+}
+
+impl JobMark {
+    /// The order of positions at one stream position: unmarked first, then
+    /// by job, publish order, and the done mark last.
+    pub(crate) fn key(mark: Option<&Self>) -> (u64, u64, bool) {
+        mark.map_or((0, 0, false), |m| (m.id, m.seq, m.done))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +481,72 @@ fn decode(raw: &[u8]) -> Result<JobRecord> {
         )));
     }
     Ok(r)
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotData {
+    tables: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CancelData {
+    request: String,
+}
+
+/// A signal (a signal table row, or a PostgreSQL logical message): `id` is
+/// the request id (acted on once), `kind` `snapshot` (data `{"tables":
+/// [...]}`) or `cancel_snapshot` (data `{"request": "<id>"}`).
+pub(crate) async fn on_signal(
+    jobs: &JobStore,
+    source_id: &str,
+    origin: JobOrigin,
+    id: String,
+    kind: &str,
+    data: serde_json::Value,
+) {
+    match kind {
+        "snapshot" => {
+            let tables = match serde_json::from_value::<SnapshotData>(data) {
+                Ok(d) => d.tables,
+                Err(e) => {
+                    warn!(source_id = %source_id, id = %id, error = %e, "snapshot signal without a table list; ignored");
+                    return;
+                }
+            };
+            match jobs.create(&id, origin, tables).await {
+                Ok((job, true)) => {
+                    info!(source_id = %source_id, id = %id, job = job.id, "snapshot signal queued a job");
+                }
+                Ok((_, false)) => {}
+                Err(e) => {
+                    warn!(source_id = %source_id, id = %id, error = %e, "snapshot signal not queued");
+                }
+            }
+        }
+        "cancel_snapshot" => {
+            let request = match serde_json::from_value::<CancelData>(data) {
+                Ok(d) => d.request,
+                Err(e) => {
+                    warn!(source_id = %source_id, id = %id, error = %e, "cancel signal without a request; ignored");
+                    return;
+                }
+            };
+            match jobs.by_request(&request).await {
+                Ok(Some(job)) if !job.state.finished() => {
+                    if let Err(e) = jobs.cancel(job.id).await {
+                        warn!(source_id = %source_id, job = job.id, error = %e, "cancel signal not applied");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(source_id = %source_id, error = %e, "cancel signal not applied");
+                }
+            }
+        }
+        other => {
+            warn!(source_id = %source_id, id = %id, kind = %other, "unknown signal kind; ignored");
+        }
+    }
 }
 
 #[cfg(test)]
