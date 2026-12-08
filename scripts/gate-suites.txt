@@ -64,6 +64,7 @@ parallel   sources/mysql_proof_matrix_e2e   -p sources --test mysql_proof_matrix
 parallel   sources/mysql_reconnect_boundaries_e2e -p sources --test mysql_reconnect_boundaries_e2e
 parallel   sources/mysql_replica_binlog_e2e -p sources --test mysql_replica_binlog_e2e
 parallel   sources/mysql_snapthot_e2e       -p sources --test mysql_snapthot_e2e
+parallel   sources/mysql_online_snapshot_e2e -p sources --test mysql_online_snapshot_e2e
 parallel   sources/mysql_unsigned_values_e2e -p sources --test mysql_unsigned_values_e2e -- --include-ignored --test-threads=1
 parallel   sources/postgres_cdc_e2e         -p sources --test postgres_cdc_e2e
 parallel   sources/postgres_toast_old_image_e2e -p sources --test postgres_toast_old_image_e2e

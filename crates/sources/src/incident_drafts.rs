@@ -801,6 +801,47 @@ pub(crate) fn toast_without_full_identity(
     )
 }
 
+/// A snapshot strategy needs a server setting the source does not have
+/// (`strategy`: the configured snapshot strategy; `setting` with the value
+/// the server has and the one it needs). Halted before any row.
+pub(crate) fn snapshot_requirement_unmet(
+    source_id: &str,
+    strategy: &str,
+    setting: &str,
+    value: &str,
+    required: &str,
+) -> SourceError {
+    let draft = IncidentDraft::new(
+        ReasonCode::SnapshotRequirementUnmet,
+        Component::Source {
+            id: source_id.to_string(),
+        },
+        Retryability::OperatorAction,
+        SafetyState::HaltedSafe,
+        CauseCode::SourceIncompatible,
+    )
+    .discriminate("setting", setting)
+    .with_evidence(|e| {
+        e.text(K::SourceId, source_id)
+            .text(K::ReasonClass, strategy)
+            .text(K::Setting, setting)
+            .text(K::SettingValue, value)
+            .text(K::RequiredValue, required);
+    })
+    .with_actions(&[ActionCode::InspectLogs]);
+    SourceError::incident(
+        draft,
+        SourceError::Incompatible {
+            details: format!(
+                "snapshot strategy {strategy} needs {setting} = {required}, \
+                 the server has {value}: change the setting, or choose \
+                 snapshot strategy point_in_time"
+            )
+            .into(),
+        },
+    )
+}
+
 /// A tracked table uses an unsupported feature (halted before its next row).
 pub(crate) fn table_unsupported(
     source_id: &str,

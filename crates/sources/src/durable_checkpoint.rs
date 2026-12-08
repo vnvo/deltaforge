@@ -108,6 +108,11 @@ pub const WATERMARK_VERSION_CHUNKED: u16 = 4;
 /// does not know them refuses them.
 pub const WATERMARK_VERSION_PG_JOB: u16 = 5;
 
+/// The version of MySQL online-snapshot watermarks
+/// ([`WmPos::MysqlSnapshotProgress`]): a release that does not know them
+/// refuses them.
+pub const WATERMARK_VERSION_MYSQL_CHUNKED: u16 = 6;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -167,6 +172,18 @@ pub enum WmPos {
         generation: u64,
         anchor: u64,
         lsn: u64,
+        seq: u64,
+        completed: bool,
+    },
+    /// A position of an online MySQL snapshot generation: the stream's
+    /// executed GTID set `gtid_set` (a transaction boundary) and `seq`, the
+    /// order of the chunks emitted at one set. `anchor` is the generation's
+    /// stream start (a GTID set); `completed` marks its terminal.
+    MysqlSnapshotProgress {
+        snapshot_chain: String,
+        generation: u64,
+        anchor: String,
+        gtid_set: String,
         seq: u64,
         completed: bool,
     },
@@ -329,6 +346,7 @@ fn version_of(pos: &WmPos) -> u16 {
         WmPos::MysqlGtid { .. } => WATERMARK_VERSION_MYSQL_GTID,
         WmPos::PgSnapshotProgress { .. } => WATERMARK_VERSION_CHUNKED,
         WmPos::PgJob { .. } => WATERMARK_VERSION_PG_JOB,
+        WmPos::MysqlSnapshotProgress { .. } => WATERMARK_VERSION_MYSQL_CHUNKED,
         _ => WATERMARK_VERSION,
     }
 }
@@ -853,6 +871,116 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
                 ..
             },
         ) => flip(progress_vs_cdc(*anchor, *lsn, *completed, *x)),
+        (
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                anchor: aa,
+                gtid_set: xa,
+                seq: sa,
+                completed: da,
+            },
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                anchor: ab,
+                gtid_set: xb,
+                seq: sb,
+                completed: db,
+            },
+        ) => {
+            if ca != cb {
+                return CheckpointOrder::Incomparable;
+            }
+            match ga.cmp(gb) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+                // One generation has one anchor.
+                std::cmp::Ordering::Equal if aa != ab => {
+                    CheckpointOrder::Incomparable
+                }
+                std::cmp::Ordering::Equal => match order_gtid_sets(
+                    parsed_gtid_set(xa).as_deref(),
+                    parsed_gtid_set(xb).as_deref(),
+                ) {
+                    CheckpointOrder::Equal => match sa.cmp(sb) {
+                        std::cmp::Ordering::Equal if da == db => {
+                            CheckpointOrder::Equal
+                        }
+                        std::cmp::Ordering::Equal => {
+                            CheckpointOrder::Incomparable
+                        }
+                        std::cmp::Ordering::Less => CheckpointOrder::Before,
+                        std::cmp::Ordering::Greater => CheckpointOrder::After,
+                    },
+                    other => other,
+                },
+            }
+        }
+        (
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: ca,
+                generation: start,
+                ..
+            },
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: cb,
+                generation: g,
+                ..
+            },
+        ) => start_vs_generation(ca, *start, cb, *g),
+        (
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: ca,
+                generation: g,
+                ..
+            },
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: cb,
+                generation: start,
+                ..
+            },
+        ) => flip(start_vs_generation(cb, *start, ca, *g)),
+        (
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::SnapshotSeq {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::SnapshotSeq {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::MysqlSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::MysqlSnapshotProgress {
+                gtid_set,
+                completed,
+                ..
+            },
+            WmPos::MysqlGtid { gtid_set: x },
+        ) => gtid_progress_vs_cdc(gtid_set, *completed, x),
+        (
+            WmPos::MysqlGtid { gtid_set: x },
+            WmPos::MysqlSnapshotProgress {
+                gtid_set,
+                completed,
+                ..
+            },
+        ) => flip(gtid_progress_vs_cdc(gtid_set, *completed, x)),
         // A completed generation's terminal precedes every table job at or
         // after its stream position (jobs run only after it completed).
         (
@@ -935,6 +1063,25 @@ fn progress_vs_cdc(
     }
 }
 
+/// An online MySQL generation's position at `set` against the CDC position
+/// `x`. Its stream starts at its anchor, so `set` contains the anchor: a
+/// CDC position strictly containing `set` follows it; a completed
+/// generation's terminal follows CDC positions strictly inside `set`.
+fn gtid_progress_vs_cdc(
+    set: &str,
+    completed: bool,
+    x: &str,
+) -> CheckpointOrder {
+    match order_gtid_sets(
+        parsed_gtid_set(set).as_deref(),
+        parsed_gtid_set(x).as_deref(),
+    ) {
+        CheckpointOrder::Before => CheckpointOrder::Before,
+        CheckpointOrder::After if completed => CheckpointOrder::After,
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
 /// A generation start of `start` in chain `sc` against a position of
 /// generation `g` in chain `c`.
 fn start_vs_generation(
@@ -1011,6 +1158,11 @@ pub fn generation_start(
             ..
         }
         | WmPos::PgSnapshotProgress {
+            snapshot_chain,
+            generation: g,
+            ..
+        }
+        | WmPos::MysqlSnapshotProgress {
             snapshot_chain,
             generation: g,
             ..
@@ -1232,8 +1384,17 @@ pub fn watermark_identity(
     raw: &[u8],
 ) -> Option<deltaforge_core::WatermarkIdentity> {
     let mut w = DurableWatermark::parse(raw)?;
-    if let WmPos::MysqlGtid { gtid_set } = &mut w.pos {
-        *gtid_set = GtidSet::parse(gtid_set)?.to_string();
+    match &mut w.pos {
+        WmPos::MysqlGtid { gtid_set } => {
+            *gtid_set = GtidSet::parse(gtid_set)?.to_string();
+        }
+        WmPos::MysqlSnapshotProgress {
+            anchor, gtid_set, ..
+        } => {
+            *anchor = GtidSet::parse(anchor)?.to_string();
+            *gtid_set = GtidSet::parse(gtid_set)?.to_string();
+        }
+        _ => {}
     }
     let (kind, summary) = match &w.pos {
         WmPos::PgLsn { lsn, tx_id, .. } => (
@@ -1277,6 +1438,20 @@ pub fn watermark_identity(
         } => (
             "snapshot_generation_adopted",
             format!("chain {snapshot_chain} generation {generation}"),
+        ),
+        WmPos::MysqlSnapshotProgress {
+            snapshot_chain,
+            generation,
+            gtid_set,
+            seq,
+            completed,
+            ..
+        } => (
+            "mysql_snapshot_progress",
+            format!(
+                "chain {snapshot_chain} generation {generation} gtid_set \
+                 {gtid_set} seq {seq} completed {completed}"
+            ),
         ),
         WmPos::PgJob {
             lsn,
@@ -2290,6 +2465,84 @@ mod snapshot_chain_watermark_tests {
         assert_eq!(
             DurableWatermark::parse(&serde_json::to_vec(&v).unwrap()),
             None
+        );
+    }
+
+    const U: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+
+    fn my_progress(g: u64, set: &str, seq: u64, completed: bool) -> WmPos {
+        WmPos::MysqlSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: g,
+            anchor: format!("{U}:1-10"),
+            gtid_set: format!("{U}:{set}"),
+            seq,
+            completed,
+        }
+    }
+
+    fn my_cdc(set: &str) -> WmPos {
+        WmPos::MysqlGtid {
+            gtid_set: format!("{U}:{set}"),
+        }
+    }
+
+    #[test]
+    fn mysql_progress_orders_by_set_then_seq() {
+        let x = my_progress(4, "1-20", 3, false);
+        assert_eq!(o(&x, &my_progress(4, "1-20", 3, false)), Equal);
+        assert_eq!(o(&x, &my_progress(4, "1-20", 4, false)), Before);
+        assert_eq!(o(&x, &my_progress(4, "1-21", 0, false)), Before);
+        assert_eq!(o(&x, &my_progress(4, "1-19", 9, false)), After);
+        assert_eq!(o(&x, &my_progress(4, "1-20", 3, true)), Incomparable);
+        assert_eq!(o(&x, &my_progress(5, "1-11", 0, false)), Before);
+        // Sets neither containing the other: no order, whatever the seq.
+        assert_eq!(
+            o(
+                &my_progress(4, "1-18:20", 9, false),
+                &my_progress(4, "1-19", 0, false)
+            ),
+            Incomparable
+        );
+        let other_anchor = WmPos::MysqlSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: 4,
+            anchor: format!("{U}:1-11"),
+            gtid_set: format!("{U}:1-20"),
+            seq: 3,
+            completed: false,
+        };
+        assert_eq!(o(&x, &other_anchor), Incomparable);
+    }
+
+    #[test]
+    fn mysql_progress_follows_its_start_and_precedes_cdc_after_it() {
+        let x = my_progress(4, "1-20", 3, false);
+        assert_eq!(o(&start("c", 4), &x), Before);
+        assert_eq!(o(&start("c", 5), &x), After);
+        assert_eq!(o(&seq("c", 3, 9, true), &x), Before);
+        assert_eq!(o(&seq("c", 4, 0, false), &x), Incomparable);
+        assert_eq!(o(&x, &my_cdc("1-21")), Before);
+        assert_eq!(o(&x, &my_cdc("1-20")), Incomparable);
+        assert_eq!(o(&x, &my_cdc("1-5")), Incomparable);
+        let t = my_progress(4, "1-30", 4, true);
+        assert_eq!(o(&t, &my_cdc("1-31")), Before);
+        assert_eq!(o(&t, &my_cdc("1-30")), Incomparable);
+        assert_eq!(o(&t, &my_cdc("1-25")), After);
+        // Another kind of position never orders against it.
+        assert_eq!(o(&x, &progress(4, 20, 3, false)), Incomparable);
+        let w = |pos: WmPos| DurableWatermark::new(lineage(), pos);
+        assert_eq!(
+            generation_start(Some(&w(x.clone())), &lineage(), "c", 4, None),
+            StartDecision::Already
+        );
+        let raw = w(x.clone()).to_bytes();
+        let parsed = DurableWatermark::parse(&raw).unwrap();
+        assert_eq!(parsed.version, WATERMARK_VERSION_MYSQL_CHUNKED);
+        assert_eq!(parsed.pos, x);
+        assert_eq!(
+            watermark_identity(&raw).unwrap().kind,
+            "mysql_snapshot_progress"
         );
     }
 

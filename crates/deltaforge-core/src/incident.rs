@@ -129,11 +129,15 @@ pub enum ReasonCode {
     /// for at least 30 s; then the source stops before any row (auto
     /// retry on restart).
     MysqlSnapshotAnchorRefused,
+    /// A snapshot strategy needs a source setting the server does not have
+    /// (MySQL `online`: `gtid_mode = ON`, `binlog_row_image = FULL`): the
+    /// source stopped before any row.
+    SnapshotRequirementUnmet,
 }
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 32] = [
+    pub const ALL: [ReasonCode; 33] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -166,6 +170,7 @@ impl ReasonCode {
         Self::MysqlTimelineTooLarge,
         Self::MysqlForwardProofUnavailable,
         Self::MysqlSnapshotAnchorRefused,
+        Self::SnapshotRequirementUnmet,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -210,6 +215,7 @@ impl ReasonCode {
                 "mysql_forward_proof_unavailable"
             }
             Self::MysqlSnapshotAnchorRefused => "mysql_snapshot_anchor_refused",
+            Self::SnapshotRequirementUnmet => "snapshot_requirement_unmet",
         }
     }
 }
@@ -507,6 +513,12 @@ pub enum EvidenceKey {
     KeyDigest,
     /// The reads one table's registration needs.
     ReadItems,
+    /// A source server setting, by its name.
+    Setting,
+    /// The value a source server setting has.
+    SettingValue,
+    /// The value a source server setting needs.
+    RequiredValue,
 }
 
 impl EvidenceKey {
@@ -561,6 +573,9 @@ impl EvidenceKey {
             Self::StateLimit => "state_limit",
             Self::KeyDigest => "key_digest",
             Self::ReadItems => "read_items",
+            Self::Setting => "setting",
+            Self::SettingValue => "setting_value",
+            Self::RequiredValue => "required_value",
         }
     }
 }
@@ -1038,6 +1053,15 @@ pub fn explain(
             ev.show(K::SourceType),
             ev.show(K::Table),
             ev.show(K::ReasonClass),
+        ),
+        ReasonCode::SnapshotRequirementUnmet => format!(
+            "{component} stopped before snapshotting: snapshot strategy {} \
+             needs {} = {}, the server has {}. Change the setting, or choose \
+             snapshot strategy point_in_time.",
+            ev.show(K::ReasonClass),
+            ev.show(K::Setting),
+            ev.show(K::RequiredValue),
+            ev.show(K::SettingValue),
         ),
         ReasonCode::PgMessageTooLarge => format!(
             "{component} received a replication message of {} bytes, over its \
