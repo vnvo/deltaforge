@@ -1,8 +1,10 @@
 //! Process-level checks of the store gate through the real `deltaforge` binary
-//! on a SQLite store: the server refuses to start while the gate is held,
-//! holds it while running, releases it on a clean (SIGTERM) shutdown and keeps
-//! it after a crash (SIGKILL) until an explicit break; the schema migration
-//! apply is gated the same way and a dry run takes no gate.
+//! on a SQLite store: the server holds it while running and releases it on a
+//! clean (SIGTERM) shutdown; after a crash (SIGKILL) the next start takes it
+//! over at once, while a running or paused server keeps any other out; the
+//! schema migration apply is gated the same way and a dry run takes no gate.
+//! The PostgreSQL cases (lease takeover and self-stop) are `#[ignore]`d and
+//! gated on `DELTAFORGE_IT_PG_DSN`.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -95,7 +97,7 @@ fn signal(child: &Child, sig: &str) {
 }
 
 #[tokio::test]
-async fn server_holds_the_gate_and_releases_it_only_on_clean_shutdown() {
+async fn server_holds_the_gate_and_a_crashed_one_is_taken_over_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("df.db");
     let b = backend(&db);
@@ -119,36 +121,59 @@ async fn server_holds_the_gate_and_releases_it_only_on_clean_shutdown() {
     assert!(wait_exit(&mut server).success(), "clean shutdown exits 0");
     assert_eq!(store_gate::status(&b).await.unwrap(), GateState::Unlocked);
 
-    // A crash keeps the gate held.
+    // A crash leaves the record held, but proves its holder gone: the next
+    // start takes over at once, with no operator step.
     let mut server = start_server(&db);
     wait_for_server_gate(&b, server.id()).await;
     signal(&server, "-KILL");
     wait_exit(&mut server);
-    let GateState::Held(holder) = store_gate::status(&b).await.unwrap() else {
-        panic!("a crashed server must leave the gate held");
+    let GateState::Held(crashed) = store_gate::status(&b).await.unwrap() else {
+        panic!("a crashed server leaves its record");
     };
-
-    // A new server refuses to start, naming the holder and the break command.
-    let refused = start_server(&db).wait_with_output().unwrap();
-    assert!(!refused.status.success());
-    let msg = text(&refused);
-    assert!(msg.contains(&holder.owner_id), "{msg}");
-    assert!(msg.contains("store-gate break --owner"), "{msg}");
-
-    // Status reports it; a wrong owner does not break it; the right one does.
     let status = run(&db, &["store-gate", "status", "--json"]);
     assert!(status.status.success());
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(v["state"], "held");
-    assert_eq!(v["holder"]["owner_id"], holder.owner_id.as_str());
+    assert_eq!(v["holder"]["owner_id"], crashed.owner_id.as_str());
     assert_eq!(v["holder"]["role"], "server");
+    assert_eq!(v["holder"]["liveness"], "lock");
+
+    let started = Instant::now();
+    let mut server = start_server(&db);
+    wait_for_server_gate(&b, server.id()).await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let GateState::Held(next) = store_gate::status(&b).await.unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(next.epoch, crashed.epoch + 1);
+
+    // While it runs, and while it is paused, nobody else gets in; the
+    // refusal names the running holder.
+    for pause in [false, true] {
+        if pause {
+            signal(&server, "-STOP");
+        }
+        let refused = start_server(&db).wait_with_output().unwrap();
+        assert!(!refused.status.success());
+        let msg = text(&refused);
+        assert!(msg.contains("in use by another running"), "{msg}");
+        assert!(msg.contains(&next.owner_id), "{msg}");
+        if pause {
+            signal(&server, "-CONT");
+        }
+    }
+
+    // The manual break stays for holders the product cannot judge: a wrong
+    // owner changes nothing, the right one releases the record.
+    signal(&server, "-KILL");
+    wait_exit(&mut server);
     assert!(
         !run(&db, &["store-gate", "break", "--owner", "someone-else"])
             .status
             .success()
     );
     assert!(
-        run(&db, &["store-gate", "break", "--owner", &holder.owner_id])
+        run(&db, &["store-gate", "break", "--owner", &next.owner_id])
             .status
             .success()
     );
@@ -496,4 +521,145 @@ fn wildcard_mappings_are_refused() {
     );
     assert!(!out.status.success());
     assert!(text(&out).contains("wildcard"), "{}", text(&out));
+}
+
+/// A fresh PostgreSQL store database for one test; returns its DSN and a
+/// guard that drops it.
+async fn pg_store(tag: &str) -> (String, PgDb) {
+    use tokio_postgres::NoTls;
+    let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
+        .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
+    let db = format!("gate_cli_{tag}_{}", uuid::Uuid::new_v4().simple());
+    let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    admin
+        .batch_execute(&format!("CREATE DATABASE {db}"))
+        .await
+        .unwrap();
+    (format!("{dsn} dbname={db}"), PgDb { admin, db })
+}
+
+struct PgDb {
+    admin: tokio_postgres::Client,
+    db: String,
+}
+
+impl PgDb {
+    async fn drop_db(self) {
+        let _ = self
+            .admin
+            .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.db))
+            .await;
+    }
+}
+
+/// A server on the PostgreSQL store `dsn`, logging to `log`.
+fn start_pg_server(dsn: &str, log: &Path) -> Child {
+    bin()
+        .args([
+            "--api-addr",
+            "127.0.0.1:0",
+            "--metrics-addr",
+            "127.0.0.1:0",
+            "--storage-backend",
+            "postgres",
+            "--storage-dsn",
+            dsn,
+        ])
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(log).unwrap())
+        .spawn()
+        .expect("spawn server")
+}
+
+/// Wait until the gate holder's acquisition is complete: its epoch is the
+/// store's (published right after the record is won).
+async fn wait_for_epoch_published(b: &ArcStorageBackend) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let GateState::Held(h) = store_gate::status(b).await.unwrap()
+            && let Some((_, epoch)) =
+                b.slot_get("store_gate", "epoch").await.unwrap()
+            && epoch == h.epoch.to_string().into_bytes()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the epoch was never published");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// PostgreSQL: a crashed server's lease runs out and the next start takes
+/// over by itself, within the lease time of its first look.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_crashed_server_is_taken_over_after_its_lease() {
+    let (dsn, db) = pg_store("crash").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = start_pg_server(&dsn, &dir.path().join("first.log"));
+    wait_for_server_gate(&b, first.id()).await;
+    signal(&first, "-KILL");
+    wait_exit(&mut first);
+    let GateState::Held(crashed) = store_gate::status(&b).await.unwrap() else {
+        panic!("a crashed server leaves its record");
+    };
+    assert_eq!(crashed.liveness, Some(store_gate::Liveness::Lease));
+
+    let started = Instant::now();
+    let mut next = start_pg_server(&dsn, &dir.path().join("next.log"));
+    wait_for_server_gate(&b, next.id()).await;
+    let took = started.elapsed();
+    assert!(took >= store_gate::DEFAULT_TTL, "took over after {took:?}");
+    assert!(
+        took < store_gate::DEFAULT_TTL * 3,
+        "took over after {took:?}"
+    );
+    signal(&next, "-TERM");
+    assert!(wait_exit(&mut next).success());
+    assert_eq!(store_gate::status(&b).await.unwrap(), GateState::Unlocked);
+    drop(b);
+    db.drop_db().await;
+}
+
+/// PostgreSQL: a server paused past its lease is taken over; when it
+/// resumes it learns it at once and exits with the gate-lost status, and
+/// the new server keeps the gate.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_paused_server_taken_over_stops_when_it_resumes() {
+    let (dsn, db) = pg_store("pause").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let paused_log = dir.path().join("paused.log");
+    let mut paused = start_pg_server(&dsn, &paused_log);
+    wait_for_server_gate(&b, paused.id()).await;
+    wait_for_epoch_published(&b).await;
+    signal(&paused, "-STOP");
+    let mut next = start_pg_server(&dsn, &dir.path().join("next.log"));
+    wait_for_server_gate(&b, next.id()).await;
+
+    signal(&paused, "-CONT");
+    let status = wait_exit(&mut paused);
+    assert_eq!(
+        status.code(),
+        Some(runner::EXIT_STORE_GATE_LOST),
+        "{}",
+        std::fs::read_to_string(&paused_log).unwrap()
+    );
+    let GateState::Held(h) = store_gate::status(&b).await.unwrap() else {
+        panic!("the new server holds the gate");
+    };
+    assert_eq!(h.pid, next.id());
+
+    signal(&next, "-TERM");
+    assert!(wait_exit(&mut next).success());
+    drop(b);
+    db.drop_db().await;
 }

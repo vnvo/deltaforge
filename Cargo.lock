@@ -6103,6 +6103,7 @@ dependencies = [
  "metrics",
  "percent-encoding",
  "rusqlite",
+ "rustix 1.1.4",
  "schema-registry",
  "serde",
  "serde_json",

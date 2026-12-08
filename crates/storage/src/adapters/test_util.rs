@@ -195,6 +195,14 @@ impl FaultBackend {
 
 #[async_trait::async_trait]
 impl StorageBackend for FaultBackend {
+    fn gate_liveness(&self) -> crate::GateLiveness {
+        self.inner.gate_liveness()
+    }
+
+    async fn enable_write_fence(&self, epoch: u64) -> Result<()> {
+        self.inner.enable_write_fence(epoch).await
+    }
+
     async fn read_batch(
         &self,
         reads: &[crate::BatchRead],

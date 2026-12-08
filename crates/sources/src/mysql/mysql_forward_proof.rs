@@ -4660,15 +4660,19 @@ mod tests {
                         records(&st, db, "t").await,
                         "not seen: the interval is excluded by ownership only"
                     );
-                    let err = storage::adapters::store_gate::acquire(
+                    let err = storage::adapters::store_gate::acquire_with(
                         &st.backend,
                         storage::adapters::store_gate::GateRole::Server,
+                        &storage::adapters::store_gate::GateOptions {
+                            ttl: std::time::Duration::from_secs(30),
+                            wait: std::time::Duration::ZERO,
+                        },
                     )
                     .await
                     .expect_err("a second server cannot start on the store");
                     assert!(matches!(
                         err,
-                        storage::adapters::store_gate::GateError::Held(_)
+                        storage::adapters::store_gate::GateError::Live(_)
                     ));
                 } else {
                     assert!(got.is_empty());

@@ -30,6 +30,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 metrics.workspace = true
 chrono.workspace = true
+rustix = { version = "1", features = ["fs"] }
 
 rusqlite = { version = "0.38", features = ["bundled"], optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
