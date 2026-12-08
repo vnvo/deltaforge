@@ -705,6 +705,72 @@ impl Reader {
     }
 }
 
+/// Where a table job continues, from its sinks' stored positions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JobResume {
+    /// Every sink holds the job's done mark: its rows are all out.
+    Copied,
+    /// Copy at `cursor` (the lowest sink's), numbering chunks above `seq`
+    /// (every sink's highest), emitting none before the stream holds `hold`
+    /// (every sink's executed set).
+    At {
+        cursor: ChunkCursor,
+        seq: u64,
+        hold: GtidSet,
+    },
+}
+
+/// [`JobResume`] of job `id` from each sink's stored checkpoint (`None`: a
+/// sink without one).
+pub(crate) fn job_resume(
+    id: u64,
+    stored: &[Option<Vec<u8>>],
+) -> anyhow::Result<JobResume> {
+    let mut seq = 0;
+    let mut hold = GtidSet::new();
+    let mut low: Option<&[u8]> = None;
+    for raw in stored.iter().flatten() {
+        let cp: MySqlCheckpoint =
+            serde_json::from_slice(raw).context("a sink's stored position")?;
+        hold.union(&set_of(&cp)?);
+        if let Some(m) = super::job_mark(raw)
+            .context("a sink's job mark")?
+            .filter(|m| m.id == id)
+        {
+            seq = seq.max(m.seq);
+        }
+        match low {
+            None => low = Some(raw),
+            Some(l) => match super::compare_mysql_checkpoints(raw, l) {
+                deltaforge_core::CheckpointOrder::Before => low = Some(raw),
+                deltaforge_core::CheckpointOrder::Incomparable => bail!(
+                    "the sinks' stored positions are not ordered: the job \
+                     cannot resume"
+                ),
+                _ => {}
+            },
+        }
+    }
+    let mine = match low {
+        Some(l) => super::job_mark(l)?.filter(|m| m.id == id),
+        None => None,
+    };
+    Ok(match mine {
+        Some(m) if m.done => JobResume::Copied,
+        Some(m) => JobResume::At {
+            cursor: m.cursor,
+            seq,
+            hold,
+        },
+        // The lowest sink is before the job: its copy starts over.
+        None => JobResume::At {
+            cursor: ChunkCursor::default(),
+            seq,
+            hold,
+        },
+    })
+}
+
 fn set_of(cp: &MySqlCheckpoint) -> anyhow::Result<GtidSet> {
     let text = cp
         .gtid_set
@@ -769,7 +835,7 @@ impl Engine for My {
         mark: Mark<'_, Self>,
         seq: u64,
         cursor: ChunkCursor,
-        _done: bool,
+        done: bool,
     ) -> Arc<str> {
         match mark {
             Mark::Generation {
@@ -787,9 +853,16 @@ impl Engine for My {
                 }
                 .members(),
             ),
-            Mark::Job { .. } => {
-                unreachable!("a MySQL source runs no table jobs")
-            }
+            Mark::Job { id } => Arc::from(format!(
+                ",\"snapshot_job\":{}",
+                serde_json::to_string(&crate::snapshot_jobs::JobMark {
+                    id,
+                    seq,
+                    done,
+                    cursor,
+                })
+                .expect("a job mark serializes")
+            )),
         }
     }
 
@@ -813,9 +886,12 @@ impl Engine for My {
                 seq,
                 completed,
             },
-            Mark::Job { .. } => {
-                unreachable!("a MySQL source runs no table jobs")
-            }
+            Mark::Job { id } => WmPos::MysqlJob {
+                gtid_set: pos.text(),
+                job: id,
+                seq,
+                done: completed,
+            },
         };
         Arc::from(DurableWatermark::new(lineage.clone(), pos).to_bytes())
     }
@@ -1064,6 +1140,61 @@ mod tests {
             precision: Some(10),
             scale: Some(2),
         }
+    }
+
+    fn job_at(through: u64, mark: Option<(u64, u64, bool, &str)>) -> Vec<u8> {
+        let mut v = serde_json::json!({
+            "file": "bin.000001",
+            "pos": 4,
+            "gtid_set": format!("3e11fa47-71ca-11e1-9e33-c80aa9429562:1-{through}"),
+            "gtid_format": super::super::GTID_FORMAT,
+        });
+        if let Some((id, seq, done, issued)) = mark {
+            v["snapshot_job"] = serde_json::json!({
+                "id": id, "seq": seq, "done": done,
+                "cursor": {"issued": issued, "lanes": []}
+            });
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// A job resumes at its lowest sink's cursor, numbering chunks above
+    /// every sink's and holding until the stream has every sink's set.
+    #[test]
+    fn a_job_resumes_at_its_lowest_sink_numbering_above_every_sink() {
+        let low = job_at(10, Some((3, 4, false, "a")));
+        let high = job_at(20, Some((3, 9, false, "b")));
+        match job_resume(3, &[Some(high.clone()), Some(low), None]).unwrap() {
+            JobResume::At { cursor, seq, hold } => {
+                assert_eq!(cursor.issued.as_deref(), Some("a"));
+                assert_eq!(seq, 9);
+                assert_eq!(
+                    hold.text(),
+                    "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-20"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        // A sink before the job: the copy starts over, numbered above.
+        match job_resume(3, &[Some(high.clone()), Some(job_at(5, None))])
+            .unwrap()
+        {
+            JobResume::At { cursor, seq, .. } => {
+                assert_eq!(cursor, ChunkCursor::default());
+                assert_eq!(seq, 9);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Another job's marks do not count.
+        match job_resume(4, &[Some(high)]).unwrap() {
+            JobResume::At { cursor, seq, .. } => {
+                assert_eq!(cursor, ChunkCursor::default());
+                assert_eq!(seq, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let done = job_at(30, Some((3, 9, true, "b")));
+        assert_eq!(job_resume(3, &[Some(done)]).unwrap(), JobResume::Copied);
     }
 
     #[test]

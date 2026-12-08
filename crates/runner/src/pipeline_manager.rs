@@ -2148,8 +2148,8 @@ impl PipelineManager {
         })
     }
 
-    /// The table job store of PostgreSQL source `source` of pipeline
-    /// `name`, with its table patterns.
+    /// The table job store of source `source` of pipeline `name`, with its
+    /// table patterns.
     fn job_store(
         &self,
         name: &str,
@@ -2160,27 +2160,19 @@ impl PipelineManager {
         let runtime = guard
             .get(name)
             .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
-        match &runtime.spec.spec.source {
-            deltaforge_config::SourceCfg::Postgres(c) if c.id == source => {
-                Ok((
-                    sources::snapshot_jobs::JobStore::new(
-                        self.backend.clone(),
-                        &c.id,
-                    ),
-                    c.tables.clone(),
-                ))
-            }
-            deltaforge_config::SourceCfg::Postgres(_) => {
-                Err(PipelineAPIError::NotFound(format!(
-                    "source {source} of pipeline {name}"
-                )))
-            }
-            deltaforge_config::SourceCfg::Mysql(_) => {
-                Err(PipelineAPIError::BadRequest(
-                    "table jobs are available for PostgreSQL sources".into(),
-                ))
-            }
+        let (id, tables) = match &runtime.spec.spec.source {
+            deltaforge_config::SourceCfg::Postgres(c) => (&c.id, &c.tables),
+            deltaforge_config::SourceCfg::Mysql(c) => (&c.id, &c.tables),
+        };
+        if id != source {
+            return Err(PipelineAPIError::NotFound(format!(
+                "source {source} of pipeline {name}"
+            )));
         }
+        Ok((
+            sources::snapshot_jobs::JobStore::new(self.backend.clone(), id),
+            tables.clone(),
+        ))
     }
 
     /// Start a replay job for a pipeline: create the durable job, then spawn a controller to
@@ -3094,7 +3086,7 @@ impl PipelineController for PipelineManager {
                 }
                 _ => {
                     return Err(PipelineAPIError::BadRequest(format!(
-                        "{t:?} is not schema.table"
+                        "{t:?} is not schema.table (database.table)"
                     )));
                 }
             }

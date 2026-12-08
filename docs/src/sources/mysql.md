@@ -425,6 +425,7 @@ source:
 | `max_snapshot_connections` | `max_parallel_tables x max_parallel_chunks + 2` | This source's share of the process-wide snapshot connection cap (`--max-snapshot-connections`, default 64) |
 | `max_anchor_age_secs` | `86400` | How long a generation may hold its anchor; blocks at the limit |
 | `max_plan_bytes` / `max_plan_items` | 256 MiB / `1000000` | Bounds of the durable plan; blocks before sealing at either limit |
+| `signal_table` | `public.deltaforge_signal` | `database.table` whose inserted rows ask for a table job (never delivered); see [On-demand table snapshots](#on-demand-table-snapshots) |
 
 ### Snapshot events
 
@@ -449,6 +450,18 @@ A snapshot counts as complete only once its terminal barrier is committed by the
 sinks the commit policy requires; a restart after that completes it without
 copying. Completion, lagging sinks, bounds and blocking are described in
 [Initial Snapshots](../snapshots.md).
+
+### On-demand table snapshots
+
+A table job copies some captured tables again while the source streams ([Initial Snapshots](../snapshots.md#on-demand-table-snapshots)), read like an online snapshot (it needs `gtid_mode = ON` and `binlog_row_image = FULL`). Besides the REST API, a job is asked for by a row inserted into the **signal table** (`snapshot.signal_table`, as `database.table`). DeltaForge never creates it and never writes to it: create it on the source, grant the source's user `SELECT` on it, and set `signal_table`. Its rows are acted on once (by `id`) and never delivered to sinks, even when the source's patterns match it. `kind` is `snapshot` (`data`: `{"tables": ["database.table", ...]}`) or `cancel_snapshot` (`data`: `{"request": "<id>"}`).
+
+```sql
+CREATE TABLE ops.deltaforge_signal (id VARCHAR(64) PRIMARY KEY, kind VARCHAR(32) NOT NULL, data JSON);
+INSERT INTO ops.deltaforge_signal VALUES
+  ('rebuild-1', 'snapshot', '{"tables": ["shop.orders"]}');
+```
+
+A malformed signal is logged and ignored. A table the source does not capture fails the job (`failed`, with the reason).
 
 ### Binlog retention safety
 

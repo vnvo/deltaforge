@@ -113,6 +113,10 @@ pub const WATERMARK_VERSION_PG_JOB: u16 = 5;
 /// refuses them.
 pub const WATERMARK_VERSION_MYSQL_CHUNKED: u16 = 6;
 
+/// The version of MySQL table-job watermarks ([`WmPos::MysqlJob`]): a
+/// release that does not know them refuses them.
+pub const WATERMARK_VERSION_MYSQL_JOB: u16 = 7;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -193,6 +197,14 @@ pub enum WmPos {
     /// stream position: an unmarked position, then by job, seq and done.
     PgJob {
         lsn: u64,
+        job: u64,
+        seq: u64,
+        done: bool,
+    },
+    /// A MySQL stream position (executed GTID set, a transaction boundary)
+    /// emitted while a table job copies tables again, as [`WmPos::PgJob`].
+    MysqlJob {
+        gtid_set: String,
         job: u64,
         seq: u64,
         done: bool,
@@ -347,6 +359,7 @@ fn version_of(pos: &WmPos) -> u16 {
         WmPos::PgSnapshotProgress { .. } => WATERMARK_VERSION_CHUNKED,
         WmPos::PgJob { .. } => WATERMARK_VERSION_PG_JOB,
         WmPos::MysqlSnapshotProgress { .. } => WATERMARK_VERSION_MYSQL_CHUNKED,
+        WmPos::MysqlJob { .. } => WATERMARK_VERSION_MYSQL_JOB,
         _ => WATERMARK_VERSION,
     }
 }
@@ -608,6 +621,18 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
             || matches!(b, WmPos::PgJob { .. }))
     {
         return cmp_key(ka, kb);
+    }
+    if let (Some((sa, ka)), Some((sb, kb))) = (my_job_key(a), my_job_key(b))
+        && (matches!(a, WmPos::MysqlJob { .. })
+            || matches!(b, WmPos::MysqlJob { .. }))
+    {
+        return match order_gtid_sets(
+            parsed_gtid_set(sa).as_deref(),
+            parsed_gtid_set(sb).as_deref(),
+        ) {
+            CheckpointOrder::Equal => cmp_key(ka, kb),
+            other => other,
+        };
     }
     match (a, b) {
         (
@@ -991,6 +1016,22 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
             WmPos::PgJob { lsn: x, .. },
             WmPos::PgSnapshotProgress { lsn, completed, .. },
         ) => flip(progress_vs_job(*lsn, *completed, *x)),
+        (
+            WmPos::MysqlSnapshotProgress {
+                gtid_set,
+                completed,
+                ..
+            },
+            WmPos::MysqlJob { gtid_set: x, .. },
+        ) => gtid_progress_vs_job(gtid_set, *completed, x),
+        (
+            WmPos::MysqlJob { gtid_set: x, .. },
+            WmPos::MysqlSnapshotProgress {
+                gtid_set,
+                completed,
+                ..
+            },
+        ) => flip(gtid_progress_vs_job(gtid_set, *completed, x)),
         // A completed chain generation precedes CDC of its lineage; an
         // incomplete one is never ordered against CDC.
         (WmPos::SnapshotSeq { completed, .. }, cdc) if is_cdc(cdc) => {
@@ -1203,6 +1244,39 @@ fn job_key(p: &WmPos) -> Option<(u64, u64, u64, bool)> {
     }
 }
 
+/// The executed set and order key of a MySQL GTID stream position or of a
+/// table job's (an unmarked position before every job mark at its set).
+fn my_job_key(p: &WmPos) -> Option<(&str, (u64, u64, bool))> {
+    match p {
+        WmPos::MysqlGtid { gtid_set } => Some((gtid_set, (0, 0, false))),
+        WmPos::MysqlJob {
+            gtid_set,
+            job,
+            seq,
+            done,
+        } => Some((gtid_set, (*job, *seq, *done))),
+        _ => None,
+    }
+}
+
+/// [`progress_vs_job`] of a MySQL online generation's position at `set`
+/// and a table job's at `x`.
+fn gtid_progress_vs_job(
+    set: &str,
+    completed: bool,
+    x: &str,
+) -> CheckpointOrder {
+    match order_gtid_sets(
+        parsed_gtid_set(set).as_deref(),
+        parsed_gtid_set(x).as_deref(),
+    ) {
+        CheckpointOrder::Before | CheckpointOrder::Equal if completed => {
+            CheckpointOrder::Before
+        }
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
 fn cmp_key<K: Ord>(a: K, b: K) -> CheckpointOrder {
     match a.cmp(&b) {
         std::cmp::Ordering::Less => CheckpointOrder::Before,
@@ -1227,6 +1301,7 @@ fn is_cdc(p: &WmPos) -> bool {
         p,
         WmPos::PgLsn { .. }
             | WmPos::PgJob { .. }
+            | WmPos::MysqlJob { .. }
             | WmPos::MysqlGtid { .. }
             | WmPos::MysqlBinlog { .. }
     )
@@ -1394,6 +1469,9 @@ pub fn watermark_identity(
             *anchor = GtidSet::parse(anchor)?.to_string();
             *gtid_set = GtidSet::parse(gtid_set)?.to_string();
         }
+        WmPos::MysqlJob { gtid_set, .. } => {
+            *gtid_set = GtidSet::parse(gtid_set)?.to_string();
+        }
         _ => {}
     }
     let (kind, summary) = match &w.pos {
@@ -1452,6 +1530,15 @@ pub fn watermark_identity(
                 "chain {snapshot_chain} generation {generation} gtid_set \
                  {gtid_set} seq {seq} completed {completed}"
             ),
+        ),
+        WmPos::MysqlJob {
+            gtid_set,
+            job,
+            seq,
+            done,
+        } => (
+            "mysql_job",
+            format!("job {job} gtid_set {gtid_set} seq {seq} done {done}"),
         ),
         WmPos::PgJob {
             lsn,
@@ -2485,6 +2572,60 @@ mod snapshot_chain_watermark_tests {
         WmPos::MysqlGtid {
             gtid_set: format!("{U}:{set}"),
         }
+    }
+
+    fn my_job(set: &str, id: u64, seq: u64, done: bool) -> WmPos {
+        WmPos::MysqlJob {
+            gtid_set: format!("{U}:{set}"),
+            job: id,
+            seq,
+            done,
+        }
+    }
+
+    /// A MySQL table job's positions at one executed set: after an unmarked
+    /// one, in publish order, its done mark last, a later job after it; a
+    /// larger set after all of them; a completed generation's terminal
+    /// before them.
+    #[test]
+    fn mysql_job_watermarks_order_at_one_executed_set() {
+        let chain = [
+            my_cdc("1-10"),
+            my_job("1-10", 1, 1, false),
+            my_job("1-10", 1, 2, false),
+            my_job("1-10", 1, 2, true),
+            my_job("1-10", 2, 1, false),
+            my_cdc("1-11"),
+            my_job("1-12", 2, 1, false),
+        ];
+        for w in chain.windows(2) {
+            assert_eq!(o(&w[0], &w[1]), Before, "{:?} {:?}", w[0], w[1]);
+        }
+        assert_eq!(
+            o(&my_job("1-10", 1, 2, false), &my_job("1-10", 1, 2, false)),
+            Equal
+        );
+        assert_eq!(
+            o(
+                &my_progress(4, "1-10", 9, true),
+                &my_job("1-10", 1, 1, false)
+            ),
+            Before
+        );
+        assert_eq!(
+            o(
+                &my_progress(4, "1-10", 9, false),
+                &my_job("1-12", 1, 1, false)
+            ),
+            Incomparable
+        );
+        let w = DurableWatermark::new(lineage(), my_job("1-10", 1, 1, false));
+        assert_eq!(w.version, WATERMARK_VERSION_MYSQL_JOB);
+        assert_eq!(DurableWatermark::parse(&w.to_bytes()), Some(w.clone()));
+        assert_eq!(
+            watermark_identity(&w.to_bytes()).unwrap().kind,
+            "mysql_job"
+        );
     }
 
     #[test]

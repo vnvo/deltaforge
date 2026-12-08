@@ -758,7 +758,7 @@ DELETE /pipelines/{name}/journal/dlq
 
 ---
 
-## Table Snapshots (PostgreSQL)
+## Table Snapshots
 
 A table job copies some of a source's tables again while the pipeline keeps streaming (see [On-demand table snapshots](snapshots.md#on-demand-table-snapshots)).
 
@@ -772,7 +772,7 @@ POST /pipelines/{name}/sources/{source}/snapshots
 { "tables": ["public.orders", "public.customers"], "request_id": "rebuild-2026-12-06" }
 ```
 
-Answers `202 Accepted` with the job record. Each table is `schema.table` and must be captured by the source (its `tables` patterns); otherwise `400`. `request_id` is optional: a request repeated with the same id answers the job it created instead of queuing another.
+Answers `202 Accepted` with the job record. Each table is `schema.table` (PostgreSQL) or `database.table` (MySQL) and must be captured by the source (its `tables` patterns); otherwise `400`. `request_id` is optional: a request repeated with the same id answers the job it created instead of queuing another.
 
 ### List Table Jobs
 

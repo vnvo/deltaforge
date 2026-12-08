@@ -17,11 +17,11 @@ use super::postgres_chunked::{
 };
 use super::{PostgresCheckpoint, PostgresSource, RunCtx};
 use crate::snapshot_generation::PersistedLineage;
+pub(crate) use crate::snapshot_jobs::{
+    JOB_GENERATION_BASE, item_key, split_table,
+};
 use crate::snapshot_jobs::{JobError, JobRecord, JobState, JobStore};
 use crate::snapshot_queue::PlanItem;
-
-/// Snapshot rows of table jobs are numbered apart from generations'.
-pub(crate) const JOB_GENERATION_BASE: u64 = 1 << 62;
 
 /// How long a job waits for its connections before the loop goes on (it is
 /// taken again at a later pass).
@@ -29,21 +29,6 @@ const PERMIT_WAIT: Duration = Duration::from_secs(1);
 
 fn other(e: impl std::fmt::Display) -> SourceError {
     SourceError::Other(anyhow::anyhow!("snapshot job: {e}"))
-}
-
-fn hex(s: &str) -> String {
-    s.bytes().map(|b| format!("{b:02x}")).collect()
-}
-
-/// A job item's key (orders the job's tables and names them in its cursor).
-fn item_key(item: &PlanItem) -> String {
-    format!("{}/{}", hex(&item.qualifier), hex(&item.table))
-}
-
-/// `schema.table` as asked: its two parts.
-pub(crate) fn split_table(t: &str) -> Option<(String, String)> {
-    let (s, t) = t.trim().split_once('.')?;
-    (!s.is_empty() && !t.is_empty()).then(|| (s.to_string(), t.to_string()))
 }
 
 impl PostgresSource {

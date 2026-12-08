@@ -130,26 +130,7 @@ pub struct PostgresCheckpoint {
 }
 
 /// A table job's mark on a stream position (see [`PostgresCheckpoint`]).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PgJobMark {
-    /// The job's number (rising per source).
-    pub id: u64,
-    /// The job's publish order: one more per chunk emitted.
-    pub seq: u64,
-    /// Every chunk of the job was emitted.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub done: bool,
-    pub cursor: crate::snapshot_position::ChunkCursor,
-}
-
-impl PgJobMark {
-    /// The order of positions at one stream position: unmarked first, then
-    /// by job, publish order, and the done mark last.
-    fn key(mark: Option<&Self>) -> (u64, u64, bool) {
-        mark.map_or((0, 0, false), |m| (m.id, m.seq, m.done))
-    }
-}
+pub use crate::snapshot_jobs::JobMark as PgJobMark;
 
 /// A snapshot generation's anchor: the slot's consistent point and the
 /// continuity stamp of the server history it was taken on, when one was

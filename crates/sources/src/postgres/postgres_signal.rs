@@ -6,7 +6,7 @@
 //! `{"request": "<id>"}` to cancel).
 
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::warn;
 
 use super::RunCtx;
 use super::postgres_decode::TupleValue;
@@ -19,16 +19,6 @@ struct Message {
     kind: String,
     #[serde(default)]
     data: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct SnapshotData {
-    tables: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CancelData {
-    request: String,
 }
 
 /// Whether `schema.table` is the signal table.
@@ -79,47 +69,13 @@ pub(super) async fn on_message(ctx: &RunCtx, content: &[u8]) {
 }
 
 async fn act(ctx: &RunCtx, origin: JobOrigin, m: Message) {
-    match m.kind.as_str() {
-        "snapshot" => {
-            let tables = match serde_json::from_value::<SnapshotData>(m.data) {
-                Ok(d) => d.tables,
-                Err(e) => {
-                    warn!(source_id = %ctx.source_id, id = %m.id, error = %e, "snapshot signal without a table list; ignored");
-                    return;
-                }
-            };
-            match ctx.jobs.create(&m.id, origin, tables).await {
-                Ok((job, true)) => {
-                    info!(source_id = %ctx.source_id, id = %m.id, job = job.id, "snapshot signal queued a job");
-                }
-                Ok((_, false)) => {}
-                Err(e) => {
-                    warn!(source_id = %ctx.source_id, id = %m.id, error = %e, "snapshot signal not queued");
-                }
-            }
-        }
-        "cancel_snapshot" => {
-            let request = match serde_json::from_value::<CancelData>(m.data) {
-                Ok(d) => d.request,
-                Err(e) => {
-                    warn!(source_id = %ctx.source_id, id = %m.id, error = %e, "cancel signal without a request; ignored");
-                    return;
-                }
-            };
-            match ctx.jobs.by_request(&request).await {
-                Ok(Some(job)) if !job.state.finished() => {
-                    if let Err(e) = ctx.jobs.cancel(job.id).await {
-                        warn!(source_id = %ctx.source_id, job = job.id, error = %e, "cancel signal not applied");
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(source_id = %ctx.source_id, error = %e, "cancel signal not applied");
-                }
-            }
-        }
-        other => {
-            warn!(source_id = %ctx.source_id, id = %m.id, kind = %other, "unknown signal kind; ignored");
-        }
-    }
+    crate::snapshot_jobs::on_signal(
+        &ctx.jobs,
+        &ctx.source_id,
+        origin,
+        m.id,
+        &m.kind,
+        m.data,
+    )
+    .await;
 }
