@@ -722,10 +722,21 @@ pub struct KafkaSinkCfg {
     #[serde(default)]
     pub required: Option<bool>,
 
-    /// Enable exactly-once semantics (transactional producer).
+    /// Exactly-once delivery: a `read_committed` consumer sees every source
+    /// change once, across crashes and restarts. Each batch is one Kafka
+    /// transaction that also writes the sink's position to `progress_topic`;
+    /// a restart resumes from it and never commits a source transaction
+    /// twice. Requires `batch.respect_source_tx: true`.
     /// Default: false (idempotent at-least-once)
     #[serde(default)]
     pub exactly_once: Option<bool>,
+
+    /// The compacted topic holding each exactly-once sink's committed
+    /// position, keyed `{pipeline}/{sink}`. Created when missing; an
+    /// existing one that could drop the last record is refused.
+    /// Default: `deltaforge.progress`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_topic: Option<String>,
 
     /// Timeout for individual message sends (seconds).
     /// Default: 30
@@ -769,6 +780,18 @@ pub struct KafkaSinkCfg {
     pub encode_workers: Option<usize>,
 }
 
+/// The progress topic of an exactly-once Kafka sink when none is set.
+pub const DEFAULT_PROGRESS_TOPIC: &str = "deltaforge.progress";
+
+impl KafkaSinkCfg {
+    /// The topic holding this sink's committed position.
+    pub fn progress_topic(&self) -> &str {
+        self.progress_topic
+            .as_deref()
+            .unwrap_or(DEFAULT_PROGRESS_TOPIC)
+    }
+}
+
 impl std::fmt::Debug for KafkaSinkCfg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KafkaSinkCfg")
@@ -780,6 +803,7 @@ impl std::fmt::Debug for KafkaSinkCfg {
             .field("encoding", &self.encoding)
             .field("required", &self.required)
             .field("exactly_once", &self.exactly_once)
+            .field("progress_topic", &self.progress_topic)
             .field("send_timeout_secs", &self.send_timeout_secs)
             // client_conf may hold SASL creds - redact all values.
             .field("client_conf", &redact_map_values(&self.client_conf))

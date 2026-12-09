@@ -340,6 +340,7 @@ async fn spawn_pipeline(
             encoding: EncodingCfg::Json,
             required: Some(true),
             exactly_once: None,
+            progress_topic: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([
                 ("linger.ms".to_string(), "0".to_string()),

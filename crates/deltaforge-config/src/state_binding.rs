@@ -185,6 +185,7 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.kafka.brokers", Class::Special(Special::KafkaBrokers)),
     ("sinks.kafka.topic", Recorded),
     ("sinks.kafka.exactly_once", Recorded),
+    ("sinks.kafka.progress_topic", Recorded),
     (
         "sinks.kafka.client_conf",
         Class::Special(Special::KafkaClientConf),
@@ -685,6 +686,14 @@ fn apply_defaults(cfg: &mut Map<String, Value>) {
         if cfg.get(k).is_some_and(Value::is_null) {
             cfg.insert(k.into(), Value::Bool(default));
         }
+    }
+    if cfg.contains_key("exactly_once")
+        && cfg.get("progress_topic").is_none_or(Value::is_null)
+    {
+        cfg.insert(
+            "progress_topic".into(),
+            Value::String(crate::sinks_cfg::DEFAULT_PROGRESS_TOPIC.into()),
+        );
     }
 }
 

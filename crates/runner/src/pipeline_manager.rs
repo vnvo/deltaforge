@@ -578,6 +578,126 @@ fn check_durable_batching(spec: &PipelineSpec) -> Result<()> {
     Ok(())
 }
 
+/// An exactly-once Kafka sink commits each batch at its source position, so
+/// every batch must end at a source transaction: refused at start without
+/// transaction-aligned batching.
+fn check_exactly_once_batching(spec: &PipelineSpec) -> Result<()> {
+    let eos = spec.spec.sinks.iter().any(|s| {
+        matches!(s, deltaforge_config::SinkCfg::Kafka(k)
+            if k.exactly_once == Some(true))
+    });
+    if eos
+        && spec.spec.batch.as_ref().and_then(|b| b.respect_source_tx)
+            == Some(false)
+    {
+        anyhow::bail!(
+            "an exactly-once Kafka sink needs transaction-aligned batching: \
+             remove batch.respect_source_tx: false"
+        );
+    }
+    Ok(())
+}
+
+/// The store key recording that exactly-once sink `sink` has committed a
+/// progress record (outside `{source}::sink::`, which holds positions only).
+fn progress_marker_key(source_id: &str, sink: &str) -> String {
+    format!("{source_id}::progress::{sink}")
+}
+
+/// Build the exactly-once Kafka sinks; each reads its last committed
+/// progress record. Returns the sinks and, per sink id, that record.
+async fn build_exactly_once_kafka_sinks(
+    spec: &PipelineSpec,
+    cancel: &CancellationToken,
+    pipeline: &str,
+    source_schemas: Option<
+        Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
+    >,
+    secrets: &sinks::ResolvedSinkSecrets,
+) -> Result<(
+    Vec<deltaforge_core::ArcDynSink>,
+    Vec<(String, Option<sinks::kafka_progress::ProgressRecord>)>,
+)> {
+    let mut built = Vec::new();
+    let mut committed = Vec::new();
+    for s in &spec.spec.sinks {
+        let deltaforge_config::SinkCfg::Kafka(cfg) = s else {
+            continue;
+        };
+        if cfg.exactly_once != Some(true) {
+            continue;
+        }
+        check_exactly_once_batching(spec)?;
+        let comparator: Arc<dyn deltaforge_core::CheckpointComparator> =
+            Arc::new(sources::durable_checkpoint::SourceCheckpointComparator);
+        let (sink, record) = sinks::build_exactly_once_kafka_sink(
+            cfg,
+            cancel.clone(),
+            pipeline,
+            source_schemas.clone(),
+            secrets.for_sink(&cfg.id),
+            comparator,
+        )
+        .await
+        .with_context(|| format!("start exactly-once Kafka sink {}", cfg.id))?;
+        built.push(sink);
+        committed.push((cfg.id.clone(), record));
+    }
+    Ok((built, committed))
+}
+
+/// Before the source resumes, make each exactly-once sink's stored position
+/// agree with its progress record (rulings 298, 308 a): the record is
+/// authoritative. A store behind it (a crash after the Kafka commit, before
+/// the store write) is raised to it; a store at or ahead of it stays (the
+/// store also advances on batches that leave nothing for Kafka). A sink that
+/// committed progress before and now finds none lost its progress topic:
+/// refused, never silently downgraded.
+async fn reconcile_exactly_once(
+    store: &dyn CheckpointStore,
+    compare: &(dyn Fn(&[u8], &[u8]) -> CheckpointOrder + Sync),
+    source_id: &str,
+    committed: &[(String, Option<sinks::kafka_progress::ProgressRecord>)],
+) -> Result<()> {
+    for (sink, record) in committed {
+        let key = format!("{source_id}::sink::{sink}");
+        let marker = progress_marker_key(source_id, sink);
+        let Some(record) = record else {
+            if store.get_raw(&marker).await?.is_some() {
+                anyhow::bail!(
+                    "exactly-once Kafka sink {sink} committed progress before, \
+                     and its progress topic now holds none (the topic was \
+                     deleted or lost the record): refusing to start rather \
+                     than deliver again what was delivered"
+                );
+            }
+            continue;
+        };
+        match store.get_raw(&key).await? {
+            None => store.put_raw(&key, &record.checkpoint).await?,
+            Some(stored) => match compare(&stored, &record.checkpoint) {
+                CheckpointOrder::Before => {
+                    info!(
+                        sink,
+                        "raising the stored position to the exactly-once \
+                         progress record"
+                    );
+                    store.put_raw(&key, &record.checkpoint).await?;
+                }
+                CheckpointOrder::Equal | CheckpointOrder::After => {}
+                CheckpointOrder::Incomparable => anyhow::bail!(
+                    "exactly-once Kafka sink {sink}: the stored position and \
+                     the progress record cannot be ordered"
+                ),
+            },
+        }
+        if store.get_raw(&marker).await?.is_none() {
+            store.put_raw(&marker, b"1").await?;
+        }
+    }
+    Ok(())
+}
+
 /// Fail closed if the constructed sink set does not exactly match the configured
 /// sink IDs - guards against silently dropping or duplicating a sink.
 fn validate_sink_ids(
@@ -723,6 +843,8 @@ pub(crate) struct ReplayContext {
     quiesced: watch::Receiver<bool>,
     /// Commit-policy and the full sink id set, for start-authorization validation.
     sink_ids: Arc<Vec<String>>,
+    /// The exactly-once sinks: a replay into one needs `allow_duplicates`.
+    exactly_once_sinks: Arc<Vec<String>>,
     commit_policy: Option<deltaforge_config::CommitPolicy>,
     delivery: Arc<dyn ReplayDelivery>,
     pin: Arc<AtomicU64>,
@@ -1212,10 +1334,11 @@ impl PipelineManager {
         // in order, only after the durable-startup guard.
         // Resolve every sink's credential references (protected runtime values) through
         // the pipeline resolver, before any sink client is constructed.
-        let sink_secrets =
+        let sink_secrets = Arc::new(
             sinks::resolve_sink_secrets(&spec, resolver.as_ref())
                 .await
-                .context("resolve sink credentials")?;
+                .context("resolve sink credentials")?,
+        );
         // The destinations a sink creates are owned by this deployment (one
         // identity per state store) and the sink.
         let ownership = sinks::SinkOwnership {
@@ -1230,6 +1353,8 @@ impl PipelineManager {
                 ),
             ),
         };
+        let eos_source_schemas = avro_source_schemas.clone();
+        let replay_source_schemas = avro_source_schemas.clone();
         let mut sinks = sinks::build_sinks_deferring_durable_s3(
             &spec,
             cancel.clone(),
@@ -1257,6 +1382,29 @@ impl PipelineManager {
         )
         .await?;
         sinks.extend(durable);
+        let (exactly_once, committed_progress) =
+            build_exactly_once_kafka_sinks(
+                &spec,
+                &cancel,
+                &pipeline_name,
+                eos_source_schemas,
+                &sink_secrets,
+            )
+            .await?;
+        sinks.extend(exactly_once);
+        // Sinks built on the runner's async paths come last: put every sink
+        // back in configuration order (the snapshot cohort and delivery
+        // follow it).
+        let position: HashMap<&str, usize> = spec
+            .spec
+            .sinks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.sink_id(), i))
+            .collect();
+        sinks.sort_by_key(|s| {
+            position.get(s.id()).copied().unwrap_or(usize::MAX)
+        });
         validate_sink_ids(&spec, &sinks)
             .context("sink construction does not match configuration")?;
 
@@ -1302,6 +1450,14 @@ impl PipelineManager {
         );
         source.set_snapshot_cohort(snapshot_cohort_of(&spec));
         source.set_complete_rows_required(complete_rows_required(&sinks));
+        reconcile_exactly_once(
+            self.ckpt_store.as_ref(),
+            &|a, b| source.compare_checkpoints(a, b),
+            spec.spec.source.source_id(),
+            &committed_progress,
+        )
+        .await
+        .context("exactly-once Kafka start")?;
         let src_handle = source.run(event_tx, source_ckpt).await;
 
         // Supervise the source task: the moment it exits without an explicit
@@ -1455,6 +1611,20 @@ impl PipelineManager {
             )
             .checkpoint_generation(checkpoint_generation.clone())
             .process_fn(batch_processor);
+        let cut_positions: Vec<Vec<u8>> = committed_progress
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().map(|r| r.watermark.clone()))
+            .collect();
+        if !cut_positions.is_empty() {
+            builder =
+                builder
+                    .exactly_once_cuts(crate::coordinator::ExactlyOnceCuts::new(
+                    Arc::new(
+                        sources::durable_checkpoint::SourceCheckpointComparator,
+                    ),
+                    cut_positions,
+                ));
+        }
 
         for sink in &sinks {
             let sink_id = sink.id().to_string();
@@ -1639,8 +1809,8 @@ impl PipelineManager {
                 Arc::new(move || pin_for_ret.load(Ordering::SeqCst)),
             ));
 
-            let delivery: Arc<dyn ReplayDelivery> =
-                Arc::new(CoordinatorReplayDelivery::new(
+            let delivery: Arc<dyn ReplayDelivery> = Arc::new(
+                CoordinatorReplayDelivery::new(
                     // Replay types values against the same schema context.
                     crate::coordinator::build_batch_processor_with_schemas(
                         replay_processors,
@@ -1651,7 +1821,18 @@ impl PipelineManager {
                     sensor_for_runtime.clone(),
                     replay_provider.clone(),
                     pipeline_name.clone(),
-                ));
+                )
+                .with_exactly_once(
+                    exactly_once_ids(&spec),
+                    replay_sink_factory(
+                        &spec,
+                        &cancel,
+                        &pipeline_name,
+                        replay_source_schemas.clone(),
+                        &sink_secrets,
+                    ),
+                ),
+            );
             let batch_limit = spec
                 .spec
                 .batch
@@ -1672,6 +1853,7 @@ impl PipelineManager {
                 pause: pause_tx.clone(),
                 quiesced: quiesce_ack_rx.clone(),
                 sink_ids,
+                exactly_once_sinks: Arc::new(exactly_once_ids(&spec)),
                 commit_policy: spec.spec.commit_policy.clone(),
                 delivery,
                 pin,
@@ -2188,6 +2370,7 @@ impl PipelineManager {
         through_seq: Option<u64>,
         encoder_schema_policy: EncoderSchemaPolicy,
         dry_run: bool,
+        allow_duplicates: bool,
     ) -> Result<String, PipelineAPIError> {
         let ctx = self.replay_ctx_of(name)?;
         // Serialize the entire start against concurrent starts/cancels for this runtime, so
@@ -2207,6 +2390,13 @@ impl PipelineManager {
             &encoder_schema_policy,
             dry_run,
         )
+        .and_then(|()| {
+            check_exactly_once_replay(
+                &ctx.exactly_once_sinks,
+                &selected_sinks,
+                allow_duplicates,
+            )
+        })
         .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?;
 
         let job_id = uuid::Uuid::now_v7().to_string();
@@ -2224,7 +2414,8 @@ impl PipelineManager {
             now,
         )
         // Construction invariants (range, targets, sink hygiene) are client errors (400).
-        .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?;
+        .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?
+        .with_allow_duplicates(allow_duplicates);
 
         // Pre-install a RESERVATION pin (the lowest seq the job needs) before the durable
         // create, so concurrent retention cannot truncate the requested range during the
@@ -2461,6 +2652,92 @@ fn now_ms() -> i64 {
 /// is created or any sink is paused: staged-sink backfill is not supported yet, every
 /// selected sink must exist, and excluding the selected sinks must leave the commit policy
 /// satisfiable (so the live pipeline cannot stall while sinks are held out).
+/// Builds a replay job's own producer for an exactly-once Kafka sink
+/// ([`sinks::kafka::KafkaSink::new_replay`]), with the sink's filter.
+fn replay_sink_factory(
+    spec: &PipelineSpec,
+    cancel: &CancellationToken,
+    pipeline: &str,
+    source_schemas: Option<
+        Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
+    >,
+    secrets: &Arc<sinks::ResolvedSinkSecrets>,
+) -> crate::replay_controller::ReplaySinkFactory {
+    let cfgs: HashMap<String, deltaforge_config::KafkaSinkCfg> = spec
+        .spec
+        .sinks
+        .iter()
+        .filter_map(|s| match s {
+            deltaforge_config::SinkCfg::Kafka(k)
+                if k.exactly_once == Some(true) =>
+            {
+                Some((k.id.clone(), k.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let secrets = Arc::clone(secrets);
+    let (cancel, pipeline) = (cancel.clone(), pipeline.to_string());
+    Arc::new(move |job: &str, id: &str| {
+        let cfg = cfgs
+            .get(id)
+            .ok_or_else(|| anyhow::anyhow!("no exactly-once sink '{id}'"))?;
+        let creds = secrets.for_sink(id);
+        let sink: deltaforge_core::ArcDynSink =
+            Arc::new(sinks::kafka::KafkaSink::new_replay(
+                cfg,
+                cancel.clone(),
+                &pipeline,
+                source_schemas.clone(),
+                creds,
+                job,
+            )?);
+        Ok(match &cfg.filter {
+            Some(f) if f.is_active() => {
+                sinks::FilteredSink::wrap(sink, f.clone())
+            }
+            _ => sink,
+        })
+    })
+}
+
+/// The ids of the pipeline's exactly-once Kafka sinks.
+fn exactly_once_ids(spec: &PipelineSpec) -> Vec<String> {
+    spec.spec
+        .sinks
+        .iter()
+        .filter_map(|s| match s {
+            deltaforge_config::SinkCfg::Kafka(k)
+                if k.exactly_once == Some(true) =>
+            {
+                Some(k.id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A replay re-sends history on purpose, so into an exactly-once sink it
+/// can only deliver duplicates: refused unless the request accepts them
+/// (`allow_duplicates`), and then written under the job's own
+/// transactional id, never moving the sink's committed position.
+fn check_exactly_once_replay(
+    exactly_once: &[String],
+    selected: &[String],
+    allow_duplicates: bool,
+) -> Result<()> {
+    if let Some(id) = selected.iter().find(|s| exactly_once.contains(s))
+        && !allow_duplicates
+    {
+        anyhow::bail!(
+            "sink '{id}' is exactly-once: a replay into it delivers \
+             duplicates; set allow_duplicates: true to accept them, or \
+             replay to another sink"
+        );
+    }
+    Ok(())
+}
+
 fn authorize_replay_start(
     pipeline: &str,
     sink_ids: &[String],
@@ -2950,7 +3227,7 @@ impl PipelineController for PipelineManager {
         // exists to prevent. The claim stays held (source id locked) and delete is
         // retryable.
         let prefix = format!("{}::sink::", source_id);
-        let keys =
+        let mut keys =
             self.ckpt_store.list_with_prefix(&prefix).await.map_err(|e| {
                 PipelineAPIError::Failed(anyhow::anyhow!(
                     "failed to list checkpoints for cleanup ({e}); delete aborted \
@@ -2958,6 +3235,18 @@ impl PipelineController for PipelineManager {
                      it while stale checkpoints remain"
                 ))
             })?;
+        // The exactly-once progress markers go with the positions.
+        keys.extend(
+            self.ckpt_store
+                .list_with_prefix(&format!("{source_id}::progress::"))
+                .await
+                .map_err(|e| {
+                    PipelineAPIError::Failed(anyhow::anyhow!(
+                        "failed to list checkpoints for cleanup ({e}); delete \
+                         aborted and source id '{source_id}' stays locked"
+                    ))
+                })?,
+        );
         for key in keys {
             self.ckpt_store.delete(&key).await.map_err(|e| {
                 PipelineAPIError::Failed(anyhow::anyhow!(
@@ -3229,6 +3518,7 @@ impl PipelineController for PipelineManager {
                 req.through_seq,
                 policy,
                 req.dry_run,
+                req.allow_duplicates,
             )
             .await?;
         // Audit the confirmed outcome with the job id.
@@ -3289,6 +3579,7 @@ fn replay_job_status(job: &ReplayJob) -> ReplayJobStatus {
         selected_sinks: job.selected_sinks.clone(),
         staged_sinks: job.staged_sinks.clone(),
         dry_run: job.dry_run,
+        allow_duplicates: job.allow_duplicates,
         created_at_ms: job.created_at_ms,
         updated_at_ms: job.updated_at_ms,
         error: job.error.clone(),
@@ -3366,6 +3657,130 @@ mod tests {
         BatchConfig, CommitPolicy, Metadata, MysqlSrcCfg, RedisSinkCfg,
         SinkCfg, SnapshotCfg, SourceCfg, Spec,
     };
+
+    /// Orders single-byte positions.
+    fn by_byte(a: &[u8], b: &[u8]) -> CheckpointOrder {
+        match a[0].cmp(&b[0]) {
+            std::cmp::Ordering::Less => CheckpointOrder::Before,
+            std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+            std::cmp::Ordering::Greater => CheckpointOrder::After,
+        }
+    }
+
+    fn progress(at: u8) -> Option<sinks::kafka_progress::ProgressRecord> {
+        Some(sinks::kafka_progress::ProgressRecord {
+            pipeline: "p".into(),
+            sink: "k".into(),
+            checkpoint: vec![at],
+            watermark: vec![at],
+            transactional_id: "deltaforge-p-k".into(),
+        })
+    }
+
+    /// The progress record is authoritative: a store behind it (or empty)
+    /// is raised to it, a store at or ahead of it stays (ruling 308 a), and
+    /// the sink is marked as having committed progress.
+    #[tokio::test]
+    async fn the_store_follows_the_progress_record_when_behind() {
+        let store = checkpoints::MemCheckpointStore::new().unwrap();
+        let key = "s::sink::k";
+        for (stored, record, want) in [
+            (None, 5u8, 5u8),
+            (Some(3u8), 5, 5),
+            (Some(5), 5, 5),
+            (Some(7), 5, 7),
+        ] {
+            match stored {
+                Some(v) => store.put_raw(key, &[v]).await.unwrap(),
+                None => {
+                    let _ = store.delete(key).await;
+                }
+            }
+            reconcile_exactly_once(
+                &store,
+                &by_byte,
+                "s",
+                &[("k".into(), progress(record))],
+            )
+            .await
+            .unwrap();
+            assert_eq!(store.get_raw(key).await.unwrap(), Some(vec![want]));
+            assert!(
+                store
+                    .get_raw(&progress_marker_key("s", "k"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    /// A sink that committed progress before and now finds no progress
+    /// record lost its progress topic: refused. A new sink starts.
+    #[tokio::test]
+    async fn a_lost_progress_record_is_refused() {
+        let store = checkpoints::MemCheckpointStore::new().unwrap();
+        let none = [("k".to_string(), None)];
+        reconcile_exactly_once(&store, &by_byte, "s", &none)
+            .await
+            .unwrap();
+        store
+            .put_raw(&progress_marker_key("s", "k"), b"1")
+            .await
+            .unwrap();
+        let err = reconcile_exactly_once(&store, &by_byte, "s", &none)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("progress topic"), "{err}");
+    }
+
+    /// The marker lives outside the per-sink positions, so the resume fold
+    /// (`{source}::sink::`) never reads it as a position.
+    #[test]
+    fn the_progress_marker_is_not_a_sink_position() {
+        assert!(!progress_marker_key("s", "k").starts_with("s::sink::"));
+    }
+
+    #[test]
+    fn a_replay_into_an_exactly_once_sink_needs_allow_duplicates() {
+        let eos = vec!["k".to_string()];
+        let sel = |ids: &[&str]| {
+            ids.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert!(check_exactly_once_replay(&eos, &sel(&["r"]), false).is_ok());
+        let e = check_exactly_once_replay(&eos, &sel(&["r", "k"]), false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("allow_duplicates"), "{e}");
+        assert!(check_exactly_once_replay(&eos, &sel(&["k"]), true).is_ok());
+    }
+
+    #[test]
+    fn exactly_once_kafka_needs_transaction_aligned_batching() {
+        let mut spec: PipelineSpec = serde_yaml::from_str(
+            r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {name: p, tenant: t}
+spec:
+  source:
+    type: mysql
+    config: {id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}
+  processors: []
+  sinks:
+    - type: kafka
+      config: {id: k, brokers: "b:9092", topic: t, exactly_once: true}
+"#,
+        )
+        .unwrap();
+        assert!(check_exactly_once_batching(&spec).is_ok());
+        spec.spec.batch = Some(BatchConfig {
+            respect_source_tx: Some(false),
+            ..Default::default()
+        });
+        let e = check_exactly_once_batching(&spec).unwrap_err().to_string();
+        assert!(e.contains("respect_source_tx"), "{e}");
+    }
 
     struct RowsSink(bool);
 
@@ -6220,6 +6635,7 @@ spec:
             pause: pause_tx.clone(),
             quiesced: quiesced_rx,
             sink_ids: Arc::new(vec!["kafka".to_string()]),
+            exactly_once_sinks: Arc::new(vec![]),
             commit_policy: None,
             delivery: Arc::new(NoopDelivery),
             pin: pin.clone(),
@@ -6431,6 +6847,7 @@ spec:
                 0,
                 None,
                 EncoderSchemaPolicy::Current,
+                false,
                 false,
             )
         };

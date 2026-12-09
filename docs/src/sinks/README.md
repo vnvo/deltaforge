@@ -115,13 +115,13 @@ This architecture avoids the common CDC pitfall where the slowest sink becomes a
 
 | Sink | Guarantee | Mechanism | Consumer action |
 |------|-----------|-----------|-----------------|
-| Kafka (`exactly_once: true`) | Transactional atomic-batch; at-least-once across restart | Each batch is one Kafka transaction (no partial batch); a restart replays a committed batch as a new transaction | Set `isolation.level=read_committed` **and** dedup by event `id` |
+| Kafka (`exactly_once: true`) | Exactly-once, across restarts | Each batch and its source position commit in one Kafka transaction; a restart never commits a source transaction twice | Set `isolation.level=read_committed` |
 | Kafka (`exactly_once: false`) | At-least-once (idempotent) | Retries deduped; crash-replay produces duplicates | Dedup by event ID |
 | NATS JetStream | At-least-once + server dedup | `Nats-Msg-Id` header within `duplicate_window` | Configure `duplicate_window` |
 | Redis Streams | At-least-once + consumer dedup | `idempotency_key` field in XADD payload | Check key before processing |
 | HTTP/Webhook | At-least-once | Retry on 5xx/timeout; no server-side dedup | Consumer must be idempotent (use event `id`) |
 
-DeltaForge does not claim end-to-end exactly-once for any sink. Every sink is at-least-once; Kafka `exactly_once: true` adds transactional atomic-batch visibility on top, and NATS/Redis add a dedup mechanism. Reaching exactly-once end to end always requires consumer cooperation (dedup on the event `id`).
+Kafka with `exactly_once: true` is the one sink that is exactly-once end to end (for `read_committed` consumers). Every other sink is at-least-once; NATS/Redis add a dedup mechanism, and reaching exactly-once end to end there requires consumer cooperation (dedup on the event `id`).
 
 ### Practical patterns
 

@@ -378,7 +378,8 @@ sinks:
 | `envelope` | object | `native` | Output format |
 | `encoding` | string | `json` | Wire encoding |
 | `required` | bool | `true` | Gates checkpoints |
-| `exactly_once` | bool | `false` | Transactional mode |
+| `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (needs `batch.respect_source_tx: true`) |
+| `progress_topic` | string | `deltaforge.progress` | Compacted topic holding an exactly-once sink's committed position |
 | `send_timeout_secs` | int | `30` | Send timeout |
 | `client_conf` | map | - | librdkafka overrides |
 

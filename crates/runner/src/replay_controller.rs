@@ -110,7 +110,16 @@ pub struct CoordinatorReplayDelivery {
     provider: Option<ArcSchemaProvider>,
     schema_cache: Mutex<HashMap<String, TableSchemaInfo>>,
     pipeline: String,
+    /// Exactly-once sinks and the factory of a job's own producer for one
+    /// (`allow_duplicates`); their live instance never receives a replay.
+    exactly_once: Option<(Vec<String>, ReplaySinkFactory)>,
+    /// The replay producers built so far, by job and sink.
+    replay_sinks: Mutex<HashMap<(String, String), ArcDynSink>>,
 }
+
+/// Builds the replay producer of job `.0` for exactly-once sink `.1`.
+pub type ReplaySinkFactory =
+    Arc<dyn Fn(&str, &str) -> Result<ArcDynSink> + Send + Sync>;
 
 impl CoordinatorReplayDelivery {
     pub fn new(
@@ -127,7 +136,43 @@ impl CoordinatorReplayDelivery {
             provider,
             schema_cache: Mutex::new(HashMap::new()),
             pipeline: pipeline.into(),
+            exactly_once: None,
+            replay_sinks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Route replays into the exactly-once sinks `ids` through `factory`.
+    pub fn with_exactly_once(
+        mut self,
+        ids: Vec<String>,
+        factory: ReplaySinkFactory,
+    ) -> Self {
+        if !ids.is_empty() {
+            self.exactly_once = Some((ids, factory));
+        }
+        self
+    }
+
+    /// The instance a replay of `job` delivers to sink `id` through.
+    fn target(&self, job: &ReplayJob, id: &str) -> Result<ArcDynSink> {
+        if let Some((ids, factory)) = &self.exactly_once
+            && ids.iter().any(|e| e == id)
+        {
+            anyhow::ensure!(
+                job.allow_duplicates,
+                "replay into exactly-once sink '{id}' needs allow_duplicates"
+            );
+            let key = (job.job_id.clone(), id.to_string());
+            if let Some(sink) = self.replay_sinks.lock().get(&key) {
+                return Ok(sink.clone());
+            }
+            let sink = factory(&job.job_id, id)?;
+            self.replay_sinks.lock().insert(key, sink.clone());
+            return Ok(sink);
+        }
+        self.sinks_by_id.get(id).cloned().ok_or_else(|| {
+            anyhow::anyhow!("replay target sink '{id}' not found in pipeline")
+        })
     }
 
     /// Run events through the current processors and then the schema-sensing/enrichment
@@ -225,11 +270,7 @@ impl ReplayDelivery for CoordinatorReplayDelivery {
 
         let ctx = build_ctx(envelope)?;
         for id in job_targets(job) {
-            let sink = self.sinks_by_id.get(&id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "replay target sink '{id}' not found in pipeline"
-                )
-            })?;
+            let sink = self.target(job, &id)?;
             let result = sink
                 .send_batch_with_context(&processed, &ctx)
                 .await
@@ -1055,6 +1096,62 @@ mod tests {
     /// End-to-end for the real delivery path: reconstruct the stored Event, run it through
     /// the (current) processors, and send it to the target sink. A non-current encoder
     /// schema fails closed.
+    /// A replay into an exactly-once sink never reaches its live instance:
+    /// refused without `allow_duplicates`, and with it delivered through one
+    /// producer of the job's own, built once.
+    #[test]
+    fn a_replay_into_an_exactly_once_sink_uses_the_jobs_own_producer() {
+        let live: deltaforge_core::ArcDynSink = Arc::new(RecordingSink {
+            id: "kafka".into(),
+            count: AtomicUsize::new(0),
+        });
+        let sinks = HashMap::from([("kafka".to_string(), Arc::clone(&live))]);
+        let built = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&built);
+        let factory: ReplaySinkFactory =
+            Arc::new(move |job: &str, id: &str| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(Arc::new(RecordingSink {
+                    id: format!("{id}-replay-{job}"),
+                    count: AtomicUsize::new(0),
+                }) as deltaforge_core::ArcDynSink)
+            });
+        let delivery = CoordinatorReplayDelivery::new(
+            crate::coordinator::build_batch_processor(
+                Arc::from(vec![]),
+                "p".to_string(),
+            ),
+            sinks,
+            None,
+            None,
+            "p",
+        )
+        .with_exactly_once(vec!["kafka".into()], factory);
+        let job = |allow| {
+            ReplayJob::new(
+                "j",
+                "p",
+                "inc-1",
+                vec!["kafka".into()],
+                vec![],
+                0,
+                None,
+                EncoderSchemaPolicy::Current,
+                false,
+                1,
+            )
+            .unwrap()
+            .with_allow_duplicates(allow)
+        };
+        let err = delivery.target(&job(false), "kafka").err().unwrap();
+        assert!(err.to_string().contains("allow_duplicates"), "{err}");
+        for _ in 0..2 {
+            let target = delivery.target(&job(true), "kafka").unwrap();
+            assert_eq!(target.id(), "kafka-replay-j");
+        }
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn coordinator_replay_delivery_reconstructs_and_delivers() {
         let source = deltaforge_core::SourceInfo {

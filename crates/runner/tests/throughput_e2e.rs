@@ -366,6 +366,7 @@ async fn pg_to_kafka_backlog_drain_throughput() -> Result<()> {
             encoding: EncodingCfg::Json,
             required: Some(true),
             exactly_once: None,
+            progress_topic: None,
             send_timeout_secs: Some(30),
             // Drain/catch-up tuning: linger.ms=0 for maximum throughput, larger
             // producer queue so batches never stall on a full librdkafka queue.

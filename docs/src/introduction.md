@@ -70,7 +70,7 @@ Pipelines are defined declaratively in YAML, making it straightforward to onboar
 - ⚡ **Powered by Rust** : Predictable performance, memory safety, and minimal resource footprint.
 - 🔌 **Pluggable architecture** : Sources, processors, and sinks are modular and independently extensible.
 - 🧩 **Declarative pipelines** : Define sources, transforms, sinks, and commit policies in version-controlled YAML with environment variable expansion for secrets.
-- 📦 **Reliable checkpointing** : Per-sink independent checkpoints. All sinks at-least-once; Kafka transactions add atomic-batch delivery (dedup on event `id` for exactly-once end to end). At-least-once with dedup for NATS and Redis.
+- 📦 **Reliable checkpointing** : Per-sink independent checkpoints. Kafka with `exactly_once: true` is exactly-once end to end (its position commits in each Kafka transaction); the other sinks are at-least-once. At-least-once with dedup for NATS and Redis.
 - 🔁 **Avro encoding** : Confluent wire format with Schema Registry. DDL-derived schemas with exact types and nullability. Safe defaults for unsigned integers, enums, and timestamps.
 - 🪦 **Dead letter queue** : Poison events routed to DLQ instead of blocking the pipeline. REST API for inspection, filtering, and replay.
 - 🔀 **Dynamic routing** : Route events to per-table topics, streams, or subjects using templates or JavaScript logic.

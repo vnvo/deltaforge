@@ -8,14 +8,14 @@ This page defines DeltaForge's data delivery guarantees, ordering model, transac
 
 | Sink | Delivery guarantee | Dedup mechanism | Consumer action required |
 |------|-------------------|-----------------|------------------------|
-| **Kafka** (`exactly_once: true`) | Transactional atomic-batch delivery; **at-least-once across restart** | Each batch is one Kafka transaction, so `read_committed` consumers never see a partial batch; a restart can replay an already-committed batch as a new transaction (duplicate) | Set `isolation.level=read_committed`, **and** dedup by event ID for cross-restart duplicates |
+| **Kafka** (`exactly_once: true`) | **Exactly-once for `read_committed` consumers**, across crashes and restarts | Each batch is one Kafka transaction that also commits the sink's position to a progress topic; a restart resumes from that position and never commits a source transaction twice | Set `isolation.level=read_committed`; no dedup needed |
 | **Kafka** (default) | At-least-once (idempotent producer) | Retries are deduped by rdkafka; crash-replay produces duplicates | Dedup by event ID or idempotency key |
 | **NATS JetStream** | At-least-once + server-side dedup | `Nats-Msg-Id` header within `duplicate_window` | Configure `duplicate_window` on stream |
 | **Redis Streams** | At-least-once + consumer-side dedup | `idempotency_key` field in XADD payload | Check `idempotency_key` before processing |
 | **HTTP/Webhook** | At-least-once | Retry on 5xx/timeout; no server-side dedup | Consumer must be idempotent (use event `id`) |
 | **S3** (Parquet / JSON Lines) | At-least-once at file granularity, atomic at file boundary | Same file may be re-emitted with a different ULID on retry/replay | Dedup downstream via `MERGE INTO` or `event_id` |
 
-**Terminology rule:** DeltaForge does not claim end-to-end exactly-once delivery for any sink. Every sink is at-least-once; the differences are in what each sink adds on top. Kafka `exactly_once: true` adds transactional atomic-batch visibility (a `read_committed` consumer sees a whole batch or none of it) but still delivers at-least-once across a restart, so consumers must dedup to reach exactly-once end to end. NATS and Redis add a dedup mechanism (server-side or consumer-side) whose effectiveness depends on configuration or consumer behavior outside DeltaForge's control. Calling any of these "exactly-once" without the consumer's cooperation would be misleading.
+**Terminology rule:** DeltaForge claims end-to-end exactly-once delivery for one sink only: Kafka with `exactly_once: true`, for consumers reading with `isolation.level=read_committed` (see below for its limits). Every other sink is at-least-once; the differences are in what each sink adds on top. NATS and Redis add a dedup mechanism (server-side or consumer-side) whose effectiveness depends on configuration or consumer behavior outside DeltaForge's control. Calling any of these "exactly-once" without the consumer's cooperation would be misleading.
 
 ### What "at-least-once" means
 
@@ -24,15 +24,22 @@ This page defines DeltaForge's data delivery guarantees, ordering model, transac
 - **Duplicates on a takeover (PostgreSQL state store, or SQLite on a network filesystem)**: a server that was paused or cut off from the store can be taken over by a new one ([store gate](deployment-support.md#store-gate)). Its state writes then fail in the store, but until it notices and stops (at most 12 seconds after its last confirmed lease renewal, plus any sink request already in flight) it can still deliver events it had read. Those are duplicates of what the new server delivers, and for a key they can arrive after newer changes; every sink receives them. With SQLite on a local disk this cannot happen: a paused server keeps the store.
 - **No silent drops**: events are never discarded. On a transient delivery error a sink applies a bounded in-sink retry (exponential backoff, finite attempts). If those attempts are exhausted on a `required` sink, the checkpoint does not advance and the batch is re-delivered from the source on the next pipeline restart (source replay) - there is no unbounded in-session retry loop. See [Error Classification & Retry](#error-classification--retry).
 
-### What Kafka transactions guarantee (`exactly_once: true`)
+### What Kafka exactly-once guarantees (`exactly_once: true`)
 
-`exactly_once: true` gives **transactional atomic-batch delivery**, not end-to-end exactly-once. Each batch is wrapped in a Kafka transaction (`begin_transaction` / `commit_transaction`), so consumers using `isolation.level=read_committed` see a whole batch or none of it - never a partial batch. If a transaction fails before commit, it is aborted and re-attempted from the same checkpoint position.
+A consumer reading with `isolation.level=read_committed` sees every source change exactly once, across DeltaForge crashes and restarts, without deduplicating.
 
-The restart boundary is still **at-least-once**: DeltaForge advances its own checkpoint only after the Kafka transaction commits, so a crash between the commit and the checkpoint persist replays that batch on restart as a **new** transaction. A `read_committed` consumer then sees the batch a second time. To reach exactly-once end to end, consumers must dedup on the event `id` (or idempotency key), which is stable across replays.
+- **The position commits with the data.** Each batch is one Kafka transaction holding the batch's records and one progress record: the source position the batch covers, keyed `{pipeline}/{sink}`, in a compacted progress topic (`progress_topic`, default `deltaforge.progress`). One commit makes both visible, or neither.
+- **A restart resumes from the committed position.** Before the source resumes, the sink reads its last committed progress record. A state-store position behind it (a crash after the Kafka commit, before the store write) is raised to it. The source replays from the lowest sink's position, and the Kafka sink skips every batch at or before its committed position; batches always end at that position, so none is half old, half new.
+- **An uncertain commit settles itself.** A commit whose outcome stays unknown becomes a `sink_ack_uncertain` incident that the progress record settles on the next start: the proposed position there means committed, the previous one means not.
+- **One producer per sink.** The producer's `transactional.id` (`deltaforge-{pipeline}-{sink}`) fences an older instance of the same sink.
 
-The transactional producer adds overhead per batch; an early development-machine measurement put it at about 7-11% with tuned batch sizes, but its raw output was not retained (see the [Performance guide](performance.md#transactional-producer-overhead)). Measure it in your environment.
+Requirements and limits:
 
-## Ordering Model
+- Transaction-aligned batching (`batch.respect_source_tx: true`, the default); a pipeline that turns it off with an exactly-once sink is refused at start. The source must provide a durable position (MySQL with GTIDs, PostgreSQL), or the sink refuses the batch.
+- The progress topic is created when missing (compacted, replication up to 3, `min.insync.replicas` up to 2). An existing topic whose cleanup policy is anything but `compact` is refused: retention could delete a committed position.
+- If the progress topic is deleted, or loses a sink's record, after that sink committed through it, the pipeline refuses to start rather than deliver again.
+- Consumers with `read_uncommitted` see aborted transactions. The dead-letter queue stays at-least-once (it is written outside the transaction).
+- An [Event Replay](replay.md) into an exactly-once sink re-sends history on purpose, so it is refused unless the request sets `allow_duplicates: true`; it then writes under its own `transactional.id` as deliberate duplicates and never moves the sink's position.
 
 ### Within a source
 
@@ -82,7 +89,7 @@ The batch accumulator will not split a batch at a point that would separate rows
 
 - All rows from one database transaction appear in the **same batch**.
 - A batch is DeltaForge's unit of delivery accounting: a sink's checkpoint advances only if the whole batch succeeds. Whether a *consumer* observes the batch atomically depends on the sink:
-  - **Kafka `exactly_once: true`**: the batch is one Kafka transaction, so a `read_committed` consumer sees all rows from the DB transaction together or not at all - within a single delivery. Across a restart the batch can be replayed as a new transaction, so the consumer may see the same transaction twice (at-least-once); dedup on event `id` to collapse it.
+  - **Kafka `exactly_once: true`**: the batch is one Kafka transaction, so a `read_committed` consumer sees all rows from the DB transaction together or not at all, and sees that transaction once across restarts (see [What Kafka exactly-once guarantees](#what-kafka-exactly-once-guarantees-exactly_once-true)).
   - **Non-transactional sinks** (Redis, HTTP, NATS, S3, ClickHouse, Elasticsearch): DeltaForge does not make the batch atomic for the consumer. A sink failure partway through a batch can leave some rows visible downstream, and a retry or restart re-delivers the batch, producing duplicates. These sinks are at-least-once; use their stated dedup mechanism.
 - **Cross-table transactions**: a transaction spanning tables A and B is emitted as a single batch containing events for both tables, tagged with the same `tx_id`, and delivered as a unit. This is stronger than "tagged but not grouped" - all events from one DB transaction are in one batch. Consumer-visible atomicity for that batch still follows the per-sink rule above.
 
@@ -387,7 +394,7 @@ Every event has a deterministic idempotency key in the format:
 
 This key is identical across replays — the same source event always produces the same key.
 
-- **Kafka with `exactly_once: true`**: set `isolation.level=read_committed` on consumers. No application-level dedup needed.
+- **Kafka with `exactly_once: true`**: set `isolation.level=read_committed` on consumers. No application-level dedup needed, across restarts too (a replay run with `allow_duplicates` is the one deliberate exception).
 - **Kafka without `exactly_once`**: use the event's `id` field (UUID v7) or the idempotency key to detect duplicates.
 - **NATS JetStream**: server-side dedup via `Nats-Msg-Id` header. Configure `duplicate_window` on the stream to cover your maximum expected downtime (default: 2 minutes).
 - **Redis Streams**: check the `idempotency_key` field in the stream entry before processing. Use a Redis SET or application-level tracking to remember processed keys.

@@ -88,6 +88,7 @@ pub mod filter;
 pub mod http;
 pub(crate) mod incident;
 pub mod kafka;
+pub mod kafka_progress;
 pub mod nats;
 pub mod redis;
 pub mod s3;
@@ -194,9 +195,9 @@ pub fn build_sinks_with_schemas(
     )
 }
 
-/// Runner-only builder that DEFERS durable_v2 S3 sinks (the runner constructs
-/// them async with an injected comparator after the durable-startup guard). All
-/// other sinks are built here. Callers MUST then build the deferred durable
+/// Runner-only builder that DEFERS durable_v2 S3 sinks and exactly-once
+/// Kafka sinks (the runner constructs them async with an injected comparator,
+/// before the source resumes). All other sinks are built here. Callers MUST then build the deferred durable
 /// sinks and validate the final sink set against configuration.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sinks_deferring_durable_s3(
@@ -260,6 +261,20 @@ fn build_sinks_impl(
                         cfg.id
                     )));
                 }
+            }
+            // An exactly-once Kafka sink reads its committed position before
+            // the source resumes: the runner builds it (with the same rule).
+            if let SinkCfg::Kafka(cfg) = s
+                && cfg.exactly_once == Some(true)
+            {
+                if defer_durable_s3 {
+                    return None;
+                }
+                return Some(Err(anyhow::anyhow!(
+                    "Kafka sink '{}' is exactly-once; it must be built via \
+                     the runner's exactly-once path, not build_sinks*",
+                    cfg.id
+                )));
             }
             Some((|| -> anyhow::Result<ArcDynSink> {
                 let (sink, filter): (ArcDynSink, Option<SinkFilter>) = match s {
@@ -364,6 +379,15 @@ pub fn build_sink(
     cancel: CancellationToken,
     pipeline: &str,
 ) -> anyhow::Result<ArcDynSink> {
+    if let SinkCfg::Kafka(k) = cfg
+        && k.exactly_once == Some(true)
+    {
+        anyhow::bail!(
+            "Kafka sink '{}' is exactly-once; it must be built via the \
+             runner's exactly-once path",
+            k.id
+        );
+    }
     let sink: ArcDynSink = match cfg {
         SinkCfg::Kafka(kafka_cfg) => Arc::new(KafkaSink::new(
             kafka_cfg,
@@ -420,6 +444,30 @@ pub fn build_sink(
         )?) as ArcDynSink,
     };
     Ok(sink)
+}
+
+/// An exactly-once Kafka sink, started: its progress topic ensured and its
+/// last committed progress record read (`None`: it never committed). The
+/// runner reconciles the store with that record before the source resumes.
+pub async fn build_exactly_once_kafka_sink(
+    cfg: &deltaforge_config::KafkaSinkCfg,
+    cancel: CancellationToken,
+    pipeline: &str,
+    source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+    creds: &ResolvedSinkCreds,
+    comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+) -> anyhow::Result<(ArcDynSink, Option<kafka_progress::ProgressRecord>)> {
+    // Construction initializes the transactional producer (blocking, with
+    // retries), as for every Kafka sink built at pipeline start.
+    let mut sink =
+        KafkaSink::new(cfg, cancel, pipeline, source_schemas, creds)?;
+    let committed = sink.start_exactly_once(comparator).await?;
+    let sink: ArcDynSink = Arc::new(sink);
+    let sink = match &cfg.filter {
+        Some(f) if f.is_active() => FilteredSink::wrap(sink, f.clone()),
+        _ => sink,
+    };
+    Ok((sink, committed))
 }
 
 #[cfg(test)]

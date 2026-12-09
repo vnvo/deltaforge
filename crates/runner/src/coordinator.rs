@@ -1092,6 +1092,67 @@ pub struct Coordinator<Tok> {
     /// included) would otherwise move it past the rows they did not
     /// deliver, and the restart replays from it.
     held_sinks: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The committed positions of exactly-once sinks that batches must end
+    /// at (`None`: no exactly-once sink).
+    exactly_once_cuts: std::sync::Mutex<Option<ExactlyOnceCuts>>,
+}
+
+/// Positions a batch must end at: each exactly-once sink's committed
+/// progress at start. The source replays from the lowest sink's position,
+/// so it may send an exactly-once sink transactions it already committed.
+/// The sink skips a batch at or before its position and commits one after
+/// it, which is exact only if no batch holds transactions on both sides:
+/// the batch ends at the boundary equal to the position. Every such
+/// position is a boundary the source emits again on replay.
+pub struct ExactlyOnceCuts {
+    comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+    pending: Vec<Vec<u8>>,
+    /// The last boundary seen (any batch).
+    previous: Option<Vec<u8>>,
+}
+
+impl ExactlyOnceCuts {
+    pub fn new(
+        comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+        positions: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            comparator,
+            pending: positions,
+            previous: None,
+        }
+    }
+
+    /// The building batch now ends at boundary watermark `wm`: whether it
+    /// must be delivered here. Fails closed when a transaction crossed a
+    /// pending position without a boundary equal to it.
+    fn reached(&mut self, wm: &[u8]) -> Result<bool> {
+        use deltaforge_core::CheckpointOrder;
+        let previous = self.previous.replace(wm.to_vec());
+        let mut end = false;
+        let mut keep = Vec::new();
+        for cut in std::mem::take(&mut self.pending) {
+            match self.comparator.order(wm, &cut) {
+                CheckpointOrder::Equal => end = true,
+                CheckpointOrder::After => {
+                    if previous.as_deref().is_some_and(|p| {
+                        self.comparator.order(p, &cut)
+                            == CheckpointOrder::Before
+                    }) {
+                        anyhow::bail!(
+                            "a source transaction crossed an exactly-once \
+                             sink's committed position without ending at it"
+                        );
+                    }
+                }
+                CheckpointOrder::Before | CheckpointOrder::Incomparable => {
+                    keep.push(cut)
+                }
+            }
+        }
+        self.pending = keep;
+        Ok(end)
+    }
 }
 
 pub struct CoordinatorBuilder<Tok> {
@@ -1111,6 +1172,7 @@ pub struct CoordinatorBuilder<Tok> {
     quiesce_ack: Option<watch::Sender<bool>>,
     checkpoint_generation: Option<checkpoints::CheckpointGeneration>,
     incidents: Option<storage::adapters::incidents::IncidentStore>,
+    exactly_once_cuts: Option<ExactlyOnceCuts>,
 }
 
 impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
@@ -1134,6 +1196,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             quiesce_ack: None,
             checkpoint_generation: None,
             incidents: None,
+            exactly_once_cuts: None,
         }
     }
 
@@ -1241,6 +1304,12 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
         self
     }
 
+    /// End a batch at each exactly-once sink's committed position.
+    pub fn exactly_once_cuts(mut self, cuts: ExactlyOnceCuts) -> Self {
+        self.exactly_once_cuts = Some(cuts);
+        self
+    }
+
     pub fn build(self) -> Coordinator<Tok> {
         let batch_cfg_eff = Coordinator::<Tok>::effective(&self.batch_config);
         assert!(
@@ -1268,6 +1337,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             quiesce_ack: self.quiesce_ack,
             checkpoint_generation: self.checkpoint_generation,
             incidents: self.incidents,
+            exactly_once_cuts: std::sync::Mutex::new(self.exactly_once_cuts),
         }
     }
 }
@@ -1275,6 +1345,16 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
 impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
     pub fn builder(name: impl Into<String>) -> CoordinatorBuilder<Tok> {
         CoordinatorBuilder::new(name)
+    }
+
+    /// Whether the building batch, now ending at a boundary with durable
+    /// watermark `wm`, must be delivered at it (an exactly-once position).
+    fn exactly_once_cut(&self, wm: Option<&[u8]>) -> Result<bool> {
+        let mut cuts = self.exactly_once_cuts.lock().expect("cuts");
+        match (cuts.as_mut(), wm) {
+            (Some(cuts), Some(wm)) => cuts.reached(wm),
+            _ => Ok(false),
+        }
     }
 
     /// Settle the pipeline's open `sink_ack_uncertain` incidents, each by its
@@ -2005,6 +2085,13 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             if !open_chunk_row {
                                 commit_standalone(b);
                             }
+                            let cut = match b.raw.last() {
+                                Some(last) if !open_chunk_row => self
+                                    .exactly_once_cut(
+                                        last.durable_watermark().map(|w| &**w),
+                                    )?,
+                                _ => false,
+                            };
                             // Close the replay unit at the boundary event,
                             // before any flush that could commit its
                             // checkpoint (fail-closed).
@@ -2016,13 +2103,18 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                 )
                                 .await?;
                             }
-                            if soft_limit_reached(b, max_events, max_bytes) {
+                            if cut
+                                || soft_limit_reached(b, max_events, max_bytes)
+                            {
                                 let full = std::mem::replace(
                                     b,
                                     BuildingBatch::with_capacity(max_events),
                                 );
                                 send_to_delivery(
-                                    deliver_tx, inflight, full, "limits",
+                                    deliver_tx,
+                                    inflight,
+                                    full,
+                                    if cut { "exactly_once" } else { "limits" },
                                 )
                                 .await?;
                             }
@@ -2047,7 +2139,10 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             last_captured_boundary,
                         )
                         .await?;
-                        if soft_limit_reached(b, max_events, max_bytes) {
+                        let cut = self.exactly_once_cut(
+                            boundary.durable_watermark.as_deref(),
+                        )?;
+                        if cut || soft_limit_reached(b, max_events, max_bytes) {
                             let full = std::mem::replace(
                                 b,
                                 BuildingBatch::with_capacity(max_events),
@@ -2056,7 +2151,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                 deliver_tx,
                                 inflight,
                                 full,
-                                "tx_commit",
+                                if cut { "exactly_once" } else { "tx_commit" },
                             )
                             .await?;
                         }
@@ -3220,6 +3315,59 @@ pub fn build_batch_processor_with_schemas(
 
 #[cfg(test)]
 mod tests {
+    use deltaforge_core::CheckpointOrder;
+
+    /// Orders single-byte positions; byte 0 positions never compare.
+    struct ByByte;
+    impl deltaforge_core::CheckpointComparator for ByByte {
+        fn order(&self, a: &[u8], b: &[u8]) -> CheckpointOrder {
+            if a[0] == 0 || b[0] == 0 {
+                return CheckpointOrder::Incomparable;
+            }
+            match a[0].cmp(&b[0]) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+            }
+        }
+    }
+
+    /// A batch ends at the boundary equal to an exactly-once position, once.
+    #[test]
+    fn a_batch_ends_at_each_exactly_once_position() {
+        let mut cuts = super::ExactlyOnceCuts::new(
+            Arc::new(ByByte),
+            vec![vec![5], vec![8]],
+        );
+        let ends: Vec<bool> = [3u8, 4, 5, 6, 8, 9]
+            .iter()
+            .map(|p| cuts.reached(&[*p]).unwrap())
+            .collect();
+        assert_eq!(ends, vec![false, false, true, false, true, false]);
+        assert!(!cuts.reached(&[5]).unwrap(), "a position ends one batch");
+    }
+
+    /// A position already behind the first boundary is dropped; one crossed
+    /// between two boundaries is a straddle and fails closed.
+    #[test]
+    fn crossing_an_exactly_once_position_fails_closed() {
+        let mut behind =
+            super::ExactlyOnceCuts::new(Arc::new(ByByte), vec![vec![2]]);
+        assert!(!behind.reached(&[4]).unwrap());
+        assert!(!behind.reached(&[2]).unwrap(), "dropped once passed");
+
+        let mut crossed =
+            super::ExactlyOnceCuts::new(Arc::new(ByByte), vec![vec![5]]);
+        assert!(!crossed.reached(&[4]).unwrap());
+        let err = crossed.reached(&[6]).unwrap_err();
+        assert!(err.to_string().contains("crossed"), "{err}");
+
+        let mut other =
+            super::ExactlyOnceCuts::new(Arc::new(ByByte), vec![vec![5]]);
+        assert!(!other.reached(&[0]).unwrap(), "incomparable: kept");
+        assert!(other.reached(&[5]).unwrap());
+    }
+
     use super::*;
     use deltaforge_core::{CheckpointMeta, SinkError, SinkResult};
     use std::sync::atomic::{AtomicBool, AtomicUsize};
