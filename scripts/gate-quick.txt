@@ -38,10 +38,10 @@
 ^crates/secrets/(src/|Cargo\.toml$)                          ^secrets/|vault|^sources/source_credentials$
 
 # Configuration (its own tests run in the workspace step).
-^crates/deltaforge-config/(src/|Cargo\.toml$)                ^sources/source_credentials$|^runner/(preflight_e2e|store_gate_cli)$
+^crates/deltaforge-config/(src/|Cargo\.toml$)                ^sources/source_credentials$|^runner/(preflight_e2e|store_gate_cli|store_gate_pg_cli)$
 
 # Storage.
-^crates/storage/(src/|Cargo\.toml$)                          ^storage/|^sources/lib-pg$|^runner/(replay_pg_integration|store_gate_cli)$
+^crates/storage/(src/|Cargo\.toml$)                          ^storage/|^sources/lib-pg$|^runner/(replay_pg_integration|store_gate_cli|store_gate_pg_cli)$
 
 # Sinks.
 ^crates/sinks/(src/|Cargo\.toml$)                            ^sinks/|^runner/(s3_e2e_tests|kafka_outage_restart_e2e|incidents_e2e)$
