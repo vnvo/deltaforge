@@ -367,7 +367,9 @@ than a separately sampled `pg_current_wal_lsn()`. A coordinator connection then
 exports an MVCC snapshot for worker mutual consistency; worker connections import
 it into their own `REPEATABLE READ` transactions, so all workers see one
 consistent DB state with no locks held on the source. Tables with a single
-integer primary key use PK-range chunking; others fall back to ctid page-range
+integer primary key are read in key order, `chunk_size` rows at a time, each
+chunk starting after the last key of the one before, so the cost follows the
+rows, not how far apart the keys are; others fall back to ctid page-range
 chunking.
 
 Anchoring at `C` (which precedes the snapshot read) closes the snapshot-to-CDC

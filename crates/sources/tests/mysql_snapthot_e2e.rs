@@ -572,6 +572,103 @@ async fn mysql_snapshot_parallel_tables() -> Result<()> {
     Ok(())
 }
 
+/// The key of a snapshot row as text (wide integers may be strings).
+fn key_text(e: &Event) -> Option<String> {
+    let v = test_common::row_view(e.after.as_ref()?).get("id")?.clone();
+    Some(match v {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    })
+}
+
+/// A table is read by its rows, not by the span of its keys: keys far apart,
+/// down to the smallest and up to the largest of their type, are each read
+/// once, in chunks of two rows, without a query per empty key range.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_snapshot_reads_sparse_keys_by_rows() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, pool, _dsn) = mysql_setup("snap_sparse").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db}")).await?;
+    let signed = [
+        i64::MIN.to_string(),
+        "-1".into(),
+        "0".into(),
+        "1".into(),
+        "1000000000000000000".into(),
+        i64::MAX.to_string(),
+    ];
+    let unsigned = [
+        "0".to_string(),
+        "1".into(),
+        "9223372036854775808".into(),
+        u64::MAX.to_string(),
+    ];
+    for (tbl, ty, keys) in [
+        ("s", "BIGINT", &signed[..]),
+        ("u", "BIGINT UNSIGNED", &unsigned[..]),
+    ] {
+        conn.query_drop(format!(
+            "CREATE TABLE {tbl} (id {ty} PRIMARY KEY, v VARCHAR(8))"
+        ))
+        .await?;
+        conn.query_drop(format!(
+            "GRANT SELECT ON {db}.{tbl} TO '{MYSQL_CDC_USER}'@'%'"
+        ))
+        .await?;
+        for k in keys {
+            conn.query_drop(format!("INSERT INTO {tbl} VALUES ({k}, 'x')"))
+                .await?;
+        }
+    }
+
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let src = make_source(
+        "snap-sparse",
+        &db,
+        vec![format!("{db}.s"), format!("{db}.u")],
+        SnapshotCfg {
+            mode: SnapshotMode::Initial,
+            chunk_size: 2,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 256);
+    let handle = src.run(tx, ckpt).await;
+    let mut events = collect_until(&mut rx, Duration::from_secs(30), |e| {
+        e.iter().filter(|x| matches!(x.op, Op::Read)).count() >= 10
+    })
+    .await;
+    // Nothing more arrives: every key was read once.
+    events.extend(
+        collect_until(&mut rx, Duration::from_secs(2), |_| false).await,
+    );
+
+    let keys_of = |tbl: &str| {
+        let mut keys: Vec<String> = events
+            .iter()
+            .filter(|e| matches!(e.op, Op::Read) && e.source.table == tbl)
+            .filter_map(key_text)
+            .collect();
+        keys.sort();
+        keys
+    };
+    let sorted = |keys: &[String]| {
+        let mut v = keys.to_vec();
+        v.sort();
+        v
+    };
+    assert_eq!(keys_of("s"), sorted(&signed));
+    assert_eq!(keys_of("u"), sorted(&unsigned));
+
+    handle.stop();
+    handle.join().await.ok();
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
 /// SnapshotMode::Always re-snapshots on every run.
 #[tokio::test]
 #[ignore = "requires docker"]

@@ -308,6 +308,84 @@ async fn pg_snapshot_parallel_tables() -> Result<()> {
     Ok(())
 }
 
+/// A table is read by its rows, not by the span of its keys: keys far apart,
+/// down to the smallest and up to the largest of their type, are each read
+/// once, in chunks of two rows, by one reader and by parallel readers.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_snapshot_reads_sparse_keys_by_rows() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_sparse").await?;
+    let wide: Vec<i64> =
+        vec![i64::MIN, -1, 0, 1, 1_000_000_000_000_000_000, i64::MAX];
+    let narrow: Vec<i64> = vec![i32::MIN as i64, 0, i32::MAX as i64];
+    // Enough rows for the parallel readers (more than four chunks), spread
+    // over the whole key space.
+    let spread: Vec<i64> = (-10..10i64)
+        .map(|k| k * (i64::MAX / 10))
+        .chain([i64::MIN, i64::MAX])
+        .collect();
+    for (table, ty, keys) in [
+        ("wide", "BIGINT", &wide),
+        ("narrow", "INTEGER", &narrow),
+        ("spread", "BIGINT", &spread),
+    ] {
+        client
+            .execute(
+                &format!("CREATE TABLE {table} (id {ty} PRIMARY KEY, v TEXT)"),
+                &[],
+            )
+            .await?;
+        for k in keys {
+            client
+                .execute(&format!("INSERT INTO {table} VALUES ({k}, 'x')"), &[])
+                .await?;
+        }
+    }
+    client.execute("ANALYZE", &[]).await?;
+    let total = wide.len() + narrow.len() + spread.len();
+
+    for (id, parallel) in [("sparse_seq", false), ("sparse_par", true)] {
+        let src = pg_source(
+            &db,
+            &client,
+            id,
+            &["public.*"],
+            SnapshotCfg {
+                chunk_size: 2,
+                intra_table_parallel: parallel,
+                max_parallel_chunks: 4,
+                ..initial_cfg()
+            },
+            test_common::make_storage_backend().await,
+        )
+        .await?;
+        let ckpt: Arc<dyn CheckpointStore> =
+            Arc::new(MemCheckpointStore::new()?);
+        let (events, err) = run_until(&src, &ckpt, total, true).await?;
+        assert!(err.is_none(), "{id}: {err:?}");
+        assert_eq!(events.len(), total, "{id}: every row once");
+        for (table, keys) in
+            [("wide", &wide), ("narrow", &narrow), ("spread", &spread)]
+        {
+            let of_table: Vec<Event> = events
+                .iter()
+                .filter(|e| e.source.table == table)
+                .cloned()
+                .collect();
+            assert_eq!(
+                ids(&of_table),
+                keys.iter().copied().collect(),
+                "{id}: {table}"
+            );
+        }
+        drop_slot(&client, &src).await;
+    }
+
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// A generation lives and dies with its read view: an interrupted
 /// generation is never resumed. The next start replaces it with the next
 /// generation of the same chain, which copies every table again.

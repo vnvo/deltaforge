@@ -15,7 +15,8 @@
 //! 2. Each worker reads its bucket of tables sequentially under its single
 //!    consistent snapshot and commits once when the bucket is done, so the
 //!    connection count is bounded by the worker count, not the table count.
-//!    Single-integer-PK tables use PK-range chunking; others full-scan.
+//!    Single-integer-PK tables are read in key order, `chunk_size` rows at a
+//!    time; others full-scan.
 //! 3. A generation lives and dies with its views: losing one (a worker
 //!    connection, a DDL of a table its worker has yet to read, the process)
 //!    loses the generation, which the next start copies again in full.
@@ -1011,151 +1012,65 @@ impl TableWorker {
         Ok((rows_sent, self.conn))
     }
 
-    // ── PK-range chunking ─────────────────────────────────────────────────────
+    // ── Integer-key chunking ──────────────────────────────────────────────────
 
     async fn by_pk(&mut self, pk_col: &str) -> Result<u64> {
-        // Signed and unsigned integer PKs use disjoint cursor domains and must
-        // never be mixed: an unsigned PK above i64::MAX would corrupt a signed
-        // (i64) scan. The kind was resolved from the column type up front.
+        // Signed and unsigned integer PKs use disjoint key domains and must
+        // never be mixed: an unsigned PK above i64::MAX does not fit an i64.
+        // The kind was resolved from the column type up front.
         match self.cursor_kind {
-            CursorKind::Unsigned => self.by_pk_unsigned(pk_col).await,
-            _ => self.by_pk_signed(pk_col).await,
+            CursorKind::Unsigned => self.by_key::<u64>(pk_col).await,
+            _ => self.by_key::<i64>(pk_col).await,
         }
     }
 
-    async fn by_pk_signed(&mut self, pk_col: &str) -> Result<u64> {
+    /// Read the table in key order, `chunk_size` rows at a time, each chunk
+    /// starting after the largest key of the one before. The number of
+    /// queries follows the rows, never the span of the keys: keys far apart
+    /// (time-based or random ids) cost nothing between them.
+    async fn by_key<K: ScanKey>(&mut self, pk_col: &str) -> Result<u64> {
         let table_fqn = fqn(&self.shape.db, &self.shape.table);
-
-        let bounds_row: Option<Row> = self
-            .conn
-            .query_first(format!(
-                "SELECT MIN(`{pk_col}`), MAX(`{pk_col}`) FROM `{}`.`{}`",
-                self.shape.db, self.shape.table
-            ))
-            .await
-            .with_context(|| format!("PK bounds for {table_fqn}"))?;
-
-        let (min_pk, max_pk) = match bounds_row {
-            None => return Ok(0),
-            Some(mut r) => {
-                match (r.take::<Option<i64>, _>(0), r.take::<Option<i64>, _>(1))
-                {
-                    (Some(Some(a)), Some(Some(b))) => (a, b),
-                    _ => {
-                        debug!(table = %table_fqn, "empty table");
-                        return Ok(0);
-                    }
-                }
-            }
-        };
-
-        let chunk = self.cfg.chunk_size as i64;
-        let mut cursor = min_pk;
+        let chunk = self.cfg.chunk_size.max(1);
+        let sql = format!(
+            "SELECT {} FROM `{}`.`{}` WHERE `{pk_col}` >= ? ORDER BY `{pk_col}` LIMIT {chunk}",
+            self.shape.select_list()?,
+            self.shape.db,
+            self.shape.table
+        );
+        let mut from = K::MIN;
         let mut total_sent = 0u64;
-
-        while cursor <= max_pk {
-            if self.cancel.is_cancelled() {
-                anyhow::bail!("snapshot cancelled");
-            }
-
-            let end = cursor + chunk;
-            let rows: Vec<Row> = self
-                .conn
-                .exec(
-                    format!(
-                        "SELECT {} FROM `{}`.`{}` WHERE `{pk_col}` >= ? AND `{pk_col}` < ?",
-                        self.shape.select_list()?,
-                        self.shape.db,
-                        self.shape.table
-                    ),
-                    (cursor, end),
-                )
-                .await
-                .with_context(|| {
-                    format!("PK range [{cursor},{end}) for {table_fqn}")
-                })?;
-
-            total_sent += rows.len() as u64;
-            let events = self.shape.rows_to_events(rows)?;
-            self.publisher
-                .publish_chunk(events)
-                .await
-                .map_err(|e| anyhow!(e))?;
-            cursor = end;
-        }
-
-        Ok(total_sent)
-    }
-
-    /// Unsigned integer PK scan. Bounds are read and interpolated as full-range
-    /// `u64` (never cast through `i64`), and chunk arithmetic is overflow-safe so
-    /// a range crossing `i64::MAX` and ending at `u64::MAX` scans correctly.
-    async fn by_pk_unsigned(&mut self, pk_col: &str) -> Result<u64> {
-        let table_fqn = fqn(&self.shape.db, &self.shape.table);
-
-        let bounds_row: Option<Row> = self
-            .conn
-            .query_first(format!(
-                "SELECT MIN(`{pk_col}`), MAX(`{pk_col}`) FROM `{}`.`{}`",
-                self.shape.db, self.shape.table
-            ))
-            .await
-            .with_context(|| format!("PK bounds for {table_fqn}"))?;
-
-        let (min_pk, max_pk) = match bounds_row {
-            None => return Ok(0),
-            Some(mut r) => {
-                match (r.take::<Option<u64>, _>(0), r.take::<Option<u64>, _>(1))
-                {
-                    (Some(Some(a)), Some(Some(b))) => (a, b),
-                    _ => {
-                        debug!(table = %table_fqn, "empty table");
-                        return Ok(0);
-                    }
-                }
-            }
-        };
-
-        let chunk = self.cfg.chunk_size as u64;
-        let mut cursor = min_pk;
-        let mut total_sent = 0u64;
-
         loop {
             if self.cancel.is_cancelled() {
                 anyhow::bail!("snapshot cancelled");
             }
-
-            let cb = unsigned_chunk_bounds(cursor, chunk, max_pk);
-            let op = if cb.inclusive { "<=" } else { "<" };
-            let rows: Vec<Row> = self
-                .conn
-                .exec(
-                    format!(
-                        "SELECT {} FROM `{}`.`{}` WHERE `{pk_col}` >= ? AND `{pk_col}` {op} ?",
-                        self.shape.select_list()?,
-                        self.shape.db,
-                        self.shape.table
-                    ),
-                    (cursor, cb.upper),
-                )
-                .await
-                .with_context(|| {
-                    format!("PK range [{cursor},{}] for {table_fqn}", cb.upper)
+            let rows: Vec<Row> =
+                self.conn.exec(&sql, (from,)).await.with_context(|| {
+                    format!("rows from key {from} of {table_fqn}")
                 })?;
-
-            total_sent += rows.len() as u64;
+            let n = rows.len();
+            if n == 0 {
+                break;
+            }
+            let mut last = K::MIN;
+            for row in &rows {
+                let key: K = row
+                    .get_opt(pk_col)
+                    .ok_or_else(|| anyhow!("key column {pk_col} missing from a row of {table_fqn}"))?
+                    .map_err(|e| anyhow!("key column {pk_col} of {table_fqn}: {e}"))?;
+                last = last.max(key);
+            }
+            total_sent += n as u64;
             let events = self.shape.rows_to_events(rows)?;
             self.publisher
                 .publish_chunk(events)
                 .await
                 .map_err(|e| anyhow!(e))?;
-
-            if cb.inclusive {
-                break;
+            // A short chunk is the end; so is the largest key of the type.
+            match last.succ() {
+                Some(next) if n == chunk => from = next,
+                _ => break,
             }
-            cursor = cb.next;
         }
-
         Ok(total_sent)
     }
 
@@ -1347,7 +1262,7 @@ pub(crate) fn mysql_schema_signature(
     crate::snapshot_plan::schema_signature(schema)
 }
 
-/// The snapshot cursor kind for a table: signed vs unsigned integer PK-range
+/// The snapshot cursor kind for a table: signed vs unsigned integer key
 /// scan, or an unsigned row-count cursor for the full-scan fallback. Must match
 /// the worker's scan decision so the aggregator's kind agrees with the cursors it
 /// receives.
@@ -1370,39 +1285,34 @@ pub(crate) fn mysql_cursor_kind(
     CursorKind::Unsigned
 }
 
-/// One unsigned PK chunk's bounds, overflow-safe near `u64::MAX`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UnsignedChunk {
-    /// SQL predicate upper bound for this chunk.
-    upper: u64,
-    /// Whether the upper bound is inclusive (the final chunk, so the row at
-    /// `max` - possibly `u64::MAX` - is not dropped by an exclusive `<`).
-    inclusive: bool,
-    /// Half-open frontier end reported to the aggregator. `max + 1`, saturating
-    /// at `u64::MAX` (where completion, not the cursor, marks the max row done).
-    frontier_end: u64,
-    /// The next cursor to scan from (only meaningful when not the final chunk).
-    next: u64,
+/// An integer key a table is read in order of.
+trait ScanKey:
+    Copy
+    + Ord
+    + std::fmt::Display
+    + mysql_async::prelude::FromValue
+    + Into<mysql_async::Value>
+    + Send
+    + Sync
+    + 'static
+{
+    /// The smallest key of the type: the first chunk starts here.
+    const MIN: Self;
+    /// The next key, or `None` after the largest.
+    fn succ(self) -> Option<Self>;
 }
 
-/// Compute the next unsigned PK chunk `[cursor, ..)` given `chunk` size and the
-/// table `max`. Uses checked arithmetic so a cursor near `u64::MAX` never
-/// overflows; the final chunk is inclusive of `max`.
-fn unsigned_chunk_bounds(cursor: u64, chunk: u64, max: u64) -> UnsignedChunk {
-    match cursor.checked_add(chunk) {
-        Some(end) if end <= max => UnsignedChunk {
-            upper: end,
-            inclusive: false,
-            frontier_end: end,
-            next: end,
-        },
-        // Final chunk: covers [cursor, max] inclusively.
-        _ => UnsignedChunk {
-            upper: max,
-            inclusive: true,
-            frontier_end: max.saturating_add(1),
-            next: max,
-        },
+impl ScanKey for i64 {
+    const MIN: i64 = i64::MIN;
+    fn succ(self) -> Option<i64> {
+        self.checked_add(1)
+    }
+}
+
+impl ScanKey for u64 {
+    const MIN: u64 = 0;
+    fn succ(self) -> Option<u64> {
+        self.checked_add(1)
     }
 }
 
@@ -1490,72 +1400,6 @@ mod progress_load_tests {
             load_snapshot_progress(&ErrStore, "s1").await.is_err(),
             "a store read error must fail closed, not restart the snapshot"
         );
-    }
-}
-
-#[cfg(test)]
-mod cursor_tests {
-    use super::*;
-
-    #[test]
-    fn unsigned_chunk_bounds_normal_range() {
-        let c = unsigned_chunk_bounds(0, 100, 1000);
-        assert_eq!(
-            c,
-            UnsignedChunk {
-                upper: 100,
-                inclusive: false,
-                frontier_end: 100,
-                next: 100,
-            }
-        );
-    }
-
-    #[test]
-    fn unsigned_chunk_bounds_final_chunk_is_inclusive() {
-        // cursor + chunk overshoots max: final inclusive chunk covers [900, 950].
-        let c = unsigned_chunk_bounds(900, 100, 950);
-        assert!(c.inclusive);
-        assert_eq!(c.upper, 950);
-        assert_eq!(c.frontier_end, 951);
-    }
-
-    #[test]
-    fn unsigned_chunk_bounds_crossing_i64_max() {
-        // A cursor just below i64::MAX with a chunk that crosses it stays correct
-        // (no i64 overflow / sign flip).
-        let below = i64::MAX as u64 - 10;
-        let c = unsigned_chunk_bounds(below, 100, u64::MAX);
-        // below + 100 > u64... no: below+100 < u64::MAX, and <= max -> normal.
-        assert!(!c.inclusive);
-        assert_eq!(c.upper, below + 100);
-        assert_eq!(c.frontier_end, below + 100);
-        // The crossed value is above i64::MAX.
-        assert!(c.upper > i64::MAX as u64);
-    }
-
-    #[test]
-    fn unsigned_chunk_bounds_ending_at_u64_max_no_overflow() {
-        // cursor near u64::MAX: checked_add overflows -> final inclusive chunk to
-        // u64::MAX, frontier_end saturates (no panic, no wraparound).
-        let cursor = u64::MAX - 5;
-        let c = unsigned_chunk_bounds(cursor, 1000, u64::MAX);
-        assert!(c.inclusive);
-        assert_eq!(c.upper, u64::MAX);
-        assert_eq!(c.frontier_end, u64::MAX, "saturates, never wraps to 0");
-    }
-
-    #[test]
-    fn unsigned_chunk_bounds_exact_max_boundary() {
-        // cursor + chunk == max exactly: normal exclusive chunk to max, then a
-        // later call from max produces the final inclusive [max, max].
-        let c = unsigned_chunk_bounds(0, 500, 500);
-        assert!(!c.inclusive);
-        assert_eq!(c.upper, 500);
-        let last = unsigned_chunk_bounds(500, 500, 500);
-        assert!(last.inclusive);
-        assert_eq!(last.upper, 500);
-        assert_eq!(last.frontier_end, 501);
     }
 }
 
