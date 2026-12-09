@@ -784,10 +784,12 @@ impl TableWorker {
 
         info!(table = %fqn, total_rows = total, pk = ?pk, "snapshotting");
 
-        let rows_sent = if pk.len() == 1
-            && is_integer_type(loaded.schema.column(pk[0].as_str()))
-        {
-            self.by_pk(&client, &pk[0], total).await?
+        let key_column = (pk.len() == 1
+            && is_integer_type(loaded.schema.column(pk[0].as_str())))
+        .then(|| loaded.schema.columns.iter().position(|c| c.name == pk[0]))
+        .flatten();
+        let rows_sent = if let Some(key_column) = key_column {
+            self.by_pk(&client, &pk[0], key_column, total).await?
         } else {
             if pk.len() != 1 {
                 debug!(
@@ -827,6 +829,7 @@ impl TableWorker {
         &self,
         client: &tokio_postgres::Client,
         pk_col: &str,
+        key_column: usize,
         total: u64,
     ) -> Result<u64> {
         let fqn = fqn(&self.schema, &self.table);
@@ -858,62 +861,33 @@ impl TableWorker {
         let use_parallel = self.cfg.intra_table_parallel
             && total > self.cfg.chunk_size as u64 * 4;
 
-        if use_parallel {
-            self.by_pk_parallel(client, pk_col, min_pk, max_pk).await
+        let ranges = if use_parallel {
+            key_ranges(min_pk, max_pk, self.cfg.max_parallel_chunks.max(1) * 4)
         } else {
-            self.by_pk_sequential(client, pk_col, min_pk, max_pk).await
+            vec![(min_pk, max_pk)]
+        };
+        let ranges = Arc::new(Mutex::new(ranges.into()));
+        if use_parallel {
+            self.by_pk_parallel(client, pk_col, key_column, ranges)
+                .await
+        } else {
+            self.reader()
+                .drain(client, pk_col, key_column, &ranges)
+                .await
         }
     }
 
-    async fn by_pk_sequential(
-        &self,
-        client: &tokio_postgres::Client,
-        pk_col: &str,
-        min_pk: i64,
-        max_pk: i64,
-    ) -> Result<u64> {
-        let chunk = self.cfg.chunk_size as i64;
-        let mut cursor = min_pk;
-        let mut total_sent = 0u64;
-        while cursor <= max_pk {
-            if self.cancel.is_cancelled() {
-                anyhow::bail!("snapshot cancelled");
-            }
-            let next = cursor.saturating_add(chunk);
-            total_sent += self
-                .reader()
-                .read_and_publish_pk_range(client, pk_col, cursor, next)
-                .await?;
-            cursor = next;
-        }
-        Ok(total_sent)
-    }
-
-    /// Divide the PK space into `max_parallel_chunks` sub-ranges, read in
-    /// chunks from one shared queue: by this worker's own connection, and
-    /// by up to `max_parallel_chunks - 1` more readers, each on an extra
-    /// permit free right now (never waited for: this worker reads on).
+    /// Read the key ranges of one shared queue: by this worker's own
+    /// connection, and by up to `max_parallel_chunks - 1` more readers, each
+    /// on an extra permit free right now (never waited for: this worker
+    /// reads on).
     async fn by_pk_parallel(
         &self,
         client: &tokio_postgres::Client,
         pk_col: &str,
-        min_pk: i64,
-        max_pk: i64,
+        key_column: usize,
+        ranges: Arc<Mutex<std::collections::VecDeque<(i64, i64)>>>,
     ) -> Result<u64> {
-        let step = self.cfg.chunk_size.max(1) as i64;
-        let mut ranges = std::collections::VecDeque::new();
-        let mut cursor = min_pk;
-        while cursor <= max_pk {
-            let next =
-                cursor.saturating_add(step).min(max_pk.saturating_add(1));
-            ranges.push_back((cursor, next));
-            if next <= cursor {
-                break;
-            }
-            cursor = next;
-        }
-        let ranges = Arc::new(Mutex::new(ranges));
-
         let mut helpers = Vec::new();
         for _ in 1..self.cfg.max_parallel_chunks.max(1) {
             let Some(permit) = self.permits.try_extra() else {
@@ -930,12 +904,16 @@ impl TableWorker {
             helpers.push(tokio::spawn(async move {
                 let _permit = permit;
                 let client = import_view(&dsn, &snapshot_id, &what).await?;
-                let sent = reader.drain(&client, &pk, &ranges).await;
+                let sent =
+                    reader.drain(&client, &pk, key_column, &ranges).await;
                 client.batch_execute("COMMIT").await.ok();
                 sent
             }));
         }
-        let mut total = self.reader().drain(client, pk_col, &ranges).await?;
+        let mut total = self
+            .reader()
+            .drain(client, pk_col, key_column, &ranges)
+            .await?;
         for h in helpers {
             total += h.await.context("intra-table reader panicked")??;
         }
@@ -962,6 +940,7 @@ impl TableWorker {
             },
             publisher: Arc::clone(&self.publisher),
             cancel: self.cancel.clone(),
+            chunk: self.cfg.chunk_size.max(1),
         }
     }
 
@@ -1055,11 +1034,14 @@ pub(crate) struct RowBuilder {
     pub(crate) identity: Vec<IdentitySpec>,
 }
 
-/// Reads PK ranges of one table and publishes each as a chunk.
+/// Reads key ranges of one table, `chunk` rows at a time, and publishes
+/// each read as a chunk.
 struct RangeReader {
     rows: RowBuilder,
     publisher: Arc<GenerationPublisher>,
     cancel: CancellationToken,
+    /// Rows per read.
+    chunk: usize,
 }
 
 impl std::ops::Deref for RangeReader {
@@ -1075,28 +1057,29 @@ impl RangeReader {
         &self,
         client: &tokio_postgres::Client,
         pk_col: &str,
+        key_column: usize,
         ranges: &Mutex<std::collections::VecDeque<(i64, i64)>>,
     ) -> Result<u64> {
         let mut sent = 0;
         loop {
-            if self.cancel.is_cancelled() {
-                bail!("snapshot cancelled");
-            }
             let next = ranges.lock().expect("not poisoned").pop_front();
             let Some((from, to)) = next else {
                 return Ok(sent);
             };
             sent += self
-                .read_and_publish_pk_range(client, pk_col, from, to)
+                .read_key_range(client, pk_col, key_column, from, to)
                 .await?;
         }
     }
 
-    /// Read one PK range `[from, to)` and publish it as one chunk.
-    async fn read_and_publish_pk_range(
+    /// Read the keys `from..=to` in key order, `chunk` rows at a time, each
+    /// read starting after the largest key of the one before: the number of
+    /// reads follows the rows, never the span of the keys.
+    async fn read_key_range(
         &self,
         client: &tokio_postgres::Client,
         pk_col: &str,
+        key_column: usize,
         from: i64,
         to: i64,
     ) -> Result<u64> {
@@ -1106,30 +1089,72 @@ impl RangeReader {
         let sql = format!(
             r#"SELECT {}{}
                FROM (SELECT * FROM "{}"."{}"
-                     WHERE "{pk_col}" >= $1::bigint AND "{pk_col}" < $2::bigint
-                     ORDER BY "{pk_col}") t"#,
+                     WHERE "{pk_col}" >= $1::bigint AND "{pk_col}" <= $2::bigint
+                     ORDER BY "{pk_col}" LIMIT {}) t"#,
             self.read.payload,
             identity_select_suffix(&self.identity),
             self.schema,
-            self.table
+            self.table,
+            self.chunk,
         );
-
-        let rows = client
-            .query(&sql, &[&from, &to])
-            .await
-            .with_context(|| format!("read chunk [{from},{to}) from {fqn}"))?;
-
-        let mut events = Vec::with_capacity(rows.len());
-        for row in rows {
-            events.push(self.build_event(&row)?);
+        let mut start = from;
+        let mut sent = 0u64;
+        loop {
+            if self.cancel.is_cancelled() {
+                bail!("snapshot cancelled");
+            }
+            let rows = client.query(&sql, &[&start, &to]).await.with_context(
+                || format!("read keys [{start},{to}] from {fqn}"),
+            )?;
+            let n = rows.len();
+            if n == 0 {
+                break;
+            }
+            let mut last = i64::MIN;
+            let mut events = Vec::with_capacity(n);
+            for row in &rows {
+                last = last.max(key_of(row, key_column, &fqn)?);
+                events.push(self.build_event(row)?);
+            }
+            sent += n as u64;
+            self.publisher
+                .publish_chunk(events)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            // A short read is the end of the range; so is its last key.
+            match last.checked_add(1) {
+                Some(next) if n == self.chunk && last < to => start = next,
+                _ => break,
+            }
         }
-        let n = events.len() as u64;
-        self.publisher
-            .publish_chunk(events)
-            .await
-            .map_err(|e| anyhow!(e))?;
-        Ok(n)
+        Ok(sent)
     }
+}
+
+/// The integer key of a scanned row, from its payload text at `column`.
+fn key_of(row: &tokio_postgres::Row, column: usize, fqn: &str) -> Result<i64> {
+    let text: Option<&str> = row
+        .try_get(column)
+        .with_context(|| format!("read the key of a row of {fqn}"))?;
+    text.ok_or_else(|| anyhow!("a row of {fqn} without its key"))?
+        .parse()
+        .with_context(|| format!("the key of a row of {fqn}"))
+}
+
+/// `min..=max` split into at most `parts` contiguous inclusive ranges of
+/// near-equal span (parallel readers take them from one queue).
+fn key_ranges(min: i64, max: i64, parts: usize) -> Vec<(i64, i64)> {
+    let (min, max) = (i128::from(min), i128::from(max));
+    let parts = (parts.max(1) as i128).min(max - min + 1);
+    let step = (max - min + 1 + parts - 1) / parts;
+    let mut ranges = Vec::new();
+    let mut lo = min;
+    while lo <= max {
+        let hi = (lo + step - 1).min(max);
+        ranges.push((lo as i64, hi as i64));
+        lo = hi + 1;
+    }
+    ranges
 }
 
 // Utility functions
@@ -1318,5 +1343,45 @@ mod guard_tests {
             GuardFinding::Ok,
             "unlimited retention"
         );
+    }
+}
+
+#[cfg(test)]
+mod key_range_tests {
+    use super::key_ranges;
+
+    /// The ranges cover `min..=max` exactly once, in order, without gaps.
+    fn assert_covers(ranges: &[(i64, i64)], min: i64, max: i64) {
+        assert_eq!(ranges.first().map(|r| r.0), Some(min));
+        assert_eq!(ranges.last().map(|r| r.1), Some(max));
+        for w in ranges.windows(2) {
+            assert_eq!(i128::from(w[0].1) + 1, i128::from(w[1].0), "{w:?}");
+        }
+        assert!(ranges.iter().all(|r| r.0 <= r.1));
+    }
+
+    #[test]
+    fn the_whole_key_space_splits_into_the_parts_asked_for() {
+        let r = key_ranges(i64::MIN, i64::MAX, 16);
+        assert_eq!(r.len(), 16);
+        assert_covers(&r, i64::MIN, i64::MAX);
+    }
+
+    #[test]
+    fn a_span_smaller_than_the_parts_gives_one_range_per_key() {
+        let r = key_ranges(5, 7, 16);
+        assert_eq!(r, [(5, 5), (6, 6), (7, 7)]);
+    }
+
+    #[test]
+    fn one_key_is_one_range() {
+        assert_eq!(key_ranges(i64::MAX, i64::MAX, 4), [(i64::MAX, i64::MAX)]);
+    }
+
+    #[test]
+    fn an_uneven_span_is_covered_exactly() {
+        let r = key_ranges(-10, 100, 7);
+        assert!(r.len() <= 7);
+        assert_covers(&r, -10, 100);
     }
 }
