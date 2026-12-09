@@ -61,7 +61,8 @@ sinks:
 | `brokers` | string | — | Comma-separated broker list |
 | `topic` | string | — | Destination topic |
 | `required` | bool | `true` | Gates checkpoints |
-| `exactly_once` | bool | `false` | Enable the transactional producer (atomic-batch delivery) |
+| `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (see below) |
+| `progress_topic` | string | `deltaforge.progress` | Compacted topic holding each exactly-once sink's committed position |
 | `encode_workers` | int | `1` | Threads that encode an Avro batch, 1 to 64 (see [Avro encoding threads](#avro-encoding-threads)) |
 | `client_conf` | map | `{}` | librdkafka overrides. This build has no TLS and SASL `PLAIN` only: `security.protocol` `SSL` and `SASL_SSL`, and the mechanisms `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER` and `GSSAPI`, are unavailable; `SASL_PLAINTEXT` with `PLAIN` sends credentials in clear (see [Network and TLS](../deployment-support.md#network-and-tls)) |
 
@@ -69,11 +70,9 @@ sinks:
 </tr>
 </table>
 
-## Transactional atomic-batch delivery (`exactly_once: true`)
+## Exactly-once delivery (`exactly_once: true`)
 
-When `exactly_once: true`, the Kafka sink uses a **transactional producer**. Each batch is wrapped in a Kafka transaction (`begin_transaction` / `commit_transaction`), so a `read_committed` consumer sees either all events in the batch or none - never a partial batch.
-
-This is **not** end-to-end exactly-once. DeltaForge advances its own checkpoint only after the Kafka transaction commits, so a crash between the commit and the checkpoint persist replays that batch on restart as a **new** transaction, and a `read_committed` consumer sees it twice. Delivery is at-least-once across a restart; dedup on the event `id` (stable across replays) to reach exactly-once end to end. The config field is named `exactly_once` for historical reasons; read it as "transactional producer."
+With `exactly_once: true`, a consumer reading with `isolation.level=read_committed` sees every source change exactly once, across DeltaForge crashes and restarts, without deduplicating.
 
 ```yaml
 sinks:
@@ -83,21 +82,30 @@ sinks:
       brokers: ${KAFKA_BROKERS}
       topic: orders
       exactly_once: true
+      # progress_topic: deltaforge.progress   # the default
 ```
 
 ### How it works
 
-1. DeltaForge assigns a stable `transactional.id` per pipeline-sink pair (`deltaforge-{pipeline}-{sink_id}`)
-2. On startup, `init_transactions()` registers with the broker and fences any zombie producer from a previous instance
-3. Each batch: `begin_transaction()` → produce messages → `commit_transaction()`
-4. If the commit fails before completing, the transaction is aborted and the batch is re-attempted from the same checkpoint (bounded in-sink retry); a persistent failure holds the checkpoint and recovers by source replay on restart
-5. Consumers using `isolation.level=read_committed` only see committed batches; a batch replayed after a restart appears as a new committed transaction (duplicate), so consumers still dedup on event `id`
+1. DeltaForge assigns a stable `transactional.id` per pipeline-sink pair (`deltaforge-{pipeline}-{sink_id}`). On startup, `init_transactions()` fences any producer left from a previous instance and ends its open transaction.
+2. The sink then reads its last committed **progress record** (key `{pipeline}/{sink_id}`) from the progress topic. If the state store's position is behind it (a crash after a Kafka commit, before the store write), the store is raised to it before the source resumes.
+3. Each batch is one transaction: `begin_transaction()`, the batch's records, one progress record with the source position the batch covers, `commit_transaction()`. The records and the position become visible together or not at all.
+4. The source replays from the lowest sink's position, so the sink can receive transactions it already committed. It skips every batch at or before its committed position; batches always end at that position.
+5. A commit whose outcome stays unknown is a `sink_ack_uncertain` incident; the progress record settles it on the next start.
 
 ### Requirements
 
 - Kafka 2.5+ (transaction support)
-- `isolation.level=read_committed` on consumers (otherwise they see uncommitted messages)
-- Only one DeltaForge instance per pipeline at a time (the broker will fence duplicates)
+- `isolation.level=read_committed` on consumers (otherwise they see aborted transactions)
+- Transaction-aligned batching (`batch.respect_source_tx: true`, the default)
+- A source with a durable position (MySQL with GTIDs, PostgreSQL)
+- The progress topic: created when missing (compacted, replication up to 3, `min.insync.replicas` up to 2). An existing one must be `cleanup.policy=compact` only, or the sink refuses to start. Do not delete it: a sink that committed through it refuses to start without its record rather than deliver again.
+- Only one DeltaForge instance per pipeline at a time (the broker fences duplicates)
+
+### What it does not cover
+
+- The dead-letter queue stays at-least-once (it is written outside the transaction).
+- An [Event Replay](../replay.md) into the sink is refused unless the request sets `allow_duplicates: true`; it is then written under its own `transactional.id` as deliberate duplicates and never moves the sink's position.
 
 ### Transactional overrides
 
@@ -300,7 +308,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 2. DeltaForge crashes before saving checkpoint
 3. On restart: replays from last checkpoint
 4. Without `exactly_once`: duplicate events in Kafka (at-least-once); consumer must handle idempotently
-5. With `exactly_once`: replayed batch gets a new transaction; consumers with `read_committed` see duplicates but each batch is atomic
+5. With `exactly_once`: the progress record committed with the batch; the restarted sink skips the replayed batch, and `read_committed` consumers see it once
 
 ### Monitoring recommendations
 
@@ -324,7 +332,7 @@ For deeper Kafka broker visibility, monitor your Kafka cluster directly:
 ## Notes
 
 - Combine Kafka with other sinks to fan out data; use commit policy to control checkpoint behavior
-- For transactional atomic-batch delivery, set `exactly_once: true` and ensure your Kafka cluster supports transactions (2.5+); this is not end-to-end exactly-once, so consumers still dedup on event `id` across restarts
+- For exactly-once delivery, set `exactly_once: true`, ensure your Kafka cluster supports transactions (2.5+), and read with `isolation.level=read_committed`
 - With `exactly_once: false` (default), idempotent production is still enabled — duplicates are prevented during retries but not across DeltaForge restarts
 - Adjust `client_conf` for durability (`acks=all`) or performance based on your requirements
 - Consider partitioning strategy for ordering guarantees within partitions

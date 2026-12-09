@@ -45,6 +45,7 @@ parallel   sources/lib-perf-phases          -p sources --lib --features perf-pha
 parallel   sources/lib                      -p sources --lib -- --include-ignored --test-threads=1 --skip pg_queue_
 # The S3 behavior DeltaForge depends on, against the pinned S3 test server.
 parallel   sinks/lib-s3-server              -p sinks --lib -- --include-ignored --test-threads=1 s3_server_contract
+parallel   sinks/kafka_exactly_once         -p sinks --test kafka_exactly_once
 # The durable_v2 sink's live matrix (publish/recover, fencing, rollup fallback,
 # GC, orphan reconciliation) against the same pinned server.
 parallel   sinks/lib-s3-server-it           -p sinks --lib -- --include-ignored --test-threads=1 s3_server_it
@@ -87,6 +88,7 @@ parallel   runner/capture_boundary_e2e        -p runner --test capture_boundary_
 parallel   runner/snapshot_restart_e2e        -p runner --test snapshot_restart_e2e
 parallel   runner/publication_contract_e2e  -p runner --test publication_contract_e2e
 parallel   runner/kafka_outage_restart_e2e  -p runner --test kafka_outage_restart_e2e
+parallel   runner/kafka_exactly_once_e2e    -p runner --test kafka_exactly_once_e2e
 parallel   runner/mysql_unsigned_avro_e2e  -p runner --test mysql_unsigned_avro_e2e -- --include-ignored --test-threads=1
 parallel   runner/preflight_e2e             -p runner --test preflight_e2e
 parallel   runner/s3_e2e_tests              -p runner --test s3_e2e_tests

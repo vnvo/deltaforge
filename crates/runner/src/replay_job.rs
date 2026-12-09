@@ -256,6 +256,11 @@ pub struct ReplayJob {
     pub updated_at_ms: i64,
     /// Set when, and only when, `phase` is `Failed`.
     pub error: Option<String>,
+    /// The request accepted deliberate duplicates in exactly-once sinks:
+    /// their replay writes under its own transactional id and never moves
+    /// the sink's committed position.
+    #[serde(default)]
+    pub allow_duplicates: bool,
 }
 
 impl ReplayJob {
@@ -290,9 +295,16 @@ impl ReplayJob {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             error: None,
+            allow_duplicates: false,
         };
         job.validate()?;
         Ok(job)
+    }
+
+    /// Accept deliberate duplicates in exactly-once target sinks.
+    pub fn with_allow_duplicates(mut self, allow: bool) -> Self {
+        self.allow_duplicates = allow;
+        self
     }
 
     /// Validate the record's construction invariants. Called by [`ReplayJob::new`] and,
@@ -473,6 +485,7 @@ fn validate_durable_update(
     immutable!(through_seq);
     immutable!(encoder_schema_policy);
     immutable!(dry_run);
+    immutable!(allow_duplicates);
     immutable!(created_at_ms);
 
     if proposed.phase != current.phase

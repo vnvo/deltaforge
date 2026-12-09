@@ -270,11 +270,11 @@ Network failures, process crashes, and consumer restarts can cause duplicates. D
 **DeltaForge approach**:
 - Checkpoints track the last committed position in the source log.
 - Configurable commit policies (`all`, `required`, `quorum`) control when checkpoints advance.
-- **Kafka**: transactional atomic-batch delivery via the transactional producer (`exactly_once: true`); consumers set `isolation.level=read_committed` to avoid partial batches. Still at-least-once across restart - a replayed batch is a new transaction - so consumers dedup on event `id`.
+- **Kafka**: exactly-once delivery with `exactly_once: true`: each batch's records and its source position commit in one Kafka transaction, and a restart never commits a source transaction twice. Consumers read with `isolation.level=read_committed`; no dedup needed.
 - **NATS**: at-least-once with server-side dedup via `Nats-Msg-Id` header within `duplicate_window`.
 - **Redis**: at-least-once with consumer-side dedup via `idempotency_key` field.
 
-**Default behavior**: DeltaForge provides at-least-once delivery out of the box. Kafka `exactly_once: true` adds transactional atomic-batch visibility on top; it is not end-to-end exactly-once on its own. See the [Guarantees page](guarantees.md) for the full delivery tier matrix.
+**Default behavior**: DeltaForge provides at-least-once delivery out of the box. Kafka `exactly_once: true` makes Kafka delivery exactly-once end to end for `read_committed` consumers. See the [Guarantees page](guarantees.md) for the full delivery tier matrix.
 
 ### High availability
 

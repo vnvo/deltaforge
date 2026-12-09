@@ -198,7 +198,42 @@ pub struct KafkaSink {
 
     /// Whether this sink uses Kafka transactions for exactly-once delivery.
     transactional: bool,
+
+    /// The producer's `transactional.id` (transactional mode).
+    transactional_id: String,
+
+    /// Connection and security settings without the producer's, for the
+    /// progress topic's admin client and reader.
+    client_base: ClientConfig,
+
+    /// Exactly-once delivery state, set by [`KafkaSink::start_exactly_once`]
+    /// before the first batch.
+    eos: Option<ExactlyOnce>,
 }
+
+/// The exactly-once state of a transactional sink (`docs/src/guarantees.md`).
+struct ExactlyOnce {
+    /// Orders source positions (durable watermarks).
+    comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+    topic: String,
+    partition: i32,
+    key: String,
+    /// The watermark of the last committed progress record.
+    committed: std::sync::Mutex<Option<Vec<u8>>>,
+}
+
+/// The progress record one transaction writes, and the position before it.
+struct ProgressWrite<'a> {
+    eos: &'a ExactlyOnce,
+    record: Vec<u8>,
+    /// The batch's checkpoint (the uncertainty incident's boundary).
+    boundary: &'a [u8],
+    watermark: &'a [u8],
+    previous: Option<Vec<u8>>,
+}
+
+/// How long the start step may take to reach the progress topic.
+const PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl KafkaSink {
     /// Create a new Kafka sink.
@@ -226,6 +261,40 @@ impl KafkaSink {
         source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
         creds: &crate::ResolvedSinkCreds,
     ) -> anyhow::Result<Self> {
+        Self::build(cfg, cancel, pipeline, source_schemas, creds, None)
+    }
+
+    /// The producer a replay job writes to an exactly-once sink's topics
+    /// with (`allow_duplicates`): transactional under its own id
+    /// (`deltaforge-{pipeline}-{sink}-replay-{job}`, never fencing the live
+    /// producer) and without a progress record, so the sink's committed
+    /// position never moves. Its batches are deliberate duplicates.
+    pub fn new_replay(
+        cfg: &KafkaSinkCfg,
+        cancel: CancellationToken,
+        pipeline: &str,
+        source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+        creds: &crate::ResolvedSinkCreds,
+        job: &str,
+    ) -> anyhow::Result<Self> {
+        Self::build(
+            cfg,
+            cancel,
+            pipeline,
+            source_schemas,
+            creds,
+            Some(format!("deltaforge-{}-{}-replay-{job}", pipeline, cfg.id)),
+        )
+    }
+
+    fn build(
+        cfg: &KafkaSinkCfg,
+        cancel: CancellationToken,
+        pipeline: &str,
+        source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+        creds: &crate::ResolvedSinkCreds,
+        transactional_id: Option<String>,
+    ) -> anyhow::Result<Self> {
         if let Some(n) = cfg.encode_workers
             && !(1..=MAX_ENCODE_WORKERS).contains(&n)
         {
@@ -240,6 +309,15 @@ impl KafkaSink {
             .set("bootstrap.servers", &cfg.brokers)
             .set("client.id", format!("deltaforge-{}", cfg.id))
             .set("socket.keepalive.enable", "true");
+        let mut client_base = client_cfg.clone();
+        for (k, v) in &cfg.client_conf {
+            client_base.set(k, v);
+        }
+        for (k, v) in creds.iter() {
+            client_base.set(k, v);
+        }
+        let transactional_id = transactional_id
+            .unwrap_or_else(|| format!("deltaforge-{}-{}", pipeline, cfg.id));
 
         // Batching and compression
         client_cfg
@@ -271,9 +349,8 @@ impl KafkaSink {
             // Exactly-once: transactional semantics.
             // transactional.id must be stable across restarts to allow the
             // broker to fence zombie producers from a previous incarnation.
-            let txn_id = format!("deltaforge-{}-{}", pipeline, cfg.id);
             client_cfg
-                .set("transactional.id", &txn_id)
+                .set("transactional.id", &transactional_id)
                 .set("enable.idempotence", "true")
                 .set("acks", "all")
                 .set("retries", "1000000") // rdkafka caps appropriately
@@ -448,7 +525,176 @@ impl KafkaSink {
             cancel,
             send_timeout,
             transactional,
+            transactional_id,
+            client_base,
+            eos: None,
         })
+    }
+
+    /// The exactly-once start step, before the first batch and before the
+    /// source resumes: create the progress topic when missing (or refuse an
+    /// unsafe one) and read this sink's last committed position. Runs after
+    /// `init_transactions` (in [`KafkaSink::new`]), which ended any
+    /// transaction a previous instance left open, so the read sees every
+    /// committed record. Returns that record, if any.
+    pub async fn start_exactly_once(
+        &mut self,
+        comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+    ) -> anyhow::Result<Option<crate::kafka_progress::ProgressRecord>> {
+        use crate::kafka_progress as progress;
+        anyhow::ensure!(
+            self.transactional,
+            "sink {} is not exactly-once",
+            self.id
+        );
+        let topic = self.cfg.progress_topic().to_string();
+        let partitions =
+            progress::ensure_topic(&self.client_base, &topic, PROGRESS_TIMEOUT)
+                .await?;
+        let key = progress::progress_key(&self.pipeline, &self.id);
+        let partition = progress::partition_for(&key, partitions);
+        let last = progress::read_last(
+            &self.client_base,
+            &topic,
+            partition,
+            &key,
+            PROGRESS_TIMEOUT,
+        )
+        .await?;
+        if let Some(r) = &last
+            && (r.pipeline != self.pipeline || r.sink != self.id)
+        {
+            anyhow::bail!(
+                "the progress record under {key} names pipeline {} sink {}",
+                r.pipeline,
+                r.sink
+            );
+        }
+        info!(
+            topic,
+            partition,
+            committed = last.is_some(),
+            "exactly-once progress read"
+        );
+        self.eos = Some(ExactlyOnce {
+            comparator,
+            topic,
+            partition,
+            key,
+            committed: std::sync::Mutex::new(
+                last.as_ref().map(|r| r.watermark.clone()),
+            ),
+        });
+        Ok(last)
+    }
+
+    /// Order `proposed` against `reference`; a generation start bound to
+    /// exactly `reference` follows it.
+    fn order(
+        eos: &ExactlyOnce,
+        proposed: &[u8],
+        reference: &[u8],
+    ) -> deltaforge_core::CheckpointOrder {
+        use deltaforge_core::CheckpointOrder;
+        match eos.comparator.order(proposed, reference) {
+            CheckpointOrder::Incomparable
+                if eos.comparator.start_follows(Some(reference), proposed) =>
+            {
+                CheckpointOrder::After
+            }
+            other => other,
+        }
+    }
+
+    fn progress_record(&self, checkpoint: &[u8], watermark: &[u8]) -> Vec<u8> {
+        crate::kafka_progress::ProgressRecord {
+            pipeline: self.pipeline.clone(),
+            sink: self.id.clone(),
+            checkpoint: checkpoint.to_vec(),
+            watermark: watermark.to_vec(),
+            transactional_id: self.transactional_id.clone(),
+        }
+        .encode()
+    }
+
+    /// Enqueue the transaction's progress record to its partition.
+    fn enqueue_progress(
+        &self,
+        write: &ProgressWrite<'_>,
+    ) -> Result<DeliveryFuture, KafkaError> {
+        let record = FutureRecord::to(&write.eos.topic)
+            .partition(write.eos.partition)
+            .key(&write.eos.key)
+            .payload(&write.record);
+        self.producer.send_result(record).map_err(|(e, _)| e)
+    }
+
+    /// The commit of a transaction carrying a progress record failed in a
+    /// way no read could settle yet: a `sink_ack_uncertain` incident naming
+    /// the position proposed and the one before it, settled by reading the
+    /// progress record ([`Sink::settle_uncertain`]).
+    fn progress_uncertain(
+        &self,
+        write: &ProgressWrite<'_>,
+        attempts: u32,
+        reason: &str,
+    ) -> SinkError {
+        use sha2::Digest as _;
+        let digest = |b: &[u8]| hex::encode(sha2::Sha256::digest(b));
+        let object = format!("{}/{}", write.eos.topic, write.eos.key);
+        let expected = write
+            .previous
+            .as_deref()
+            .map(digest)
+            .unwrap_or_else(|| "genesis".into());
+        let content = digest(write.watermark);
+        crate::incident::ack_uncertain(
+            &self.id,
+            write.boundary,
+            u64::from(attempts),
+            crate::incident::ConditionalWrite {
+                object_key: &object,
+                expected_generation: &expected,
+                content: &content,
+            },
+            uncertain_commit(attempts, reason),
+        )
+    }
+
+    /// A transaction holding only a progress record (a generation start).
+    async fn commit_progress_only(
+        &self,
+        write: &ProgressWrite<'_>,
+    ) -> SinkResult<()> {
+        if let Err(e) = self.producer.begin_transaction() {
+            return Err(SinkError::Connect {
+                details: format!("begin_transaction failed: {e}").into(),
+            });
+        }
+        let delivered = match self.enqueue_progress(write) {
+            Ok(d) => d.await,
+            Err(e) => {
+                self.abort_after_failure();
+                return Err(SinkError::Backpressure {
+                    details: format!("progress record: {e}").into(),
+                });
+            }
+        };
+        if !matches!(delivered, Ok(Ok(_))) {
+            self.abort_after_failure();
+            return Err(SinkError::Backpressure {
+                details: "progress record not delivered".into(),
+            });
+        }
+        match finish_transaction(&ProducerTxn(&self.producer)) {
+            TxnEnd::Committed => Ok(()),
+            TxnEnd::Aborted(reason) => Err(SinkError::Connect {
+                details: format!("progress commit aborted: {reason}").into(),
+            }),
+            TxnEnd::Uncertain { attempts, reason } => {
+                Err(self.progress_uncertain(write, attempts, &reason))
+            }
+        }
     }
 
     /// A record of an Avro batch prepared without waiting: `None` for one
@@ -785,13 +1031,102 @@ impl Sink for KafkaSink {
 
     /// Nothing is buffered after an acknowledged batch: every record of an acknowledged batch had its delivery report (`acks=all`) before `send_batch` returned (and its transaction committed, in transactional mode), and a
     /// barrier is delivered only after every earlier batch was acknowledged.
-    /// This sink keeps no watermark of its own.
+    /// An exactly-once sink moves its committed position into a new snapshot
+    /// generation at its start barrier (a transaction holding only the
+    /// progress record), so later batches order after it across a restart.
     async fn barrier(
         &self,
-        _kind: &deltaforge_core::BarrierKind,
-        _ctx: &deltaforge_core::SinkBatchContext,
+        kind: &deltaforge_core::BarrierKind,
+        ctx: &deltaforge_core::SinkBatchContext,
     ) -> SinkResult<()> {
-        Ok(())
+        use deltaforge_core::{BarrierKind, StartDecision};
+        let (Some(eos), BarrierKind::GenerationStart(_)) = (&self.eos, kind)
+        else {
+            return Ok(());
+        };
+        let start = ctx.durable_watermark.as_deref().ok_or_else(|| {
+            SinkError::Fatal {
+                details: "a generation start barrier without a durable \
+                          position"
+                    .into(),
+            }
+        })?;
+        let previous = eos.committed.lock().expect("committed").clone();
+        match eos.comparator.generation_start(previous.as_deref(), start) {
+            (StartDecision::Already, _) => Ok(()),
+            (StartDecision::Move, Some(recorded)) => {
+                let write = ProgressWrite {
+                    eos,
+                    record: self
+                        .progress_record(ctx.checkpoint.as_bytes(), &recorded),
+                    boundary: ctx.checkpoint.as_bytes(),
+                    watermark: &recorded,
+                    previous,
+                };
+                self.commit_progress_only(&write).await?;
+                *eos.committed.lock().expect("committed") = Some(recorded);
+                Ok(())
+            }
+            _ => Err(SinkError::Fatal {
+                details: format!(
+                    "exactly-once sink {}: the snapshot generation cannot \
+                     start from its committed position",
+                    self.id
+                )
+                .into(),
+            }),
+        }
+    }
+
+    /// An uncertain exactly-once commit is settled by this sink's progress
+    /// record: the position the transaction proposed is there (committed),
+    /// or the position before it still is (not committed). Anything else,
+    /// or a failed read, proves nothing.
+    async fn settle_uncertain(
+        &self,
+        evidence: &deltaforge_core::incident::Evidence,
+    ) -> deltaforge_core::BoundaryOutcome {
+        use deltaforge_core::BoundaryOutcome;
+        use deltaforge_core::incident::EvidenceKey as K;
+        use sha2::Digest as _;
+        let Some(eos) = &self.eos else {
+            return BoundaryOutcome::Unknown;
+        };
+        let (Some(object), Some(expected), Some(content)) = (
+            evidence.text_of(K::ObjectKey),
+            evidence.text_of(K::ExpectedGeneration),
+            evidence.text_of(K::ContentIdentity),
+        ) else {
+            return BoundaryOutcome::Unknown;
+        };
+        if object != format!("{}/{}", eos.topic, eos.key) {
+            return BoundaryOutcome::Unknown;
+        }
+        let last = match crate::kafka_progress::read_last(
+            &self.client_base,
+            &eos.topic,
+            eos.partition,
+            &eos.key,
+            PROGRESS_TIMEOUT,
+        )
+        .await
+        {
+            Ok(last) => last,
+            Err(e) => {
+                warn!(error = %e, "reading the progress record to settle a commit");
+                return BoundaryOutcome::Unknown;
+            }
+        };
+        let found = last
+            .map(|r| hex::encode(sha2::Sha256::digest(&r.watermark)))
+            .unwrap_or_else(|| "genesis".into());
+        if found == content {
+            BoundaryOutcome::Committed
+        } else if found == expected {
+            BoundaryOutcome::Absent
+        } else {
+            BoundaryOutcome::Unknown
+        }
     }
 
     fn id(&self) -> &str {
@@ -867,6 +1202,92 @@ impl Sink for KafkaSink {
         }
     }
 
+    #[instrument(skip_all, fields(sink_id = %self.id, count = events.len()))]
+    async fn send_batch(&self, events: &[Event]) -> SinkResult<BatchResult> {
+        if self.eos.is_some() {
+            return Err(SinkError::Fatal {
+                details: format!(
+                    "exactly-once sink {} received a batch without its source \
+                     position",
+                    self.id
+                )
+                .into(),
+            });
+        }
+        self.deliver(events, None).await.map(|(r, _)| r)
+    }
+
+    /// An exactly-once sink commits each batch with its progress record and
+    /// never commits a source position twice: a batch at or before the last
+    /// committed position is acknowledged without writing (the source
+    /// replays from the lowest sink's position). Batches never straddle that
+    /// position (the coordinator ends a batch there).
+    #[instrument(skip_all, fields(sink_id = %self.id, count = events.len()))]
+    async fn send_batch_with_context(
+        &self,
+        events: &[Event],
+        ctx: &deltaforge_core::SinkBatchContext,
+    ) -> SinkResult<BatchResult> {
+        use deltaforge_core::CheckpointOrder;
+        let Some(eos) = &self.eos else {
+            return self.send_batch(events).await;
+        };
+        let watermark = ctx.durable_watermark.as_deref().ok_or_else(|| {
+            SinkError::Fatal {
+                details: format!(
+                    "exactly-once sink {} needs the source's durable position, \
+                     and this batch has none",
+                    self.id
+                )
+                .into(),
+            }
+        })?;
+        let previous = eos.committed.lock().expect("committed").clone();
+        if let Some(prev) = &previous {
+            match Self::order(eos, watermark, prev) {
+                CheckpointOrder::After => {}
+                CheckpointOrder::Before | CheckpointOrder::Equal => {
+                    counter!(
+                        "deltaforge_sink_exactly_once_skipped_batches_total",
+                        "pipeline" => self.pipeline.clone(),
+                        "sink" => self.id.clone(),
+                    )
+                    .increment(1);
+                    debug!("batch already committed; skipped");
+                    return Ok(BatchResult::ok());
+                }
+                CheckpointOrder::Incomparable => {
+                    return Err(SinkError::Fatal {
+                        details: format!(
+                            "exactly-once sink {}: the batch's source position \
+                             cannot be ordered against the committed one",
+                            self.id
+                        )
+                        .into(),
+                    });
+                }
+            }
+        }
+        let write = ProgressWrite {
+            eos,
+            record: self.progress_record(ctx.checkpoint.as_bytes(), watermark),
+            boundary: ctx.checkpoint.as_bytes(),
+            watermark,
+            previous,
+        };
+        let (result, committed) = self.deliver(events, Some(&write)).await?;
+        if committed {
+            *eos.committed.lock().expect("committed") =
+                Some(watermark.to_vec());
+        }
+        Ok(result)
+    }
+}
+
+impl KafkaSink {
+    /// Deliver a batch (with `progress`, in the transaction that carries
+    /// that progress record; returns whether it committed one).
+    ///
     /// Batch send for Kafka: queue all messages, then await all deliveries.
     ///
     /// This leverages rdkafka's internal batching by:
@@ -876,10 +1297,13 @@ impl Sink for KafkaSink {
     ///
     /// The `linger.ms` setting controls how long rdkafka waits to batch
     /// messages before sending.
-    #[instrument(skip_all, fields(sink_id = %self.id, count = events.len()))]
-    async fn send_batch(&self, events: &[Event]) -> SinkResult<BatchResult> {
+    async fn deliver(
+        &self,
+        events: &[Event],
+        progress: Option<&ProgressWrite<'_>>,
+    ) -> SinkResult<(BatchResult, bool)> {
         if events.is_empty() {
-            return Ok(BatchResult::ok());
+            return Ok((BatchResult::ok(), false));
         }
 
         // Prepare each event (topic, payload, key, headers). Per-event
@@ -1007,9 +1431,21 @@ impl Sink for KafkaSink {
             }
         }
 
+        // The progress record goes last, in the same transaction: it
+        // commits with the batch's records or not at all.
+        if let Some(write) = progress
+            && began
+            && enqueue_error.is_none()
+        {
+            match self.enqueue_progress(write) {
+                Ok(d) => deliveries.push(d),
+                Err(e) => enqueue_error = Some(e),
+            }
+        }
+
         if deliveries.is_empty() && enqueue_error.is_none() {
             // All events failed preparation — nothing to send.
-            return Ok(BatchResult { dlq_failures });
+            return Ok((BatchResult { dlq_failures }, false));
         }
 
         // Await every delivery report (an enqueue that failed fails the
@@ -1050,7 +1486,11 @@ impl Sink for KafkaSink {
                             });
                         }
                         TxnEnd::Uncertain { attempts, reason } => {
-                            return Err(uncertain_commit(attempts, &reason));
+                            return Err(match progress {
+                                Some(w) => self
+                                    .progress_uncertain(w, attempts, &reason),
+                                None => uncertain_commit(attempts, &reason),
+                            });
                         }
                     }
                     counter!(
@@ -1073,7 +1513,7 @@ impl Sink for KafkaSink {
                     transactional = self.transactional,
                     "batch sent to kafka"
                 );
-                Ok(BatchResult { dlq_failures })
+                Ok((BatchResult { dlq_failures }, progress.is_some()))
             }
             Err(e) => {
                 // Abort transaction on delivery failure.
@@ -1500,9 +1940,9 @@ mod txn_end_tests {
 }
 
 /// The error for a commit whose outcome stays unknown: fatal, the checkpoint
-/// is not advanced. Not yet a `sink_ack_uncertain` incident: no read can
-/// settle a Kafka transaction outcome, so it waits for an operator recovery
-/// path (proof-bound replay); until then it is an unclassified failure.
+/// is not advanced. An exactly-once sink wraps it in a `sink_ack_uncertain`
+/// incident that its progress record settles; without a progress record no
+/// read can settle a Kafka transaction outcome.
 fn uncertain_commit(attempts: u32, reason: &str) -> SinkError {
     SinkError::Fatal {
         details: format!(

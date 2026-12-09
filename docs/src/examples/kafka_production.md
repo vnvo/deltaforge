@@ -257,7 +257,7 @@ curl http://localhost:8080/pipelines/orders-to-kafka-prod
 ## Key Concepts Demonstrated
 
 - **SASL/SSL Authentication**: Secure broker connections
-- **Transactional atomic-batch delivery**: transactional producer; consumers use `read_committed` and dedup on event `id` for exactly-once end to end (at-least-once across restart)
+- **Exactly-once delivery**: each batch and its source position commit in one Kafka transaction; `read_committed` consumers see every change once, across restarts
 - **Acknowledgment Modes**: Trade-off between durability and latency
 - **Batching & Compression**: Optimize throughput
 - **Production Tuning**: Real-world configuration patterns

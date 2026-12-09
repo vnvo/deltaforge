@@ -251,6 +251,7 @@ async fn run_pipeline(
             encoding: EncodingCfg::Json,
             required: Some(true),
             exactly_once: None,
+            progress_topic: None,
             // Short timeout so an outage surfaces as a failed delivery quickly.
             send_timeout_secs: Some(4),
             client_conf: HashMap::new(),

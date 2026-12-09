@@ -44,7 +44,7 @@
 ^crates/storage/(src/|Cargo\.toml$)                          ^storage/|^sources/lib-pg$|^runner/(replay_pg_integration|store_gate_cli|store_gate_pg_cli)$
 
 # Sinks.
-^crates/sinks/(src/|Cargo\.toml$)                            ^sinks/|^runner/(s3_e2e_tests|kafka_outage_restart_e2e|incidents_e2e)$
+^crates/sinks/(src/|Cargo\.toml$)                            ^sinks/|^runner/(s3_e2e_tests|kafka_outage_restart_e2e|kafka_exactly_once_e2e|incidents_e2e)$
 
 # Runner.
 ^crates/runner/(src/|Cargo\.toml$)                           ^runner/

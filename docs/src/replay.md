@@ -72,7 +72,8 @@ Content-Type: application/json
   "from_seq": 0,                     // replay journal entries with seq > from_seq
   "through_seq": null,               // optional inclusive upper bound of the historical range
   "encoder_schema_policy": "current",// optional; see Limitations
-  "dry_run": false                   // optional; report the range/targets, deliver nothing
+  "dry_run": false,                  // optional; report the range/targets, deliver nothing
+  "allow_duplicates": false          // optional; required to replay into an exactly-once Kafka sink
 }
 ```
 
@@ -86,9 +87,11 @@ Errors:
 
 | Status | Code | When |
 |--------|------|------|
-| 400 | `BAD_REQUEST` | malformed request: unknown/unsupported encoder policy, invalid range (`through_seq < from_seq`), a selected sink that is not part of the pipeline, an empty target set, a staged sink (not supported), or a replay that would leave the commit quorum unsatisfiable |
+| 400 | `BAD_REQUEST` | malformed request: unknown/unsupported encoder policy, invalid range (`through_seq < from_seq`), a selected sink that is not part of the pipeline, an empty target set, a staged sink (not supported), a replay that would leave the commit quorum unsatisfiable, or an exactly-once Kafka sink selected without `allow_duplicates: true` |
 | 409 | `CONFLICT` | a replay job is already active for this pipeline, or the pipeline changed (stop/restart/reconfigure) during the start |
 | 500 | `INTERNAL_ERROR` | storage or internal failure |
+
+**Exactly-once Kafka sinks.** A replay re-sends history on purpose, so into a Kafka sink with `exactly_once: true` it can only deliver duplicates of what `read_committed` consumers already saw. It is refused unless the request sets `allow_duplicates: true`. The replay is then written under its own `transactional.id` (`deltaforge-{pipeline}-{sink}-replay-{job_id}`), each envelope as one transaction, and never moves the sink's committed position; the job's status shows `allow_duplicates: true`.
 
 ### Get the current job status
 
@@ -108,6 +111,7 @@ Response `200` is the current (or most recent) job, or `null` when none exists:
   "selected_sinks": ["kafka"],
   "staged_sinks": [],
   "dry_run": false,
+  "allow_duplicates": false,
   "created_at_ms": 1750000000000,
   "updated_at_ms": 1750000000500,
   "error": null

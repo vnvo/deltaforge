@@ -259,7 +259,7 @@ DeltaForge keeps all runtime state (checkpoints, schema registry, snapshot progr
 These are documented in full on [Guarantees & Correctness](guarantees.md); the summary:
 
 - **v0.1.0-rc.1: unbounded memory growth under MySQL table-ID churn.** Workloads that can cause sustained table-ID churn should not use this release candidate; see [Known defect in v0.1.0-rc.1](#known-defect-in-v010-rc1-mysql-table-id-churn).
-- **Delivery is at-least-once.** No sink is end-to-end exactly-once. Kafka `exactly_once: true` adds transactional atomic-batch delivery (a `read_committed` consumer never sees a partial batch) but is still at-least-once across a restart. Consumers must dedup on the event `id` for exactly-once end to end.
+- **Delivery is at-least-once, except Kafka with `exactly_once: true`**, which is exactly-once end to end for `read_committed` consumers (see [Guarantees](guarantees.md#what-kafka-exactly-once-guarantees-exactly_once-true)). Consumers of every other sink dedup on the event `id`.
 - **Snapshot to CDC has a bounded at-least-once overlap** - rows committed between the anchor and the snapshot export are delivered by both the snapshot and CDC. Current-state sinks converge; append-only sinks see duplicates.
 - **No cross-table global ordering.** Per-primary-key ordering within a table is guaranteed; different tables may interleave.
 - **No stateful stream processing** (no joins/aggregations/windowing). Do that downstream (Flink, ksqlDB, Kafka Streams).
@@ -284,4 +284,4 @@ Not part of the supported deployment envelope (do not rely on these):
 - Any deployment that requires transport encryption.
 - Authenticated REST API or metrics endpoint (use network controls).
 - Live/dynamic credential rotation as a supported contract (treat rotation as restart-required; dynamic Vault DB credentials are not live).
-- End-to-end exactly-once delivery, deterministic snapshot+replay rebuild, and any feature marked planned on the [Roadmap](roadmap.md).
+- End-to-end exactly-once delivery to sinks other than Kafka, deterministic snapshot+replay rebuild, and any feature marked planned on the [Roadmap](roadmap.md).

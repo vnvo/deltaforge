@@ -423,6 +423,12 @@ fn each_recorded_field_changed_alone_refuses() {
             Box::new(|v| sink(v, "k")["exactly_once"] = true.into()),
         ),
         (
+            "sinks.k.progress_topic",
+            Box::new(|v| {
+                sink(v, "k")["progress_topic"] = "ops.progress".into()
+            }),
+        ),
+        (
             "sinks.k.required",
             Box::new(|v| sink(v, "k")["required"] = false.into()),
         ),
@@ -585,6 +591,10 @@ fn maps_and_defaults_compare_equal_and_lists_keep_order() {
     let b = bind(&edited(MYSQL, |v| {
         sink(v, "k").as_object_mut().unwrap().remove("required");
         sink(v, "k").as_object_mut().unwrap().remove("exactly_once");
+    }));
+    assert!(diff(&base, &b).is_empty(), "{:?}", diff(&base, &b));
+    let b = bind(&edited(MYSQL, |v| {
+        sink(v, "k")["progress_topic"] = "deltaforge.progress".into();
     }));
     assert!(diff(&base, &b).is_empty(), "{:?}", diff(&base, &b));
     // Lists keep their order: processors and Elasticsearch id_fields change

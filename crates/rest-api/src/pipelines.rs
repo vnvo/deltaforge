@@ -339,6 +339,11 @@ pub struct ReplayStartRequest {
     /// Dry-run delivers nothing; reports the range/targets only.
     #[serde(default)]
     pub dry_run: bool,
+    /// Accept deliberate duplicates in exactly-once sinks: the replay is
+    /// written under its own transactional id and never moves the sink's
+    /// committed position. Without it such a replay is refused.
+    #[serde(default)]
+    pub allow_duplicates: bool,
 }
 
 /// Response body for a started replay job.
@@ -358,6 +363,9 @@ pub struct ReplayJobStatus {
     pub selected_sinks: Vec<String>,
     pub staged_sinks: Vec<String>,
     pub dry_run: bool,
+    /// The job delivers deliberate duplicates to exactly-once sinks.
+    #[serde(default)]
+    pub allow_duplicates: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub error: Option<String>,
@@ -1135,6 +1143,7 @@ mod tests {
                 selected_sinks: vec!["kafka".into()],
                 staged_sinks: vec![],
                 dry_run: false,
+                allow_duplicates: false,
                 created_at_ms: 1,
                 updated_at_ms: 2,
                 error: None,

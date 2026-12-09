@@ -358,6 +358,7 @@ async fn start_pipe(
             encoding: EncodingCfg::Json,
             required: Some(true),
             exactly_once: None,
+            progress_topic: None,
             send_timeout_secs: Some(4),
             client_conf: Default::default(),
             secret_refs: Default::default(),
