@@ -2227,10 +2227,10 @@ mod tests {
         }
 
         /// A generation interrupted after its first chunk committed (small
-        /// caps make one table a chunk) is replaced: the next run
-        /// establishes every table exactly once at the new anchor R0', each
-        /// binding R0''s barrier; a baseline of the old generation at R0 does
-        /// not prove the table at R0'.
+        /// caps make one table a chunk) is replaced: the replacement holds
+        /// the sinks' floor, the old anchor R0, so the old generation's
+        /// baseline of `a` proves it there and every other table is
+        /// established exactly once at R0, binding its barrier.
         #[tokio::test]
         #[ignore = "requires docker"]
         async fn an_interrupted_generation_is_replaced_and_proves_each_table_once()
@@ -2252,7 +2252,9 @@ mod tests {
                 run(&st, port, db, &names, SnapshotMode::Initial, &[]).await;
             assert!(res.is_err(), "the injected failure ends the run");
             let (first, _) = timeline(&st, db, "a").await;
-            assert_eq!(baselines(&first).len(), 1, "the first chunk committed");
+            let first = baselines(&first);
+            assert_eq!(first.len(), 1, "the first chunk committed");
+            let r0 = first[0].record.position.clone();
             let (second, _) = timeline(&st, db, "b").await;
             assert!(baselines(&second).is_empty(), "the second never ran");
             reset_hooks();
@@ -2265,6 +2267,11 @@ mod tests {
             for t in &tables {
                 let (table, barriers) = timeline(&st, db, t).await;
                 let anchor = barriers.last().unwrap();
+                assert_eq!(
+                    order_positions(&anchor.record.position, &r0),
+                    CheckpointOrder::Equal,
+                    "{t}: the replacement holds R0"
+                );
                 let at_new: Vec<_> = baselines(&table)
                     .into_iter()
                     .filter(|b| {
@@ -2284,9 +2291,9 @@ mod tests {
                     Kind::Baseline { binds: Some(b), .. } if *b == anchor.capture_id
                 ));
             }
-            // The old generation's baseline of `a` is at R0, before R0'.
+            // The old generation's baseline of `a` is not written again.
             let (a, _) = timeline(&st, db, "a").await;
-            assert_eq!(baselines(&a).len(), 2, "{a:?}");
+            assert_eq!(baselines(&a).len(), 1, "{a:?}");
         }
 
         /// A chunk whose commit acknowledgement is lost resolves through its
