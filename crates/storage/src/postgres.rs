@@ -16,7 +16,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use deadpool_postgres::{Config, Pool, Runtime, tokio_postgres::NoTls};
+use deadpool_postgres::{
+    Config, Hook, HookError, Pool, Runtime, tokio_postgres::NoTls,
+};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
@@ -34,6 +36,41 @@ use crate::{
 const LOG_ALLOCATION_LOCK: i64 = 0x6466_5f6c_6f67; // "df_log"
 
 const LOCK_LOG_SQL: &str = "SELECT pg_advisory_xact_lock($1)";
+
+/// The server ends a store connection that stays this long inside a
+/// transaction without sending anything. The store's transactions send
+/// their statements back to back, so only a stopped or cut-off client hits
+/// it, and its locks (the gate fence's among them) are then released
+/// instead of blocking a store gate takeover for as long as it stays stopped.
+const IDLE_IN_TRANSACTION: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// The settings of each new store connection of a handle fenced on store
+/// gate `epoch` (0: no fence).
+pub(crate) fn session_setup(epoch: u64) -> String {
+    let mut sql = format!(
+        "SET idle_in_transaction_session_timeout = '{}ms'",
+        IDLE_IN_TRANSACTION.as_millis()
+    );
+    if epoch != 0 {
+        sql.push_str(&format!("; SET {GATE_EPOCH_SETTING} = '{epoch}'"));
+    }
+    sql
+}
+
+/// Held (session) while one process runs [`MIGRATIONS`].
+const MIGRATION_LOCK: i64 = 0x6466_5f6d_6967; // "df_mig"
+
+/// The store gate's write fence (`adapters::store_gate`). A connection of a
+/// gate holder carries its epoch in this setting; every write statement then
+/// takes [`GATE_FENCE_LOCK`] shared and fails unless the store's epoch row
+/// still holds that epoch. A takeover writes a higher epoch under the lock
+/// exclusively, so it waits for the old holder's writes in flight, and every
+/// later write of the old holder fails.
+const GATE_EPOCH_SETTING: &str = "deltaforge.gate_epoch";
+/// Spelled out as a literal in the fence functions of [`MIGRATIONS`].
+#[cfg(test)]
+const GATE_FENCE_LOCK: i64 = 0x0064_665f_6761_7465; // "df_gate"
 
 fn now_secs() -> i64 {
     SystemTime::now()
@@ -97,6 +134,53 @@ const MIGRATIONS: &[&str] = &[
         batch_id TEXT PRIMARY KEY, digest BYTEA NOT NULL,
         result BYTEA NOT NULL, committed_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS df_batch_commit_at ON df_batch_commit(committed_at)",
+    "CREATE OR REPLACE FUNCTION df_gate_fence() RETURNS trigger LANGUAGE plpgsql AS $f$
+    DECLARE
+        mine text := current_setting('deltaforge.gate_epoch', true);
+        cur text;
+    BEGIN
+        IF mine IS NULL OR mine = '' THEN
+            RETURN NULL;
+        END IF;
+        IF current_setting('transaction_isolation') <> 'read committed' THEN
+            RAISE EXCEPTION 'store gate fence: a write must run at read committed';
+        END IF;
+        PERFORM pg_advisory_xact_lock_shared(28260057613431909);
+        SELECT convert_from(state, 'UTF8') INTO cur FROM df_slot
+            WHERE ns = 'store_gate' AND key = 'epoch';
+        IF cur IS DISTINCT FROM mine THEN
+            RAISE EXCEPTION 'store gate fenced: this process holds epoch %, the store is at epoch %',
+                mine, coalesce(cur, 'none');
+        END IF;
+        RETURN NULL;
+    END
+    $f$",
+    "CREATE OR REPLACE FUNCTION df_gate_epoch_lock() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+        PERFORM pg_advisory_xact_lock(28260057613431909);
+        RETURN NEW;
+    END
+    $f$",
+    "DO $d$
+    DECLARE t text;
+    BEGIN
+        FOREACH t IN ARRAY ARRAY['df_kv', 'df_log', 'df_log_meta', 'df_slot', 'df_queue', 'df_batch_commit'] LOOP
+            IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'df_gate_fence' AND tgrelid = t::regclass) THEN
+                BEGIN
+                    EXECUTE format('CREATE TRIGGER df_gate_fence BEFORE INSERT OR UPDATE OR DELETE ON %I FOR EACH STATEMENT EXECUTE FUNCTION df_gate_fence()', t);
+                EXCEPTION WHEN duplicate_object THEN NULL;
+                END;
+            END IF;
+        END LOOP;
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'df_gate_epoch' AND tgrelid = 'df_slot'::regclass) THEN
+            BEGIN
+                CREATE TRIGGER df_gate_epoch BEFORE INSERT OR UPDATE ON df_slot FOR EACH ROW
+                    WHEN (NEW.ns = 'store_gate' AND NEW.key = 'epoch') EXECUTE FUNCTION df_gate_epoch_lock();
+            EXCEPTION WHEN duplicate_object THEN NULL;
+            END;
+        END IF;
+    END
+    $d$",
 ];
 
 // Prefix listings compare keys byte-wise (`COLLATE "C"`), whatever the database
@@ -141,16 +225,42 @@ pub struct PostgresStorageBackend {
     _sweep_handle: JoinHandle<()>,
     /// Test-only fault point of `apply_batch` (one shot).
     batch_fault: std::sync::Mutex<Option<BatchFault>>,
+    fence: Arc<GateFence>,
+}
+
+/// This handle's store gate epoch, applied to each pooled connection: a new
+/// connection sets it on creation, and a connection created before the
+/// epoch was set is discarded instead of being reused.
+#[derive(Debug, Default)]
+struct GateFence {
+    /// 0: no fence.
+    epoch: std::sync::atomic::AtomicU64,
+    since: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl GateFence {
+    fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a connection created at `created` predates the current fence.
+    fn stale(&self, created: std::time::Instant) -> bool {
+        self.since
+            .lock()
+            .expect("gate fence")
+            .is_some_and(|since| created < since)
+    }
 }
 
 impl PostgresStorageBackend {
     /// A backend over `pool` for the background commit-marker sweep (no
     /// TTL task of its own).
-    fn marker_sweeper(pool: Pool) -> Self {
+    fn marker_sweeper(pool: Pool, fence: Arc<GateFence>) -> Self {
         Self {
             pool,
             _sweep_handle: tokio::spawn(async {}),
             batch_fault: std::sync::Mutex::new(None),
+            fence,
         }
     }
 }
@@ -176,25 +286,65 @@ impl PostgresStorageBackend {
     pub async fn connect(dsn: &str) -> Result<Arc<Self>> {
         let mut cfg = Config::new();
         cfg.url = Some(dsn.to_string());
+        let fence = Arc::new(GateFence::default());
+        let (on_create, on_recycle) = (Arc::clone(&fence), Arc::clone(&fence));
         let pool = cfg
-            .create_pool(Some(Runtime::Tokio1), NoTls)
+            .builder(NoTls)
+            .map_err(|e| anyhow!("pool config: {e}"))?
+            .runtime(Runtime::Tokio1)
+            .post_create(Hook::async_fn(move |client, _| {
+                let epoch = on_create.epoch();
+                Box::pin(async move {
+                    client
+                        .batch_execute(&session_setup(epoch))
+                        .await
+                        .map_err(HookError::Backend)?;
+                    Ok(())
+                })
+            }))
+            .pre_recycle(Hook::sync_fn(move |_, metrics| {
+                if on_recycle.stale(metrics.created) {
+                    Err(HookError::message(
+                        "the connection predates the store gate fence",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }))
+            .build()
             .map_err(|e| anyhow!("pool create: {e}"))?;
 
         // Run schema migrations: one complete statement at a time (never split a
         // multi-statement blob on ';', which a comment/literal semicolon would break).
+        // One process at a time: two that connect at once (a server and a CLI)
+        // would otherwise race on the same catalog rows.
         let client = pool.get().await.map_err(|e| anyhow!("pool get: {e}"))?;
+        client
+            .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])
+            .await
+            .map_err(|e| anyhow!("schema migration lock: {e}"))?;
+        let mut migrated = Ok(());
         for stmt in MIGRATIONS {
-            client
-                .execute(*stmt, &[])
-                .await
-                .map_err(|e| anyhow!("schema migration: {e}\nSQL: {stmt}"))?;
+            if let Err(e) = client.execute(*stmt, &[]).await {
+                migrated = Err(anyhow!("schema migration: {e}\nSQL: {stmt}"));
+                break;
+            }
         }
+        client
+            .execute("SELECT pg_advisory_unlock($1)", &[&MIGRATION_LOCK])
+            .await
+            .map_err(|e| anyhow!("schema migration unlock: {e}"))?;
+        migrated?;
 
         // TTL sweep every 60s; commit-marker sweep every hour.
         let sweep_pool = pool.clone();
         let marker_pool = pool.clone();
+        let marker_fence = Arc::clone(&fence);
         tokio::spawn(async move {
-            let be = PostgresStorageBackend::marker_sweeper(marker_pool);
+            let be = PostgresStorageBackend::marker_sweeper(
+                marker_pool,
+                marker_fence,
+            );
             let mut interval =
                 tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
@@ -230,6 +380,7 @@ impl PostgresStorageBackend {
             pool,
             _sweep_handle: sweep_handle,
             batch_fault: std::sync::Mutex::new(None),
+            fence,
         }))
     }
 }
@@ -580,6 +731,16 @@ impl PostgresStorageBackend {
 
 #[async_trait]
 impl StorageBackend for PostgresStorageBackend {
+    async fn enable_write_fence(&self, epoch: u64) -> Result<()> {
+        anyhow::ensure!(epoch != 0, "store gate epoch 0 is not a fence");
+        self.fence
+            .epoch
+            .store(epoch, std::sync::atomic::Ordering::SeqCst);
+        *self.fence.since.lock().expect("gate fence") =
+            Some(std::time::Instant::now());
+        Ok(())
+    }
+
     async fn read_batch(
         &self,
         reads: &[BatchRead],
@@ -1735,17 +1896,35 @@ impl StorageBackend for PostgresStorageBackend {
 
 #[cfg(test)]
 mod tests {
+    /// Both fence functions name the gate's lock key, and nothing else does.
+    #[test]
+    fn the_fence_functions_lock_the_gate_key() {
+        let key = super::GATE_FENCE_LOCK.to_string();
+        let using: Vec<_> =
+            MIGRATIONS.iter().filter(|m| m.contains(&key)).collect();
+        assert_eq!(using.len(), 2, "{using:?}");
+        assert!(using[0].contains("pg_advisory_xact_lock_shared"));
+        assert!(using[1].contains("pg_advisory_xact_lock("));
+    }
+
     use super::*;
 
-    /// Regression: every migration must be exactly one statement with no ';'. This
-    /// prevents reintroducing a multi-statement blob parsed by splitting on ';', which
-    /// a comment or literal containing a semicolon would break. Runs without a DB.
+    /// Regression: every migration must be exactly one statement with no ';'
+    /// outside a dollar-quoted function body. This prevents reintroducing a
+    /// multi-statement blob parsed by splitting on ';', which a comment or
+    /// literal containing a semicolon would break. Runs without a DB.
     #[test]
     fn migrations_are_single_statements() {
         assert!(!MIGRATIONS.is_empty());
         for stmt in MIGRATIONS {
+            let outside: String = stmt
+                .split('$')
+                .collect::<Vec<_>>()
+                .chunks(4)
+                .map(|c| c[0])
+                .collect();
             assert!(
-                !stmt.contains(';'),
+                !outside.contains(';'),
                 "migration must be a single statement with no ';': {stmt}"
             );
         }

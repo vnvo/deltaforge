@@ -319,6 +319,9 @@ pub struct SqliteStorageBackend {
     fail_truncate_after_delete: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only fault point of `apply_batch` (one shot).
     batch_fault: Arc<Mutex<Option<BatchFault>>>,
+    /// How a store gate holder proves it is alive: a lock on a file next to
+    /// the database, unless the database is on a network filesystem.
+    liveness: crate::GateLiveness,
 }
 
 impl SqliteStorageBackend {
@@ -333,6 +336,7 @@ impl SqliteStorageBackend {
                 std::sync::atomic::AtomicBool::new(false),
             ),
             batch_fault: Arc::new(Mutex::new(None)),
+            liveness: crate::GateLiveness::Lease { reason: None },
         }
     }
 }
@@ -442,6 +446,29 @@ impl SqliteStorageBackend {
         Self::init(conn, None)
     }
 
+    /// The store gate liveness of a database at `path`: a lock on
+    /// `<path>.gate`, or a lease where a lock cannot be trusted.
+    fn liveness_at(path: &Path) -> crate::GateLiveness {
+        match filesystem_kind(path) {
+            Ok(None) => {
+                let mut lock = path.as_os_str().to_owned();
+                lock.push(".gate");
+                crate::GateLiveness::Lock(lock.into())
+            }
+            Ok(Some(kind)) => crate::GateLiveness::Lease {
+                reason: Some(format!(
+                    "the store is on a network filesystem ({kind}), where a \
+                     file lock cannot be trusted"
+                )),
+            },
+            Err(e) => crate::GateLiveness::Lease {
+                reason: Some(format!(
+                    "the store's filesystem could not be identified ({e})"
+                )),
+            },
+        }
+    }
+
     /// `checkpoint`: the database file, whose WAL a background thread
     /// checkpoints (none in memory).
     fn init(conn: Connection, checkpoint: Option<&Path>) -> Result<Arc<Self>> {
@@ -510,7 +537,26 @@ impl SqliteStorageBackend {
                 std::sync::atomic::AtomicBool::new(false),
             ),
             batch_fault: Arc::new(Mutex::new(None)),
+            liveness: match checkpoint {
+                Some(path) => Self::liveness_at(path),
+                None => crate::GateLiveness::Lease { reason: None },
+            },
         }))
+    }
+
+    /// A file store that behaves as if it were on a network filesystem: its
+    /// store gate uses a lease and fences writes.
+    #[cfg(test)]
+    pub(crate) fn open_as_network_fs(
+        path: impl AsRef<Path>,
+    ) -> Result<Arc<Self>> {
+        let Ok(mut be) = Arc::try_unwrap(Self::open(path)?) else {
+            unreachable!("a new store has one owner");
+        };
+        be.liveness = crate::GateLiveness::Lease {
+            reason: Some("test: as if on a network filesystem".into()),
+        };
+        Ok(Arc::new(be))
     }
 
     /// Test hook: force `log_truncate` to fail after the delete + horizon update but
@@ -552,6 +598,70 @@ fn slot_list_sql(lower: bool, upper: bool, after: bool) -> String {
         sql.push_str(" AND key > ?");
     }
     sql.push_str(" ORDER BY key ASC LIMIT ?");
+    sql
+}
+
+/// The kind of network filesystem `path` is on, if it is on one: there a
+/// file lock is emulated or advisory between hosts, and cannot prove that
+/// its holder is the only writer.
+fn filesystem_kind(path: &Path) -> std::io::Result<Option<&'static str>> {
+    #[cfg(target_os = "linux")]
+    {
+        let magic = rustix::fs::statfs(path)?.f_type as i64;
+        Ok(network_filesystem(magic))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// The network or cluster filesystem with this `statfs` magic number.
+fn network_filesystem(magic: i64) -> Option<&'static str> {
+    Some(match magic as u32 {
+        0x6969 => "nfs",
+        0x517b => "smb",
+        0xff53_4d42 => "cifs",
+        0xfe53_4d42 => "smb2",
+        0x6573_5546 => "fuse",
+        0x0102_1997 => "9p",
+        0x00c3_6400 => "ceph",
+        0x5346_414f => "afs",
+        0x0116_1970 => "gfs2",
+        0x7461_636f => "ocfs2",
+        _ => return None,
+    })
+}
+
+/// Triggers that fail every write of this connection once the store's gate
+/// epoch is no longer `epoch` (`adapters::store_gate`). SQLite runs one
+/// writer at a time, so the check and the write are atomic with a takeover.
+fn write_fence_sql(epoch: u64) -> String {
+    let mut sql = format!(
+        "CREATE TEMP TABLE IF NOT EXISTS df_gate_fence(epoch INTEGER NOT NULL);
+         DELETE FROM temp.df_gate_fence;
+         INSERT INTO temp.df_gate_fence VALUES({epoch});"
+    );
+    for table in [
+        "df_kv",
+        "df_log",
+        "df_log_meta",
+        "df_slot",
+        "df_queue",
+        "df_batch_commit",
+    ] {
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            sql.push_str(&format!(
+                "CREATE TEMP TRIGGER IF NOT EXISTS df_gate_fence_{table}_{op}
+                 BEFORE {op} ON main.{table}
+                 WHEN (SELECT epoch FROM temp.df_gate_fence) IS NOT
+                      (SELECT CAST(CAST(state AS TEXT) AS INTEGER) FROM main.df_slot
+                       WHERE ns = 'store_gate' AND key = 'epoch')
+                 BEGIN SELECT RAISE(ABORT, 'store gate fenced: another holder took the store'); END;"
+            ));
+        }
+    }
     sql
 }
 
@@ -613,6 +723,19 @@ impl SqliteStorageBackend {
 
 #[async_trait]
 impl StorageBackend for SqliteStorageBackend {
+    fn gate_liveness(&self) -> crate::GateLiveness {
+        self.liveness.clone()
+    }
+
+    async fn enable_write_fence(&self, epoch: u64) -> Result<()> {
+        // A lock proves the holder is the only writer; no fence needed.
+        if matches!(self.liveness, crate::GateLiveness::Lock(_)) {
+            return Ok(());
+        }
+        let sql = write_fence_sql(epoch);
+        db!(self, move |conn: &Connection| Ok(conn.execute_batch(&sql)?))
+    }
+
     async fn read_batch(
         &self,
         reads: &[BatchRead],
@@ -1646,6 +1769,32 @@ fn query_log(
 
 #[cfg(test)]
 mod tests {
+    /// Network and cluster filesystems are recognised; local ones are not.
+    #[test]
+    fn network_filesystems_are_recognised() {
+        assert_eq!(super::network_filesystem(0x6969), Some("nfs"));
+        assert_eq!(super::network_filesystem(0xff53_4d42), Some("cifs"));
+        assert_eq!(super::network_filesystem(0x6573_5546), Some("fuse"));
+        for local in [0xef53_i64, 0x5846_5342, 0x9123_683e, 0x0102_1994] {
+            assert_eq!(super::network_filesystem(local), None, "{local:#x}");
+        }
+    }
+
+    /// A store on a local disk uses a lock file next to the database.
+    #[test]
+    fn a_local_store_gate_uses_a_lock_file() {
+        let dir = std::env::temp_dir()
+            .join(format!("gate_lock_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("store.db");
+        std::fs::write(&db, b"").unwrap();
+        assert_eq!(
+            super::SqliteStorageBackend::liveness_at(&db),
+            crate::GateLiveness::Lock(dir.join("store.db.gate"))
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
     use crate::LogTruncateRequest;
 

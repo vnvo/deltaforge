@@ -559,19 +559,21 @@ async fn main() -> Result<()> {
 
     // ── Store gate ────────────────────────────────────────────────────────────
     // Held from before any schema access until every pipeline has stopped, so
-    // the schema migration can never write while this server runs. A crash
-    // leaves it held until `deltaforge store-gate break`.
+    // the schema migration can never write while this server runs. After a
+    // crash the next start takes it over without an operator: at once on a
+    // local SQLite store, after the lease time otherwise.
     hold_startup_for_test("before-gate", &shutdown).await;
     if shutdown.is_cancelled() {
         info!("shutdown requested before startup; exiting");
         return Ok(());
     }
-    let gate = storage::adapters::store_gate::acquire(
+    let mut gate = storage::adapters::store_gate::acquire(
         &backend,
         storage::adapters::store_gate::GateRole::Server,
     )
     .await
     .context("acquire the store gate")?;
+    gate.keep_alive(runner::store_gate_lost);
     info!(holder = %gate.holder(), "store gate acquired");
 
     let mut manager_slot = None;

@@ -361,6 +361,20 @@ pub trait StorageBackend: Send + Sync + std::fmt::Debug {
         Ok(0)
     }
 
+    /// How a holder of this store's gate proves it is alive
+    /// ([`adapters::store_gate`]). The default is a lease.
+    fn gate_liveness(&self) -> GateLiveness {
+        GateLiveness::Lease { reason: None }
+    }
+
+    /// Fence every later state write through this handle on store gate
+    /// `epoch`: once another holder has taken the gate (a higher epoch), each
+    /// write fails in the store, atomically with the takeover. The default
+    /// has no fence (a store only this process can reach).
+    async fn enable_write_fence(&self, _epoch: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// The entry stored under `capture_id` in `(ns, key)`, if any.
     async fn log_find_capture(
         &self,
@@ -382,6 +396,19 @@ pub trait StorageBackend: Send + Sync + std::fmt::Debug {
             }
         }
     }
+}
+
+/// How a store gate holder proves it is alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateLiveness {
+    /// An exclusive lock on this file for the holder's lifetime. The kernel
+    /// releases it when the holder dies, however it dies, and a paused holder
+    /// keeps it.
+    Lock(std::path::PathBuf),
+    /// Renewals that the next holder observes; a holder that stops renewing
+    /// is taken over after its lease time. `reason` says why a store that
+    /// could use a lock does not.
+    Lease { reason: Option<String> },
 }
 
 // ---- atomic batches ---------------------------------------------------------

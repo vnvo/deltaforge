@@ -1,8 +1,9 @@
 //! Process-level checks of the store gate through the real `deltaforge` binary
-//! on a SQLite store: the server refuses to start while the gate is held,
-//! holds it while running, releases it on a clean (SIGTERM) shutdown and keeps
-//! it after a crash (SIGKILL) until an explicit break; the schema migration
-//! apply is gated the same way and a dry run takes no gate.
+//! on a SQLite store: the server holds it while running and releases it on a
+//! clean (SIGTERM) shutdown; after a crash (SIGKILL) the next start takes it
+//! over at once, while a running or paused server keeps any other out; the
+//! schema migration apply is gated the same way and a dry run takes no gate.
+//! The PostgreSQL cases are in `store_gate_pg_cli.rs`.
 #![cfg(unix)]
 
 use std::path::Path;
@@ -95,7 +96,7 @@ fn signal(child: &Child, sig: &str) {
 }
 
 #[tokio::test]
-async fn server_holds_the_gate_and_releases_it_only_on_clean_shutdown() {
+async fn server_holds_the_gate_and_a_crashed_one_is_taken_over_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("df.db");
     let b = backend(&db);
@@ -119,36 +120,59 @@ async fn server_holds_the_gate_and_releases_it_only_on_clean_shutdown() {
     assert!(wait_exit(&mut server).success(), "clean shutdown exits 0");
     assert_eq!(store_gate::status(&b).await.unwrap(), GateState::Unlocked);
 
-    // A crash keeps the gate held.
+    // A crash leaves the record held, but proves its holder gone: the next
+    // start takes over at once, with no operator step.
     let mut server = start_server(&db);
     wait_for_server_gate(&b, server.id()).await;
     signal(&server, "-KILL");
     wait_exit(&mut server);
-    let GateState::Held(holder) = store_gate::status(&b).await.unwrap() else {
-        panic!("a crashed server must leave the gate held");
+    let GateState::Held(crashed) = store_gate::status(&b).await.unwrap() else {
+        panic!("a crashed server leaves its record");
     };
-
-    // A new server refuses to start, naming the holder and the break command.
-    let refused = start_server(&db).wait_with_output().unwrap();
-    assert!(!refused.status.success());
-    let msg = text(&refused);
-    assert!(msg.contains(&holder.owner_id), "{msg}");
-    assert!(msg.contains("store-gate break --owner"), "{msg}");
-
-    // Status reports it; a wrong owner does not break it; the right one does.
     let status = run(&db, &["store-gate", "status", "--json"]);
     assert!(status.status.success());
     let v: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(v["state"], "held");
-    assert_eq!(v["holder"]["owner_id"], holder.owner_id.as_str());
+    assert_eq!(v["holder"]["owner_id"], crashed.owner_id.as_str());
     assert_eq!(v["holder"]["role"], "server");
+    assert_eq!(v["holder"]["liveness"], "lock");
+
+    let started = Instant::now();
+    let mut server = start_server(&db);
+    wait_for_server_gate(&b, server.id()).await;
+    assert!(started.elapsed() < Duration::from_secs(30));
+    let GateState::Held(next) = store_gate::status(&b).await.unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(next.epoch, crashed.epoch + 1);
+
+    // While it runs, and while it is paused, nobody else gets in; the
+    // refusal names the running holder.
+    for pause in [false, true] {
+        if pause {
+            signal(&server, "-STOP");
+        }
+        let refused = start_server(&db).wait_with_output().unwrap();
+        assert!(!refused.status.success());
+        let msg = text(&refused);
+        assert!(msg.contains("in use by another running"), "{msg}");
+        assert!(msg.contains(&next.owner_id), "{msg}");
+        if pause {
+            signal(&server, "-CONT");
+        }
+    }
+
+    // The manual break stays for holders the product cannot judge: a wrong
+    // owner changes nothing, the right one releases the record.
+    signal(&server, "-KILL");
+    wait_exit(&mut server);
     assert!(
         !run(&db, &["store-gate", "break", "--owner", "someone-else"])
             .status
             .success()
     );
     assert!(
-        run(&db, &["store-gate", "break", "--owner", &holder.owner_id])
+        run(&db, &["store-gate", "break", "--owner", &next.owner_id])
             .status
             .success()
     );

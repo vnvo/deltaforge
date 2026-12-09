@@ -39,3 +39,20 @@ pub use coordinator::{
 pub use pipeline_manager::PipelineManager;
 pub use schema_api::SchemaApi;
 pub use sensing_api::SensingApi;
+
+/// Exit status of a process that lost the store gate: another holder took
+/// the store, or this one could not prove in time that it still holds it.
+pub const EXIT_STORE_GATE_LOST: i32 = 75;
+
+/// Stop this process at once after losing the store gate. No graceful
+/// shutdown: it would write state the new holder owns (the store fences
+/// those writes, and stopping keeps destinations from receiving more). The
+/// supervisor's restart goes through a normal acquisition.
+pub fn store_gate_lost(reason: String) {
+    tracing::error!(
+        reason,
+        exit_status = EXIT_STORE_GATE_LOST,
+        "lost the store gate; stopping at once"
+    );
+    std::process::exit(EXIT_STORE_GATE_LOST);
+}

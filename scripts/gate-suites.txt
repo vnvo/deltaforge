@@ -21,6 +21,7 @@
 serial-pg  storage/lib-pg                   -p storage --lib -- --include-ignored --test-threads=1 pg_
 serial     storage/pg_statement_counts      -p storage --test pg_statement_counts
 serial-pg  runner/replay_pg_integration     -p runner --test replay_pg_integration
+serial-pg  runner/store_gate_pg_cli         -p runner --test store_gate_pg_cli
 serial-pg  sources/lib-pg                   -p sources --lib -- --include-ignored --test-threads=1 pg_queue_
 
 # Timing-sensitive or fixed-port suites

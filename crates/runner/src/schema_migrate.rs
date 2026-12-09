@@ -255,8 +255,13 @@ pub async fn gate_status(backend: ArcStorageBackend, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `store-gate break --owner <id>`: release a gate left by a crashed process.
+/// `store-gate break --owner <id>`: release a gate whose holder the product
+/// cannot judge. A crashed server needs none: the next start takes over.
 pub async fn gate_break(backend: ArcStorageBackend, owner: &str) -> Result<()> {
+    eprintln!(
+        "note: a server that crashed is taken over by the next start without \
+         a break; break only a holder that a start reports it cannot judge"
+    );
     let released = store_gate::break_gate(&backend, owner).await?;
     println!("store gate released (was held by {released})");
     Ok(())

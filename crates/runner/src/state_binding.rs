@@ -952,12 +952,13 @@ pub async fn adopt_apply(
     expected: &str,
     actor: &str,
 ) -> Result<AdoptPlan> {
-    let gate = storage::adapters::store_gate::acquire(
+    let mut gate = storage::adapters::store_gate::acquire(
         backend,
         storage::adapters::store_gate::GateRole::Server,
     )
     .await
     .context("acquire the store gate (stop the DeltaForge server first)")?;
+    gate.keep_alive(crate::store_gate_lost);
     let result = async {
         let plan = adopt_plan(backend, external, spec).await?;
         if plan.proof != expected {
