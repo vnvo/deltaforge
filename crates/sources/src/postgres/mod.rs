@@ -1212,72 +1212,9 @@ impl PostgresSource {
 
         // 2. The slot anchor, on one timeline of this server, with the
         // continuity stamp of that history.
-        let facts = |what: &'static str| async move {
-            let (client, conn) = tokio_postgres::connect(
-                self.dsn.expose(),
-                tokio_postgres::NoTls,
-            )
-            .await
-            .map_err(|e| SourceError::Connect {
-                details: format!("{what}: {e}").into(),
-            })?;
-            let task = tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let facts = postgres_continuity::anchor_facts(&client).await;
-            task.abort();
-            facts.map_err(SourceError::Other)
-        };
-        let before = facts("snapshot anchor").await?;
-        let anchor_lsn = prepare_snapshot_slot_anchor(
-            self.dsn.expose(),
-            &self.slot,
-            &self.pipeline,
-            &self.id,
-            chkpt_store,
-            &self.backend,
-            control.generation,
-        )
-        .await?;
-        let after = facts("snapshot anchor").await?;
-        let record = postgres_continuity::load_record(&self.backend, &self.id)
-            .await
-            .map_err(other)?;
-        let stream_position = match chkpt_store.get_raw(&self.id).await {
-            Ok(Some(raw)) => match classify_pg_checkpoint(&raw) {
-                Ok(
-                    PgResumePosition::Stream(cp)
-                    | PgResumePosition::Progress(cp),
-                ) => Some(cp.chain.is_some()),
-                _ => None,
-            },
-            Ok(None) => None,
-            Err(e) => {
-                return Err(SourceError::Checkpoint {
-                    details: format!("read the resume checkpoint: {e}").into(),
-                });
-            }
-        };
-        let (stamp, new_record) = postgres_continuity::anchor_stamp(
-            record.as_ref(),
-            before,
-            after,
-            stream_position,
-            &postgres_continuity::new_chain_id(),
-        )
-        .map_err(|why| SourceError::Incompatible {
-            details: format!(
-                "source {}: the snapshot anchor's continuity: {why}",
-                self.id
-            )
-            .into(),
-        })?;
-        if let Some(r) = &new_record {
-            postgres_continuity::store_record(&self.backend, &self.id, r)
-                .await
-                .map_err(other)?;
-        }
-        let anchor = PgAnchor::new(anchor_lsn, Some(&stamp));
+        let (anchor_lsn, anchor) = self
+            .generation_anchor(version, &control, queue, chkpt_store, true)
+            .await?;
 
         // 3. The plan, page by page.
         let plan = self.plan_generation(loader, version, &control).await?;
@@ -1634,26 +1571,23 @@ impl PostgresSource {
         ))
     }
 
-    /// Start online generation `control`: the slot anchor (where its
-    /// stream starts) with its continuity stamp, the paged plan, the seal,
-    /// and the start barrier. No read view is held: the rows are read in
-    /// chunks while the stream runs.
-    #[allow(clippy::too_many_arguments)]
-    async fn start_chunked_generation(
+    /// The anchor of generation `control` (allocated at `version`): on one
+    /// timeline of this server, with the continuity stamp of that history.
+    /// A generation holding its sinks' floor keeps the owned slot and starts
+    /// its stream there, so a change after it (a delete above all) reaches
+    /// them; a slot that no longer streams from the floor blocks it.
+    /// Otherwise the slot's consistent point, the slot created (or
+    /// re-anchored) now. `progress_streams`: a progress resume position
+    /// counts as a stream position.
+    async fn generation_anchor(
         &self,
         version: u64,
-        control: crate::snapshot_queue::GenerationControl,
-        inputs: &PgGenerationInputs,
-        loader: &PostgresSchemaLoader,
+        control: &crate::snapshot_queue::GenerationControl,
+        queue: &crate::snapshot_queue::QueueStore,
         chkpt_store: &Arc<dyn CheckpointStore>,
-        tx: &mpsc::Sender<SourceItem>,
-        cancel: &CancellationToken,
-    ) -> SourceResult<ChunkedPrep> {
+        progress_streams: bool,
+    ) -> SourceResult<(Lsn, PgAnchor)> {
         let other = |e: anyhow::Error| SourceError::Other(e);
-        let queue = &inputs.queue;
-        let run = format!("{:032x}", rand::random::<u128>());
-        let permits = self.chunked_permits(cancel).await?;
-
         let facts = |what: &'static str| async move {
             let (client, conn) = tokio_postgres::connect(
                 self.dsn.expose(),
@@ -1671,16 +1605,55 @@ impl PostgresSource {
             facts.map_err(SourceError::Other)
         };
         let before = facts("snapshot anchor").await?;
-        let anchor_lsn = prepare_snapshot_slot_anchor(
-            self.dsn.expose(),
-            &self.slot,
-            &self.pipeline,
-            &self.id,
-            chkpt_store,
-            &self.backend,
-            control.generation,
-        )
-        .await?;
+        // A generation holding its sinks' floor keeps the owned slot and
+        // starts its stream there, so a change after it (a delete above
+        // all) reaches them after the copy; the read view is exported after
+        // it as always. A slot that no longer streams from the floor blocks
+        // the generation.
+        let floor = control.floor.as_ref().and_then(pg_anchor_of);
+        let incidents = self.incidents();
+        let block = |class: &'static str| {
+            crate::snapshot_driver::block_floor(
+                queue,
+                &incidents,
+                &self.id,
+                control.generation,
+                version,
+                class,
+            )
+        };
+        let anchor_lsn = match &floor {
+            Some(f) => {
+                let Ok(at) = Lsn::parse(&f.lsn) else {
+                    return Err(block("sinks_position_incomparable").await);
+                };
+                match postgres_slot_owner::hold_snapshot_slot(
+                    self.dsn.expose(),
+                    &self.slot,
+                    &self.pipeline,
+                    &self.id,
+                    chkpt_store,
+                    at,
+                )
+                .await?
+                {
+                    Ok(at) => at,
+                    Err(class) => return Err(block(class).await),
+                }
+            }
+            None => {
+                prepare_snapshot_slot_anchor(
+                    self.dsn.expose(),
+                    &self.slot,
+                    &self.pipeline,
+                    &self.id,
+                    chkpt_store,
+                    &self.backend,
+                    control.generation,
+                )
+                .await?
+            }
+        };
         let after = facts("snapshot anchor").await?;
         let record = postgres_continuity::load_record(&self.backend, &self.id)
             .await
@@ -1688,6 +1661,9 @@ impl PostgresSource {
         let stream_position = match chkpt_store.get_raw(&self.id).await {
             Ok(Some(raw)) => match classify_pg_checkpoint(&raw) {
                 Ok(PgResumePosition::Stream(cp)) => Some(cp.chain.is_some()),
+                Ok(PgResumePosition::Progress(cp)) if progress_streams => {
+                    Some(cp.chain.is_some())
+                }
                 _ => None,
             },
             Ok(None) => None,
@@ -1716,7 +1692,45 @@ impl PostgresSource {
                 .await
                 .map_err(other)?;
         }
-        let anchor = PgAnchor::new(anchor_lsn, Some(&stamp));
+        // A floor read on another history of the server cannot start this
+        // generation's stream.
+        if let Some(f) = &floor
+            && f.chain.is_some()
+            && (f.timeline, f.chain.as_deref(), f.transition)
+                != (
+                    Some(stamp.timeline),
+                    Some(stamp.chain_id.as_str()),
+                    Some(stamp.transition),
+                )
+        {
+            return Err(block("sinks_position_incomparable").await);
+        }
+        Ok((anchor_lsn, PgAnchor::new(anchor_lsn, Some(&stamp))))
+    }
+
+    /// Start online generation `control`: the slot anchor (where its
+    /// stream starts) with its continuity stamp, the paged plan, the seal,
+    /// and the start barrier. No read view is held: the rows are read in
+    /// chunks while the stream runs.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_chunked_generation(
+        &self,
+        version: u64,
+        control: crate::snapshot_queue::GenerationControl,
+        inputs: &PgGenerationInputs,
+        loader: &PostgresSchemaLoader,
+        chkpt_store: &Arc<dyn CheckpointStore>,
+        tx: &mpsc::Sender<SourceItem>,
+        cancel: &CancellationToken,
+    ) -> SourceResult<ChunkedPrep> {
+        let other = |e: anyhow::Error| SourceError::Other(e);
+        let queue = &inputs.queue;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let permits = self.chunked_permits(cancel).await?;
+
+        let (anchor_lsn, anchor) = self
+            .generation_anchor(version, &control, queue, chkpt_store, false)
+            .await?;
 
         let plan = self.plan_generation(loader, version, &control).await?;
         let (version, control) = queue
@@ -3340,6 +3354,24 @@ impl crate::snapshot_position::EngineOrder for PgOrder {
 
     fn unmarked_completion_at_anchor(&self) -> bool {
         true
+    }
+
+    fn anchor_stream(&self, anchor: &PgAnchor) -> Vec<u8> {
+        anchor.as_checkpoint()
+    }
+
+    fn stream_engine_anchor(
+        &self,
+        stream: &[u8],
+    ) -> Option<crate::snapshot_queue::EngineAnchor> {
+        let cp = serde_json::from_slice::<PostgresCheckpoint>(stream).ok()?;
+        Lsn::parse(&cp.lsn).ok()?;
+        Some(crate::snapshot_queue::EngineAnchor::Postgres {
+            lsn: cp.lsn,
+            timeline: cp.timeline,
+            chain: cp.chain,
+            transition: cp.transition,
+        })
     }
 
     fn bare_legacy(&self, raw: &[u8]) -> Option<PgAnchor> {

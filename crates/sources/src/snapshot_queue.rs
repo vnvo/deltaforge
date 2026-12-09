@@ -303,6 +303,14 @@ pub struct GenerationControl {
         skip_serializing_if = "GenerationStrategy::is_point_in_time"
     )]
     pub strategy: GenerationStrategy,
+    /// The lowest stream position the cohort's sinks held when the
+    /// generation was allocated (an earlier generation's anchor for a sink
+    /// inside it). A point-in-time generation's stream starts there, so a
+    /// change the sinks hold an older state of (a delete above all) is
+    /// streamed after the copy. `None`: no sink held a position, or an
+    /// authorized full refresh (recovery, legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<EngineAnchor>,
 }
 
 /// See [`GenerationControl::strategy`].
@@ -368,6 +376,7 @@ pub fn recovery_successor(
         replaced: Some(control.generation),
         allocation: Some(AllocationMark::Recovery),
         strategy: GenerationStrategy::PointInTime,
+        floor: None,
     }
 }
 
@@ -400,6 +409,7 @@ pub fn recovery_first(
         replaced: None,
         allocation: Some(AllocationMark::Recovery),
         strategy: GenerationStrategy::PointInTime,
+        floor: None,
     }
 }
 
@@ -629,6 +639,19 @@ impl QueueStore {
         config_fingerprint: &str,
         policy: PolicySnapshot,
     ) -> Result<(u64, GenerationControl)> {
+        self.allocate_first_held(lineage, config_fingerprint, policy, None)
+            .await
+    }
+
+    /// [`QueueStore::allocate_first`] holding `floor`
+    /// ([`GenerationControl::floor`]).
+    pub async fn allocate_first_held(
+        &self,
+        lineage: PersistedLineage,
+        config_fingerprint: &str,
+        policy: PolicySnapshot,
+        floor: Option<EngineAnchor>,
+    ) -> Result<(u64, GenerationControl)> {
         policy.validate().map_err(QueueError::InvalidPolicy)?;
         let control = GenerationControl {
             record_format: RECORD_FORMAT,
@@ -651,6 +674,7 @@ impl QueueStore {
             replaced: None,
             allocation: None,
             strategy: GenerationStrategy::PointInTime,
+            floor,
         };
         let version = self.create(&control).await?;
         Ok((version, control))
@@ -673,6 +697,31 @@ impl QueueStore {
         config_fingerprint: &str,
         policy: PolicySnapshot,
         by_recovery: bool,
+    ) -> Result<(u64, GenerationControl)> {
+        self.replace_held(
+            stored,
+            lineage,
+            config_fingerprint,
+            policy,
+            by_recovery,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`QueueStore::replace`] holding `floor`
+    /// ([`GenerationControl::floor`]), marked `allocation`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_held(
+        &self,
+        stored: &Stored,
+        lineage: &PersistedLineage,
+        config_fingerprint: &str,
+        policy: PolicySnapshot,
+        by_recovery: bool,
+        floor: Option<EngineAnchor>,
+        allocation: Option<AllocationMark>,
     ) -> Result<(u64, GenerationControl)> {
         policy.validate().map_err(QueueError::InvalidPolicy)?;
         let (version, next) = match stored {
@@ -717,8 +766,9 @@ impl QueueStore {
                         blocked: None,
                         adoption: Adoption::Pending,
                         replaced: Some(control.generation),
-                        allocation: None,
+                        allocation,
                         strategy: GenerationStrategy::PointInTime,
+                        floor: floor.clone(),
                     },
                 )
             }
@@ -751,6 +801,7 @@ impl QueueStore {
                         replaced: Some(record.generation),
                         allocation: None,
                         strategy: GenerationStrategy::PointInTime,
+                        floor,
                     },
                 )
             }
@@ -805,6 +856,7 @@ impl QueueStore {
             replaced: None,
             allocation: None,
             strategy: GenerationStrategy::PointInTime,
+            floor: None,
         };
         let version = self.cas(*version, &control).await?;
         Ok((version, control))

@@ -374,6 +374,19 @@ A DDL of a planned table after the anchor makes its worker's read fail
 lost and copied again in full at the next start. No row of the changed table
 is published.
 
+**After an interrupted snapshot, or with `snapshot.mode: always`,** the sinks
+already hold a position (with either strategy; an online snapshot's chunks are
+then read once the stream has passed them). The workers still open at E0, but the anchor recorded
+for the generation, where its stream continues, is the lowest position the sinks
+hold (for a sink inside the interrupted snapshot, that snapshot's anchor). Every
+transaction after it is streamed after the copy, so a row the sinks hold that the
+source deleted since is deleted at them too; changes between that position and
+E0 arrive in the copy and again in the stream. The server must still have them:
+the position's binlog file present and `gtid_purged` within its GTID set, on the
+same server. Otherwise the generation is blocked before any row
+(`snapshot_anchor_unavailable`, class `sinks_position_purged`; see
+[Restarts](../snapshots.md#restarts)).
+
 Opening the workers is bounded by `snapshot.anchor_timeout_secs` (default
 10 s; `lock_timeout_secs` is the earlier name, still accepted).
 

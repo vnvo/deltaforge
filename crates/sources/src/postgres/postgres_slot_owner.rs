@@ -487,6 +487,70 @@ pub async fn prepare_snapshot_slot_anchor(
     }
 }
 
+/// Keep the owned slot for a generation whose stream starts at `floor`, the
+/// position its sinks hold (`GenerationControl::floor`), instead of
+/// creating it again at a later consistent point: `Ok(Ok(floor))` when the
+/// slot still streams every change after it, `Ok(Err(class))` when it does
+/// not (the slot is gone or lost, or it confirmed past the floor). An
+/// active or not provably owned slot is refused as
+/// [`prepare_snapshot_slot_anchor`] refuses it.
+pub async fn hold_snapshot_slot(
+    dsn: &str,
+    slot: &str,
+    pipeline: &str,
+    source_id: &str,
+    chkpt: &Arc<dyn CheckpointStore>,
+    floor: Lsn,
+) -> Result<std::result::Result<Lsn, &'static str>, SourceError> {
+    let client = connect(dsn).await.map_err(|e| SourceError::Connect {
+        details: e.to_string().into(),
+    })?;
+    let id = fetch_identity(&client).await.map_err(SourceError::Other)?;
+    let row = client
+        .query_opt(
+            "SELECT active, confirmed_flush_lsn::text, wal_status \
+             FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot],
+        )
+        .await
+        .map_err(|e| SourceError::Other(e.into()))?;
+    let Some(row) = row else {
+        return Ok(Err("sinks_position_purged"));
+    };
+    let active: bool = row.get(0);
+    let owned = load_owner(chkpt, source_id)
+        .await
+        .map(|rec| ownership_proven(&rec, source_id, pipeline, slot, &id))
+        .unwrap_or(false);
+    if active || !owned {
+        let why = if active {
+            "the slot is active (in use by another consumer or session)"
+        } else {
+            "DeltaForge cannot prove exclusive ownership of it (no or \
+             mismatched/partial ownership record)"
+        };
+        return Err(fail_closed(format!(
+            "replication slot '{slot}' already exists and {why}. Refusing \
+             to snapshot to avoid corrupting another consumer or losing \
+             data. Remediation: confirm no other consumer uses it, then \
+             drop it (SELECT pg_drop_replication_slot('{slot}')) and \
+             restart; or set snapshot mode to 'never' to stream from the \
+             current position without an initial load."
+        )));
+    }
+    let confirmed = row
+        .get::<_, Option<String>>(1)
+        .and_then(|l| Lsn::parse(&l).ok());
+    let lost = row.get::<_, Option<String>>(2).as_deref() == Some("lost");
+    Ok(match confirmed {
+        Some(c) if !lost && c <= floor => {
+            info!(source_id, slot, %floor, confirmed = %c, "kept the owned slot: the snapshot's stream starts at the position its sinks hold");
+            Ok(floor)
+        }
+        _ => Err("sinks_position_purged"),
+    })
+}
+
 /// The ownership record's bytes, its digest, and its lifecycle.
 async fn owner_state(
     chkpt: &Arc<dyn CheckpointStore>,

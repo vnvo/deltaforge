@@ -873,6 +873,65 @@ async fn open_workers(
     Ok(workers)
 }
 
+/// Why a generation cannot start its stream at `floor`, the position its
+/// sinks hold (`GenerationControl::floor`), on a server now at `now` (E0)
+/// with binlog files `binlogs` and `gtid_purged` set `purged`: `None` when
+/// it can. The floor must be at or before `now` on the same server, with a
+/// GTID set; every transaction after it still in the binlog (`purged`
+/// within it) and its own binlog file present, which the generation's
+/// guard then watches.
+pub(crate) fn floor_refusal(
+    floor: &MySqlCheckpoint,
+    now: &MySqlCheckpoint,
+    binlogs: &[String],
+    purged: &str,
+) -> Option<&'static str> {
+    use crate::gtid_set::GtidSet;
+    use deltaforge_core::CheckpointOrder::{Before, Equal};
+    let incomparable = Some("sinks_position_incomparable");
+    let Some(held) = floor.gtid_set.as_deref().and_then(GtidSet::parse) else {
+        return incomparable;
+    };
+    let bytes = |cp: &MySqlCheckpoint| {
+        serde_json::to_vec(cp).expect("a checkpoint always serializes")
+    };
+    if !matches!(
+        super::compare_mysql_stream_checkpoints(&bytes(floor), &bytes(now)),
+        Before | Equal
+    ) {
+        return incomparable;
+    }
+    let Some(purged) = GtidSet::parse(purged) else {
+        return incomparable;
+    };
+    if !purged.is_subset(&held)
+        || !super::mysql_health::binlog_file_still_present(binlogs, &floor.file)
+    {
+        return Some("sinks_position_purged");
+    }
+    None
+}
+
+/// The server's binlog files and `gtid_purged`, for [`floor_refusal`].
+pub(crate) async fn floor_server_state(
+    conn: &mut Conn,
+) -> Result<(Vec<String>, String)> {
+    let rows: Vec<Row> = conn
+        .query("SHOW BINARY LOGS")
+        .await
+        .context("list the binary logs")?;
+    let binlogs = rows
+        .into_iter()
+        .filter_map(|mut r: Row| r.take::<String, usize>(0))
+        .collect();
+    let purged: String = conn
+        .query_first("SELECT @@GLOBAL.gtid_purged")
+        .await
+        .context("read gtid_purged")?
+        .unwrap_or_default();
+    Ok((binlogs, purged))
+}
+
 /// What a statement in (D0, E0] changed that the plan depends on, if
 /// anything: a table the patterns match (created, dropped, renamed or
 /// altered), a database they can match, or anything the classifier cannot
@@ -1399,6 +1458,77 @@ mod progress_load_tests {
         assert!(
             load_snapshot_progress(&ErrStore, "s1").await.is_err(),
             "a store read error must fail closed, not restart the snapshot"
+        );
+    }
+}
+
+#[cfg(test)]
+mod floor_tests {
+    //! Whether a generation can start its stream at the sinks' floor
+    //! ([`floor_refusal`]).
+    use super::*;
+
+    const U: &str = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+
+    fn at(file: &str, pos: u64, gtids: &str, lineage: &str) -> MySqlCheckpoint {
+        MySqlCheckpoint {
+            file: file.into(),
+            pos,
+            gtid_set: Some(format!("{U}:{gtids}")),
+            lineage: Some(lineage.into()),
+            snapshot_completed: None,
+            snapshot_chain: None,
+        }
+    }
+
+    #[test]
+    fn a_floor_is_held_only_while_the_server_has_everything_after_it() {
+        let l = "0123456789abcdef0123456789abcdef";
+        let floor = at("binlog.000003", 400, "1-50", l);
+        let now = at("binlog.000007", 900, "1-90", l);
+        let logs: Vec<String> =
+            (3..=7).map(|i| format!("binlog.00000{i}")).collect();
+        let purged = format!("{U}:1-20");
+        assert_eq!(floor_refusal(&floor, &now, &logs, &purged), None);
+        assert_eq!(floor_refusal(&now, &now, &logs, &purged), None, "at E0");
+        assert_eq!(floor_refusal(&floor, &now, &logs, ""), None, "none purged");
+        // Transactions after the floor purged.
+        assert_eq!(
+            floor_refusal(&floor, &now, &logs, &format!("{U}:1-60")),
+            Some("sinks_position_purged")
+        );
+        // Its binlog file purged.
+        assert_eq!(
+            floor_refusal(&floor, &now, &logs[1..], &purged),
+            Some("sinks_position_purged")
+        );
+        // After the current position, of another server, or without GTIDs.
+        assert_eq!(
+            floor_refusal(
+                &at("binlog.000007", 950, "1-95", l),
+                &now,
+                &logs,
+                &purged
+            ),
+            Some("sinks_position_incomparable")
+        );
+        let other = at(
+            "binlog.000003",
+            400,
+            "1-50",
+            "fedcba9876543210fedcba9876543210",
+        );
+        assert_eq!(
+            floor_refusal(&other, &now, &logs, &purged),
+            Some("sinks_position_incomparable")
+        );
+        let bare = MySqlCheckpoint {
+            gtid_set: None,
+            ..floor.clone()
+        };
+        assert_eq!(
+            floor_refusal(&bare, &now, &logs, &purged),
+            Some("sinks_position_incomparable")
         );
     }
 }
