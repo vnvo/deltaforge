@@ -1129,6 +1129,22 @@ impl MySqlSource {
             crate::snapshot_probe::FixedOp::Anchor,
         );
         position.lineage = checkpoint_lineage(&self.registry_scope);
+        // A generation holding its sinks' floor starts its stream there, so
+        // a change after it (a delete above all) reaches them after the
+        // copy; the views stay at E0. The server must still have every
+        // transaction after the floor, or the generation blocks.
+        if let Some(floor) = control.floor.as_ref().and_then(my_anchor_of) {
+            position = self
+                .hold_floor(
+                    server_uuid,
+                    queue,
+                    version,
+                    &control,
+                    floor,
+                    &position,
+                )
+                .await?;
+        }
         crate::snapshot_probe::record_phase(
             crate::snapshot_probe::Phase::PreflightAnchor,
             t0.elapsed(),
@@ -1498,6 +1514,54 @@ impl MySqlSource {
         Ok(())
     }
 
+    /// The anchor of generation `control` (allocated at `version`), which
+    /// holds its sinks' `floor`, on a server now at `now`: the floor, when
+    /// the server still has every transaction after it; otherwise the
+    /// generation is blocked (`snapshot_anchor_unavailable`).
+    async fn hold_floor(
+        &self,
+        server_uuid: &str,
+        queue: &crate::snapshot_queue::QueueStore,
+        version: u64,
+        control: &crate::snapshot_queue::GenerationControl,
+        floor: MySqlCheckpoint,
+        now: &MySqlCheckpoint,
+    ) -> SourceResult<MySqlCheckpoint> {
+        let mut conn = control_conn(
+            &self.control_pool(),
+            Class::Health,
+            self.dsn.expose(),
+            server_uuid,
+        )
+        .await
+        .map_err(|e| e.into_source_error(server_uuid))?;
+        let (binlogs, purged) = mysql_snapshot::floor_server_state(&mut conn)
+            .await
+            .map_err(SourceError::Other)?;
+        conn.release().await;
+        if let Some(class) =
+            mysql_snapshot::floor_refusal(&floor, now, &binlogs, &purged)
+        {
+            return Err(crate::snapshot_driver::block_floor(
+                queue,
+                &self.incidents(),
+                &self.id,
+                control.generation,
+                version,
+                class,
+            )
+            .await);
+        }
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            file = %floor.file,
+            pos = floor.pos,
+            "the snapshot's stream starts at the position its sinks hold"
+        );
+        Ok(floor)
+    }
+
     /// Start online generation `control`: its requirements, the plan, the
     /// anchor (the server's position now, read without any lock: every row
     /// committed before it is read by a chunk, every change after it is
@@ -1548,6 +1612,21 @@ impl MySqlSource {
         anchor.lineage = Some(lineage_hash);
         anchor.snapshot_completed = None;
         anchor.snapshot_chain = None;
+        // A generation holding its sinks' floor starts its stream there, so
+        // a change after it (a delete above all) reaches them; the chunks
+        // are read now, once the stream passed their reads.
+        if let Some(floor) = control.floor.as_ref().and_then(my_anchor_of) {
+            anchor = self
+                .hold_floor(
+                    server_uuid,
+                    queue,
+                    version,
+                    &control,
+                    floor,
+                    &anchor,
+                )
+                .await?;
+        }
         let hold = checkpoint_set(&anchor)?;
         let (_, control) = queue
             .seal_and_run_as(
@@ -2892,6 +2971,23 @@ impl crate::snapshot_position::EngineOrder for MyOrder {
         serde_json::from_slice::<MySqlCheckpoint>(stream)
             .ok()?
             .lineage
+    }
+
+    fn anchor_stream(&self, anchor: &MySqlCheckpoint) -> Vec<u8> {
+        serde_json::to_vec(anchor).expect("a checkpoint always serializes")
+    }
+
+    fn stream_engine_anchor(
+        &self,
+        stream: &[u8],
+    ) -> Option<crate::snapshot_queue::EngineAnchor> {
+        let cp = serde_json::from_slice::<MySqlCheckpoint>(stream).ok()?;
+        Some(crate::snapshot_queue::EngineAnchor::Mysql {
+            file: cp.file,
+            pos: cp.pos,
+            gtid_set: cp.gtid_set,
+            lineage: cp.lineage,
+        })
     }
 }
 

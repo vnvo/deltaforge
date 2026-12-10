@@ -324,6 +324,16 @@ pub trait EngineOrder {
     fn stream_lineage(&self, _stream: &[u8]) -> Option<String> {
         None
     }
+
+    /// `anchor` as a stream position (ordered by [`Self::stream_order`]).
+    fn anchor_stream(&self, anchor: &Self::Anchor) -> Vec<u8>;
+
+    /// Where a stream position starts a stream, as a control record holds
+    /// it (`None`: not a position of this engine).
+    fn stream_engine_anchor(
+        &self,
+        stream: &[u8],
+    ) -> Option<crate::snapshot_queue::EngineAnchor>;
 }
 
 /// Classify stored bytes with the engine's bare legacy form (`None`: an
@@ -757,6 +767,20 @@ mod order_tests {
                 _ => Incomparable,
             }
         }
+        fn anchor_stream(&self, a: &u64) -> Vec<u8> {
+            stream(*a)
+        }
+        fn stream_engine_anchor(
+            &self,
+            s: &[u8],
+        ) -> Option<crate::snapshot_queue::EngineAnchor> {
+            p(s).map(|n| crate::snapshot_queue::EngineAnchor::Postgres {
+                lsn: n.to_string(),
+                timeline: None,
+                chain: None,
+                transition: None,
+            })
+        }
         fn anchor_vs_stream(&self, anchor: &u64, s: &[u8]) -> CheckpointOrder {
             self.stream_order(&stream(*anchor), s)
         }
@@ -872,6 +896,15 @@ mod order_tests {
             }
             fn anchor_vs_stream(&self, a: &u64, s: &[u8]) -> CheckpointOrder {
                 T.anchor_vs_stream(a, s)
+            }
+            fn anchor_stream(&self, a: &u64) -> Vec<u8> {
+                T.anchor_stream(a)
+            }
+            fn stream_engine_anchor(
+                &self,
+                s: &[u8],
+            ) -> Option<crate::snapshot_queue::EngineAnchor> {
+                T.stream_engine_anchor(s)
             }
             fn completion_mark(
                 &self,

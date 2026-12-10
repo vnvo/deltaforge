@@ -472,9 +472,16 @@ stream at the lowest sink's position, every table that sink's copy was in after
 the last chunk it committed there ([Restarts](../snapshots.md#restarts)).
 
 A point-in-time snapshot is **copied again in full** on the next restart, as a new
-[snapshot generation](../snapshots.md#generations) with a new anchor; it is
-never resumed table by table. When DeltaForge can prove it owns the now-inactive
-slot, it **re-anchors** (drops and recreates its slot for a fresh `C`).
+[snapshot generation](../snapshots.md#generations); it is never resumed table by
+table. When the sinks already hold a position (rows of the interrupted snapshot,
+or a stream position before `snapshot.mode: always`), DeltaForge **keeps** its
+inactive slot, which has not confirmed past that position, and anchors the new
+generation there: the read view is exported now, and the stream continues from the
+sinks' position, so a row they hold that the source deleted since is deleted at
+them too. The slot must be provably owned and inactive; a slot dropped, lost, or
+confirmed past that position blocks the generation (`snapshot_anchor_unavailable`,
+see [Restarts](../snapshots.md#restarts)). A generation no sink holds a position
+for creates the slot (or, when it exists, drops and recreates it) at a fresh `C`.
 
 A snapshot counts as complete only once its terminal barrier is committed by the
 sinks the commit policy requires; a restart after that completes it without
@@ -530,11 +537,13 @@ checkpoint is unaffected** - the notes below apply only when a snapshot runs.
   no other consumer uses it, drop it, and restart; or set `snapshot.mode = never`
   to stream from the current position without an initial load.
 - **Interrupted snapshots.** An owned, inactive slot left by a snapshot that was
-  interrupted before its first checkpoint is re-anchored (dropped and recreated
-  for a fresh consistent point) and fully re-snapshotted automatically.
+  interrupted is kept, and the snapshot is copied again in full with its stream
+  from the sinks' position (see [Resume after interruption](#resume-after-interruption));
+  when no sink holds a position yet, the slot is re-anchored (dropped and
+  recreated for a fresh consistent point).
 - **Safe re-snapshotting.** To take a fresh, correctly-anchored snapshot, stop the
-  pipeline and apply the [`resnapshot` recovery operation](../recovery.md#resnapshot)
-  (or set `mode: always`), then resume. Checkpoints are kept; a slot this source
+  pipeline and apply the [`resnapshot` recovery operation](../recovery.md#resnapshot),
+  then resume. Checkpoints are kept; a slot this source
   owns is re-anchored, and a lost one is recreated only under the operation's
   explicit authorization. A completed, safely-anchored snapshot resets
   `deltaforge_snapshot_unsafe_anchor` to `0`.

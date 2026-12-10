@@ -27,13 +27,17 @@ Generation numbers never repeat. Generations of one source belong to a **snapsho
 
 **Online**: a restart resumes the same generation where its sinks stand: the stream at the lowest sink's position, the copy of every table that sink's copy was in at its last emitted chunk there. Rows and changes after it are delivered again (at-least-once). No chunk is emitted before the stream reaches the highest sink's position, so a sink that was ahead never skips a chunk read again. A generation interrupted before every sink entered it, or after its terminal was sent but before it completed, is replaced as below.
 
-**Point in time**: a generation lives and dies with its read view. **An interrupted point-in-time snapshot is never resumed table by table or chunk by chunk**: a process restart, a lost worker connection or a lost read view replaces the generation, and the next generation reads every table again under a new anchor. Sinks receive the rows already sent once more (at-least-once; never loss). The replacement raises a non-blocking `snapshot_replaced` incident.
+**Point in time**: a generation lives and dies with its read view. **An interrupted point-in-time snapshot is never resumed table by table or chunk by chunk**: a process restart, a lost worker connection or a lost read view replaces the generation, and the next generation reads every table again in new read views. Sinks receive the rows already sent once more (at-least-once). The replacement raises a non-blocking `snapshot_replaced` incident.
+
+**With either strategy, a new generation's stream never starts after what its sinks already hold.** Its anchor is the lowest position the sinks hold (for a sink inside an interrupted generation, that generation's anchor), not the moment it starts, so every change since then, deletes included, reaches the sinks: a row the sinks took from an interrupted copy, or held before a `snapshot.mode: always` start, and the source deleted since, is deleted at the sinks too. The rows are still read now (point in time: read views opened when the generation starts; online: chunks read once the stream has passed them), so changes between the sinks' position and the copy arrive twice, and while the stream replays them a consumer can see a row's older state again.
+
+If the source no longer has the changes since the sinks' position (the MySQL binlog after it purged, the PostgreSQL slot dropped or lost), the generation does not start: it is blocked with `snapshot_anchor_unavailable` (class `sinks_position_purged`) before any row, since a later start would leave rows the source deleted at the sinks. The `resnapshot` recovery then copies everything as a full refresh; rows the sinks hold that the source no longer has stay at the sinks unless the consumer replaces its data with the new copy.
 
 The exceptions:
 
 - If the terminal barrier was already acknowledged by enough sinks to satisfy the frozen policy (a crash after the acknowledgement), the restart **completes the generation without copying** and streams.
 - A **blocked** generation is never replaced automatically (see [Blocking](#bounds-and-blocking)).
-- A **completed** generation streams changes and never copies rows, except with `snapshot.mode: always` (a new generation on every start).
+- A **completed** generation streams changes and never copies rows, except with `snapshot.mode: always` (a new generation on every start, its stream from the sinks' position as above).
 - A change to the sink cohort or commit policy before completion replaces the generation (`snapshot_replaced`, class `policy_changed`): a terminal is only judged by the cohort that started it.
 
 With the point-in-time strategy, plan restart time accordingly: a crash late in a long snapshot costs a full copy.

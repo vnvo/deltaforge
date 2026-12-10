@@ -97,6 +97,7 @@ Allocates the next snapshot generation so the next start copies every table agai
 **Consequences** (printed first in every plan):
 - **The complete snapshot is copied again.** Every captured table is read in full.
 - **Duplicates are expected.** Sinks receive every row again (at-least-once).
+- **A full refresh.** The new generation's stream starts at its own anchor, not at the sinks' positions (as an ordinary replacement does, see [Restarts](snapshots.md#restarts)): a row a sink holds that the source deleted before that anchor is not deleted at it. Where that matters, replace the sink's data with the new copy.
 - **Sink checkpoints are kept**, never deleted or advanced. Each sink moves into the new generation through the generation's start barrier.
 - The pipeline is not started; only the incident named in the plan is resolved.
 

@@ -1131,3 +1131,50 @@ async fn a_cancelled_table_job_stops_copying() -> Result<()> {
     mysql_drop_db(&pool, &db).await;
     Ok(())
 }
+
+/// Mode `always` with the online strategy re-snapshots from where the sinks
+/// are: rows deleted while the pipeline was stopped are deleted at the
+/// consumer after the new copy, which ends at the table's state.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mode_always_delivers_deletes_made_while_stopped() -> Result<()> {
+    let _server = SERVER.read().await;
+    let (db, pool, _) = mysql_setup("online_always").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!(
+        "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)"
+    ))
+    .await?;
+    seed(&mut conn, &db, 20).await?;
+    let backend = test_common::make_storage_backend().await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let cfg = SnapshotCfg {
+        mode: SnapshotMode::Always,
+        ..online_cfg(5)
+    };
+    let mut model = Model::default();
+    for round in 0..2 {
+        if round == 1 {
+            // Stopped: rows deleted, one changed.
+            conn.query_drop(format!("DELETE FROM {db}.t WHERE id IN (1, 7)"))
+                .await?;
+            conn.query_drop(format!("UPDATE {db}.t SET v = 1 WHERE id = 3"))
+                .await?;
+        }
+        let src =
+            source(backend.clone(), "online-always", &db, &["t"], cfg.clone())
+                .await;
+        let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 4096);
+        let handle = src.run(tx, Arc::clone(&ckpt)).await;
+        let ran = run_to_source_state(
+            &mut rx, &mut model, &backend, &src.id, &pool, &db, None,
+        )
+        .await;
+        handle.stop();
+        let _ = handle.join().await;
+        ran?;
+    }
+    assert_eq!(model.rows, table_rows(&pool, &db).await?);
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}

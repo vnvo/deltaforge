@@ -463,6 +463,353 @@ async fn an_interrupted_generation_is_replaced_and_copied_in_full() -> Result<()
     Ok(())
 }
 
+/// The key of a row event (`after`, else `before` for a delete).
+fn row_id(e: &Event) -> Option<i64> {
+    let v = test_common::row_view(e.after.as_ref().or(e.before.as_ref())?)
+        .get("id")?
+        .clone();
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|x| x.parse().ok()))
+}
+
+/// Apply `events` in order to `held`, the keys a sink holds.
+fn apply(held: &mut std::collections::BTreeSet<i64>, events: &[Event]) {
+    for e in events {
+        let Some(id) = row_id(e) else { continue };
+        match e.op {
+            Op::Delete => {
+                held.remove(&id);
+            }
+            Op::Truncate => {}
+            _ => {
+                held.insert(id);
+            }
+        }
+    }
+}
+
+fn deleted(events: &[Event], id: i64) -> Option<usize> {
+    events
+        .iter()
+        .position(|e| e.op == Op::Delete && row_id(e) == Some(id))
+}
+
+/// One run of `src` until `until` holds over its events (or `wait`
+/// passed), its sink committing only barriers (`acked`) or every
+/// boundary; returns the events and the run's error (a stop is none).
+async fn run_collect(
+    src: &PostgresSource,
+    ckpt: &Arc<dyn CheckpointStore>,
+    acked: bool,
+    wait: Duration,
+    until: impl Fn(&[Event]) -> bool,
+) -> (Vec<Event>, Option<String>) {
+    let (tx, mut rx) = if acked {
+        acked_channel(src, ckpt, &src.id, 4096)
+    } else {
+        committing_channel(src, ckpt, &src.id, 4096)
+    };
+    let handle = src.run(tx, Arc::clone(ckpt)).await;
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    while !until(&events) {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => events.push(*ev),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    handle.stop();
+    let err = handle
+        .join()
+        .await
+        .err()
+        .map(|e| format!("{e:#}"))
+        .filter(|e| e != "operation cancelled");
+    (events, err)
+}
+
+async fn source_ids(client: &tokio_postgres::Client) -> Vec<i64> {
+    client
+        .query("SELECT id FROM t ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<_, i64>(0))
+        .collect()
+}
+
+async fn floor_table(client: &tokio_postgres::Client, rows: i64) -> Result<()> {
+    client
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, v INT)", &[])
+        .await?;
+    for i in 1..=rows {
+        client
+            .execute("INSERT INTO t VALUES ($1, 0)", &[&i])
+            .await?;
+    }
+    Ok(())
+}
+
+/// An interrupted point-in-time generation's replacement keeps the slot and
+/// starts its stream where its sinks are (the interrupted generation's
+/// anchor): a row the sinks took from the first copy and the source deleted
+/// after the interruption is not in the new copy, and its delete arrives
+/// after it. The sinks end with exactly the source's rows.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_a_replaced_generation_delivers_deletes_since_the_sinks_position()
+-> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_floor").await?;
+    floor_table(&client, 6).await?;
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        max_parallel_tables: 1,
+        chunk_size: 1,
+        ..initial_cfg()
+    };
+    let src =
+        pg_source(&db, &client, "snap_floor", &["public.t"], cfg, backend)
+            .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let mut held = std::collections::BTreeSet::new();
+
+    let (first, err) =
+        run_collect(&src, &ckpt, true, Duration::from_secs(60), |e| {
+            e.iter().filter(|x| x.op == Op::Read).count() >= 3
+        })
+        .await;
+    assert!(err.is_none(), "{err:?}");
+    apply(&mut held, &first);
+    let first_rows: Vec<i64> = held.iter().copied().collect();
+    assert!(first_rows.len() >= 3, "{first_rows:?}");
+    assert_ne!(
+        snapshot_state(&src.backend, &src.id).await.map(|s| s.0),
+        Some("completed".into())
+    );
+
+    let gone = first_rows[..2].to_vec();
+    for id in &gone {
+        client.execute("DELETE FROM t WHERE id = $1", &[id]).await?;
+    }
+    client.execute("INSERT INTO t VALUES (99, 1)", &[]).await?;
+
+    let (second, err) =
+        run_collect(&src, &ckpt, true, Duration::from_secs(90), |e| {
+            gone.iter().all(|id| deleted(e, *id).is_some())
+        })
+        .await;
+    assert!(err.is_none(), "{err:?}");
+    let last_read = second.iter().rposition(|e| e.op == Op::Read);
+    for id in &gone {
+        let at = deleted(&second, *id);
+        assert!(at.is_some(), "the delete of {id} arrives");
+        assert!(at > last_read, "after the copy");
+    }
+    apply(&mut held, &second);
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        source_ids(&client).await,
+        "the sink ends with the source's rows"
+    );
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// Mode `always` re-snapshots from where the sinks are: a delete made while
+/// the pipeline was down arrives after the new copy.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_mode_always_delivers_deletes_made_while_stopped() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_floor_always").await?;
+    floor_table(&client, 3).await?;
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        mode: SnapshotMode::Always,
+        ..initial_cfg()
+    };
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_floor_always",
+        &["public.t"],
+        cfg,
+        backend,
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let mut held = std::collections::BTreeSet::new();
+
+    // First run: the copy, then a streamed insert.
+    let (writer_client, conn) = tokio_postgres::connect(
+        &pg_admin_dsn(&db).await,
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    tokio::spawn(conn);
+    let writer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        writer_client
+            .execute("INSERT INTO t VALUES (4, 1)", &[])
+            .await
+            .unwrap();
+    });
+    let (first, err) =
+        run_collect(&src, &ckpt, false, Duration::from_secs(60), |e| {
+            e.iter().any(|x| x.op == Op::Create && row_id(x) == Some(4))
+        })
+        .await;
+    writer.await?;
+    assert!(err.is_none(), "{err:?}");
+    apply(&mut held, &first);
+    assert_eq!(held.len(), 4, "{held:?}");
+
+    // Stopped: rows deleted.
+    client
+        .execute("DELETE FROM t WHERE id IN (1, 4)", &[])
+        .await?;
+
+    let (second, err) =
+        run_collect(&src, &ckpt, false, Duration::from_secs(90), |e| {
+            [1, 4].iter().all(|id| deleted(e, *id).is_some())
+        })
+        .await;
+    assert!(err.is_none(), "{err:?}");
+    assert!(second.iter().any(|e| e.op == Op::Read), "re-snapshot");
+    apply(&mut held, &second);
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        source_ids(&client).await,
+        "the sink ends with the source's rows"
+    );
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// The same with the online strategy: its replacement under mode `always`
+/// keeps the slot and streams from the sinks' position.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_online_mode_always_delivers_deletes_made_while_stopped()
+-> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_floor_online").await?;
+    floor_table(&client, 6).await?;
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        mode: SnapshotMode::Always,
+        strategy: SnapshotStrategy::Online,
+        chunk_size: 2,
+        ..Default::default()
+    };
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_floor_online",
+        &["public.t"],
+        cfg,
+        backend,
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (first, err) = run_until(&src, &ckpt, 6, true).await?;
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(
+        snapshot_state(&src.backend, &src.id).await,
+        Some(("completed".into(), 1))
+    );
+    let mut held = std::collections::BTreeSet::new();
+    apply(&mut held, &first);
+
+    client
+        .execute("DELETE FROM t WHERE id IN (2, 5)", &[])
+        .await?;
+    let (second, err) =
+        run_collect(&src, &ckpt, true, Duration::from_secs(90), |e| {
+            [2, 5].iter().all(|id| deleted(e, *id).is_some())
+                && e.iter().filter(|x| x.op == Op::Read).count() >= 4
+        })
+        .await;
+    assert!(err.is_none(), "{err:?}");
+    apply(&mut held, &second);
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        source_ids(&client).await,
+        "the sink ends with the source's rows"
+    );
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A replacement whose slot is gone cannot stream from its sinks'
+/// position: blocked with `snapshot_anchor_unavailable` before any row
+/// (a new slot would start after deletes the sinks never received).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_a_lost_slot_blocks_a_replacement_that_holds_the_sinks_position()
+-> Result<()> {
+    use deltaforge_core::incident::ReasonCode;
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_floor_lost").await?;
+    floor_table(&client, 6).await?;
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        max_parallel_tables: 1,
+        chunk_size: 1,
+        ..initial_cfg()
+    };
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_floor_lost",
+        &["public.t"],
+        cfg,
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (_, err) =
+        run_collect(&src, &ckpt, true, Duration::from_secs(60), |e| {
+            e.iter().filter(|x| x.op == Op::Read).count() >= 3
+        })
+        .await;
+    assert!(err.is_none(), "{err:?}");
+    drop_slot(&client, &src).await;
+    client.execute("DELETE FROM t WHERE id = 1", &[]).await?;
+
+    let (refused, err) =
+        run_collect(&src, &ckpt, true, Duration::from_secs(20), |_| false)
+            .await;
+    assert!(refused.iter().all(|e| e.op != Op::Read), "no row");
+    assert!(err.is_some(), "the source stops");
+    let Some(Stored::Current { control, .. }) =
+        QueueStore::new(backend.clone(), &src.id).read().await?
+    else {
+        panic!("a control record");
+    };
+    assert_eq!(control.generation, 2);
+    assert_eq!(
+        control.blocked.as_ref().map(|b| b.reason.as_str()),
+        Some("snapshot_anchor_unavailable")
+    );
+    let incidents =
+        storage::adapters::incidents::IncidentStore::new(backend, "test");
+    assert!(
+        incidents
+            .list()
+            .await?
+            .iter()
+            .any(|r| r.reason_code == ReasonCode::SnapshotAnchorUnavailable)
+    );
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// ctid fallback: UUID PK - all rows still captured.
 #[tokio::test]
 #[ignore = "requires docker"]

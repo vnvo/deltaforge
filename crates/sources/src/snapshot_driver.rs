@@ -171,6 +171,12 @@ pub enum DriverError {
          'initial' to copy it again once (a full recopy)"
     )]
     LegacyUnproven { generation: u64, why: String },
+    #[error(
+        "sink {sink} holds the start of snapshot generation {generation}, \
+         whose anchor is no longer recorded: where its stream must start is \
+         unknown; an explicit resnapshot copies everything again"
+    )]
+    FloorUnknown { sink: String, generation: u64 },
     #[error("cancelled")]
     Cancelled,
 }
@@ -376,6 +382,91 @@ impl<E: EngineOrder> StartInput<'_, E> {
         Ok(out)
     }
 
+    /// The lowest stream position the configured sinks hold, as where a
+    /// stream starts ([`GenerationControl::floor`]); `replaced` is the
+    /// generation being replaced. Per sink: a stream position as is; a
+    /// position inside a generation (its start or progress) that
+    /// generation's anchor; the start of `replaced` its anchor, of an
+    /// older generation the floor `replaced` carried (its anchor was
+    /// taken no later). Fails closed: two positions not ordered, or a
+    /// generation start whose anchor is no longer recorded.
+    async fn floor(
+        &self,
+        replaced: Option<&GenerationControl>,
+    ) -> Result<Option<EngineAnchor>, DriverError> {
+        use deltaforge_core::CheckpointOrder;
+        let as_stream = |a: &EngineAnchor| {
+            (self.anchor_of)(a).map(|a| self.engine.anchor_stream(&a))
+        };
+        let mut low: Option<(String, Vec<u8>)> = None;
+        for sink in &self.policy.sinks {
+            let Some(raw) = self.stored(&sink.id).await? else {
+                continue;
+            };
+            let unknown = |generation| DriverError::FloorUnknown {
+                sink: sink.id.clone(),
+                generation,
+            };
+            let held = match classify_stored(self.engine, &raw) {
+                None => {
+                    return Err(DriverError::Foreign {
+                        sink: sink.id.clone(),
+                        chain: replaced
+                            .map(|c| c.snapshot_chain.clone())
+                            .unwrap_or_default(),
+                    });
+                }
+                Some(Classified::Stream) => raw,
+                Some(Classified::Incomplete(i)) => {
+                    self.engine.anchor_stream(&i.anchor)
+                }
+                Some(Classified::Progress(p)) => {
+                    self.engine.anchor_stream(&p.anchor)
+                }
+                Some(Classified::Adopted(d)) => {
+                    let recorded = replaced
+                        .filter(|c| c.snapshot_chain == d.snapshot_chain)
+                        .and_then(|c| match d.generation.cmp(&c.generation) {
+                            std::cmp::Ordering::Equal => c.anchor.as_ref(),
+                            std::cmp::Ordering::Less => c.floor.as_ref(),
+                            std::cmp::Ordering::Greater => None,
+                        });
+                    recorded
+                        .and_then(as_stream)
+                        .ok_or_else(|| unknown(d.generation))?
+                }
+            };
+            low = match low {
+                None => Some((sink.id.clone(), held)),
+                Some((id, l)) => match self.engine.stream_order(&held, &l) {
+                    CheckpointOrder::Before => Some((sink.id.clone(), held)),
+                    CheckpointOrder::After | CheckpointOrder::Equal => {
+                        Some((id, l))
+                    }
+                    CheckpointOrder::Incomparable => {
+                        return Err(DriverError::IncomparableAcks {
+                            first: id,
+                            second: sink.id.clone(),
+                        });
+                    }
+                },
+            };
+        }
+        match low {
+            None => Ok(None),
+            Some((sink, raw)) => {
+                self.engine.stream_engine_anchor(&raw).map(Some).ok_or_else(
+                    || DriverError::Foreign {
+                        sink,
+                        chain: replaced
+                            .map(|c| c.snapshot_chain.clone())
+                            .unwrap_or_default(),
+                    },
+                )
+            }
+        }
+    }
+
     async fn replace(
         &self,
         stored: &Stored,
@@ -383,14 +474,33 @@ impl<E: EngineOrder> StartInput<'_, E> {
         by_recovery: bool,
         why: Allocation,
     ) -> Result<StartOutcome, DriverError> {
+        // A full refresh `resnapshot` authorized stays one until its start
+        // barrier moved every sink into it: the sinks' older positions are
+        // what the source no longer has.
+        let (floor, allocation) = match stored {
+            Stored::Current { control, .. }
+                if control.allocation == Some(AllocationMark::Recovery)
+                    && control.floor.is_none()
+                    && control.adoption
+                        != crate::snapshot_queue::Adoption::Done =>
+            {
+                (None, Some(AllocationMark::Recovery))
+            }
+            Stored::Current { control, .. } => {
+                (self.floor(Some(control)).await?, None)
+            }
+            Stored::Legacy { .. } => (None, None),
+        };
         let (version, control) = self
             .store
-            .replace(
+            .replace_held(
                 stored,
                 &self.lineage,
                 self.config_fingerprint,
                 self.policy.clone(),
                 by_recovery,
+                floor,
+                allocation,
             )
             .await?;
         if let Err(e) = self.store.reclaim(old).await {
@@ -612,12 +722,14 @@ pub async fn decide_start<E: EngineOrder>(
                     completed_now: None,
                 });
             }
+            let floor = input.floor(None).await?;
             let (version, control) = input
                 .store
-                .allocate_first(
+                .allocate_first_held(
                     input.lineage.clone(),
                     input.config_fingerprint,
                     input.policy.clone(),
+                    floor,
                 )
                 .await?;
             return Ok(StartOutcome::Snapshot {
@@ -1098,6 +1210,20 @@ mod tests {
                 },
                 _ => CheckpointOrder::Incomparable,
             }
+        }
+        fn anchor_stream(&self, a: &u64) -> Vec<u8> {
+            stream(*a)
+        }
+        fn stream_engine_anchor(
+            &self,
+            s: &[u8],
+        ) -> Option<crate::snapshot_queue::EngineAnchor> {
+            p(s).map(|n| crate::snapshot_queue::EngineAnchor::Postgres {
+                lsn: n.to_string(),
+                timeline: None,
+                chain: None,
+                transition: None,
+            })
         }
         fn anchor_vs_stream(&self, a: &u64, s: &[u8]) -> CheckpointOrder {
             self.stream_order(&stream(*a), s)
@@ -2038,6 +2164,199 @@ mod tests {
             Foreign
         );
     }
+
+    /// [`input`] reading a control record's anchor as its LSN.
+    fn by_lsn<'a>(
+        q: &'a QueueStore,
+        ck: &'a MemCheckpointStore,
+    ) -> StartInput<'a, T> {
+        StartInput {
+            anchor_of: &|a| match a {
+                EngineAnchor::Postgres { lsn, .. } => lsn.parse().ok(),
+                EngineAnchor::Mysql { .. } => None,
+            },
+            ..input(q, ck)
+        }
+    }
+
+    fn lsn(n: u64) -> EngineAnchor {
+        EngineAnchor::Postgres {
+            lsn: n.to_string(),
+            timeline: None,
+            chain: None,
+            transition: None,
+        }
+    }
+
+    async fn allocated(i: &StartInput<'_, T>) -> GenerationControl {
+        match decide_start(i).await.unwrap() {
+            StartOutcome::Snapshot { control, .. } => control,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An interrupted generation's replacement starts its stream where the
+    /// sinks are: a sink inside it at its anchor, a sink still at a stream
+    /// position before it at that position.
+    #[tokio::test]
+    async fn a_replacement_holds_the_lowest_sink_position() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (_, c) = running(&q, "r").await;
+        ck.put_raw(
+            &sink_key("src", "s3"),
+            &encode_chained(&c.snapshot_chain, 1, 100u64),
+        )
+        .await
+        .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &stream(80))
+            .await
+            .unwrap();
+        let next = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.floor, Some(lsn(80)));
+        // A sink without a position does not count.
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (_, c) = running(&q, "r").await;
+        ck.put_raw(
+            &sink_key("src", "s3"),
+            &encode_chained(&c.snapshot_chain, 1, 100u64),
+        )
+        .await
+        .unwrap();
+        assert_eq!(allocated(&by_lsn(&q, &ck)).await.floor, Some(lsn(100)));
+    }
+
+    /// A sink that entered the replaced generation (its start position)
+    /// holds that generation's anchor; one that entered an older one holds
+    /// the floor the replaced generation carried.
+    #[tokio::test]
+    async fn an_adopted_sink_holds_its_generations_anchor() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (_, c) = running(&q, "r").await;
+        let chain = c.snapshot_chain.clone();
+        ck.put_raw(&sink_key("src", "s3"), &encode_adopted(&chain, 1, "d"))
+            .await
+            .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &stream(300))
+            .await
+            .unwrap();
+        let g2 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g2.floor, Some(lsn(100)));
+        // Generation 2 is replaced before its anchor: s3 still holds
+        // generation 1's start, whose anchor only g2's floor remembers.
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g3.generation, 3);
+        assert_eq!(g3.floor, Some(lsn(100)));
+    }
+
+    /// Mode `always` re-snapshots from where the sinks are, and so does a
+    /// first generation over a stream that ran without a snapshot; a first
+    /// generation no sink has a position for has no floor.
+    #[tokio::test]
+    async fn mode_always_holds_the_sinks_stream_positions() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let mut always = by_lsn(&q, &ck);
+        always.mode = SnapshotMode::Always;
+        assert_eq!(allocated(&always).await.floor, None);
+
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        ck.put_raw(&sink_key("src", "s3"), &stream(500))
+            .await
+            .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &stream(450))
+            .await
+            .unwrap();
+        let mut always = by_lsn(&q, &ck);
+        always.mode = SnapshotMode::Always;
+        let first = allocated(&always).await;
+        assert_eq!(first.floor, Some(lsn(450)));
+
+        // Completed, then streamed on: the next `always` start.
+        let (v, c) = running(&QueueStore::new(mem(), "x"), "r").await;
+        let _ = (v, c);
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (v, c) = running(&q, "r").await;
+        let (_, produced) = q.rows_produced(v, &c, "r").await.unwrap();
+        ck.put_raw(
+            &sink_key("src", "s3"),
+            &marked(100, &produced.snapshot_chain, 1),
+        )
+        .await
+        .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &stream(700))
+            .await
+            .unwrap();
+        let mut always = by_lsn(&q, &ck);
+        always.mode = SnapshotMode::Always;
+        let next = allocated(&always).await;
+        assert_eq!(next.generation, 2);
+        assert_eq!(next.floor, Some(lsn(100)));
+    }
+
+    /// A generation `resnapshot` allocated is a full refresh the operator
+    /// authorized: replaced before its start barrier completed, its
+    /// successor holds no floor either (the sinks' older positions are what
+    /// the source no longer has).
+    #[tokio::test]
+    async fn a_resnapshot_stays_a_full_refresh_when_replaced() {
+        use crate::snapshot_queue::{AllocationMark, recovery_successor};
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (v, c) = running(&q, "a").await;
+        let next = recovery_successor(&c, "fp", contract::policy());
+        q.write_recovery(Some(v), &next).await.unwrap();
+        q.put_item(&next, &contract::item("t")).await.unwrap();
+        ck.put_raw(&sink_key("src", "s3"), &stream(80))
+            .await
+            .unwrap();
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g3.generation, 3);
+        assert_eq!(g3.floor, None);
+        assert_eq!(g3.allocation, Some(AllocationMark::Recovery));
+
+        // Once every sink entered it, its replacement holds their floor.
+        let q = QueueStore::new(mem(), "src");
+        let (v, c) = running(&q, "a").await;
+        let next = recovery_successor(&c, "fp", contract::policy());
+        let v = q.write_recovery(Some(v), &next).await.unwrap();
+        let (_, adopted) = q.adoption_done(v, &next).await.unwrap();
+        q.put_item(&adopted, &contract::item("t")).await.unwrap();
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g3.floor, Some(lsn(80)));
+        assert_eq!(g3.allocation, None);
+    }
+
+    /// Sink positions that cannot be ordered hold no floor: refused.
+    #[tokio::test]
+    async fn unordered_sink_positions_refuse_the_replacement() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let _ = running(&q, "r").await;
+        ck.put_raw(&sink_key("src", "s3"), &forked(90, "x"))
+            .await
+            .unwrap();
+        ck.put_raw(&sink_key("src", "kafka"), &forked(95, "y"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            decide_start(&by_lsn(&q, &ck)).await,
+            Err(DriverError::IncomparableAcks { .. })
+        ));
+        assert_eq!(
+            q.read().await.unwrap().map(|s| match s {
+                Stored::Current { control, .. } => control.generation,
+                Stored::Legacy { .. } => 0,
+            }),
+            Some(1),
+            "nothing written"
+        );
+    }
 }
 
 /// Raise what a start decided: a `sink_snapshot_incomplete` incident per
@@ -2423,13 +2742,58 @@ pub fn source_error(
         | DriverError::IncomparableAcks { .. }
         | DriverError::StateMissing { .. }
         | DriverError::Legacy(_)
-        | DriverError::LegacyUnproven { .. } => {
+        | DriverError::LegacyUnproven { .. }
+        | DriverError::FloorUnknown { .. } => {
             deltaforge_core::SourceError::Checkpoint {
                 details: msg.into(),
             }
         }
         DriverError::Cancelled => deltaforge_core::SourceError::Cancelled,
         _ => deltaforge_core::SourceError::Other(anyhow::anyhow!(msg)),
+    }
+}
+
+/// Block allocated generation `generation` (at `version`, not yet run)
+/// because its stream cannot start at the position its sinks hold
+/// ([`GenerationControl::floor`]): the source no longer has the changes
+/// after it (`class` `sinks_position_purged`), or it cannot be ordered
+/// with the source's current position (`sinks_position_incomparable`).
+/// Starting later would leave rows the sinks hold that the source deleted;
+/// only an explicit `resnapshot` (a full refresh) continues.
+pub async fn block_floor(
+    store: &QueueStore,
+    incidents: &storage::adapters::incidents::IncidentStore,
+    source_id: &str,
+    generation: u64,
+    version: u64,
+    class: &'static str,
+) -> deltaforge_core::SourceError {
+    let draft = incidents::blocked(
+        deltaforge_core::incident::ReasonCode::SnapshotAnchorUnavailable,
+        source_id,
+        generation,
+        class,
+    );
+    if let Err(e) =
+        block_generation(store, incidents, generation, None, version, &draft)
+            .await
+    {
+        tracing::warn!(
+            source_id,
+            generation,
+            error = %e,
+            "could not record the block; the next start detects it again"
+        );
+    }
+    deltaforge_core::SourceError::Incompatible {
+        details: format!(
+            "source {source_id}: snapshot generation {generation} cannot \
+             start its stream at the position its sinks hold ({class}); \
+             starting later would keep rows the source deleted at the \
+             sinks. It is blocked until an explicit resnapshot, a full \
+             refresh of every sink"
+        )
+        .into(),
     }
 }
 

@@ -373,6 +373,362 @@ async fn mysql_an_interrupted_snapshot_restarts_in_full() -> Result<()> {
     Ok(())
 }
 
+/// The key of a row event (`after`, else `before` for a delete).
+fn row_id(e: &Event) -> Option<i64> {
+    e.after
+        .as_ref()
+        .or(e.before.as_ref())
+        .map(test_common::row_view)
+        .and_then(|v| v.get("id").cloned())
+        .and_then(|v| v.as_i64())
+}
+
+/// Apply `events` in order to `held`, the keys a sink holds.
+fn apply(held: &mut std::collections::BTreeSet<i64>, events: &[Event]) {
+    for e in events {
+        let Some(id) = row_id(e) else { continue };
+        match e.op {
+            Op::Delete => {
+                held.remove(&id);
+            }
+            Op::Truncate => {}
+            _ => {
+                held.insert(id);
+            }
+        }
+    }
+}
+
+async fn source_ids(conn: &mut mysql_async::Conn, table: &str) -> Vec<i64> {
+    conn.query(format!("SELECT id FROM {table} ORDER BY id"))
+        .await
+        .unwrap()
+}
+
+/// An interrupted point-in-time generation's replacement starts its stream
+/// where its sinks are (the interrupted generation's anchor): a row the
+/// sinks took from the first copy and the source deleted after the
+/// interruption is not in the new copy, and its delete arrives after it.
+/// The sinks end with exactly the source's rows.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_a_replaced_generation_delivers_deletes_since_the_sinks_position()
+-> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, pool, _dsn) = mysql_setup("snap_floor").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db}")).await?;
+    conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY, val VARCHAR(32))")
+        .await?;
+    conn.query_drop(format!(
+        "GRANT SELECT ON {db}.t TO '{MYSQL_CDC_USER}'@'%'"
+    ))
+    .await?;
+    for i in 1..=6 {
+        conn.query_drop(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .await?;
+    }
+    let backend = make_storage_backend().await;
+    let tables = vec![format!("{db}.t")];
+    let cfg = || SnapshotCfg {
+        mode: SnapshotMode::Initial,
+        chunk_size: 1,
+        max_parallel_tables: 1,
+        ..Default::default()
+    };
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let mut held = std::collections::BTreeSet::new();
+
+    // Generation 1, interrupted after some rows reached the sink.
+    {
+        let first = make_source_on(
+            backend.clone(),
+            "snap-floor",
+            &db,
+            tables.clone(),
+            cfg(),
+            Default::default(),
+        )
+        .await;
+        let (tx, mut rx) =
+            test_common::acked_channel(&first, &ckpt, &first.id, 256);
+        let handle = first.run(tx, ckpt.clone()).await;
+        let events = collect_until(&mut rx, Duration::from_secs(30), |e| {
+            e.iter().filter(|x| matches!(x.op, Op::Read)).count() >= 3
+        })
+        .await;
+        handle.stop();
+        handle.join().await.ok();
+        apply(&mut held, &events);
+    }
+    let first_rows: Vec<i64> = held.iter().copied().collect();
+    assert!(first_rows.len() >= 3, "{first_rows:?}");
+
+    // The source deletes rows the sink holds, and changes another.
+    for id in &first_rows[..2] {
+        conn.query_drop(format!("DELETE FROM t WHERE id = {id}"))
+            .await?;
+    }
+    conn.query_drop("INSERT INTO t VALUES (99, 'after')")
+        .await?;
+
+    let src = make_source_on(
+        backend.clone(),
+        "snap-floor",
+        &db,
+        tables,
+        cfg(),
+        Default::default(),
+    )
+    .await;
+    let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 256);
+    let handle = src.run(tx, ckpt.clone()).await;
+    let deleted = first_rows[..2].to_vec();
+    let events = collect_until(&mut rx, Duration::from_secs(90), |e| {
+        deleted.iter().all(|id| {
+            e.iter()
+                .any(|x| matches!(x.op, Op::Delete) && row_id(x) == Some(*id))
+        })
+    })
+    .await;
+    handle.stop();
+    handle.join().await.ok();
+    apply(&mut held, &events);
+
+    let last_read = events.iter().rposition(|e| matches!(e.op, Op::Read));
+    for id in &deleted {
+        let at = events
+            .iter()
+            .position(|e| matches!(e.op, Op::Delete) && row_id(e) == Some(*id));
+        assert!(at.is_some(), "the delete of {id} arrives");
+        assert!(at > last_read, "after the copy");
+    }
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        source_ids(&mut conn, "t").await,
+        "the sink ends with the source's rows"
+    );
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
+/// When a run's collection stops.
+type Until = Box<dyn Fn(&[Event]) -> bool + Send + Sync>;
+
+/// Mode `always` re-snapshots from where the sinks are: a delete made while
+/// the pipeline was down arrives after the new copy.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_mode_always_delivers_deletes_made_while_stopped() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, pool, _dsn) = mysql_setup("snap_floor_always").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db}")).await?;
+    conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY, val VARCHAR(32))")
+        .await?;
+    conn.query_drop(format!(
+        "GRANT SELECT ON {db}.t TO '{MYSQL_CDC_USER}'@'%'"
+    ))
+    .await?;
+    for i in 1..=3 {
+        conn.query_drop(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .await?;
+    }
+    let backend = make_storage_backend().await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let cfg = || SnapshotCfg {
+        mode: SnapshotMode::Always,
+        ..Default::default()
+    };
+    let mut held = std::collections::BTreeSet::new();
+    let run = |until: Until| {
+        let (backend, ckpt, db) = (backend.clone(), ckpt.clone(), db.clone());
+        async move {
+            let src = make_source_on(
+                backend,
+                "snap-floor-always",
+                &db,
+                vec![format!("{db}.t")],
+                cfg(),
+                Default::default(),
+            )
+            .await;
+            let (tx, mut rx) =
+                test_common::committing_channel(&src, &ckpt, &src.id, 256);
+            let handle = src.run(tx, ckpt.clone()).await;
+            let events =
+                collect_until(&mut rx, Duration::from_secs(90), until).await;
+            handle.stop();
+            handle.join().await.ok();
+            events
+        }
+    };
+
+    // First run: the copy, then a streamed insert.
+    let mut pool_conn = pool.get_conn().await?;
+    let db2 = db.clone();
+    let writer = tokio::spawn(async move {
+        sleep(Duration::from_secs(5)).await;
+        pool_conn
+            .query_drop(format!("INSERT INTO {db2}.t VALUES (4, 'streamed')"))
+            .await
+            .unwrap();
+    });
+    let events = run(Box::new(|e| {
+        e.iter()
+            .any(|x| matches!(x.op, Op::Create) && row_id(x) == Some(4))
+    }))
+    .await;
+    writer.await?;
+    apply(&mut held, &events);
+    assert_eq!(held.len(), 4, "{held:?}");
+
+    // Stopped: rows deleted.
+    conn.query_drop("DELETE FROM t WHERE id IN (1, 4)").await?;
+
+    let events = run(Box::new(|e| {
+        [1, 4].iter().all(|id| {
+            e.iter()
+                .any(|x| matches!(x.op, Op::Delete) && row_id(x) == Some(*id))
+        })
+    }))
+    .await;
+    assert!(
+        events.iter().any(|e| matches!(e.op, Op::Read)),
+        "re-snapshot"
+    );
+    apply(&mut held, &events);
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        source_ids(&mut conn, "t").await,
+        "the sink ends with the source's rows"
+    );
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
+/// A replacement whose sinks' position the server no longer has (the binlog
+/// after it purged) is refused: blocked with `snapshot_anchor_unavailable`
+/// before any row, since starting later would keep rows the source deleted.
+/// A `resnapshot` then runs it as a full refresh.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_a_purged_sinks_position_blocks_until_resnapshot() -> Result<()> {
+    use deltaforge_core::incident::ReasonCode;
+    use sources::snapshot_queue::{QueueStore, Stored, recovery_successor};
+    let _probe = PROBED_RUN.read().await;
+    let (db, pool, _dsn) = mysql_setup("snap_floor_purged").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db}")).await?;
+    conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY, val VARCHAR(32))")
+        .await?;
+    conn.query_drop(format!(
+        "GRANT SELECT ON {db}.t TO '{MYSQL_CDC_USER}'@'%'"
+    ))
+    .await?;
+    for i in 1..=6 {
+        conn.query_drop(format!("INSERT INTO t VALUES ({i}, 'v{i}')"))
+            .await?;
+    }
+    let backend = make_storage_backend().await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let run = |reads: usize, wait: u64| {
+        let (backend, ckpt, db) = (backend.clone(), ckpt.clone(), db.clone());
+        async move {
+            let src = make_source_on(
+                backend,
+                "snap-floor-purged",
+                &db,
+                vec![format!("{db}.t")],
+                SnapshotCfg {
+                    mode: SnapshotMode::Initial,
+                    chunk_size: 1,
+                    max_parallel_tables: 1,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await;
+            let (tx, mut rx) =
+                test_common::acked_channel(&src, &ckpt, &src.id, 256);
+            let handle = src.run(tx, ckpt.clone()).await;
+            let events =
+                collect_until(&mut rx, Duration::from_secs(wait), |e| {
+                    e.iter().filter(|x| matches!(x.op, Op::Read)).count()
+                        >= reads
+                })
+                .await;
+            handle.stop();
+            handle.join().await.ok();
+            events
+        }
+    };
+
+    // Generation 1 interrupted; then the binlog after its anchor is purged.
+    run(3, 30).await;
+    conn.query_drop("FLUSH BINARY LOGS").await?;
+    conn.query_drop("DELETE FROM t WHERE id = 1").await?;
+    conn.query_drop("FLUSH BINARY LOGS").await?;
+    let status: mysql_async::Row = conn
+        .query_first("SHOW BINARY LOG STATUS")
+        .await?
+        .expect("binary log status");
+    let current: String = status.get("File").unwrap();
+    conn.query_drop(format!("PURGE BINARY LOGS TO '{current}'"))
+        .await?;
+
+    let refused = run(1, 8).await;
+    assert!(
+        refused.iter().all(|e| !matches!(e.op, Op::Read)),
+        "no row before the refusal"
+    );
+    let queue = QueueStore::new(backend.clone(), "snap-floor-purged");
+    let Some(Stored::Current { version, control }) = queue.read().await? else {
+        panic!("a control record");
+    };
+    assert_eq!(control.generation, 2);
+    assert_eq!(
+        control.blocked.as_ref().map(|b| b.reason.as_str()),
+        Some("snapshot_anchor_unavailable")
+    );
+    let incidents = storage::adapters::incidents::IncidentStore::new(
+        backend.clone(),
+        "test",
+    );
+    assert!(
+        incidents
+            .list()
+            .await?
+            .iter()
+            .any(|r| r.reason_code == ReasonCode::SnapshotAnchorUnavailable),
+        "the blocking incident"
+    );
+
+    // The recovery operation's allocation: a full refresh.
+    let next = recovery_successor(
+        &control,
+        &control.config_fingerprint,
+        control.policy.clone(),
+    );
+    queue.write_recovery(Some(version), &next).await?;
+    let events = run(5, 60).await;
+    let reads: Vec<i64> = events
+        .iter()
+        .filter(|e| matches!(e.op, Op::Read))
+        .filter_map(row_id)
+        .collect();
+    assert_eq!(reads, vec![2, 3, 4, 5, 6], "every row the source has");
+    assert!(
+        events.iter().filter(|e| matches!(e.op, Op::Read)).all(|e| e
+            .source
+            .position
+            .snapshot_generation
+            == Some(3))
+    );
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
 /// Baselines precede completion: the process crashes at the earliest point
 /// the generation can complete - right after the sinks acknowledged its
 /// terminal barrier. Every snapshotted table's anchor baseline is already

@@ -9838,6 +9838,17 @@ mod generation_flow_tests {
             let m = v.get("mark")?;
             Some((m[0].as_str().map(str::to_string), m[1].as_u64()?))
         }
+        fn anchor_stream(&self, a: &u64) -> Vec<u8> {
+            serde_json::to_vec(&serde_json::json!({ "p": a })).unwrap()
+        }
+        fn stream_engine_anchor(&self, s: &[u8]) -> Option<EngineAnchor> {
+            p(s).map(|n| EngineAnchor::Postgres {
+                lsn: n.to_string(),
+                timeline: None,
+                chain: None,
+                transition: None,
+            })
+        }
     }
 
     struct TeSource;
