@@ -169,11 +169,16 @@ fn assert_structure(engine: &str, runs: &[Counts]) {
         // in table count is asserted separately below). 320 bytes holds a
         // MySQL boundary checkpoint at about 257 bytes: file, offset, the
         // exact GTID set with its `gtid_format`, lineage and the snapshot
-        // marker. That leaves room for a few short fields, while a frontier
-        // or a per-table list (tens of bytes per table) would still fail it.
+        // marker. A point-in-time boundary adds its copy cursor: the last
+        // plan key taken and one per table a worker is in (at most
+        // `max_parallel_tables`, each key at most 160 bytes here). A
+        // frontier or a per-table list (tens of bytes per table) would still
+        // fail it.
         assert!(c.shape.boundaries >= n, "{what}");
+        let lanes = cfg().max_parallel_tables as u64;
         assert!(
-            c.shape.boundary_bytes / c.shape.boundaries.max(1) <= 320,
+            c.shape.boundary_bytes / c.shape.boundaries.max(1)
+                <= 320 + (lanes + 1) * 160,
             "{what}: {} bytes per boundary",
             c.shape.boundary_bytes / c.shape.boundaries.max(1)
         );
@@ -202,10 +207,14 @@ fn assert_structure(engine: &str, runs: &[Counts]) {
             [at(0), at(1), at(2)]
         );
     }
-    // Bytes per boundary do not grow with the table count.
+    // Bytes per boundary do not grow with the table count: only longer
+    // names and numbers, per copy-cursor key (the last taken and one per
+    // lane, which are fuller on average over a longer copy). A per-table
+    // list would add thousands of bytes at 90 tables.
     let per = |c: &Counts| c.shape.boundary_bytes / c.shape.boundaries.max(1);
+    let keys = cfg().max_parallel_tables as u64 + 1;
     assert!(
-        per(&runs[2]) <= per(&runs[0]) + 16,
+        per(&runs[2]) <= per(&runs[0]) + 16 * keys,
         "{engine}: bytes per boundary grew: {} -> {}",
         per(&runs[0]),
         per(&runs[2])

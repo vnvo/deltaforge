@@ -471,9 +471,10 @@ An online snapshot **resumes** on the next restart in the same generation: the
 stream at the lowest sink's position, every table that sink's copy was in after
 the last chunk it committed there ([Restarts](../snapshots.md#restarts)).
 
-A point-in-time snapshot is **copied again in full** on the next restart, as a new
-[snapshot generation](../snapshots.md#generations); it is never resumed table by
-table. When the sinks already hold a position (rows of the interrupted snapshot,
+A point-in-time snapshot runs again on the next restart as a new
+[snapshot generation](../snapshots.md#generations), which keeps the tables every
+sink received whole and copies the rest; a table is never resumed mid-copy
+([Restarts](../snapshots.md#restarts)). When the sinks already hold a position (rows of the interrupted snapshot,
 or a stream position before `snapshot.mode: always`), DeltaForge **keeps** its
 inactive slot, which has not confirmed past that position, and anchors the new
 generation there: the read view is exported now, and the stream continues from the
@@ -537,8 +538,8 @@ checkpoint is unaffected** - the notes below apply only when a snapshot runs.
   no other consumer uses it, drop it, and restart; or set `snapshot.mode = never`
   to stream from the current position without an initial load.
 - **Interrupted snapshots.** An owned, inactive slot left by a snapshot that was
-  interrupted is kept, and the snapshot is copied again in full with its stream
-  from the sinks' position (see [Resume after interruption](#resume-after-interruption));
+  interrupted is kept, and the snapshot runs again (keeping the tables every sink
+  received whole) with its stream from the sinks' position (see [Resume after interruption](#resume-after-interruption));
   when no sink holds a position yet, the slot is re-anchored (dropped and
   recreated for a fresh consistent point).
 - **Safe re-snapshotting.** To take a fresh, correctly-anchored snapshot, stop the

@@ -24,8 +24,12 @@ pub const CONTROL_NS: &str = "snapshot_state";
 pub const PLAN_NS: &str = "snapshot_plan";
 /// The control record format this release writes and reads.
 pub const RECORD_FORMAT: u32 = 3;
-/// The plan item format this release writes and reads.
+/// The plan item format this release writes and reads for a table its
+/// generation copies.
 pub const ITEM_FORMAT: u32 = 1;
+/// The plan item format of a table its generation carries
+/// ([`PlanItem::carried`]): older releases refuse it.
+pub const ITEM_FORMAT_CARRIED: u32 = 2;
 /// The configuration fingerprint format of control records of this release
 /// (configuration only; schema is bound per plan item).
 pub const CONFIG_FINGERPRINT_FORMAT: u32 = 3;
@@ -311,6 +315,23 @@ pub struct GenerationControl {
     /// authorized full refresh (recovery, legacy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<EngineAnchor>,
+    /// What a point-in-time generation that replaced one whose read view was
+    /// lost keeps of it: the tables every sink of the cohort received whole
+    /// are not copied again (`docs/design/snapshot-durable-queue.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry: Option<Carry>,
+}
+
+/// The tables a generation carries from generation `from` (whose plan is
+/// kept until the carrying generation is sealed): those `from` carried
+/// itself, and those the lowest sink's copy `cursor` in `from` shows copied
+/// whole (`None`: a sink holds no copy position of `from`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Carry {
+    pub from: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<crate::snapshot_position::ChunkCursor>,
 }
 
 /// See [`GenerationControl::strategy`].
@@ -377,6 +398,7 @@ pub fn recovery_successor(
         allocation: Some(AllocationMark::Recovery),
         strategy: GenerationStrategy::PointInTime,
         floor: None,
+        carry: None,
     }
 }
 
@@ -410,6 +432,7 @@ pub fn recovery_first(
         allocation: Some(AllocationMark::Recovery),
         strategy: GenerationStrategy::PointInTime,
         floor: None,
+        carry: None,
     }
 }
 
@@ -446,6 +469,35 @@ pub struct PlanItem {
     pub schema_version: u64,
     /// The whole registered schema model's signature (#128).
     pub signature: String,
+    /// Not copied by its generation: every sink received it whole from the
+    /// generation it carries from (format 2 only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub carried: bool,
+}
+
+impl PlanItem {
+    /// This item, carried.
+    pub fn carried(self) -> Self {
+        Self {
+            item_format: ITEM_FORMAT_CARRIED,
+            carried: true,
+            ..self
+        }
+    }
+
+    /// Refuse a format this release does not know, or one its mark
+    /// contradicts.
+    fn check_format(&self, key: &str) -> Result<()> {
+        match (self.item_format, self.carried) {
+            (ITEM_FORMAT, false) | (ITEM_FORMAT_CARRIED, true) => Ok(()),
+            (ITEM_FORMAT | ITEM_FORMAT_CARRIED, _) => Err(QueueError::Corrupt(
+                format!("plan item {key}: its format and carry mark disagree"),
+            )),
+            (f, _) => Err(QueueError::UnsupportedFormat(format!(
+                "plan item {key} of format {f}"
+            ))),
+        }
+    }
 }
 
 /// The stored control record, as classified.
@@ -675,6 +727,7 @@ impl QueueStore {
             allocation: None,
             strategy: GenerationStrategy::PointInTime,
             floor,
+            carry: None,
         };
         let version = self.create(&control).await?;
         Ok((version, control))
@@ -706,12 +759,14 @@ impl QueueStore {
             by_recovery,
             None,
             None,
+            None,
         )
         .await
     }
 
     /// [`QueueStore::replace`] holding `floor`
-    /// ([`GenerationControl::floor`]), marked `allocation`.
+    /// ([`GenerationControl::floor`]), marked `allocation`, carrying `carry`
+    /// ([`GenerationControl::carry`]; a current record only).
     #[allow(clippy::too_many_arguments)]
     pub async fn replace_held(
         &self,
@@ -722,6 +777,7 @@ impl QueueStore {
         by_recovery: bool,
         floor: Option<EngineAnchor>,
         allocation: Option<AllocationMark>,
+        carry: Option<Carry>,
     ) -> Result<(u64, GenerationControl)> {
         policy.validate().map_err(QueueError::InvalidPolicy)?;
         let (version, next) = match stored {
@@ -769,6 +825,7 @@ impl QueueStore {
                         allocation,
                         strategy: GenerationStrategy::PointInTime,
                         floor: floor.clone(),
+                        carry: carry.clone(),
                     },
                 )
             }
@@ -802,6 +859,7 @@ impl QueueStore {
                         allocation: None,
                         strategy: GenerationStrategy::PointInTime,
                         floor,
+                        carry: None,
                     },
                 )
             }
@@ -857,6 +915,7 @@ impl QueueStore {
             allocation: None,
             strategy: GenerationStrategy::PointInTime,
             floor: None,
+            carry: None,
         };
         let version = self.cas(*version, &control).await?;
         Ok((version, control))
@@ -925,12 +984,7 @@ impl QueueStore {
                 serde_json::from_slice(&r.value).map_err(|e| {
                     QueueError::Corrupt(format!("plan item {}: {e}", r.key))
                 })?;
-            if item.item_format != ITEM_FORMAT {
-                return Err(QueueError::UnsupportedFormat(format!(
-                    "plan item {} of format {}",
-                    r.key, item.item_format
-                )));
-            }
+            item.check_format(&r.key)?;
             items.push((r.key, item));
         }
         Ok((items, page.next_cursor))
@@ -960,13 +1014,45 @@ impl QueueStore {
         let item: PlanItem = serde_json::from_slice(&value).map_err(|e| {
             QueueError::Corrupt(format!("plan item {key}: {e}"))
         })?;
-        if item.item_format != ITEM_FORMAT {
-            return Err(QueueError::UnsupportedFormat(format!(
-                "plan item {key} of format {}",
-                item.item_format
-            )));
-        }
+        item.check_format(key)?;
         Ok(Some(item))
+    }
+
+    /// `item` as generation `control` plans it: carried when its carry
+    /// carries it ([`QueueStore::carries`]).
+    pub async fn mark_carried(
+        &self,
+        control: &GenerationControl,
+        item: PlanItem,
+    ) -> Result<PlanItem> {
+        match &control.carry {
+            Some(carry) if self.carries(carry, &item).await? => {
+                Ok(item.carried())
+            }
+            _ => Ok(item),
+        }
+    }
+
+    /// Whether a generation carrying `carry` carries `item` (one of its
+    /// discovered tables): generation `carry.from` planned the same table
+    /// (identity, cursor kind, schema) and carried it, or copied it whole
+    /// at `carry.cursor`.
+    pub async fn carries(
+        &self,
+        carry: &Carry,
+        item: &PlanItem,
+    ) -> Result<bool> {
+        let key = self.item_key(carry.from, &item.qualifier, &item.table);
+        let Some(old) = self.item(&key).await? else {
+            return Ok(false);
+        };
+        let same = old.identity == item.identity
+            && old.cursor_kind == item.cursor_kind
+            && old.schema_version == item.schema_version
+            && old.signature == item.signature;
+        Ok(same
+            && (old.carried
+                || carry.cursor.as_ref().is_some_and(|c| c.delivered(&key))))
     }
 
     /// `allocated` to `running`: the sealed plan, the anchor and the run that
@@ -1324,6 +1410,7 @@ pub(crate) mod contract {
             cursor_kind: crate::durable_checkpoint::CursorKind::Signed,
             schema_version: 1,
             signature: "sig".into(),
+            carried: false,
         }
     }
 
@@ -1683,8 +1770,120 @@ pub(crate) mod contract {
         assert_eq!(current(&q).await.1.generation, 2);
     }
 
+    /// A replacement carrying what its sinks hold of the replaced
+    /// generation: the descriptor is stored with it, and a table is carried
+    /// only when it is the same table, copied whole (or itself carried).
+    pub async fn carry(backend: ArcStorageBackend, source: &str) {
+        use crate::snapshot_position::{ChunkCursor, LaneCursor};
+        let q = QueueStore::new(backend.clone(), source);
+        let (v, c) = q.allocate_first(lineage(), "fp", policy()).await.unwrap();
+        let summary = plan(&q, &c, &["a", "b", "c"]).await;
+        q.seal_and_run(v, &c, summary, anchor(), "run-1", 0)
+            .await
+            .unwrap();
+        let stored = q.read().await.unwrap().unwrap();
+        let b = q.item_key(1, "public", "b");
+        let carry = Carry {
+            from: 1,
+            cursor: Some(ChunkCursor {
+                issued: Some(b.clone()),
+                lanes: vec![LaneCursor {
+                    item: b,
+                    after: None,
+                }],
+            }),
+        };
+        let (_, g2) = q
+            .replace_held(
+                &stored,
+                &lineage(),
+                "fp",
+                policy(),
+                false,
+                Some(anchor()),
+                None,
+                Some(carry.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g2.carry, Some(carry.clone()));
+        assert_eq!(current(&q).await.1, g2);
+        let carried = |t: &str| {
+            let (q, g2) = (q.clone(), g2.clone());
+            let t = t.to_string();
+            async move {
+                q.carries(g2.carry.as_ref().unwrap(), &item(&t))
+                    .await
+                    .unwrap()
+            }
+        };
+        // Copied whole; in a lane; not taken; not planned before.
+        assert!(carried("a").await);
+        assert!(!carried("b").await);
+        assert!(!carried("c").await);
+        assert!(!carried("d").await);
+        // Another schema or identity is another table.
+        let mut altered = item("a");
+        altered.signature = "other".into();
+        assert!(!q.carries(&carry, &altered).await.unwrap());
+        let mut rekeyed = item("a");
+        rekeyed.identity = serde_json::json!(["other"]);
+        assert!(!q.carries(&carry, &rekeyed).await.unwrap());
+
+        // A carried item is stored as such (format 2) ...
+        q.put_item(&g2, &item("a").carried()).await.unwrap();
+        q.put_item(&g2, &item("b")).await.unwrap();
+        let (page, _) = q.items_page(2, None, 10).await.unwrap();
+        let flags: Vec<(&str, bool, u32)> = page
+            .iter()
+            .map(|(_, i)| (i.table.as_str(), i.carried, i.item_format))
+            .collect();
+        assert_eq!(flags, [("a", true, 2), ("b", false, 1)]);
+        // ... and carried again from a generation no sink copied anything
+        // of: only what it carried itself.
+        let stored = q.read().await.unwrap().unwrap();
+        let (_, g3) = q
+            .replace_held(
+                &stored,
+                &lineage(),
+                "fp",
+                policy(),
+                false,
+                Some(anchor()),
+                None,
+                Some(Carry {
+                    from: 2,
+                    cursor: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let from2 = g3.carry.clone().unwrap();
+        assert!(q.carries(&from2, &item("a")).await.unwrap());
+        assert!(!q.carries(&from2, &item("b")).await.unwrap());
+
+        // A format that disagrees with the mark fails closed.
+        for raw in [
+            serde_json::json!({"item_format": 1, "qualifier": "public",
+                "table": "x", "identity": ["id"], "cursor_kind": "signed",
+                "schema_version": 1, "signature": "sig", "carried": true}),
+            serde_json::json!({"item_format": 2, "qualifier": "public",
+                "table": "x", "identity": ["id"], "cursor_kind": "signed",
+                "schema_version": 1, "signature": "sig"}),
+        ] {
+            let key = q.item_key(9, "public", "x");
+            backend
+                .slot_upsert(PLAN_NS, &key, &serde_json::to_vec(&raw).unwrap())
+                .await
+                .unwrap();
+            assert!(q.item(&key).await.is_err(), "{raw}");
+            assert!(q.items_page(9, None, 10).await.is_err(), "{raw}");
+        }
+    }
+
     /// Every contract case, under `prefix`-unique source ids.
     pub async fn all(backend: ArcStorageBackend, prefix: &str) {
+        carry(backend.clone(), &format!("{prefix}-carry")).await;
         lifecycle(backend.clone(), &format!("{prefix}-life")).await;
         replacement(backend.clone(), &format!("{prefix}-repl")).await;
         legacy(backend.clone(), &format!("{prefix}-legacy")).await;

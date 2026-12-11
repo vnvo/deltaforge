@@ -109,7 +109,7 @@
 - **Within a process,** a failed chunk read may be retried only inside the same view:
   - PostgreSQL: a worker may reconnect and import the exported snapshot again while the coordinator transaction that exported it is open; once that transaction ends, the generation is lost;
   - MySQL: each worker's consistent-snapshot connection is its view; losing one loses the generation.
-- **Losing the view** (any of the above, or the process ending) **replaces the generation**: the next run allocates `g+1` in the same snapshot chain, plans and anchors again, and copies every table. Exceptions:
+- **Losing the view** (any of the above, or the process ending) **replaces the generation**: the next run allocates `g+1` in the same snapshot chain, plans and anchors again, and copies every table it does not carry (section 2.1). Exceptions:
   - a generation whose terminal barrier its frozen policy frontier already covers is completed, not copied again (section 6);
   - a **blocked** generation is never replaced automatically. It stays halted, start after start, until an explicit proof-bound operator recovery (section 9.2).
 - The durable records exist for four things:
@@ -117,6 +117,17 @@
   - O(1) bookkeeping per boundary;
   - authoritative, policy-based completion;
   - fail-closed classification of whatever state a crash leaves.
+
+### 2.1 Carrying the tables every sink received whole
+
+A replacement starts its stream at the sinks' floor, at or before the replaced generation's anchor, so a table copied whole in a view at or after that anchor is already correct at every sink that received it once the stream passes the new view. Such tables are carried, not copied again:
+
+- **Copy cursor.** A point-in-time generation's chunk boundaries carry incomplete position format 3: format 2 plus the boundary's `seq` and a `ChunkCursor` (`issued`, the last plan item a worker took, in key order; `lanes`, the items workers are in). A worker registers an item under the plan's lock before any of its rows and leaves its lane after its last chunk, so an item at or before `issued` in no lane was delivered whole before that boundary. Within a generation, format 3 positions order by `seq`; one `seq` with two cursors is incomparable.
+- **Carry.** When a start replaces point-in-time generation `g` because its view was lost, holds a floor, and the configuration, cohort and lineage are unchanged, it computes `carry = {from: g, cursor}` over every sink of the frozen cohort: each must hold a format 3 position of `g` (the lowest `seq` gives the cursor), or, when `g` carried tables itself, `g`'s start or a position of the generation `g` carried from (cursor `None`). Anything else carries nothing. An unsealed `g` passes its own carry on. The descriptor is written with the replacement's control record.
+- **Marking.** During discovery each item is looked up in `from`'s plan by `(qualifier, table)`: it is carried (plan item format 2, `carried: true`) when the identity, cursor kind, schema version and signature are unchanged and `from` carried it or the cursor shows it delivered. Workers skip carried items; the cursor counts them taken and finished. `from`'s plan is kept until the carrying generation is sealed, so at most two plans exist.
+- **Unchanged:** the start and terminal barriers, completion, the plan digest (over carried items too) and the anchor baselines of every planned table.
+- **Formats.** Older releases refuse format 3 positions, format 2 items and a control record with `carry` (fail closed). Format 2 positions carry nothing.
+- A table is never resumed inside: a table in a lane is copied again whole.
 
   None of them resumes a read.
 

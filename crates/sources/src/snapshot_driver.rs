@@ -467,6 +467,94 @@ impl<E: EngineOrder> StartInput<'_, E> {
         }
     }
 
+    /// What the replacement of point-in-time generation `g`, whose read
+    /// view was lost, carries of it ([`GenerationControl::carry`]): every
+    /// sink of its frozen cohort must hold a copy position of `g` (the
+    /// lowest one by publish order shows what all of them received whole),
+    /// or, when `g` carried tables itself, `g`'s start or a position of the
+    /// generation `g` carried from (they hold what `g` carried). Anything
+    /// else - a sink without a position, before `g`, of another chain or
+    /// anchor, or without a copy cursor - carries nothing. An unsealed `g`
+    /// (no sink can have entered it) passes its own carry on.
+    async fn carry(
+        &self,
+        g: &GenerationControl,
+    ) -> Result<Option<crate::snapshot_queue::Carry>, DriverError> {
+        use crate::snapshot_position::CopyProgress;
+        if !g.strategy.is_point_in_time()
+            || g.config_fingerprint != self.config_fingerprint
+            || g.policy.digest != self.policy.digest
+            || !g.lineage.stable_matches(&self.lineage)
+        {
+            return Ok(None);
+        }
+        if !g.plan.sealed {
+            return Ok(g.carry.clone());
+        }
+        let Some(anchor) = g.anchor.as_ref().and_then(|a| (self.anchor_of)(a))
+        else {
+            return Ok(None);
+        };
+        let from = g.carry.as_ref().map(|c| c.from);
+        let mut low: Option<CopyProgress> = None;
+        let mut started = false;
+        for sink in &g.policy.sinks {
+            let Some(raw) = self.stored(&sink.id).await? else {
+                return Ok(None);
+            };
+            match classify_stored(self.engine, &raw) {
+                Some(Classified::Incomplete(i))
+                    if i.snapshot_chain.as_deref()
+                        == Some(g.snapshot_chain.as_str())
+                        && i.generation == Some(g.generation)
+                        && i.anchor == anchor
+                        && i.copy.is_some() =>
+                {
+                    let copy = i.copy.expect("checked");
+                    match &low {
+                        Some(l) if l.seq < copy.seq => {}
+                        Some(l) if l.seq == copy.seq => {
+                            if l.cursor != copy.cursor {
+                                return Ok(None);
+                            }
+                        }
+                        _ => low = Some(copy),
+                    }
+                }
+                Some(Classified::Adopted(d))
+                    if d.snapshot_chain == g.snapshot_chain
+                        && d.generation == g.generation =>
+                {
+                    started = true;
+                }
+                Some(Classified::Incomplete(i))
+                    if from.is_some()
+                        && i.snapshot_chain.as_deref()
+                            == Some(g.snapshot_chain.as_str())
+                        && i.generation == from =>
+                {
+                    started = true;
+                }
+                Some(Classified::Adopted(d))
+                    if from.is_some()
+                        && d.snapshot_chain == g.snapshot_chain
+                        && Some(d.generation) == from =>
+                {
+                    started = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let cursor = if started { None } else { low.map(|l| l.cursor) };
+        if cursor.is_none() && g.carry.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(crate::snapshot_queue::Carry {
+            from: g.generation,
+            cursor,
+        }))
+    }
+
     async fn replace(
         &self,
         stored: &Stored,
@@ -491,6 +579,24 @@ impl<E: EngineOrder> StartInput<'_, E> {
             }
             Stored::Legacy { .. } => (None, None),
         };
+        // Only a lost read view carries, and only over a held floor: the
+        // replacement's stream then starts no later than the replaced
+        // generation's anchor, before every carried table's copy.
+        let carry = match stored {
+            Stored::Current { control, .. }
+                if why == Allocation::ViewLost && floor.is_some() =>
+            {
+                self.carry(control).await?
+            }
+            _ => None,
+        };
+        let earlier = match stored {
+            Stored::Current { control, .. } => {
+                control.carry.as_ref().map(|c| c.from)
+            }
+            Stored::Legacy { .. } => None,
+        };
+        let kept = carry.as_ref().map(|c| c.from);
         let (version, control) = self
             .store
             .replace_held(
@@ -501,15 +607,14 @@ impl<E: EngineOrder> StartInput<'_, E> {
                 by_recovery,
                 floor,
                 allocation,
+                carry,
             )
             .await?;
-        if let Err(e) = self.store.reclaim(old).await {
-            tracing::warn!(
-                source_id = %self.source_id,
-                generation = old,
-                error = %e,
-                "could not yet reclaim the replaced generation's plan"
-            );
+        // Every plan but the one the replacement carries from.
+        for g in std::iter::once(old).chain(earlier) {
+            if Some(g) != kept {
+                reclaim_plan(self.store, self.source_id, g).await;
+            }
         }
         Ok(StartOutcome::Snapshot {
             version,
@@ -1058,15 +1163,36 @@ pub async fn try_complete<E: EngineOrder>(
             completion,
         )
         .await?;
-    if let Err(e) = input.store.reclaim(completed.generation).await {
+    reclaim_plan(input.store, input.source_id, completed.generation).await;
+    reclaim_carried(input.store, input.source_id, &completed).await;
+    Ok(Some(completed))
+}
+
+/// Delete generation `g`'s plan; a failure is logged (it is retried at the
+/// next replacement or completion).
+async fn reclaim_plan(store: &QueueStore, source_id: &str, g: u64) {
+    if let Err(e) = store.reclaim(g).await {
         tracing::warn!(
-            source_id = %input.source_id,
-            generation = completed.generation,
+            source_id = %source_id,
+            generation = g,
             error = %e,
-            "could not yet reclaim the completed generation's plan"
+            "could not yet reclaim a snapshot generation's plan"
         );
     }
-    Ok(Some(completed))
+}
+
+/// Once carrying generation `control` is sealed (its items marked), the
+/// plan it carried from is no longer read: reclaim it.
+pub async fn reclaim_carried(
+    store: &QueueStore,
+    source_id: &str,
+    control: &GenerationControl,
+) {
+    if let Some(c) = &control.carry
+        && control.plan.sealed
+    {
+        reclaim_plan(store, source_id, c.from).await;
+    }
 }
 
 /// Wait until every sink of the generation's frozen cohort has passed its
@@ -1115,7 +1241,9 @@ pub async fn await_adoption<E: EngineOrder>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot_position::{encode, encode_adopted, encode_chained};
+    use crate::snapshot_position::{
+        encode, encode_adopted, encode_chained, encode_copied,
+    };
 
     #[tokio::test]
     async fn a_start_reports_lagging_sinks_and_policy_replacements() {
@@ -2330,6 +2458,218 @@ mod tests {
         let g3 = allocated(&by_lsn(&q, &ck)).await;
         assert_eq!(g3.floor, Some(lsn(80)));
         assert_eq!(g3.allocation, None);
+    }
+
+    /// Seal `c` over `tables` (`carried` ones marked), anchored at LSN 100,
+    /// running under `run`.
+    async fn sealed(
+        q: &QueueStore,
+        v: u64,
+        c: &GenerationControl,
+        tables: &[(&str, bool)],
+    ) -> (u64, GenerationControl) {
+        let mut plan = crate::snapshot_queue::PlanDigest::default();
+        for (t, carried) in tables {
+            let item = contract::item(t);
+            let item = if *carried { item.carried() } else { item };
+            let (key, bytes) = q.put_item(c, &item).await.unwrap();
+            plan.add(&key, &bytes);
+        }
+        q.seal_and_run(v, c, plan.seal(), lsn(100), "r", 0)
+            .await
+            .unwrap()
+    }
+
+    fn copy_cursor(
+        q: &QueueStore,
+        g: u64,
+        issued: &str,
+        lanes: &[&str],
+    ) -> crate::snapshot_position::ChunkCursor {
+        crate::snapshot_position::ChunkCursor {
+            issued: Some(q.item_key(g, "public", issued)),
+            lanes: lanes
+                .iter()
+                .map(|t| crate::snapshot_position::LaneCursor {
+                    item: q.item_key(g, "public", t),
+                    after: None,
+                })
+                .collect(),
+        }
+    }
+
+    async fn put(ck: &MemCheckpointStore, sink: &str, raw: &[u8]) {
+        ck.put_raw(&sink_key("src", sink), raw).await.unwrap();
+    }
+
+    /// A point-in-time generation that lost its read view is replaced by
+    /// one that carries the tables every sink received whole: the lowest
+    /// sink's (by publish order) delivered set. Its plan is kept for the
+    /// replacement's discovery.
+    #[tokio::test]
+    async fn a_replacement_carries_what_every_sink_received_whole() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let (_, c) =
+            sealed(&q, v, &c, &[("a", false), ("b", false), ("c", false)])
+                .await;
+        let chain = c.snapshot_chain.clone();
+        let low = copy_cursor(&q, 1, "b", &["b"]);
+        let high = copy_cursor(&q, 1, "c", &[]);
+        put(&ck, "s3", &encode_copied(&chain, 1, 100u64, 5, &low)).await;
+        put(&ck, "kafka", &encode_copied(&chain, 1, 100u64, 7, &high)).await;
+        let g2 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(
+            g2.carry,
+            Some(crate::snapshot_queue::Carry {
+                from: 1,
+                cursor: Some(low),
+            })
+        );
+        assert!(q.has_items(1).await.unwrap(), "the carried plan is kept");
+        let carry = g2.carry.clone().unwrap();
+        assert!(q.carries(&carry, &contract::item("a")).await.unwrap());
+        assert!(!q.carries(&carry, &contract::item("b")).await.unwrap());
+        assert!(!q.carries(&carry, &contract::item("c")).await.unwrap());
+
+        // Replaced again before it was sealed (no sink can have entered
+        // it): its carry passes through, its own items are reclaimed.
+        q.put_item(&g2, &contract::item("a").carried())
+            .await
+            .unwrap();
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g3.carry, Some(carry));
+        assert!(!q.has_items(2).await.unwrap());
+        assert!(q.has_items(1).await.unwrap());
+    }
+
+    /// Once sealed, a carrying generation no longer needs the plan it
+    /// carried from. A sink that entered it but holds no copy position of
+    /// it keeps only what it carried.
+    #[tokio::test]
+    async fn a_sink_at_the_start_keeps_only_what_the_generation_carried() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let (_, c) = sealed(&q, v, &c, &[("a", false), ("b", false)]).await;
+        let chain = c.snapshot_chain.clone();
+        let one = copy_cursor(&q, 1, "a", &[]);
+        put(&ck, "s3", &encode_copied(&chain, 1, 100u64, 3, &one)).await;
+        put(&ck, "kafka", &encode_copied(&chain, 1, 100u64, 3, &one)).await;
+        let g2 = allocated(&by_lsn(&q, &ck)).await;
+        let Some(Stored::Current { version, .. }) = q.read().await.unwrap()
+        else {
+            panic!("current")
+        };
+        let (_, g2) =
+            sealed(&q, version, &g2, &[("a", true), ("b", false)]).await;
+        reclaim_carried(&q, "src", &g2).await;
+        assert!(!q.has_items(1).await.unwrap());
+
+        put(&ck, "s3", &encode_adopted(&chain, 2, "d")).await;
+        let b = copy_cursor(&q, 2, "b", &[]);
+        put(&ck, "kafka", &encode_copied(&chain, 2, 100u64, 9, &b)).await;
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        let carry = g3.carry.clone().unwrap();
+        assert_eq!((carry.from, carry.cursor.as_ref()), (2, None));
+        assert!(q.carries(&carry, &contract::item("a")).await.unwrap());
+        assert!(!q.carries(&carry, &contract::item("b")).await.unwrap());
+    }
+
+    /// A generation that carried tables itself passes them on only while
+    /// every sink is inside it: a sink found at an older stream position (a
+    /// reset checkpoint) holds none of them.
+    #[tokio::test]
+    async fn a_sink_outside_a_carrying_generation_carries_nothing() {
+        let q = QueueStore::new(mem(), "src");
+        let ck = MemCheckpointStore::new().unwrap();
+        let (v, c) = q
+            .allocate_first(contract::lineage(), "fp", contract::policy())
+            .await
+            .unwrap();
+        let (_, c) = sealed(&q, v, &c, &[("a", false)]).await;
+        let chain = c.snapshot_chain.clone();
+        let one = copy_cursor(&q, 1, "a", &[]);
+        put(&ck, "s3", &encode_copied(&chain, 1, 100u64, 3, &one)).await;
+        put(&ck, "kafka", &encode_copied(&chain, 1, 100u64, 3, &one)).await;
+        let g2 = allocated(&by_lsn(&q, &ck)).await;
+        let Some(Stored::Current { version, .. }) = q.read().await.unwrap()
+        else {
+            panic!("current")
+        };
+        let (_, g2) = sealed(&q, version, &g2, &[("a", true)]).await;
+        assert!(g2.carry.is_some());
+        put(&ck, "s3", &encode_adopted(&chain, 2, "d")).await;
+        put(&ck, "kafka", &stream(80)).await;
+        let g3 = allocated(&by_lsn(&q, &ck)).await;
+        assert_eq!(g3.carry, None);
+        assert!(!q.has_items(2).await.unwrap());
+    }
+
+    /// Nothing is carried unless every sink of the cohort holds a copy
+    /// position of the replaced generation (or its start, when it carried
+    /// something itself), the generation is point in time, and what it
+    /// froze is still configured: then its plan is reclaimed as before.
+    #[tokio::test]
+    async fn nothing_is_carried_unless_every_sink_is_in_the_generation() {
+        async fn case(
+            kafka: Option<fn(&str) -> Vec<u8>>,
+            fingerprint: &str,
+        ) -> GenerationControl {
+            let q = QueueStore::new(mem(), "src");
+            let ck = MemCheckpointStore::new().unwrap();
+            let (v, c) = q
+                .allocate_first(contract::lineage(), "fp", contract::policy())
+                .await
+                .unwrap();
+            let (_, c) = sealed(&q, v, &c, &[("a", false)]).await;
+            let chain = c.snapshot_chain.clone();
+            let all = copy_cursor(&q, 1, "a", &[]);
+            put(&ck, "s3", &encode_copied(&chain, 1, 100u64, 3, &all)).await;
+            if let Some(kafka) = kafka {
+                put(&ck, "kafka", &kafka(&chain)).await;
+            }
+            let i = StartInput {
+                config_fingerprint: fingerprint,
+                ..by_lsn(&q, &ck)
+            };
+            let next = allocated(&i).await;
+            assert_eq!(
+                q.has_items(1).await.unwrap(),
+                next.carry.is_some(),
+                "the plan is kept only when carried from"
+            );
+            next
+        }
+        let copied: fn(&str) -> Vec<u8> = |chain| {
+            let q = QueueStore::new(mem(), "src");
+            encode_copied(chain, 1, 100u64, 4, &copy_cursor(&q, 1, "a", &[]))
+        };
+        assert!(case(Some(copied), "fp").await.carry.is_some());
+        // Another configuration.
+        assert_eq!(case(Some(copied), "fp2").await.carry, None);
+        // A sink without a position, at a stream position before the
+        // generation, at its start (it carried nothing), or at a position
+        // without a copy cursor.
+        assert_eq!(case(None, "fp").await.carry, None);
+        assert_eq!(case(Some(|_| stream(80)), "fp").await.carry, None);
+        assert_eq!(
+            case(Some(|c| encode_adopted(c, 1, "d")), "fp").await.carry,
+            None
+        );
+        assert_eq!(
+            case(Some(|c| encode_chained(c, 1, 100u64)), "fp")
+                .await
+                .carry,
+            None
+        );
     }
 
     /// Sink positions that cannot be ordered hold no floor: refused.
