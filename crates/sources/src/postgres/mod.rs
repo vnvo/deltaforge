@@ -845,6 +845,7 @@ impl PostgresSource {
                 cursor_kind: postgres_snapshot::pg_cursor_kind(s),
                 schema_version: loaded.registry_version as u64,
                 signature: postgres_snapshot::pg_schema_signature(s),
+                carried: false,
             });
         }
         Ok(items)
@@ -893,6 +894,7 @@ impl PostgresSource {
         );
         let mut digest = crate::snapshot_queue::PlanDigest::default();
         let (mut items, mut bytes, mut warned) = (0u64, 0u64, false);
+        let mut carried = 0u64;
         let (max_items, max_bytes) = (
             self.snapshot_cfg.max_plan_items,
             self.snapshot_cfg.max_plan_bytes,
@@ -910,6 +912,11 @@ impl PostgresSource {
             let page = discovery.accept(rows)?;
             crate::snapshot_probe::after_discovery_page().await;
             for item in self.prepare_tables(loader, &client, page).await? {
+                let item =
+                    queue.mark_carried(control, item).await.map_err(|e| {
+                        SourceError::Other(anyhow::anyhow!("plan item: {e}"))
+                    })?;
+                carried += u64::from(item.carried);
                 let (key, item_bytes) =
                     queue.put_item(control, &item).await.map_err(|e| {
                         SourceError::Other(anyhow::anyhow!("plan item: {e}"))
@@ -980,6 +987,17 @@ impl PostgresSource {
             bytes as usize,
             loader.live_fetch_count() - fetches_before,
         );
+        if let Some(carry) = &control.carry {
+            info!(
+                source_id = %self.id,
+                generation = control.generation,
+                from = carry.from,
+                carried,
+                tables = items,
+                "an interrupted snapshot's tables every sink received whole \
+                 are carried, not copied again"
+            );
+        }
         Ok(digest.seal())
     }
 
@@ -1306,6 +1324,8 @@ impl PostgresSource {
             .map_err(|e| {
                 other(anyhow::anyhow!("seal the snapshot plan: {e}"))
             })?;
+        crate::snapshot_driver::reclaim_carried(queue, &self.id, &control)
+            .await;
         // The version the guard may block at: the sealed record, then the
         // record once the start barrier is done.
         let guard_version =
@@ -1354,18 +1374,14 @@ impl PostgresSource {
 
         // 6. The start barrier: no row before the whole cohort entered
         // the generation.
-        let incomplete = crate::snapshot_position::encode_chained(
-            &control.snapshot_chain,
-            control.generation,
-            &anchor,
-        );
         let publisher =
-            Arc::new(crate::snapshot_publish::GenerationPublisher::new(
+            Arc::new(crate::snapshot_publish::GenerationPublisher::copying(
                 queue.clone(),
                 tx.clone(),
                 control.clone(),
                 &run,
-                incomplete,
+                serde_json::to_value(&anchor)
+                    .map_err(|e| other(anyhow::anyhow!("anchor: {e}")))?,
             ));
         if let Err(e) = publisher.start().await {
             return Err(self

@@ -701,6 +701,7 @@ impl MySqlSource {
             cursor_kind: mysql_snapshot::mysql_cursor_kind(schema),
             schema_version: loaded.registry_version as u64,
             signature: mysql_snapshot::mysql_schema_signature(schema),
+            carried: false,
         })
     }
 
@@ -734,6 +735,7 @@ impl MySqlSource {
         );
         let mut digest = crate::snapshot_queue::PlanDigest::default();
         let (mut items, mut bytes, mut warned) = (0u64, 0u64, false);
+        let mut carried = 0u64;
         let (max_items, max_bytes) = (
             self.snapshot_cfg.max_plan_items,
             self.snapshot_cfg.max_plan_bytes,
@@ -767,6 +769,11 @@ impl MySqlSource {
             let all_loaded = loader.load_schemas(&page).await?;
             for ((db, table), loaded) in page.into_iter().zip(all_loaded) {
                 let item = self.plan_item(db, table, &loaded)?;
+                let item =
+                    queue.mark_carried(control, item).await.map_err(|e| {
+                        SourceError::Other(anyhow::anyhow!("plan item: {e}"))
+                    })?;
+                carried += u64::from(item.carried);
                 let (key, item_bytes) =
                     queue.put_item(control, &item).await.map_err(|e| {
                         SourceError::Other(anyhow::anyhow!("plan item: {e}"))
@@ -839,6 +846,17 @@ impl MySqlSource {
             bytes as usize,
             loader.live_fetch_count() - fetches_before,
         );
+        if let Some(carry) = &control.carry {
+            info!(
+                source_id = %self.id,
+                generation = control.generation,
+                from = carry.from,
+                carried,
+                tables = items,
+                "an interrupted snapshot's tables every sink received whole \
+                 are carried, not copied again"
+            );
+        }
         Ok(digest.seal())
     }
 
@@ -1169,6 +1187,8 @@ impl MySqlSource {
             .map_err(|e| {
                 other(anyhow::anyhow!("seal the snapshot plan: {e}"))
             })?;
+        crate::snapshot_driver::reclaim_carried(queue, &self.id, &control)
+            .await;
         info!(
             source_id = %self.id,
             generation = control.generation,
@@ -1230,16 +1250,13 @@ impl MySqlSource {
         // 5. The start barrier: no row before the whole cohort entered the
         // generation.
         let publisher =
-            Arc::new(crate::snapshot_publish::GenerationPublisher::new(
+            Arc::new(crate::snapshot_publish::GenerationPublisher::copying(
                 queue.clone(),
                 tx.clone(),
                 control.clone(),
                 &run,
-                crate::snapshot_position::encode_chained(
-                    &control.snapshot_chain,
-                    control.generation,
-                    &position,
-                ),
+                serde_json::to_value(&position)
+                    .map_err(|e| other(anyhow::anyhow!("anchor: {e}")))?,
             ));
         if let Err(e) = publisher.start().await {
             return Err(self

@@ -371,8 +371,8 @@ streamed. This is the same at-least-once overlap as the PostgreSQL anchor.
 
 A DDL of a planned table after the anchor makes its worker's read fail
 (`Table definition has changed`, or the table is gone); the generation is
-lost and copied again in full at the next start. No row of the changed table
-is published.
+lost and runs again at the next start, reading the changed table again. No row
+of the changed table is published.
 
 **After an interrupted snapshot, or with `snapshot.mode: always`,** the sinks
 already hold a position (with either strategy; an online snapshot's chunks are
@@ -444,8 +444,8 @@ source:
 
 Snapshot rows are emitted as `Op::Read` events (Debezium `op: "r"`), distinguishable
 from live CDC `Op::Create` events. The binlog position captured at snapshot time becomes
-the CDC resume point, so no rows are missed. A snapshot copied again after a
-restart delivers its rows again (at-least-once).
+the CDC resume point, so no rows are missed. Tables copied again after a
+restart deliver their rows again (at-least-once).
 
 ### Resume after interruption
 
@@ -453,11 +453,12 @@ restart delivers its rows again (at-least-once).
 stream at the lowest sink's position, each table at its last emitted chunk);
 rows and changes after that position are delivered again (at-least-once).
 
-**Point in time:** an interrupted snapshot is **copied again in full** on the
-next restart, as a new [snapshot generation](../snapshots.md#generations) with
-a new anchor; it is never resumed table by table. Losing any worker's
-consistent-snapshot connection loses the generation's read view and replaces
-it the same way.
+**Point in time:** an interrupted snapshot runs again on the next restart, as a
+new [snapshot generation](../snapshots.md#generations) in new read views: it
+keeps the tables every sink received whole and copies the rest, and a table is
+never resumed mid-copy ([Restarts](../snapshots.md#restarts)). Losing any
+worker's consistent-snapshot connection loses the generation's read view and
+replaces it the same way.
 
 A snapshot counts as complete only once its terminal barrier is committed by the
 sinks the commit policy requires; a restart after that completes it without

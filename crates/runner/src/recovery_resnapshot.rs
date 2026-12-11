@@ -866,6 +866,7 @@ mod tests {
                         sources::durable_checkpoint::CursorKind::Signed,
                     schema_version: 1,
                     signature: "s".into(),
+                    carried: false,
                 },
             )
             .await

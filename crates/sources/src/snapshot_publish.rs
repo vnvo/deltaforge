@@ -19,6 +19,7 @@ use deltaforge_core::{
 use tokio::sync::{Mutex, mpsc};
 
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
+use crate::snapshot_position::{ChunkCursor, LaneCursor};
 use crate::snapshot_queue::{
     GenerationControl, QueueError, QueueStore, State, Stored,
 };
@@ -36,16 +37,33 @@ pub enum PublishError {
     Store(#[from] QueueError),
 }
 
+/// What a chunk boundary's checkpoint is.
+enum Incomplete {
+    /// The same position at every boundary.
+    Fixed(CheckpointMeta),
+    /// A point-in-time generation's position with the boundary's `seq` and
+    /// copy cursor (format 3), at this anchor.
+    Copied(serde_json::Value),
+}
+
+/// The publish order and the copy cursor, changed only together with the
+/// channel: held across a publish so sequence order is channel order and a
+/// boundary carries the cursor at its point of the channel.
+#[derive(Default)]
+struct Progress {
+    /// The last sequence published.
+    seq: u64,
+    cursor: ChunkCursor,
+}
+
 /// Publishes one generation, for one run.
 pub struct GenerationPublisher {
     store: QueueStore,
     tx: mpsc::Sender<SourceItem>,
     control: GenerationControl,
     run: String,
-    incomplete: CheckpointMeta,
-    /// The last sequence published; held across a publish so sequence order
-    /// is channel order.
-    seq: Mutex<u64>,
+    incomplete: Incomplete,
+    seq: Mutex<Progress>,
 }
 
 impl GenerationPublisher {
@@ -63,8 +81,79 @@ impl GenerationPublisher {
             tx,
             control,
             run: run.to_string(),
-            incomplete: CheckpointMeta::from_vec(incomplete),
-            seq: Mutex::new(0),
+            incomplete: Incomplete::Fixed(CheckpointMeta::from_vec(incomplete)),
+            seq: Mutex::new(Progress::default()),
+        }
+    }
+
+    /// A point-in-time generation's publisher: every chunk boundary carries
+    /// the generation's position at `anchor` with its `seq` and the copy
+    /// cursor ([`Self::take`], [`Self::finish`]).
+    pub fn copying(
+        store: QueueStore,
+        tx: mpsc::Sender<SourceItem>,
+        control: GenerationControl,
+        run: &str,
+        anchor: serde_json::Value,
+    ) -> Self {
+        Self {
+            incomplete: Incomplete::Copied(anchor),
+            ..Self::new(store, tx, control, run, Vec::new())
+        }
+    }
+
+    /// A worker takes plan item `item` (its key), before any of its rows.
+    /// Items are taken in key order: the caller holds the plan's lock. A
+    /// table taken again (retried) stays in its lane.
+    pub async fn take(&self, item: &str) {
+        let mut p = self.seq.lock().await;
+        let c = &mut p.cursor;
+        if c.issued.as_deref().is_none_or(|i| i < item) {
+            c.issued = Some(item.to_string());
+        }
+        if let Err(at) = c.lanes.binary_search_by(|l| l.item.as_str().cmp(item))
+        {
+            c.lanes.insert(
+                at,
+                LaneCursor {
+                    item: item.to_string(),
+                    after: None,
+                },
+            );
+        }
+    }
+
+    /// A worker finished plan item `item`: every row of it was published.
+    pub async fn finish(&self, item: &str) {
+        self.seq
+            .lock()
+            .await
+            .cursor
+            .lanes
+            .retain(|l| l.item != item);
+    }
+
+    /// Plan item `item` is not copied (carried): taken and finished at once.
+    pub async fn skip(&self, item: &str) {
+        let mut p = self.seq.lock().await;
+        if p.cursor.issued.as_deref().is_none_or(|i| i < item) {
+            p.cursor.issued = Some(item.to_string());
+        }
+        p.cursor.lanes.retain(|l| l.item != item);
+    }
+
+    fn boundary_checkpoint(&self, p: &Progress) -> CheckpointMeta {
+        match &self.incomplete {
+            Incomplete::Fixed(meta) => meta.clone(),
+            Incomplete::Copied(anchor) => CheckpointMeta::from_vec(
+                crate::snapshot_position::encode_copied(
+                    &self.control.snapshot_chain,
+                    self.control.generation,
+                    anchor,
+                    p.seq,
+                    &p.cursor,
+                ),
+            ),
         }
     }
 
@@ -175,15 +264,16 @@ impl GenerationPublisher {
         };
         let mut seq = self.seq.lock().await;
         self.check_owner(State::Running).await?;
-        *seq += 1;
-        last.set_boundary(SourceBoundary {
-            checkpoint: self.incomplete.clone(),
-            durable_watermark: self.seq_watermark(*seq, false),
-        });
+        seq.seq += 1;
+        let checkpoint = self.boundary_checkpoint(&seq);
         crate::snapshot_probe::record_boundary(
-            self.incomplete.as_bytes().len(),
+            checkpoint.as_bytes().len(),
             std::time::Duration::ZERO,
         );
+        last.set_boundary(SourceBoundary {
+            checkpoint,
+            durable_watermark: self.seq_watermark(seq.seq, false),
+        });
         for ev in events {
             self.send(SourceItem::event(ev)).await?;
         }
@@ -201,10 +291,10 @@ impl GenerationPublisher {
     ) -> Result<(), PublishError> {
         let mut seq = self.seq.lock().await;
         self.check_owner(State::RowsProduced).await?;
-        *seq += 1;
+        seq.seq += 1;
         let boundary = SourceBoundary {
             checkpoint: CheckpointMeta::from_vec(completing),
-            durable_watermark: self.seq_watermark(*seq, true),
+            durable_watermark: self.seq_watermark(seq.seq, true),
         };
         self.send(SourceItem::Barrier {
             barrier: Barrier {
@@ -269,6 +359,72 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// The copy positions a point-in-time publisher's boundaries carry.
+    fn copied(rx: &mut mpsc::Receiver<SourceItem>) -> Vec<(u64, Vec<String>)> {
+        use crate::snapshot_position::{Classified, classify};
+        let mut out = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            let SourceItem::Event(ev) = item else {
+                continue;
+            };
+            let Some(b) = ev.boundary else { continue };
+            let Ok(Classified::Incomplete(i)) =
+                classify::<serde_json::Value>(b.checkpoint.as_bytes())
+            else {
+                panic!("an incomplete position")
+            };
+            assert_eq!(i.anchor, serde_json::json!({"lsn": "0/10"}));
+            let copy = i.copy.expect("a copy cursor");
+            let delivered = ["a", "b", "c", "d"]
+                .into_iter()
+                .filter(|k| copy.cursor.delivered(k))
+                .map(str::to_string)
+                .collect();
+            out.push((copy.seq, delivered));
+        }
+        out
+    }
+
+    /// Every boundary carries the copy cursor at that point of the channel:
+    /// a table is delivered only after its last row, a skipped one at once.
+    #[tokio::test]
+    async fn a_table_is_delivered_only_after_its_last_row() {
+        let q = QueueStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "src",
+        );
+        let (_, c) = running(&q, "r1").await;
+        let (tx, mut rx) = mpsc::channel(64);
+        let p = GenerationPublisher::copying(
+            q.clone(),
+            tx,
+            c.clone(),
+            "r1",
+            serde_json::json!({"lsn": "0/10"}),
+        );
+        p.take("a").await;
+        p.take("b").await;
+        p.publish_chunk(vec![event()]).await.unwrap();
+        p.finish("a").await;
+        p.publish_chunk(vec![event()]).await.unwrap();
+        p.skip("c").await;
+        p.take("d").await;
+        p.publish_chunk(vec![event()]).await.unwrap();
+        // Taken again (a retried table) it stays in its lane.
+        p.take("b").await;
+        p.finish("b").await;
+        p.publish_chunk(vec![event(), event()]).await.unwrap();
+        assert_eq!(
+            copied(&mut rx),
+            [
+                (1, vec![]),
+                (2, vec!["a".to_string()]),
+                (3, vec!["a".to_string(), "c".to_string()]),
+                (4, vec!["a".to_string(), "b".to_string(), "c".to_string()]),
+            ]
+        );
     }
 
     /// Rows and barriers flow only while the control record shows this

@@ -618,6 +618,159 @@ async fn pg_a_replaced_generation_delivers_deletes_since_the_sinks_position()
     Ok(())
 }
 
+/// When a run's collection stops.
+type Until = Box<dyn Fn(&[Event]) -> bool>;
+
+/// The reads of `table` in `events`, by generation.
+fn reads_of(events: &[Event], table: &str) -> Vec<Option<u64>> {
+    events
+        .iter()
+        .filter(|e| e.op == Op::Read && e.source.table == table)
+        .map(|e| e.source.position.snapshot_generation)
+        .collect()
+}
+
+/// An interrupted point-in-time generation's replacement carries the tables
+/// its sinks received whole and reads only the rest, a table a worker was
+/// in included; a second interruption carries what both generations
+/// delivered. Changes made while stopped, to a carried table too, arrive by
+/// the stream from the sinks' position, and the sink ends with exactly the
+/// source's rows. The sink commits every boundary as the test reads it
+/// (channels of one: the source runs at most a few rows ahead), so each
+/// interruption falls inside the table the test stops in.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_a_replacement_carries_the_tables_the_sinks_hold_whole() -> Result<()>
+{
+    let _probe = PROBED_RUN.read().await;
+    const ROWS: usize = 20;
+    let (db, client) = pg_setup("snap_carry").await?;
+    for t in ["a", "b", "c"] {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (id BIGINT PRIMARY KEY, v INT);
+                 INSERT INTO {t} SELECT i, 0 FROM generate_series(1, {ROWS}) i;"
+            ))
+            .await?;
+    }
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        max_parallel_tables: 1,
+        chunk_size: 1,
+        ..initial_cfg()
+    };
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_carry",
+        &["public.a", "public.b", "public.c"],
+        cfg,
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let run = |until: Until| {
+        let (src, ckpt) = (src.clone(), Arc::clone(&ckpt));
+        async move {
+            let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 1);
+            let handle = src.run(tx, Arc::clone(&ckpt)).await;
+            let mut events = Vec::new();
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_secs(90);
+            while !until(&events) {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(SourceItem::Event(ev))) => events.push(*ev),
+                    Ok(Some(_)) => continue,
+                    _ => break,
+                }
+            }
+            handle.stop();
+            let err = handle
+                .join()
+                .await
+                .err()
+                .map(|e| format!("{e:#}"))
+                .filter(|e| e != "operation cancelled");
+            assert!(err.is_none(), "{err:?}");
+            events
+        }
+    };
+    let first_of = |table: &'static str| -> Until {
+        Box::new(move |e: &[Event]| !reads_of(e, table).is_empty())
+    };
+    let key = |e: &Event| Some((e.source.table.clone(), row_id(e)?));
+    let mut held = std::collections::BTreeSet::new();
+    let mut apply_rows = |events: &[Event]| {
+        for e in events {
+            let Some(k) = key(e) else { continue };
+            match e.op {
+                Op::Delete => {
+                    held.remove(&k);
+                }
+                Op::Truncate => {}
+                _ => {
+                    held.insert(k);
+                }
+            }
+        }
+    };
+
+    // Generation 1 stops in `b`: the sink holds `a` whole.
+    let events = run(first_of("b")).await;
+    assert_eq!(reads_of(&events, "a"), [Some(1); ROWS]);
+    apply_rows(&events);
+
+    // While stopped, the source changes the table the sink holds.
+    client
+        .batch_execute(
+            "DELETE FROM a WHERE id = 1; INSERT INTO a VALUES (99, 1);",
+        )
+        .await?;
+
+    // Generation 2 carries `a`, copies `b` again whole, stops in `c`.
+    let events = run(first_of("c")).await;
+    assert!(reads_of(&events, "a").is_empty(), "a is carried");
+    assert_eq!(reads_of(&events, "b"), [Some(2); ROWS]);
+    apply_rows(&events);
+
+    // Generation 3 carries `a` (carried by 2) and `b` (copied by 2).
+    let events = run(Box::new(|e: &[Event]| {
+        let seen = |op: Op, id| {
+            e.iter().any(|x| {
+                x.op == op && x.source.table == "a" && row_id(x) == Some(id)
+            })
+        };
+        seen(Op::Delete, 1) && seen(Op::Create, 99)
+    }))
+    .await;
+    assert!(reads_of(&events, "a").is_empty(), "a is carried again");
+    assert!(reads_of(&events, "b").is_empty(), "b is carried");
+    assert_eq!(reads_of(&events, "c"), [Some(3); ROWS]);
+    apply_rows(&events);
+
+    let mut source = std::collections::BTreeSet::new();
+    for t in ["a", "b", "c"] {
+        for r in client
+            .query(&format!("SELECT id FROM {t} ORDER BY id"), &[])
+            .await?
+        {
+            source.insert((t.to_string(), r.get::<_, i64>(0)));
+        }
+    }
+    assert_eq!(held, source, "the sink ends with the source's rows");
+    let queue = QueueStore::new(backend.clone(), &src.id);
+    let Some(Stored::Current { control, .. }) = queue.read().await? else {
+        panic!("a control record");
+    };
+    assert_eq!(control.generation, 3);
+    assert_eq!(control.carry.map(|c| c.from), Some(2));
+    assert!(!queue.has_items(1).await?, "only the current plan is kept");
+    assert!(!queue.has_items(2).await?, "only the current plan is kept");
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// Mode `always` re-snapshots from where the sinks are: a delete made while
 /// the pipeline was down arrives after the new copy.
 #[tokio::test]

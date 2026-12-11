@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 pub const SNAPSHOT_POSITION_FORMAT: u32 = 1;
 /// The format [`encode_chained`] writes.
 pub const SNAPSHOT_POSITION_FORMAT_CHAINED: u32 = 2;
+/// The format [`encode_copied`] writes: format 2 with the boundary's publish
+/// order and the copy's cursor.
+pub const SNAPSHOT_POSITION_FORMAT_COPIED: u32 = 3;
 /// The generation start position's format.
 pub const ADOPTION_POSITION_FORMAT: u32 = 1;
 /// The format of an online generation's progress mark.
@@ -48,6 +51,10 @@ struct Mark<A> {
     snapshot_chain: Option<String>,
     generation: u64,
     anchor: A,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<ChunkCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +98,15 @@ pub struct LaneCursor {
     pub after: Option<Vec<Option<String>>>,
 }
 
+impl ChunkCursor {
+    /// Whether plan item `item` was copied whole at this cursor: a lane took
+    /// it (it is at or before `issued`) and no lane is in it any more.
+    pub fn delivered(&self, item: &str) -> bool {
+        self.issued.as_deref().is_some_and(|i| item <= i)
+            && !self.lanes.iter().any(|l| l.item == item)
+    }
+}
+
 /// An online generation's progress, carried by every stream position the
 /// source emits while the generation runs (`snapshot_progress`): the
 /// generation, its anchor (where its stream started), the publish order
@@ -127,6 +143,8 @@ pub fn encode<A: Serialize>(generation: u64, anchor: A) -> Vec<u8> {
             snapshot_chain: None,
             generation,
             anchor,
+            seq: None,
+            cursor: None,
         },
     })
     .expect("a snapshot position always serializes")
@@ -145,6 +163,31 @@ pub fn encode_chained<A: Serialize>(
             snapshot_chain: Some(snapshot_chain.to_string()),
             generation,
             anchor,
+            seq: None,
+            cursor: None,
+        },
+    })
+    .expect("a snapshot position always serializes")
+}
+
+/// The incomplete-snapshot position of a point-in-time generation's chunk
+/// boundary (format 3): format 2 with the boundary's publish order `seq` and
+/// the copy's `cursor` there.
+pub fn encode_copied<A: Serialize>(
+    snapshot_chain: &str,
+    generation: u64,
+    anchor: A,
+    seq: u64,
+    cursor: &ChunkCursor,
+) -> Vec<u8> {
+    serde_json::to_vec(&Position {
+        snapshot: Mark {
+            format: SNAPSHOT_POSITION_FORMAT_COPIED,
+            snapshot_chain: Some(snapshot_chain.to_string()),
+            generation,
+            anchor,
+            seq: Some(seq),
+            cursor: Some(cursor.clone()),
         },
     })
     .expect("a snapshot position always serializes")
@@ -177,6 +220,15 @@ pub struct Incomplete<A> {
     /// `None` only for an engine's bare legacy form, which records none.
     pub generation: Option<u64>,
     pub anchor: A,
+    /// Format 3: the boundary's publish order and copy cursor.
+    pub copy: Option<CopyProgress>,
+}
+
+/// Where a point-in-time generation's copy stood at a boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyProgress {
+    pub seq: u64,
+    pub cursor: ChunkCursor,
 }
 
 /// What stored checkpoint bytes are, as far as snapshots go.
@@ -242,7 +294,8 @@ pub fn classify<A: DeserializeOwned>(
     let p: Position<A> = match format {
         Some(f)
             if f == u64::from(SNAPSHOT_POSITION_FORMAT)
-                || f == u64::from(SNAPSHOT_POSITION_FORMAT_CHAINED) =>
+                || f == u64::from(SNAPSHOT_POSITION_FORMAT_CHAINED)
+                || f == u64::from(SNAPSHOT_POSITION_FORMAT_COPIED) =>
         {
             serde_json::from_slice(raw)
                 .map_err(|e| format!("malformed snapshot position: {e}"))?
@@ -254,15 +307,28 @@ pub fn classify<A: DeserializeOwned>(
             ));
         }
     };
-    let chained = p.snapshot.format == SNAPSHOT_POSITION_FORMAT_CHAINED;
+    let chained = p.snapshot.format != SNAPSHOT_POSITION_FORMAT;
     if chained != p.snapshot.snapshot_chain.is_some() {
         return Err("malformed snapshot position: format and chain disagree"
             .to_string());
     }
+    let copied = p.snapshot.format == SNAPSHOT_POSITION_FORMAT_COPIED;
+    let copy = match (p.snapshot.seq, p.snapshot.cursor) {
+        (Some(seq), Some(cursor)) if copied => {
+            Some(CopyProgress { seq, cursor })
+        }
+        (None, None) if !copied => None,
+        _ => {
+            return Err("malformed snapshot position: format and copy \
+                        cursor disagree"
+                .to_string());
+        }
+    };
     Ok(Classified::Incomplete(Incomplete {
         snapshot_chain: p.snapshot.snapshot_chain,
         generation: Some(p.snapshot.generation),
         anchor: p.snapshot.anchor,
+        copy,
     }))
 }
 
@@ -355,6 +421,7 @@ fn classify_with<E: EngineOrder>(
                 snapshot_chain: None,
                 generation: None,
                 anchor,
+                copy: None,
             }),
             None => Classified::Stream,
         }),
@@ -533,9 +600,19 @@ fn incomplete_pair<A: PartialEq>(
             match x.generation.cmp(&y.generation) {
                 std::cmp::Ordering::Less => Before,
                 std::cmp::Ordering::Greater => After,
-                // One generation has one anchor.
-                std::cmp::Ordering::Equal if x.anchor == y.anchor => Equal,
-                std::cmp::Ordering::Equal => Incomparable,
+                // One generation has one anchor; its copy boundaries order
+                // by publish order, and one `seq` has one cursor.
+                std::cmp::Ordering::Equal if x.anchor != y.anchor => {
+                    Incomparable
+                }
+                std::cmp::Ordering::Equal => match (&x.copy, &y.copy) {
+                    (None, None) => Equal,
+                    (Some(a), Some(b)) if a.seq != b.seq => {
+                        scalar(a.seq, b.seq)
+                    }
+                    (Some(a), Some(b)) if a.cursor == b.cursor => Equal,
+                    _ => Incomparable,
+                },
             }
         }
         _ => Incomparable,
@@ -1033,6 +1110,90 @@ mod order_tests {
             classify::<u64>(&x),
             Ok(Classified::Progress(Progress { seq: 3, .. }))
         ));
+    }
+
+    fn cursor(issued: &str, lanes: &[&str]) -> ChunkCursor {
+        ChunkCursor {
+            issued: Some(issued.to_string()),
+            lanes: lanes
+                .iter()
+                .map(|l| LaneCursor {
+                    item: l.to_string(),
+                    after: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// A point-in-time generation's boundaries carry its publish order and
+    /// copy cursor: one generation's boundaries order by `seq`, and one
+    /// `seq` never shows two cursors.
+    #[test]
+    fn copy_positions_order_by_seq_within_their_generation() {
+        let at = |seq, c: ChunkCursor| encode_copied("c", 3, 10u64, seq, &c);
+        let x = at(5, cursor("b", &["b"]));
+        assert_eq!(o(&x, &at(5, cursor("b", &["b"]))), Equal);
+        assert_eq!(o(&x, &at(6, cursor("c", &["c"]))), Before);
+        assert_eq!(o(&x, &at(4, cursor("a", &[]))), After);
+        assert_eq!(o(&x, &at(5, cursor("c", &["c"]))), Incomparable);
+        // Generations of the chain, as before; never another anchor of one
+        // generation, nor a position of it without a cursor.
+        assert_eq!(o(&x, &encode_chained("c", 4, 20u64)), Before);
+        assert_eq!(o(&x, &at(5, cursor("b", &["b"])).clone()), Equal);
+        assert_eq!(
+            o(&x, &encode_copied("c", 3, 11u64, 5, &cursor("b", &["b"]))),
+            Incomparable
+        );
+        assert_eq!(o(&x, &encode_chained("c", 3, 10u64)), Incomparable);
+        // Against the stream and its own completion, as format 2.
+        assert_eq!(o(&x, &marked(10, Some("c"), 3)), Before);
+        assert_eq!(o(&x, &stream(11)), Before);
+        assert_eq!(o(&x, &stream(10)), Incomparable);
+        // A generation start precedes it; a sink in it is in the generation.
+        assert_eq!(o(&encode_adopted("c", 3, "d"), &x), Before);
+        assert_eq!(start(Some(&x), 3, None), StartDecision::Already);
+        assert_eq!(start(Some(&x), 4, None), StartDecision::Move);
+        let Ok(Classified::Incomplete(i)) = classify::<u64>(&x) else {
+            panic!("an incomplete position");
+        };
+        assert_eq!(
+            i.copy,
+            Some(CopyProgress {
+                seq: 5,
+                cursor: cursor("b", &["b"])
+            })
+        );
+        assert_eq!(decode::<u64>(&x).unwrap(), Some((3, 10)));
+    }
+
+    #[test]
+    fn a_malformed_copy_position_is_refused() {
+        let i = encode_chained("c", 3, 10u64);
+        for bad in [
+            // Format 3 without its seq or cursor, or without a chain.
+            br#"{"snapshot":{"format":3,"snapshot_chain":"c","generation":1,"anchor":1,"cursor":{}}}"#.to_vec(),
+            br#"{"snapshot":{"format":3,"snapshot_chain":"c","generation":1,"anchor":1,"seq":1}}"#.to_vec(),
+            br#"{"snapshot":{"format":3,"generation":1,"anchor":1,"seq":1,"cursor":{}}}"#.to_vec(),
+            // Format 2 with a cursor.
+            br#"{"snapshot":{"format":2,"snapshot_chain":"c","generation":1,"anchor":1,"seq":1,"cursor":{}}}"#.to_vec(),
+            br#"{"snapshot":{"format":4,"snapshot_chain":"c","generation":1,"anchor":1,"seq":1,"cursor":{}}}"#.to_vec(),
+        ] {
+            assert!(classify::<u64>(&bad).is_err(), "{}", String::from_utf8_lossy(&bad));
+            assert_eq!(order(&T, &i, &bad), Incomparable);
+        }
+    }
+
+    /// An item is delivered at a boundary when a lane took it (it is at or
+    /// before `issued`) and no lane is in it any more.
+    #[test]
+    fn a_cursor_delivers_the_items_no_lane_is_in() {
+        let c = cursor("d", &["b", "d"]);
+        assert!(c.delivered("a"));
+        assert!(!c.delivered("b"));
+        assert!(c.delivered("c"));
+        assert!(!c.delivered("d"));
+        assert!(!c.delivered("e"));
+        assert!(!ChunkCursor::default().delivered("a"));
     }
 
     #[test]

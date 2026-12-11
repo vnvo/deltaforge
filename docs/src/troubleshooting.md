@@ -20,7 +20,7 @@ Common issues and quick checks when running DeltaForge.
 - Reduce processor work or add guardrails (`limits`) to prevent slow JavaScript from stalling the pipeline.
 
 ## Snapshot copied again or a sink reported incomplete
-- `snapshot_replaced`: a generation was replaced (restart, lost read view, policy change, or the one-time upgrade recopy); every table is copied again and sinks receive duplicates.
+- `snapshot_replaced`: a generation was replaced (restart, lost read view, policy change, or the one-time upgrade recopy); the tables not yet received whole by every sink are copied again (every table after a policy change or the upgrade recopy), and sinks receive duplicates.
 - `sink_snapshot_incomplete`: a sink missed part of a completed snapshot. It continues with changes but needs a fresh baseline. See [Completion and lagging sinks](snapshots.md#completion-and-lagging-sinks).
 - A snapshot that never starts may be queued for connections: check `deltaforge_snapshot_queued`.
 

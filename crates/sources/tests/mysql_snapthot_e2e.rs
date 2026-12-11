@@ -515,6 +515,161 @@ async fn mysql_a_replaced_generation_delivers_deletes_since_the_sinks_position()
 /// When a run's collection stops.
 type Until = Box<dyn Fn(&[Event]) -> bool + Send + Sync>;
 
+/// A table's key as `(table, id)`.
+fn table_row(e: &Event) -> Option<(String, i64)> {
+    Some((e.source.table.clone(), row_id(e)?))
+}
+
+/// Apply `events` in order to `held`, the `(table, id)` keys a sink holds.
+fn apply_rows(
+    held: &mut std::collections::BTreeSet<(String, i64)>,
+    events: &[Event],
+) {
+    for e in events {
+        let Some(key) = table_row(e) else { continue };
+        match e.op {
+            Op::Delete => {
+                held.remove(&key);
+            }
+            Op::Truncate => {}
+            _ => {
+                held.insert(key);
+            }
+        }
+    }
+}
+
+/// The reads of each table in `events`, by generation.
+fn reads_of(events: &[Event], table: &str) -> Vec<Option<u64>> {
+    events
+        .iter()
+        .filter(|e| matches!(e.op, Op::Read) && e.source.table == table)
+        .map(|e| e.source.position.snapshot_generation)
+        .collect()
+}
+
+/// An interrupted point-in-time generation's replacement carries the tables
+/// its sinks received whole and reads only the rest, a table a worker was
+/// in included; a second interruption carries what both generations
+/// delivered. Changes made while stopped, to a carried table too, arrive by
+/// the stream from the sinks' position, and the sink ends with exactly the
+/// source's rows. The sink commits every boundary as the test reads it
+/// (channels of one: the source runs at most a few rows ahead), so each
+/// interruption falls inside the table the test stops in.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_a_replacement_carries_the_tables_the_sinks_hold_whole()
+-> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    const ROWS: usize = 20;
+    let (db, pool, _dsn) = mysql_setup("snap_carry").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db}")).await?;
+    for t in ["a", "b", "c"] {
+        conn.query_drop(format!(
+            "CREATE TABLE {t} (id INT PRIMARY KEY, val VARCHAR(32))"
+        ))
+        .await?;
+        conn.query_drop(format!(
+            "GRANT SELECT ON {db}.{t} TO '{MYSQL_CDC_USER}'@'%'"
+        ))
+        .await?;
+        let rows: Vec<String> =
+            (1..=ROWS).map(|i| format!("({i}, 'v{i}')")).collect();
+        conn.query_drop(format!("INSERT INTO {t} VALUES {}", rows.join(",")))
+            .await?;
+    }
+    let backend = make_storage_backend().await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let run = |until: Until| {
+        let (backend, ckpt, db) = (backend.clone(), ckpt.clone(), db.clone());
+        async move {
+            let src = make_source_on(
+                backend,
+                "snap-carry",
+                &db,
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|t| format!("{db}.{t}"))
+                    .collect(),
+                SnapshotCfg {
+                    mode: SnapshotMode::Initial,
+                    chunk_size: 1,
+                    max_parallel_tables: 1,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await;
+            let (tx, mut rx) =
+                test_common::committing_channel(&src, &ckpt, &src.id, 1);
+            let handle = src.run(tx, ckpt.clone()).await;
+            let events =
+                collect_until(&mut rx, Duration::from_secs(90), until).await;
+            handle.stop();
+            handle.join().await.ok();
+            events
+        }
+    };
+    let first_of = |table: &'static str| -> Until {
+        Box::new(move |e: &[Event]| !reads_of(e, table).is_empty())
+    };
+    let mut held = std::collections::BTreeSet::new();
+
+    // Generation 1 stops in `b`: the sink holds `a` whole.
+    let events = run(first_of("b")).await;
+    assert_eq!(reads_of(&events, "a"), [Some(1); ROWS]);
+    apply_rows(&mut held, &events);
+
+    // While stopped, the source changes the table the sink holds.
+    conn.query_drop("DELETE FROM a WHERE id = 1").await?;
+    conn.query_drop("INSERT INTO a VALUES (99, 'later')")
+        .await?;
+
+    // Generation 2 carries `a`, copies `b` again whole, stops in `c`.
+    let events = run(first_of("c")).await;
+    assert!(reads_of(&events, "a").is_empty(), "a is carried");
+    assert_eq!(reads_of(&events, "b"), [Some(2); ROWS]);
+    apply_rows(&mut held, &events);
+
+    // Generation 3 carries `a` (carried by 2) and `b` (copied by 2).
+    let events = run(Box::new(|e: &[Event]| {
+        let seen = |op: fn(&Op) -> bool, id| {
+            e.iter().any(|x| {
+                op(&x.op) && x.source.table == "a" && row_id(x) == Some(id)
+            })
+        };
+        seen(|o| matches!(o, Op::Delete), 1)
+            && seen(|o| matches!(o, Op::Create), 99)
+    }))
+    .await;
+    assert!(reads_of(&events, "a").is_empty(), "a is carried again");
+    assert!(reads_of(&events, "b").is_empty(), "b is carried");
+    assert_eq!(reads_of(&events, "c"), [Some(3); ROWS]);
+    apply_rows(&mut held, &events);
+
+    let mut source = std::collections::BTreeSet::new();
+    for t in ["a", "b", "c"] {
+        for id in source_ids(&mut conn, t).await {
+            source.insert((t.to_string(), id));
+        }
+    }
+    assert_eq!(held, source, "the sink ends with the source's rows");
+    let queue =
+        sources::snapshot_queue::QueueStore::new(backend.clone(), "snap-carry");
+    let Some(sources::snapshot_queue::Stored::Current { control, .. }) =
+        queue.read().await?
+    else {
+        panic!("a control record");
+    };
+    assert_eq!(control.generation, 3);
+    assert_eq!(control.carry.map(|c| c.from), Some(2));
+    assert!(!queue.has_items(1).await?, "only the current plan is kept");
+    assert!(!queue.has_items(2).await?, "only the current plan is kept");
+    mysql_drop_db(&pool, &db).await;
+    Ok(())
+}
+
 /// Mode `always` re-snapshots from where the sinks are: a delete made while
 /// the pipeline was down arrives after the new copy.
 #[tokio::test]

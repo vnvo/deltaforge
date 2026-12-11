@@ -223,8 +223,8 @@ pub struct PgCopyCtx<'a> {
 /// exported view lives.
 const TABLE_RETRIES: u32 = 2;
 
-/// A plan item as a table to copy.
-fn planned(item: &PlanItem) -> Result<super::PgPlannedTable> {
+/// A plan item (stored under `key`) as a table to copy.
+fn planned(key: &str, item: &PlanItem) -> Result<super::PgPlannedTable> {
     let identity: Vec<IdentitySpec> =
         serde_json::from_value(item.identity.clone()).with_context(|| {
             format!(
@@ -238,6 +238,8 @@ fn planned(item: &PlanItem) -> Result<super::PgPlannedTable> {
         identity,
         cursor_kind: item.cursor_kind,
         signature: item.signature.clone(),
+        plan_key: key.to_string(),
+        carried: item.carried,
     })
 }
 
@@ -316,8 +318,8 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
                 .queue
                 .items_page(ctx.generation, after.as_deref(), page)
                 .await?;
-            for (_, item) in &items {
-                queue.push_back((planned(item)?, 0));
+            for (key, item) in &items {
+                queue.push_back((planned(key, item)?, 0));
             }
             pages_done = next.is_none();
             after = next;
@@ -331,8 +333,16 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
                 .await?;
             continue;
         };
+        // Every sink received a carried table whole from the generation
+        // this one carries it from. The others are taken in key order as
+        // they start (a retried one stays in its lane).
+        if table.carried {
+            ctx.publisher.skip(&table.plan_key).await;
+            continue;
+        }
         if base_free {
             base_free = false;
+            ctx.publisher.take(&table.plan_key).await;
             spawn(&mut running, &mut tasks, table, attempt, None);
             continue;
         }
@@ -360,6 +370,7 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
             }
             permit = ctx.permits.extra(&ctx.cancel) => {
                 let permit = permit.map_err(|e| anyhow!(e))?;
+                ctx.publisher.take(&table.plan_key).await;
                 spawn(&mut running, &mut tasks, table, attempt, Some(permit));
             }
         }
@@ -398,6 +409,7 @@ async fn finish_table(
     drop(permit);
     let failure = match done {
         Ok((_, Ok(rows))) => {
+            ctx.publisher.finish(&table.plan_key).await;
             info!(table = %table.key(), rows, "snapshot table copied");
             return Ok(());
         }

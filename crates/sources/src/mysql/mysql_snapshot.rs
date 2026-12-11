@@ -378,8 +378,8 @@ impl PlanPages {
             let (items, next) = queue
                 .items_page(self.generation, self.after.as_deref(), self.page)
                 .await?;
-            for (_, item) in &items {
-                self.buf.push_back(planned(item)?);
+            for (key, item) in &items {
+                self.buf.push_back(planned(key, item)?);
             }
             self.done = next.is_none();
             self.after = next;
@@ -388,8 +388,8 @@ impl PlanPages {
     }
 }
 
-/// A plan item as a table to copy.
-fn planned(item: &PlanItem) -> Result<super::MyPlannedTable> {
+/// A plan item (stored under `key`) as a table to copy.
+fn planned(key: &str, item: &PlanItem) -> Result<super::MyPlannedTable> {
     let identity: Vec<String> = serde_json::from_value(item.identity.clone())
         .with_context(|| {
         format!(
@@ -403,6 +403,8 @@ fn planned(item: &PlanItem) -> Result<super::MyPlannedTable> {
         identity,
         cursor_kind: item.cursor_kind,
         signature: item.signature.clone(),
+        plan_key: key.to_string(),
+        carried: item.carried,
     })
 }
 
@@ -467,10 +469,28 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
                 if stop.is_cancelled() {
                     bail!("snapshot cancelled");
                 }
-                let next = plan.lock().await.next().await?;
+                // Taken in key order: the cursor registers the item under
+                // the plan's lock, before any of its rows.
+                let next = {
+                    let mut plan = plan.lock().await;
+                    let next = plan.next().await?;
+                    match &next {
+                        Some(t) if t.carried => {
+                            publisher.skip(&t.plan_key).await
+                        }
+                        Some(t) => publisher.take(&t.plan_key).await,
+                        None => {}
+                    }
+                    next
+                };
                 let Some(planned) = next else {
                     break;
                 };
+                // Every sink received it whole from the generation this one
+                // carries it from.
+                if planned.carried {
+                    continue;
+                }
                 let key = planned.key();
                 let worker = TableWorker {
                     conn,
@@ -491,6 +511,7 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
                 match worker.run().await {
                     Ok((rows, back)) => {
                         conn = back;
+                        publisher.finish(&planned.plan_key).await;
                         info!(table = %key, rows, "snapshot table copied");
                     }
                     Err(e) => {
