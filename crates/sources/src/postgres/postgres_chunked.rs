@@ -30,7 +30,11 @@
 //! A transaction that changed the table without a usable key (a truncate, a
 //! Relation message, a key column sent unchanged) makes the chunk unusable
 //! when it is invisible: the chunk is read again, as it is when the
-//! recorded keys pass `max_window_keys` or the stream reconnects.
+//! recorded keys pass `max_window_keys` or the stream reconnects. So is a
+//! chunk whose table was rewritten (a table-rewriting ALTER TABLE or a
+//! TRUNCATE) after its snapshot: the read waits for the rewrite's lock and
+//! then sees the new file, empty to that snapshot, and the rewrite itself
+//! sends nothing on the stream.
 //!
 //! Every position emitted while the copy runs carries its progress
 //! (`snapshot_progress`: the cursor and the chunk order `seq`), so a restart
@@ -169,6 +173,11 @@ const COLUMNS_SQL: &str = "SELECT coalesce(string_agg(a.attname || ':' || \
      a.atttypid::text || ':' || a.atttypmod::text, ',' ORDER BY a.attnum), '') \
      FROM pg_attribute a WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 \
      AND NOT a.attisdropped";
+
+/// Whether the table's live file is not the one its catalog row names as of
+/// the transaction's snapshot: it was rewritten after the snapshot.
+const REWRITTEN_SQL: &str = "SELECT NULLIF(relfilenode, 0) IS DISTINCT FROM \
+     pg_relation_filenode(oid) FROM pg_class WHERE oid = to_regclass($1)";
 
 /// The WAL position after a read: the insert position on a primary, the
 /// replay position on a standby (a transaction visible there is replayed).
@@ -360,6 +369,7 @@ impl Reader {
         );
         let deadline = tokio::time::Instant::now() + UNSEEN_WAIT;
         let mut reloads = 0;
+        let mut rewrites = 0;
         loop {
             let current = table.as_ref().filter(|t| {
                 t.schema == req.item.qualifier && t.table == req.item.table
@@ -389,6 +399,17 @@ impl Reader {
                         bail!(
                             "the columns of {regclass} keep changing while \
                              it is read"
+                        );
+                    }
+                }
+                Ok(Attempt::Rewritten) => {
+                    // Rewritten after the snapshot: its rows are in a file
+                    // the snapshot sees as empty. Read with a later one.
+                    c.batch_execute("ROLLBACK").await?;
+                    rewrites += 1;
+                    if rewrites >= 5 {
+                        bail!(
+                            "{regclass} keeps being rewritten while it is read"
                         );
                     }
                 }
@@ -503,6 +524,18 @@ impl Reader {
             .query(&sql, &refs)
             .await
             .with_context(|| format!("read a chunk of {regclass}"))?;
+        // The read took the table's lock, which waits for a rewrite (a
+        // table-rewriting ALTER TABLE or a TRUNCATE) and then sees its new
+        // file, empty to a snapshot taken before it committed. The live
+        // file differs from the one the snapshot's catalog names then.
+        let rewritten = c
+            .query_opt(REWRITTEN_SQL, &[&regclass])
+            .await
+            .with_context(|| format!("check {regclass} was not rewritten"))?
+            .is_some_and(|r| r.get::<_, bool>(0));
+        if rewritten {
+            return Ok(Attempt::Rewritten);
+        }
         let h = h(c).await?;
         let mut events = Vec::with_capacity(rows.len());
         let mut keys = Vec::with_capacity(rows.len());
@@ -537,6 +570,8 @@ enum Attempt {
     Changed,
     /// A transaction the stream received is not visible to the snapshot.
     Unseen,
+    /// The table was rewritten after the snapshot was taken.
+    Rewritten,
 }
 
 async fn h(c: &tokio_postgres::Client) -> anyhow::Result<Lsn> {
