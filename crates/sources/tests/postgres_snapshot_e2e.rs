@@ -1934,7 +1934,7 @@ async fn table_rows(
     client: &tokio_postgres::Client,
 ) -> Result<std::collections::BTreeMap<i64, i64>> {
     Ok(client
-        .query("SELECT id::bigint, v FROM t", &[])
+        .query("SELECT id::bigint, v::bigint FROM t", &[])
         .await?
         .iter()
         .map(|r| (r.get::<_, i64>(0), r.get::<_, i64>(1)))
@@ -2229,6 +2229,107 @@ async fn a_received_transaction_not_yet_visible_holds_the_chunk() -> Result<()>
     let _ = handle.join().await;
     assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
     assert_eq!(model.rows.get(&1900), Some(&1));
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A table rewritten (a column type change) while a chunk waits for its
+/// lock: the chunk's snapshot predates the rewrite, which shows the new file
+/// as empty to it, so the chunk is read again with a later snapshot and
+/// every row still reaches the consumer.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_table_rewritten_during_an_online_copy_is_read_again() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_online_rewrite").await?;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL); \
+             INSERT INTO t SELECT g, 0 FROM generate_series(1, 2000) g",
+        )
+        .await?;
+    let backend = test_common::make_storage_backend().await;
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_online_rewrite",
+        &["public.t"],
+        chunked_cfg(50),
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    // A small channel: the copy stops while the test does not receive.
+    let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 8);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    let mut model = Model::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while model.reads < 100 {
+        assert!(tokio::time::Instant::now() < deadline, "no copy");
+        if let Ok(Some(SourceItem::Event(ev))) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            model.apply(&ev);
+        }
+    }
+
+    // The rewrite holds its lock until the reader waits for it.
+    let (wc, conn) = tokio_postgres::connect(
+        &pg_admin_dsn(&db).await,
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    tokio::spawn(conn);
+    wc.batch_execute("BEGIN; ALTER TABLE t ALTER COLUMN v TYPE INTEGER")
+        .await?;
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "no chunk waited");
+        if let Ok(Some(SourceItem::Event(ev))) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            model.apply(&ev);
+        }
+        let waiting: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_locks l JOIN pg_class c \
+                 ON c.oid = l.relation WHERE c.relname = 't' AND NOT l.granted",
+                &[],
+            )
+            .await?
+            .get(0);
+        if waiting > 0 {
+            break;
+        }
+    }
+    wc.batch_execute("COMMIT").await?;
+
+    loop {
+        let item =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        let quiet = item.is_err();
+        if let Ok(Some(SourceItem::Event(ev))) = item {
+            model.apply(&ev);
+        }
+        let completed =
+            snapshot_state(&src.backend, &src.id).await.map(|s| s.0)
+                == Some("completed".into());
+        if completed && quiet {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the copy never completed (reads: {})",
+            model.reads
+        );
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert!(model.regressions.is_empty(), "{:#?}", model.regressions);
+    assert_eq!(model.rows.len(), 2000, "every row reached the consumer");
+    assert_eq!(model.rows, table_rows(&client).await?);
 
     drop_slot(&client, &src).await;
     pg_drop_db(&db).await;
