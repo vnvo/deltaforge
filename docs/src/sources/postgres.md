@@ -364,9 +364,10 @@ snapshot mechanism before starting logical replication.
 DeltaForge anchors CDC at the replication slot's **consistent point** `C` - the
 LSN `pg_create_logical_replication_slot` returns when the slot is created - rather
 than a separately sampled `pg_current_wal_lsn()`. A coordinator connection then
-exports an MVCC snapshot for worker mutual consistency; worker connections import
-it into their own `REPEATABLE READ` transactions, so all workers see one
-consistent DB state with no locks held on the source. Tables with a single
+exports an MVCC snapshot for worker mutual consistency, and discovers and plans
+the tables in that same snapshot, so each table is read exactly as it was planned;
+worker connections import it into their own `REPEATABLE READ` transactions, so all
+workers see one consistent DB state with no locks held on the source. Tables with a single
 integer primary key are read in key order, `chunk_size` rows at a time, each
 chunk starting after the last key of the one before, so the cost follows the
 rows, not how far apart the keys are; others fall back to ctid page-range

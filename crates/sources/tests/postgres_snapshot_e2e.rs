@@ -1444,6 +1444,7 @@ async fn snapshot_with_setup(
     let hold = ddl.map(|(when, _)| match when {
         Hold::FirstPage => snapshot_probe::hold_after_discovery_page(),
         Hold::BeforeAnchor => snapshot_probe::hold_before_anchor(),
+        Hold::AfterView => snapshot_probe::hold_after_view(),
     });
     let handle = deltaforge_core::Source::run(&src, tx, chkpt.clone()).await;
     // The hold is always released, whatever the DDL's outcome.
@@ -1457,11 +1458,19 @@ async fn snapshot_with_setup(
         });
         release.notify_one();
     }
-    let mut reads = 0;
+    let (mut reads, mut columns) = (0, std::collections::BTreeSet::new());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     while reads < n {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => reads += 1,
+            Ok(Some(SourceItem::Event(ev))) if ev.op == Op::Read => {
+                reads += 1;
+                if let Some(row) = ev.after.as_ref()
+                    && let serde_json::Value::Object(view) =
+                        test_common::row_view(row)
+                {
+                    columns.extend(view.keys().cloned());
+                }
+            }
             Ok(Some(_)) => continue,
             _ => break,
         }
@@ -1490,9 +1499,9 @@ async fn snapshot_with_setup(
     Ok(SnapRun {
         shape,
         reads,
+        columns,
         err,
         finished,
-        generation_status,
         ddl_err,
     })
 }
@@ -1502,19 +1511,22 @@ async fn snapshot_with_setup(
 enum Hold {
     /// After the first discovery page, before its tables are prepared.
     FirstPage,
-    /// After preparation, right before the snapshot anchor.
+    /// After the slot anchor, right before the read view is exported
+    /// (discovery runs in that view).
     BeforeAnchor,
+    /// Right after the read view is exported, before discovery.
+    AfterView,
 }
 
 struct SnapRun {
     shape: sources::snapshot_probe::SnapshotShape,
     reads: usize,
+    /// The columns of every read row.
+    columns: std::collections::BTreeSet<String>,
     err: Option<String>,
     /// Every row was produced (the control record is `rows_produced` or
     /// `completed`).
     finished: bool,
-    /// The control record's state (`None`: no record).
-    generation_status: Option<String>,
     /// The held DDL's error, if it was refused.
     ddl_err: Option<String>,
 }
@@ -1538,11 +1550,11 @@ async fn discovery_is_paged_and_each_table_prepared_once() -> Result<()> {
         assert_eq!(s.worker_live_fetches, 0, "{s:?}");
         assert_eq!(s.max_table_tasks, 3, "{s:?}");
     }
-    // Fixed operations: identical, once each (PostgreSQL verifies the plan
-    // in the exported row snapshot, page by page).
+    // Fixed operations: identical, once each. PostgreSQL plans in the
+    // exported row snapshot itself, so there is no verification pass.
     assert_eq!(s25.fixed, s50.fixed);
-    assert_eq!(s25.fixed, [1, 1, 1, 1, 1, 0, 1], "{s25:?}");
-    assert_eq!((s25.verification_queries, s50.verification_queries), (3, 5));
+    assert_eq!(s25.fixed, [1, 1, 1, 1, 1, 0, 0], "{s25:?}");
+    assert_eq!((s25.verification_queries, s50.verification_queries), (0, 0));
     assert_eq!(s25.registry_reads, 25, "one registry read per table");
     // O(1) boundaries: no per-table frontier is held.
     assert_eq!(s25.frontier_tables, 0);
@@ -1633,20 +1645,18 @@ async fn wildcard_legacy_progress_ambiguity_is_detected() -> Result<()> {
     Ok(())
 }
 
-/// Discovery and preparation read one catalog snapshot, and the rows are
-/// read only if the exported snapshot still shows the prepared plan:
+/// Discovery and preparation run in the read view the rows are read from,
+/// so the plan is always the view's catalog:
 /// - a table created after the first page (sorting into a later page) is
 ///   not discovered, so exactly the tables that existed together are copied;
-/// - a table dropped after the first page is still in the preparation
-///   snapshot, is gone in the row snapshot, and the snapshot stops before any
-///   row;
-/// - a discovered table's columns altered after the first page: the plan is
-///   the pre-change view, the row snapshot shows the change, and the
-///   snapshot stops before any row, never finished; likewise for a table
-///   altered after preparation, right before the anchor.
+/// - a published table cannot be dropped mid-discovery;
+/// - a table altered after the view is exported (after the first page, or
+///   before discovery starts): the plan is the view's pre-change table, its
+///   rows are read as planned, and the snapshot completes; a table altered
+///   right before the view is exported is planned with the change.
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn discovery_pages_share_one_catalog_snapshot() -> Result<()> {
+async fn discovery_runs_in_the_read_view() -> Result<()> {
     let run = snapshot_with_ddl(
         25,
         Some((
@@ -1672,83 +1682,18 @@ async fn discovery_pages_share_one_catalog_snapshot() -> Result<()> {
     assert_eq!(run.reads, 25);
     assert!(run.err.is_none() && run.finished);
 
-    let run = snapshot_with_ddl(
-        25,
-        Some((Hold::FirstPage, "ALTER TABLE pgt_005 ADD COLUMN extra TEXT")),
-    )
-    .await?;
-    let err = run.err.expect("the snapshot stops");
-    assert!(
-        err.contains("pgt_005") && err.contains("schema changed"),
-        "{err}"
-    );
-    assert_eq!(run.reads, 0, "before any row");
-    assert!(!run.finished, "never finished");
-    assert_ne!(run.generation_status.as_deref(), Some("completed"));
-
-    // Altered after preparation, before the exported snapshot: the same.
-    let run = snapshot_with_ddl(
-        25,
-        Some((
-            Hold::BeforeAnchor,
-            "ALTER TABLE pgt_012 ADD COLUMN extra TEXT",
-        )),
-    )
-    .await?;
-    let err = run.err.expect("the snapshot stops");
-    assert!(
-        err.contains("pgt_012") && err.contains("schema changed"),
-        "{err}"
-    );
-    assert_eq!(run.reads, 0, "before any row");
-    assert!(!run.finished);
-    Ok(())
-}
-
-/// The anchor compares the whole registered schema, not a reduced shape: a
-/// change that keeps every column's name, type OID and nullability (a type
-/// modifier or time precision, an identity property, the replica identity)
-/// still stops the snapshot before any row, unfinished and never completed.
-#[tokio::test]
-#[ignore = "requires docker"]
-async fn the_anchor_compares_the_registered_schema() -> Result<()> {
-    let setup = "ALTER TABLE pgt_012 ADD COLUMN v VARCHAR(20), ADD COLUMN n INT, \
-                 ADD COLUMN at TIMESTAMP(3); \
-                 UPDATE pgt_012 SET n = 1; \
-                 ALTER TABLE pgt_012 ALTER COLUMN n SET NOT NULL;";
-    for (what, ddl) in [
-        (
-            "type modifier",
-            "ALTER TABLE pgt_012 ALTER COLUMN v TYPE VARCHAR(40)",
-        ),
-        (
-            "time precision",
-            "ALTER TABLE pgt_012 ALTER COLUMN at TYPE TIMESTAMP(6)",
-        ),
-        (
-            "identity",
-            "ALTER TABLE pgt_012 ALTER COLUMN n ADD GENERATED ALWAYS AS IDENTITY",
-        ),
-        (
-            "replica identity",
-            "ALTER TABLE pgt_012 REPLICA IDENTITY FULL",
-        ),
+    for (when, planned) in [
+        (Hold::FirstPage, false),
+        (Hold::AfterView, false),
+        (Hold::BeforeAnchor, true),
     ] {
-        let run =
-            snapshot_with_setup(25, setup, Some((Hold::BeforeAnchor, ddl)))
-                .await?;
-        let err = run.err.unwrap_or_else(|| panic!("{what}: not stopped"));
-        assert!(
-            err.contains("pgt_012") && err.contains("schema changed"),
-            "{what}: {err}"
-        );
-        assert_eq!(run.reads, 0, "{what}: before any row");
-        assert!(!run.finished, "{what}: never finished");
-        assert_ne!(
-            run.generation_status.as_deref(),
-            Some("completed"),
-            "{what}"
-        );
+        let ddl = "ALTER TABLE pgt_005 ADD COLUMN extra TEXT";
+        let run = snapshot_with_ddl(25, Some((when, ddl))).await?;
+        assert!(run.ddl_err.is_none(), "{:?}", run.ddl_err);
+        assert!(run.err.is_none(), "{:?}", run.err);
+        assert_eq!(run.reads, 25);
+        assert!(run.finished);
+        assert_eq!(run.columns.contains("extra"), planned, "{:?}", run.columns);
     }
     Ok(())
 }

@@ -858,11 +858,16 @@ impl PostgresSource {
     /// the plan is never resident in full. Keyless tables or unsupported
     /// identity types fail here, before any row. The plan bounds are checked
     /// as it grows (design section 9).
+    ///
+    /// `catalog`: the session to read the catalog on. Point in time passes
+    /// the coordinator that exported the read view, so the plan is that
+    /// view's catalog; `None` opens a repeatable-read catalog session.
     async fn plan_generation(
         &self,
         loader: &PostgresSchemaLoader,
         version: u64,
         control: &crate::snapshot_queue::GenerationControl,
+        catalog: Option<&tokio_postgres::Client>,
     ) -> SourceResult<crate::snapshot_queue::PlanSummary> {
         use crate::snapshot_driver::incidents as drafts;
         use tokio_postgres::NoTls;
@@ -874,16 +879,27 @@ impl PostgresSource {
         // repeatable-read transaction, so every discovery page sees the
         // same catalog snapshot. Discovery runs after the slot anchor, so a
         // table created after this snapshot is the CDC stream's.
-        let (client, conn) = tokio_postgres::connect(self.dsn.expose(), NoTls)
-            .await
-            .map_err(|e| SourceError::Other(e.into()))?;
-        let conn_task = tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        client
-            .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .await
-            .map_err(|e| SourceError::Other(e.into()))?;
+        let own;
+        let (client, conn_task) = match catalog {
+            Some(client) => (client, None),
+            None => {
+                let (client, conn) =
+                    tokio_postgres::connect(self.dsn.expose(), NoTls)
+                        .await
+                        .map_err(|e| SourceError::Other(e.into()))?;
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                client
+                    .batch_execute(
+                        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                    )
+                    .await
+                    .map_err(|e| SourceError::Other(e.into()))?;
+                own = client;
+                (&own, Some(scopeguard::guard(conn_task, |t| t.abort())))
+            }
+        };
         crate::snapshot_probe::record_fixed(
             crate::snapshot_probe::FixedOp::CatalogSession,
         );
@@ -902,7 +918,7 @@ impl PostgresSource {
         while !discovery.is_done() {
             let t = std::time::Instant::now();
             let rows = postgres_schema_loader::discovery_page(
-                &client,
+                client,
                 &self.tables,
                 discovery.after(),
                 discovery.page_size(),
@@ -911,7 +927,7 @@ impl PostgresSource {
             crate::snapshot_probe::record_discovery_time(t.elapsed());
             let page = discovery.accept(rows)?;
             crate::snapshot_probe::after_discovery_page().await;
-            for item in self.prepare_tables(loader, &client, page).await? {
+            for item in self.prepare_tables(loader, client, page).await? {
                 let item =
                     queue.mark_carried(control, item).await.map_err(|e| {
                         SourceError::Other(anyhow::anyhow!("plan item: {e}"))
@@ -933,7 +949,6 @@ impl PostgresSource {
                     None
                 };
                 if let Some(class) = over {
-                    conn_task.abort();
                     let draft = drafts::blocked(
                         deltaforge_core::incident::ReasonCode::SnapshotBoundExceeded,
                         &self.id,
@@ -980,8 +995,9 @@ impl PostgresSource {
                 }
             }
         }
-        client.batch_execute("COMMIT").await.ok();
-        conn_task.abort();
+        if conn_task.is_some() {
+            client.batch_execute("COMMIT").await.ok();
+        }
         crate::snapshot_probe::record_preparation(
             started.elapsed(),
             bytes as usize,
@@ -1178,8 +1194,8 @@ impl PostgresSource {
     }
 
     /// Run generation `control` (design sections 2 to 6): the snapshot
-    /// connections, the slot anchor and its continuity stamp, the paged
-    /// plan, the exported read view and the plan verified in it, the start
+    /// connections, the slot anchor and its continuity stamp, the exported
+    /// read view and the paged plan read in it, the start
     /// barrier, the copy, the final checks, `rows_produced` and the
     /// terminal barrier. Returns the anchor, where the stream starts.
     /// Completion is then recorded in the background, once the frozen
@@ -1234,8 +1250,44 @@ impl PostgresSource {
             .generation_anchor(version, &control, queue, chkpt_store, true)
             .await?;
 
-        // 3. The plan, page by page.
-        let plan = self.plan_generation(loader, version, &control).await?;
+        // 3. The read view: the coordinator exports it and keeps it open.
+        crate::snapshot_probe::before_anchor().await;
+        let anchor_started = std::time::Instant::now();
+        let (coord, coord_conn) =
+            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
+                .await
+                .map_err(|e| SourceError::Connect {
+                    details: format!("snapshot coordinator: {e}").into(),
+                })?;
+        let coord_task = tokio::spawn(async move {
+            if let Err(e) = coord_conn.await {
+                error!(error = %e, "snapshot coordinator connection dropped");
+            }
+        });
+        let _coord_task = scopeguard::guard(coord_task, |t| t.abort());
+        coord
+            .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .map_err(|e| other(e.into()))?;
+        let snapshot_id: String = coord
+            .query_one("SELECT pg_export_snapshot()", &[])
+            .await
+            .map_err(|e| other(e.into()))?
+            .get(0);
+        crate::snapshot_probe::record_fixed(
+            crate::snapshot_probe::FixedOp::Anchor,
+        );
+        crate::snapshot_probe::record_phase(
+            crate::snapshot_probe::Phase::PreflightAnchor,
+            anchor_started.elapsed(),
+        );
+        crate::snapshot_probe::after_view().await;
+
+        // 4. The plan, page by page, read in that view: every table is
+        // planned as the rows are read.
+        let plan = self
+            .plan_generation(loader, version, &control, Some(&coord))
+            .await?;
 
         // The preflight: slot and WAL settings, and the size estimate over
         // the plan, page by page.
@@ -1263,47 +1315,6 @@ impl PostgresSource {
         preflight
             .emit_and_check(&self.id, plan.items as usize)
             .map_err(other)?;
-
-        // 4. The read view: the coordinator exports it and keeps it open;
-        // the plan is verified in it, page by page.
-        crate::snapshot_probe::before_anchor().await;
-        let anchor_started = std::time::Instant::now();
-        let (coord, coord_conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Connect {
-                    details: format!("snapshot coordinator: {e}").into(),
-                })?;
-        let coord_task = tokio::spawn(async move {
-            if let Err(e) = coord_conn.await {
-                error!(error = %e, "snapshot coordinator connection dropped");
-            }
-        });
-        let _coord_task = scopeguard::guard(coord_task, |t| t.abort());
-        coord
-            .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .await
-            .map_err(|e| other(e.into()))?;
-        let snapshot_id: String = coord
-            .query_one("SELECT pg_export_snapshot()", &[])
-            .await
-            .map_err(|e| other(e.into()))?
-            .get(0);
-        crate::snapshot_probe::record_fixed(
-            crate::snapshot_probe::FixedOp::Anchor,
-        );
-        postgres_snapshot::verify_plan_in_snapshot(
-            &coord,
-            queue,
-            control.generation,
-            cfg.discovery_page_size,
-        )
-        .await
-        .map_err(other)?;
-        crate::snapshot_probe::record_phase(
-            crate::snapshot_probe::Phase::PreflightAnchor,
-            anchor_started.elapsed(),
-        );
 
         // 5. Seal the plan, record the anchor and this run as the owner.
         let (version, control) = queue
@@ -1748,7 +1759,9 @@ impl PostgresSource {
             .generation_anchor(version, &control, queue, chkpt_store, false)
             .await?;
 
-        let plan = self.plan_generation(loader, version, &control).await?;
+        let plan = self
+            .plan_generation(loader, version, &control, None)
+            .await?;
         let (version, control) = queue
             .seal_and_run_as(
                 version,

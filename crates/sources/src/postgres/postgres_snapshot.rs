@@ -445,59 +445,6 @@ async fn view_alive(coord: &tokio_postgres::Client) -> bool {
     coord.simple_query("SELECT 1").await.is_ok()
 }
 
-/// In the exported snapshot the rows are read from, rebuild every planned
-/// table's registered schema model (the loader's own fetch), one plan page
-/// at a time, and require the plan's signature: a table altered, dropped or
-/// replaced since the plan was made stops the generation before any row is
-/// read.
-pub async fn verify_plan_in_snapshot(
-    coord: &tokio_postgres::Client,
-    queue: &QueueStore,
-    generation: u64,
-    page: usize,
-) -> Result<()> {
-    let mut after: Option<String> = None;
-    loop {
-        let (items, next) = queue
-            .items_page(generation, after.as_deref(), page.max(1))
-            .await?;
-        let keys: Vec<(&str, &str)> = items
-            .iter()
-            .map(|(_, t)| (t.qualifier.as_str(), t.table.as_str()))
-            .collect();
-        let schemas =
-            super::postgres_schema_loader::fetch_tables_on(coord, &keys)
-                .await
-                .context("verify the plan: read the planned schemas")?;
-        for (_, item) in &items {
-            let name = format!("{}.{}", item.qualifier, item.table);
-            let key = (item.qualifier.clone(), item.table.clone());
-            let Some(schema) = schemas.get(&key) else {
-                bail!(plan_moved(&name, "it no longer exists"));
-            };
-            if pg_schema_signature(schema) != item.signature {
-                bail!(plan_moved(&name, "its schema changed"));
-            }
-        }
-        crate::snapshot_probe::record_verification_page();
-        match next {
-            Some(n) => after = Some(n),
-            None => break,
-        }
-    }
-    crate::snapshot_probe::record_fixed(
-        crate::snapshot_probe::FixedOp::CatalogVerification,
-    );
-    Ok(())
-}
-
-fn plan_moved(table: &str, what: &str) -> String {
-    format!(
-        "{table} changed between planning and the snapshot anchor ({what}); \
-         no row was read - the next start plans a new generation"
-    )
-}
-
 /// The plan signature of a PostgreSQL table: its whole registered schema
 /// model, including the table OID and replica identity.
 pub(crate) fn pg_schema_signature(

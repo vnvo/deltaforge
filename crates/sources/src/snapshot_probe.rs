@@ -304,9 +304,10 @@ static BEFORE_ANCHOR: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> =
     Mutex::new(None);
 
 /// Arm a one-shot hold in the real snapshot path: the next snapshot run
-/// notifies `reached` after preparation, right before its consistent anchor
-/// (PostgreSQL exported snapshot, MySQL anchor), then waits for
-/// `release`. Test seam: lets a test change a prepared table's schema.
+/// notifies `reached` right before its consistent anchor (PostgreSQL: the
+/// exported snapshot, before discovery; MySQL: the anchor, after
+/// preparation), then waits for `release`. Test seam: lets a test change a
+/// table's schema there.
 pub fn hold_before_anchor() -> (Arc<Notify>, Arc<Notify>) {
     let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     *BEFORE_ANCHOR.lock().expect("anchor hold") = Some(gate.clone());
@@ -316,6 +317,28 @@ pub fn hold_before_anchor() -> (Arc<Notify>, Arc<Notify>) {
 /// The hold point; a no-op unless a test armed it.
 pub(crate) async fn before_anchor() {
     let gate = BEFORE_ANCHOR.lock().expect("anchor hold").take();
+    if let Some((reached, release)) = gate {
+        reached.notify_one();
+        release.notified().await;
+    }
+}
+
+/// One armed hold right after the PostgreSQL read view is exported.
+static AFTER_VIEW: Mutex<Option<(Arc<Notify>, Arc<Notify>)>> = Mutex::new(None);
+
+/// Arm a one-shot hold in the real PostgreSQL point-in-time path: the next
+/// run notifies `reached` right after its read view is exported, before
+/// discovery, then waits for `release`. Test seam: lets a test change the
+/// catalog after the view and before the plan.
+pub fn hold_after_view() -> (Arc<Notify>, Arc<Notify>) {
+    let gate = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *AFTER_VIEW.lock().expect("view hold") = Some(gate.clone());
+    gate
+}
+
+/// The hold point; a no-op unless a test armed it.
+pub(crate) async fn after_view() {
+    let gate = AFTER_VIEW.lock().expect("view hold").take();
     if let Some((reached, release)) = gate {
         reached.notify_one();
         release.notified().await;
