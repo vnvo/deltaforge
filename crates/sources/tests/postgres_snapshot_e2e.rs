@@ -771,6 +771,103 @@ async fn pg_a_replacement_carries_the_tables_the_sinks_hold_whole() -> Result<()
     Ok(())
 }
 
+/// A table rewritten after the read view was exported (a table-rewriting
+/// `ALTER TABLE`; PostgreSQL shows a rewritten table empty to an older
+/// snapshot, and the stream never carries the rewrite's rows) stops the
+/// generation before any row of it is read: the snapshot never completes
+/// with the table empty. The next start reads it in a new view.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_a_table_rewritten_after_the_view_stops_the_generation() -> Result<()>
+{
+    let _probe = PROBED_RUN.write().await;
+    const ROWS: usize = 5;
+    let (db, client) = pg_setup("snap_rewrite").await?;
+    for t in ["a", "b"] {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {t} (id BIGINT PRIMARY KEY, v INT);
+                 INSERT INTO {t} SELECT i, i FROM generate_series(1, {ROWS}) i;"
+            ))
+            .await?;
+    }
+    let backend = test_common::make_storage_backend().await;
+    let cfg = SnapshotCfg {
+        max_parallel_tables: 1,
+        chunk_size: 1,
+        ..initial_cfg()
+    };
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_rewrite",
+        &["public.a", "public.b"],
+        cfg,
+        backend.clone(),
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+
+    // Generation 1: `b` is rewritten while the copy is in `a`.
+    sources::snapshot_probe::reset();
+    let (reached, release) = sources::snapshot_probe::hold_during_copy();
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    reached.notified().await;
+    client
+        .batch_execute("ALTER TABLE b ALTER COLUMN v TYPE BIGINT")
+        .await?;
+    release.notify_one();
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Ok(Some(item)) =
+        tokio::time::timeout_at(deadline, rx.recv()).await
+    {
+        if let SourceItem::Event(ev) = item {
+            events.push(*ev);
+        }
+    }
+    handle.stop();
+    let err = handle
+        .join()
+        .await
+        .err()
+        .map(|e| format!("{e:#}"))
+        .filter(|e| e != "operation cancelled")
+        .expect("the generation stops");
+    assert!(
+        err.contains("public.b") && err.contains("rewritten"),
+        "{err}"
+    );
+    assert!(reads_of(&events, "b").is_empty(), "no row of b");
+    assert_ne!(
+        snapshot_state(&backend, "snap_rewrite")
+            .await
+            .map(|(state, _)| state)
+            .as_deref(),
+        Some("completed")
+    );
+
+    // The next start reads `b` whole in a new view.
+    let (tx, mut rx) = committing_channel(&src, &ckpt, &src.id, 4096);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+    let mut events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while reads_of(&events, "b").len() < ROWS {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(SourceItem::Event(ev))) => events.push(*ev),
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    handle.stop();
+    let _ = handle.join().await;
+    assert_eq!(reads_of(&events, "b"), [Some(2); ROWS]);
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// Mode `always` re-snapshots from where the sinks are: a delete made while
 /// the pipeline was down arrives after the new copy.
 #[tokio::test]

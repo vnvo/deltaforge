@@ -770,6 +770,51 @@ async fn import_view(
     Ok(client)
 }
 
+/// Require that `schema.table` was not rewritten after the view was
+/// exported. A table-rewriting `ALTER TABLE` (or a `TRUNCATE`) gives the
+/// table a new file that an older snapshot sees empty, and the stream does
+/// not carry the rewritten rows: reading it would complete the snapshot
+/// without them. The first statement takes the `ACCESS SHARE` lock any read
+/// of the table takes, held until this table's transaction ends, so no
+/// rewrite follows the check; the live file (`pg_relation_filenode`, the
+/// current catalog) is then compared with the file the view's catalog
+/// shows (a partitioned parent has no file: `0` in the catalog, `NULL`
+/// live).
+async fn ensure_not_rewritten(
+    client: &tokio_postgres::Client,
+    schema: &str,
+    table: &str,
+) -> Result<()> {
+    use super::postgres_identity::quote_ident;
+    let name = fqn(schema, table);
+    client
+        .batch_execute(&format!(
+            "SELECT 1 FROM ONLY {}.{} LIMIT 0",
+            quote_ident(schema),
+            quote_ident(table)
+        ))
+        .await
+        .with_context(|| format!("open {name} in the snapshot"))?;
+    let row = client
+        .query_one(
+            "SELECT NULLIF(c.relfilenode, 0) IS NOT DISTINCT FROM \
+             pg_relation_filenode(c.oid) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relname = $2",
+            &[&schema, &table],
+        )
+        .await
+        .with_context(|| format!("check {name} in the snapshot"))?;
+    if !row.get::<_, bool>(0) {
+        bail!(
+            "{name} was rewritten after the snapshot's read view was taken \
+             (a table-rewriting ALTER TABLE or a TRUNCATE): no row of it was \
+             read - the next start reads it in a new view"
+        );
+    }
+    Ok(())
+}
+
 impl TableWorker {
     async fn run(mut self) -> Result<u64> {
         info!(pipeline=%self.pipeline, source_id=%self.source_id, schema=%self.schema, table=%self.table, "snapshot worker starting");
@@ -778,6 +823,7 @@ impl TableWorker {
 
         // Every worker reads in the shared exported view.
         let client = import_view(&self.dsn, &self.snapshot_id, &fqn).await?;
+        ensure_not_rewritten(&client, &self.schema, &self.table).await?;
 
         // Determine chunking strategy from the schema.
         let loaded = self

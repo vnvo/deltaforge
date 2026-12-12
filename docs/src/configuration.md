@@ -86,7 +86,7 @@ source:
 | `snapshot.mode` | string | `never` (default), `initial` - run once if no checkpoint exists, `always` - re-snapshot on every restart |
 | `snapshot.max_parallel_tables` | int | Tables snapshotted concurrently (default: `8`) |
 | `snapshot.discovery_page_size` | int | Tables read per catalog query while discovering the tables a snapshot copies (default: `1000`, allowed `1`-`10000`) |
-| `snapshot.strategy` | string | `online` (default): tables read in key-ordered chunks while the binlog streams, resumed at the last chunk after a restart (needs `binlog_row_image = FULL`); `point_in_time`: consistent snapshots opened at one anchor, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
+| `snapshot.strategy` | string | `online` (default): tables read in key-ordered chunks while the binlog streams, resumed at the last chunk after a restart (needs `binlog_row_image = FULL`); `point_in_time`: consistent snapshots opened at one anchor; after a restart the tables every sink received whole are kept and the rest copied again. See [Initial Snapshots](snapshots.md#strategies) |
 | `snapshot.chunk_size` | int | Rows per chunk (default: `10000`; `point_in_time` chunks integer-PK tables only) |
 | `snapshot.max_window_keys` | int | Online: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
 | `snapshot.max_snapshot_connections` | int | This source's share of the process-wide snapshot connection cap (default: `max_parallel_tables x max_parallel_chunks + 2`; the process cap is `--max-snapshot-connections`, default `64`) |
@@ -149,7 +149,7 @@ source:
 | `snapshot.mode` | string | `never` (default), `initial` - run once if no checkpoint exists, `always` - re-snapshot on every restart |
 | `snapshot.max_parallel_tables` | int | Tables snapshotted concurrently (default: `8`) |
 | `snapshot.discovery_page_size` | int | Tables read per catalog query while discovering the tables a snapshot copies (default: `1000`, allowed `1`-`10000`) |
-| `snapshot.strategy` | string | `online` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot, copied again in full after a restart. See [Initial Snapshots](snapshots.md#strategies) |
+| `snapshot.strategy` | string | `online` (default): tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot; after a restart the tables every sink received whole are kept and the rest copied again. See [Initial Snapshots](snapshots.md#strategies) |
 | `snapshot.chunk_size` | int | Rows per chunk (default: `10000`) |
 | `snapshot.max_window_keys` | int | Online: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again (default: `100000`) |
 | `snapshot.signal_table` | string | Table whose inserted rows ask for a table job (`schema.table` on PostgreSQL, `database.table` on MySQL); never delivered (default: `public.deltaforge_signal`; set it on MySQL). See [On-demand table snapshots](snapshots.md#on-demand-table-snapshots) |
