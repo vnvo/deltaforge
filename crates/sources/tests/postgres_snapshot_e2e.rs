@@ -308,6 +308,67 @@ async fn pg_snapshot_parallel_tables() -> Result<()> {
     Ok(())
 }
 
+/// Sessions opened on `db` so far (every backend that ended is counted).
+async fn sessions(client: &tokio_postgres::Client, db: &str) -> Result<i64> {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    client
+        .batch_execute("SELECT pg_stat_clear_snapshot()")
+        .await?;
+    Ok(client
+        .query_one(
+            "SELECT sessions FROM pg_stat_database WHERE datname = $1",
+            &[&db],
+        )
+        .await?
+        .get(0))
+}
+
+/// The copy reads each table on a connection its worker keeps: the number
+/// of connections opened is bounded by the workers, not by the tables (one
+/// per table runs out of client ports at tens of thousands of tables).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_snapshot_connections_do_not_grow_with_the_tables() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    let (db, client) = pg_setup("snap_conns").await?;
+    const TABLES: usize = 80;
+    let mut ddl = String::new();
+    for t in 0..TABLES {
+        ddl.push_str(&format!(
+            "CREATE TABLE t{t} (id BIGINT PRIMARY KEY, v TEXT); \
+             INSERT INTO t{t} SELECT g, 'v' FROM generate_series(1, 5) g;"
+        ));
+    }
+    client.batch_execute(&ddl).await?;
+
+    let src = pg_source(
+        &db,
+        &client,
+        "snap_conns",
+        &["public.*"],
+        SnapshotCfg {
+            max_parallel_tables: 2,
+            ..initial_cfg()
+        },
+        test_common::make_storage_backend().await,
+    )
+    .await?;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let before = sessions(&client, &db).await?;
+    let (events, err) = run_until(&src, &ckpt, TABLES * 5, true).await?;
+    assert!(err.is_none(), "{err:?}");
+    assert_eq!(events.len(), TABLES * 5);
+    let opened = sessions(&client, &db).await? - before;
+    assert!(
+        opened < 30,
+        "{opened} sessions opened to copy {TABLES} tables on 2 workers"
+    );
+
+    drop_slot(&client, &src).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// A table is read by its rows, not by the span of its keys: keys far apart,
 /// down to the smallest and up to the largest of their type, are each read
 /// once, in chunks of two rows, by one reader and by parallel readers.

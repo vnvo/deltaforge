@@ -267,6 +267,11 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
         scopeguard::guard(workers_cancel.clone(), |c| c.cancel());
     let fetches_before = ctx.schema_loader.live_fetch_count();
 
+    let conns = Arc::new(ViewConns {
+        dsn: crate::credentials::ProtectedDsn::from(ctx.dsn),
+        snapshot_id: ctx.snapshot_id.to_string(),
+        idle: Mutex::new(Vec::new()),
+    });
     let mut running: tokio::task::JoinSet<Result<u64>> =
         tokio::task::JoinSet::new();
     // Per running task: its table, attempt and extra permit (`None`: the
@@ -288,11 +293,10 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
                  permit: Option<ExtraPermit>| {
         let worker = TableWorker {
             version: None,
-            dsn: crate::credentials::ProtectedDsn::from(ctx.dsn),
+            conns: Arc::clone(&conns),
             database: database.clone(),
             schema: table.qualifier.clone(),
             table: table.table.clone(),
-            snapshot_id: ctx.snapshot_id.to_string(),
             source_id: ctx.source_id.to_string(),
             pipeline: ctx.pipeline.to_string(),
             tenant: ctx.tenant.to_string(),
@@ -660,12 +664,12 @@ struct TableWorker {
     /// The registered schema version rows are read with (fingerprint,
     /// registry sequence), stamped on every snapshot event.
     version: Option<(String, u64)>,
-    dsn: crate::credentials::ProtectedDsn,
+    /// The connections reading in the exported view.
+    conns: Arc<ViewConns>,
     /// The database the table belongs to (`source.db`).
     database: String,
     schema: String,
     table: String,
-    snapshot_id: String,
     source_id: String,
     pipeline: String,
     tenant: String,
@@ -687,34 +691,69 @@ struct TableWorker {
     read: Option<Arc<SnapshotRead>>,
 }
 
-/// Open a connection that reads in the exported view `snapshot_id`.
-async fn import_view(
-    dsn: &crate::credentials::ProtectedDsn,
-    snapshot_id: &str,
-    what: &str,
-) -> Result<tokio_postgres::Client> {
-    let (client, conn) = tokio_postgres::connect(dsn.expose(), NoTls)
-        .await
-        .with_context(|| format!("connect for {what}"))?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            warn!(error = %e, "snapshot reader connection dropped");
+/// The connections a generation's copy reads on. Every table is read in a
+/// transaction of its own that imports the exported view (the locks it
+/// takes end with it), on a connection kept from an earlier table or newly
+/// opened: the connections opened are bounded by the readers running at
+/// once, not by the tables. One connection per table runs out of client
+/// ports at tens of thousands of tables, while closed ones linger.
+struct ViewConns {
+    dsn: crate::credentials::ProtectedDsn,
+    snapshot_id: String,
+    /// Connections outside any transaction, free for the next table.
+    idle: Mutex<Vec<tokio_postgres::Client>>,
+}
+
+impl ViewConns {
+    /// A connection in a new transaction reading in the exported view.
+    async fn open(&self, what: &str) -> Result<tokio_postgres::Client> {
+        let kept = loop {
+            let next = self.idle.lock().expect("idle connections").pop();
+            match next {
+                Some(c) if c.is_closed() => continue,
+                next => break next,
+            }
+        };
+        let client = match kept {
+            Some(client) => client,
+            None => self.connect(what).await?,
+        };
+        client
+            .batch_execute(&format!(
+                "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; \
+                 SET TRANSACTION SNAPSHOT '{}'",
+                self.snapshot_id
+            ))
+            .await
+            .with_context(|| format!("import the snapshot for {what}"))?;
+        Ok(client)
+    }
+
+    async fn connect(&self, what: &str) -> Result<tokio_postgres::Client> {
+        let (client, conn) = tokio_postgres::connect(self.dsn.expose(), NoTls)
+            .await
+            .with_context(|| format!("connect for {what}"))?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                warn!(error = %e, "snapshot reader connection dropped");
+            }
+        });
+        // Values are read as their output text under the session settings
+        // pgoutput's session pins too.
+        client
+            .batch_execute(&super::postgres_decode::pinned_session_sql())
+            .await
+            .with_context(|| format!("pin the session for {what}"))?;
+        Ok(client)
+    }
+
+    /// End a read that succeeded and keep its connection for the next
+    /// table. A connection whose read failed is dropped, never kept.
+    async fn done(&self, client: tokio_postgres::Client) {
+        if client.batch_execute("COMMIT").await.is_ok() {
+            self.idle.lock().expect("idle connections").push(client);
         }
-    });
-    // Values are read as their output text under the session settings
-    // pgoutput's session pins too.
-    client
-        .batch_execute(&super::postgres_decode::pinned_session_sql())
-        .await
-        .with_context(|| format!("pin the session for {what}"))?;
-    client
-        .batch_execute(&format!(
-            "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; \
-             SET TRANSACTION SNAPSHOT '{snapshot_id}'"
-        ))
-        .await
-        .with_context(|| format!("import the snapshot for {what}"))?;
-    Ok(client)
+    }
 }
 
 /// Require that `schema.table` was not rewritten after the view was
@@ -769,7 +808,7 @@ impl TableWorker {
         let t0 = Instant::now();
 
         // Every worker reads in the shared exported view.
-        let client = import_view(&self.dsn, &self.snapshot_id, &fqn).await?;
+        let client = self.conns.open(&fqn).await?;
         ensure_not_rewritten(&client, &self.schema, &self.table).await?;
 
         // Determine chunking strategy from the schema.
@@ -805,7 +844,7 @@ impl TableWorker {
             self.by_ctid(&client).await?
         };
 
-        client.batch_execute("COMMIT").await.ok();
+        self.conns.done(client).await;
 
         counter!(
             "deltaforge_snapshot_rows_total",
@@ -900,19 +939,18 @@ impl TableWorker {
             };
             let (reader, ranges, pk) =
                 (self.reader(), Arc::clone(&ranges), pk_col.to_string());
-            let (dsn, snapshot_id) =
-                (self.dsn.clone(), self.snapshot_id.clone());
+            let conns = Arc::clone(&self.conns);
             let what = format!(
                 "{} (intra-table reader)",
                 fqn(&self.schema, &self.table)
             );
             helpers.push(tokio::spawn(async move {
                 let _permit = permit;
-                let client = import_view(&dsn, &snapshot_id, &what).await?;
+                let client = conns.open(&what).await?;
                 let sent =
-                    reader.drain(&client, &pk, key_column, &ranges).await;
-                client.batch_execute("COMMIT").await.ok();
-                sent
+                    reader.drain(&client, &pk, key_column, &ranges).await?;
+                conns.done(client).await;
+                anyhow::Ok(sent)
             }));
         }
         let mut total = self
