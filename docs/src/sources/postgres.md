@@ -383,6 +383,14 @@ This is at-least-once, **not** exactly-once (see [Snapshot events](#snapshot-eve
 > absent from both the snapshot and the CDC stream. The slot-consistent-point
 > anchor removes that window, trading the loss risk for the bounded overlap above.
 
+**A table rewritten during the copy.** A table-rewriting `ALTER TABLE` (a column
+type change, for example) or a `TRUNCATE` on a table not yet copied makes
+PostgreSQL show that table empty to the exported snapshot, and logical replication
+does not carry the rewritten rows. Before reading a table, each worker checks that
+it was not rewritten after the export; if it was, the generation stops before any
+of its rows is read, and the next start reads it in a new view, keeping the tables
+every sink already received whole.
+
 ### Configuration
 ```yaml
 source:
@@ -404,7 +412,7 @@ source:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `mode` | `never` | `initial`: run once if no checkpoint exists; `always`: re-snapshot on every restart; `never`: skip |
-| `strategy` | `online` | `online`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot, copied again in full after a restart |
+| `strategy` | `online` | `online`: tables read in key-ordered chunks while the stream runs, resumed at the last chunk after a restart; `point_in_time`: one exported snapshot; after a restart the tables every sink received whole are kept and the rest copied again |
 | `chunk_size` | `10000` | Rows per chunk (point_in_time: integer PK tables only; others use ctid chunking) |
 | `max_window_keys` | `100000` | Online: the most changed keys recorded while one chunk waits for the stream; past it the chunk is read again |
 | `signal_table` | `public.deltaforge_signal` | Table whose inserted rows ask for a table job (never delivered); see [On-demand table snapshots](#on-demand-table-snapshots) |
