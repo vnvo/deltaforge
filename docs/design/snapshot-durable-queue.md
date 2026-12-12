@@ -184,7 +184,7 @@ PlanItem (item_format 1)
 
 **Purpose.** Plan items are the only per-table durable state, and they are immutable:
 - **Bounded memory.** Workers take items through a paged cursor in key order (page = `discovery_page_size`), so the plan is never resident in full.
-- **Anchor verification in pages.** PostgreSQL checks them in the exported snapshot; MySQL checks them under the read lock.
+- **Anchor verification in pages** (MySQL, against the live catalog at the anchor). A PostgreSQL point-in-time plan is read in the exported snapshot itself and needs no second pass.
 - **The plan digest,** which the terminal digest binds.
 - **Operator diagnosis** (`recover diagnose`).
 
@@ -281,7 +281,7 @@ Every comparison above uses only the two positions themselves: a sink, including
 |---|---|---|---|
 | (none) | `allocated g` | control `slot_create` | lineage checked; no item key of `g` exists |
 | `allocated g` | (same) | plan items `slot_create`, page by page | one discovery read view (PostgreSQL repeatable-read session; MySQL rediscovered under the lock at the anchor, #128) |
-| `allocated g` | `running g` | control CAS: `plan` sealed, `anchor`, `anchored_at_ms`, `run` | discovery complete in this run; anchor taken; plan verified at the anchor |
+| `allocated g` | `running g` | control CAS: `plan` sealed, `anchor`, `anchored_at_ms`, `run` | discovery complete in this run; anchor taken; plan verified at the anchor (PostgreSQL point in time: planned in the read view) |
 | `running g` | `rows_produced g` | control CAS: `terminal` | every item read in this run's view; every worker joined successfully; every final check passed |
 | `rows_produced g` | `completed g` | control CAS verifying `terminal` | the policy frontier covers the terminal barrier (6.2) |
 | `allocated`, `running` or `rows_produced` `g`, not blocked | `allocated g+1` (`replaced = g`, same chain) | control CAS from the read version | process start finds `g` not `completed` and not coverable; or this run lost its read view; or the policy snapshot no longer matches the configuration (section 6.2) |
@@ -420,7 +420,8 @@ The `rows_produced` to `completed` CAS records `completion = { acks, frontier }`
 
 - Discovery runs in one read view while the control record is `allocated` (#128 rules), writing items page by page.
 - A start that finds `allocated` (plan unsealed, or sealed without an anchor) replaces the generation: a plan is never continued in another catalog view.
-- The anchor verifies every item, in pages, against the whole registered schema model (#128), inside the view the rows are read from.
+- The rows are read in a view whose catalog is the plan's. PostgreSQL point in time exports the read view first and runs discovery in it, so every item is the view's table. MySQL verifies every item, in pages, against the whole registered schema model (#128) at the anchor.
+- PostgreSQL: a table rewritten after the view was exported (a rewriting `ALTER TABLE` or a `TRUNCATE`) reads empty in it; each worker compares the table's live file with the view's before reading and stops the generation on a difference.
 - A sealed plan is immutable: a verification mismatch, or a schema that cannot be used, fails the run. The next start replaces the generation. There is no per-item replanning.
 
 ## 8. Ownership
@@ -598,7 +599,7 @@ A lost suffix can therefore only cause a replacement (duplicates), never loss.
 durable writes = plan items (discovery) + control CASes (<= 5)
                + plan item deletes (items)
 durable reads  = control reads (chunks + 1, ownership checks)
-               + plan pages (items / page, twice: verification and work)
+               + plan pages (items / page: work; MySQL also verification)
 boundary bytes = constant
 progress bytes = 0
 ```
