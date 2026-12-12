@@ -346,7 +346,12 @@ transaction's own events carry the newer state). Changes the chunk already
 shows are delivered before its rows; later ones after them. So a consumer
 applying events in order never sees a row go back to an older state. A chunk
 whose table was truncated or changed in schema by such a transaction, or that
-saw more changed keys than `max_window_keys`, is read again.
+saw more changed keys than `max_window_keys`, is read again. So is a chunk
+whose table was rewritten (a table-rewriting `ALTER TABLE` or a `TRUNCATE`)
+while it waited for the table: PostgreSQL shows the rewritten table empty to a
+snapshot taken before the rewrite committed, so the reader compares the table's
+file under the snapshot with its live one and reads with a later snapshot when
+they differ.
 
 Every checkpoint carries the snapshot's progress (the table and the last key
 emitted), so the slot's WAL is released as the sinks commit, and a restart
