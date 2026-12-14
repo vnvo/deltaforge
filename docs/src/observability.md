@@ -199,8 +199,13 @@ does not produce, so the dashboards track the code.
 
 - **Data source** - the Prometheus data source to query
 - **Instance** - DeltaForge processes (from `deltaforge_build_info`)
-- **Pipeline** - pipelines (from `deltaforge_pipeline_status`)
-- **Tenant** (Overview) and **Sink** (Overview, Sinks)
+- **Tenant** - tenants (from `deltaforge_pipeline_info`)
+- **Pipeline** - the pipelines of the selected tenants (from `deltaforge_pipeline_info`)
+- **Sink** (Overview, Sinks)
+
+"All" matches every value (`.*`) instead of listing them, except for Pipeline, which lists the selected tenants' pipelines so the tenant filter applies.
+
+The dashboards are built for large fleets: a time series panel shows a fleet aggregate or the 10 highest series (titles end in "(top 10)"), never one series per pipeline, source or table. Select pipelines to see all of theirs. The test checks this too.
 
 ### Histograms and summaries
 
