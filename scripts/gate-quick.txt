@@ -40,6 +40,12 @@
 # Source construction from configuration (build_source, credentials wiring).
 ^crates/sources/src/lib\.rs$              ^sources/(postgres_rotation_e2e|mysql_rotation_e2e|vault_source_e2e|source_credentials)$|^runner/(capture_boundary_e2e|kafka_outage_restart_e2e|preflight_e2e)$
 
+# Shared helper of the sources integration suites that include it.
+^crates/sources/tests/test_common\.rs$    ^sources/(failover_e2e|mysql_activation_e2e|mysql_activation_window_e2e|mysql_cdc_e2e|mysql_checkpoint_lineage_e2e|mysql_connection_identity_e2e|mysql_ddl_attribution_e2e|mysql_ddl_replay_failclosed|mysql_decode_pool_e2e|mysql_failover_drift_e2e|mysql_history_cache_e2e|mysql_lineage_failclosed|mysql_online_snapshot_e2e|mysql_proof_amplification|mysql_proof_matrix_e2e|mysql_reconnect_boundaries_e2e|mysql_replica_binlog_e2e|mysql_rotation_e2e|mysql_snapthot_e2e|mysql_unsigned_values_e2e|mysql_window_memory_e2e|pg_failover_topology_e2e|postgres_cdc_e2e|postgres_rotation_e2e|postgres_snapshot_e2e|snapshot_connection_cap_e2e|snapshot_scale_measure|snapshot_structure_e2e|txn_coordinator_e2e|vault_source_e2e)$
+
+# The registry scope is shared by both sources.
+^crates/sources/src/registry_scope\.rs$   ^sources/(postgres_|pg_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib-pg$)|^runner/(publication_contract_e2e|capture_boundary_e2e|replay_pg_integration|snapshot_restart_e2e)$|^fleet-harness/(postgres_smoke|pg_qualify_smoke)$|^sources/(mysql_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib$|lib-perf-phases$)|^runner/(mysql_|capture_boundary_e2e$|snapshot_restart_e2e$|kafka_outage_restart_e2e$)|^fleet-harness/(harness_smoke|neighbour_live)$
+
 # Vault and secrets.
 ^crates/secrets/(src/|Cargo\.toml$)                          ^secrets/|vault|^sources/source_credentials$
 

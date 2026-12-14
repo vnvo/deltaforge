@@ -792,11 +792,13 @@ mod tests {
             "host=127.0.0.1 port=1 user=none dbname=none",
             registry.clone(),
             "acme",
+            "acme",
             scope.clone(),
         );
         let my = crate::mysql::MySqlSchemaLoader::new(
             "mysql://none@127.0.0.1:1/none",
             registry,
+            "acme",
             "acme",
             scope.clone(),
         );

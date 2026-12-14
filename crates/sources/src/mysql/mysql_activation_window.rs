@@ -2812,6 +2812,7 @@ mod tests {
                 "mysql://fake",
                 registry,
                 &ctx.tenant,
+                &ctx.tenant,
                 ctx.registry_scope.clone(),
             );
             crate::registry_scope::establish_scope(

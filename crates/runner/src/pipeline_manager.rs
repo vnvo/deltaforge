@@ -4226,6 +4226,7 @@ spec:
                 "mysql://none@127.0.0.1:1/none",
                 mgr.registry().clone(),
                 "acme",
+                "acme",
                 scope,
             )));
         mgr.pipelines.write().insert("p".to_string(), rt);
