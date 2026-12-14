@@ -29,12 +29,12 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const KAFKA_INTERNAL_PORT: u16 = 29092;
 
-/// Not the MySQL smoke test's port: both suites run in the parallel lane.
+/// Unique among the gated suites: the parallel and serial lanes run at once.
 fn kafka_port() -> u16 {
     std::env::var("FLEET_HARNESS_PG_KAFKA_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(9396)
+        .unwrap_or(9389)
 }
 
 async fn start_kafka() -> (ContainerAsync<GenericImage>, String) {

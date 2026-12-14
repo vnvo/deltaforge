@@ -190,6 +190,14 @@ if [ "$TIER" = quick ]; then
     case $f in
       vendor/*) QUICK_VENDOR=1; matched=1 ;;
     esac
+    # A manifest change that only adds `workspace` entries (or comments and
+    # blank lines) selects nothing: the workspace step runs those tests
+    # anyway. Any other manifest change can move a suite, so it has no rule.
+    if [ "$f" = scripts/gate-suites.txt ] &&
+      ! git diff -U0 "$base" -- "$f" | grep -E '^[-+]' | grep -Ev '^(\+\+\+|---) ' |
+        grep -Evq '^\+(workspace[[:space:]]|[[:space:]]*(#|$))'; then
+      matched=1
+    fi
     if [[ $f =~ ^crates/([^/]+)/tests/([^/]+)\.rs$ ]]; then
       name="${BASH_REMATCH[1]}/${BASH_REMATCH[2]}"
       if grep -Eq "^(serial-pg|serial|parallel)[[:space:]]+$name[[:space:]]" "$MANIFEST"; then

@@ -154,6 +154,15 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}             # additional labels on the ServiceMonitor resource
 
+# Grafana dashboards as ConfigMaps for the Grafana dashboard sidecar
+# (kube-prometheus-stack / grafana chart: sidecar.dashboards.enabled).
+grafanaDashboards:
+  enabled: false
+  label: grafana_dashboard  # the label the sidecar watches
+  labelValue: "1"
+  namespace: ""             # defaults to the release namespace
+  annotations: {}           # e.g. grafana_folder: DeltaForge
+
 # ---------------------------------------------------------------------------
 # Pod metadata
 # ---------------------------------------------------------------------------
