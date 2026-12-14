@@ -192,3 +192,88 @@ fn dashboards_are_portable_and_well_formed() {
         }
     }
 }
+
+/// Labels with one value per pipeline, source or table: a panel that keeps one
+/// of them draws a series per entity, unbounded on a large fleet.
+const ENTITY_LABELS: &[&str] = &["pipeline", "source", "table"];
+
+/// Whether `expr` can return a series per pipeline, source or table: it is
+/// not under topk/bottomk and either has no aggregation at all or groups by
+/// one of the entity labels.
+fn unbounded(expr: &str) -> bool {
+    let e = expr.trim();
+    if e.starts_with("topk(") || e.starts_with("bottomk(") {
+        return false;
+    }
+    let aggregated = ["sum", "max", "min", "avg", "count"].iter().any(|op| {
+        e.match_indices(op).any(|(i, _)| {
+            let before = e[..i].chars().next_back();
+            let after = e[i + op.len()..].trim_start();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+                && (after.starts_with('(') || after.starts_with("by"))
+        })
+    });
+    let groups_by_entity = e.split("by(").skip(1).any(|rest| {
+        rest.split(')')
+            .next()
+            .unwrap_or("")
+            .split(',')
+            .any(|l| ENTITY_LABELS.contains(&l.trim()))
+    });
+    !aggregated || groups_by_entity
+}
+
+/// Time series panels stay readable on a fleet of thousands of pipelines:
+/// each one shows a fleet aggregate or the top 10, never a series per
+/// pipeline, source or table.
+#[test]
+fn time_series_panels_are_bounded_on_a_large_fleet() {
+    assert!(unbounded(
+        r#"deltaforge_source_lag_seconds{pipeline=~"$pipeline"}"#
+    ));
+    assert!(unbounded("sum by(pipeline)(rate(deltaforge_x_total[5m]))"));
+    assert!(!unbounded(
+        "topk(10, sum by(pipeline)(rate(deltaforge_x_total[5m])))"
+    ));
+    assert!(!unbounded("sum by(op)(rate(deltaforge_x_total[5m]))"));
+    for (file, dash) in dashboards() {
+        let mut ps = Vec::new();
+        panels(&dash, &mut ps);
+        for p in ps.iter().filter(|p| p["type"] == "timeseries") {
+            for t in p["targets"].as_array().into_iter().flatten() {
+                let expr = t["expr"].as_str().unwrap_or("");
+                assert!(
+                    !unbounded(expr),
+                    "{file}: panel {:?} draws a series per entity: {expr}",
+                    p["title"]
+                );
+            }
+        }
+    }
+}
+
+/// "All" never expands to a list of every value, except the pipeline variable,
+/// which is narrowed by the tenant variable so a tenant filter applies.
+#[test]
+fn variables_scale_to_a_large_fleet() {
+    for (file, dash) in dashboards() {
+        let vars = dash["templating"]["list"].as_array().expect("templating");
+        let by_name = |n: &str| vars.iter().find(|v| v["name"] == n);
+        let pipeline = by_name("pipeline").expect("pipeline variable");
+        assert!(by_name("tenant").is_some(), "{file}: tenant variable");
+        assert!(
+            pipeline["query"].as_str().unwrap_or("").contains("$tenant"),
+            "{file}: the pipeline variable must be narrowed by tenant"
+        );
+        for v in vars
+            .iter()
+            .filter(|v| v["type"] == "query" && v["name"] != "pipeline")
+        {
+            assert_eq!(
+                v["allValue"], ".*",
+                "{file}: variable {} needs allValue",
+                v["name"]
+            );
+        }
+    }
+}

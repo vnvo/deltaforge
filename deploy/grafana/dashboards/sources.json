@@ -38,7 +38,27 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
+      },
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(deltaforge_pipeline_info{instance=~\"$instance\"}, tenant)",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "allValue": ".*"
       },
       {
         "name": "pipeline",
@@ -48,7 +68,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "query": "label_values(deltaforge_pipeline_status{instance=~\"$instance\"}, pipeline)",
+        "query": "label_values(deltaforge_pipeline_info{instance=~\"$instance\", tenant=~\"$tenant\"}, pipeline)",
         "multi": true,
         "includeAll": true,
         "current": {
@@ -144,7 +164,7 @@
     {
       "id": 3,
       "type": "timeseries",
-      "title": "Source bytes/s",
+      "title": "Source bytes/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -161,7 +181,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_source_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -185,12 +205,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Source lag",
+      "title": "Source lag (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -207,7 +228,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by(pipeline)(deltaforge_source_lag_seconds{instance=~\"$instance\", pipeline=~\"$pipeline\"})",
+          "expr": "topk(10, max by(pipeline)(deltaforge_source_lag_seconds{instance=~\"$instance\", pipeline=~\"$pipeline\"}))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -231,12 +252,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Source errors/s",
+      "title": "Source errors/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -253,7 +275,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, kind)(rate(deltaforge_source_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, kind)(rate(deltaforge_source_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "{{pipeline}} {{kind}}",
           "refId": "A"
         }
@@ -277,12 +299,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Reconnects/s",
+      "title": "Reconnects/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -299,7 +322,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_source_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         },
@@ -308,7 +331,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, class)(rate(deltaforge_pg_dead_stream_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, class)(rate(deltaforge_pg_dead_stream_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "dead stream {{pipeline}} {{class}}",
           "refId": "B"
         }
@@ -332,12 +355,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Transactions aborted or abandoned/s",
+      "title": "Transactions aborted or abandoned/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -354,7 +378,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_source_transaction_aborts_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_transaction_aborts_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "aborted {{pipeline}}",
           "refId": "A"
         },
@@ -363,7 +387,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_source_abandoned_transactions_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_abandoned_transactions_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "abandoned {{pipeline}}",
           "refId": "B"
         }
@@ -387,12 +411,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 8,
       "type": "timeseries",
-      "title": "Schema cache hit ratio",
+      "title": "Schema cache hit ratio (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -409,7 +434,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0) / ((sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0) + (sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0))",
+          "expr": "bottomk(10, (sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0) / ((sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0) + (sum by(pipeline)(rate(deltaforge_source_schema_cache_misses_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) or sum by(pipeline)(rate(deltaforge_source_schema_cache_hits_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])) * 0)))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -433,12 +458,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Replayed events/s",
+      "title": "Replayed events/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -455,7 +481,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_source_replayed_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_replayed_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -466,7 +492,7 @@
         },
         "overrides": []
       },
-      "description": "Events re-read after a restart from the last checkpoint.",
+      "description": "Events re-read after a restart from the last checkpoint. The 10 highest series over the selected pipelines; select pipelines to see all of theirs.",
       "options": {
         "legend": {
           "displayMode": "table",
@@ -769,7 +795,7 @@
     {
       "id": 15,
       "type": "timeseries",
-      "title": "Captures in flight",
+      "title": "Captures in flight (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -786,7 +812,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(source)(deltaforge_mysql_activation_captures_in_flight{instance=~\"$instance\"})",
+          "expr": "topk(10, sum by(source)(deltaforge_mysql_activation_captures_in_flight{instance=~\"$instance\"}))",
           "legendFormat": "{{source}}",
           "refId": "A"
         }
@@ -810,7 +836,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 16,
@@ -1273,7 +1300,7 @@
     {
       "id": 26,
       "type": "timeseries",
-      "title": "Feedback store unavailable",
+      "title": "Feedback store unavailable (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1290,7 +1317,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by(pipeline, source)(deltaforge_wal_feedback_store_unavailable{instance=~\"$instance\", pipeline=~\"$pipeline\"})",
+          "expr": "topk(10, max by(pipeline, source)(deltaforge_wal_feedback_store_unavailable{instance=~\"$instance\", pipeline=~\"$pipeline\"}))",
           "legendFormat": "{{pipeline}} {{source}}",
           "refId": "A"
         }
@@ -1314,12 +1341,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 27,
       "type": "timeseries",
-      "title": "Stream recycles and idle checkpoints/s",
+      "title": "Stream recycles and idle checkpoints/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1336,7 +1364,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_pg_stream_recycles_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_pg_stream_recycles_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "recycle {{pipeline}}",
           "refId": "A"
         },
@@ -1345,7 +1373,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_pg_idle_checkpoints_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_pg_idle_checkpoints_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "idle checkpoint {{pipeline}}",
           "refId": "B"
         }
@@ -1369,7 +1397,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 28,

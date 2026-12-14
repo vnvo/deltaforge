@@ -34,7 +34,8 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
       },
       {
         "name": "tenant",
@@ -52,7 +53,8 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
       },
       {
         "name": "pipeline",
@@ -62,7 +64,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "query": "label_values(deltaforge_pipeline_status{instance=~\"$instance\"}, pipeline)",
+        "query": "label_values(deltaforge_pipeline_info{instance=~\"$instance\", tenant=~\"$tenant\"}, pipeline)",
         "multi": true,
         "includeAll": true,
         "current": {
@@ -88,7 +90,8 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
       }
     ]
   },
@@ -692,7 +695,7 @@
     },
     {
       "id": 21,
-      "title": "Per-Pipeline Throughput (events/s)",
+      "title": "Per-Pipeline Throughput (events/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 8,
@@ -706,7 +709,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_sink_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_sink_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -731,11 +734,12 @@
             "lastNotNull"
           ]
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 22,
-      "title": "Data Throughput (bytes/s)",
+      "title": "Data Throughput (bytes/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 16,
@@ -758,7 +762,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline)(rate(deltaforge_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s]))",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])))",
           "legendFormat": "{{pipeline}}",
           "refId": "B"
         }
@@ -783,7 +787,8 @@
             "lastNotNull"
           ]
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 103,
@@ -814,8 +819,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.50, rate(deltaforge_e2e_latency_seconds_bucket{instance=~\"$instance\", pipeline=~\"$pipeline\"}[60s]))",
-          "legendFormat": "p50 {{pipeline}}",
+          "expr": "histogram_quantile(0.50, sum by(le)(rate(deltaforge_e2e_latency_seconds_bucket{instance=~\"$instance\", pipeline=~\"$pipeline\"}[60s])))",
+          "legendFormat": "p50",
           "refId": "A"
         },
         {
@@ -823,8 +828,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.95, rate(deltaforge_e2e_latency_seconds_bucket{instance=~\"$instance\", pipeline=~\"$pipeline\"}[60s]))",
-          "legendFormat": "p95 {{pipeline}}",
+          "expr": "histogram_quantile(0.95, sum by(le)(rate(deltaforge_e2e_latency_seconds_bucket{instance=~\"$instance\", pipeline=~\"$pipeline\"}[60s])))",
+          "legendFormat": "p95",
           "refId": "B"
         }
       ],
@@ -848,7 +853,7 @@
     },
     {
       "id": 31,
-      "title": "Source Lag (seconds)",
+      "title": "Source Lag (seconds) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 8,
@@ -862,7 +867,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deltaforge_source_lag_seconds{instance=~\"$instance\", pipeline=~\"$pipeline\"}",
+          "expr": "topk(10, max by(pipeline)(deltaforge_source_lag_seconds{instance=~\"$instance\", pipeline=~\"$pipeline\"}))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -903,7 +908,8 @@
             "lastNotNull"
           ]
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 32,
@@ -979,7 +985,7 @@
     },
     {
       "id": 40,
-      "title": "Per-Sink Checkpoint Status",
+      "title": "Sinks behind on checkpoints (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -989,13 +995,9 @@
       },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "deltaforge_sink_checkpoint_status{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}",
-          "legendFormat": "{{pipeline}} / {{sink}}",
-          "refId": "A"
+          "refId": "A",
+          "expr": "bottomk(10, min by(pipeline, sink)(deltaforge_sink_checkpoint_status{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}) < 1)",
+          "legendFormat": "{{pipeline}} / {{sink}}"
         }
       ],
       "fieldConfig": {
@@ -1020,7 +1022,7 @@
     },
     {
       "id": 41,
-      "title": "Checkpoint Rate (commits/s)",
+      "title": "Checkpoint Rate (commits/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 6,
@@ -1034,7 +1036,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_checkpoints_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_checkpoints_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -1055,11 +1057,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 42,
-      "title": "Txn Commits (commits/s)",
+      "title": "Txn Commits (commits/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 12,
@@ -1073,7 +1076,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_sink_txn_commits_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_txn_commits_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} / {{sink}}",
           "refId": "A"
         }
@@ -1098,11 +1101,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 43,
-      "title": "Txn Aborts (aborts/s)",
+      "title": "Txn Aborts (aborts/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 18,
@@ -1116,7 +1120,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_sink_txn_aborts_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_txn_aborts_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} / {{sink}}",
           "refId": "A"
         }
@@ -1141,7 +1145,8 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 105,
@@ -1158,7 +1163,7 @@
     },
     {
       "id": 50,
-      "title": "DLQ Entries",
+      "title": "DLQ Entries (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -1172,7 +1177,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deltaforge_dlq_entries{instance=~\"$instance\", pipeline=~\"$pipeline\"}",
+          "expr": "topk(10, max by(pipeline)(deltaforge_dlq_entries{instance=~\"$instance\", pipeline=~\"$pipeline\"}))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -1210,11 +1215,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 51,
-      "title": "DLQ Events/s",
+      "title": "DLQ Events/s (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 6,
@@ -1228,8 +1234,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_dlq_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
-          "legendFormat": "{{pipeline}} / {{sink}} / {{error_kind}}",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_dlq_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
+          "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
       ],
@@ -1253,11 +1259,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 52,
-      "title": "DLQ Saturation",
+      "title": "DLQ Saturation (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 12,
@@ -1271,7 +1278,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deltaforge_dlq_saturation_ratio{instance=~\"$instance\", pipeline=~\"$pipeline\"}",
+          "expr": "topk(10, max by(pipeline)(deltaforge_dlq_saturation_ratio{instance=~\"$instance\", pipeline=~\"$pipeline\"}))",
           "legendFormat": "{{pipeline}}",
           "refId": "A"
         }
@@ -1311,11 +1318,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 53,
-      "title": "DLQ Overflow (evicted + rejected)",
+      "title": "DLQ Overflow (evicted + rejected) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 18,
@@ -1329,7 +1337,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_dlq_evicted_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_dlq_evicted_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "evicted {{pipeline}}",
           "refId": "A"
         },
@@ -1338,7 +1346,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_dlq_rejected_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_dlq_rejected_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "rejected {{pipeline}}",
           "refId": "B"
         }
@@ -1363,7 +1371,8 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 106,
@@ -1380,7 +1389,7 @@
     },
     {
       "id": 60,
-      "title": "Sink Errors (errors/s)",
+      "title": "Sink Errors (errors/s) (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 0,
@@ -1394,7 +1403,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "rate(deltaforge_sink_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} / {{sink}}",
           "refId": "A"
         }
@@ -1419,11 +1428,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 61,
-      "title": "Reconnects (cumulative)",
+      "title": "Reconnects/s (top 10)",
       "type": "timeseries",
       "gridPos": {
         "x": 8,
@@ -1437,7 +1447,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deltaforge_source_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}",
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_source_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "source {{pipeline}}",
           "refId": "A"
         },
@@ -1446,7 +1456,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "deltaforge_sink_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "sink {{pipeline}} / {{sink}}",
           "refId": "B"
         }
@@ -1471,11 +1481,12 @@
           "displayMode": "list",
           "placement": "bottom"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 62,
-      "title": "Pipeline State Timeline",
+      "title": "Pipelines by state",
       "type": "timeseries",
       "gridPos": {
         "x": 16,
@@ -1485,45 +1496,21 @@
       },
       "targets": [
         {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "deltaforge_pipeline_status{instance=~\"$instance\", pipeline=~\"$pipeline\"}",
-          "legendFormat": "{{pipeline}}",
-          "refId": "A"
+          "refId": "A",
+          "expr": "count(deltaforge_pipeline_status{instance=~\"$instance\", pipeline=~\"$pipeline\"} == 1) or vector(0)",
+          "legendFormat": "running"
+        },
+        {
+          "refId": "B",
+          "expr": "count(deltaforge_pipeline_status{instance=~\"$instance\", pipeline=~\"$pipeline\"} == 0.5) or vector(0)",
+          "legendFormat": "paused"
+        },
+        {
+          "refId": "C",
+          "expr": "count(deltaforge_pipeline_status{instance=~\"$instance\", pipeline=~\"$pipeline\"} < 0) or vector(0)",
+          "legendFormat": "failed"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "lineWidth": 2,
-            "fillOpacity": 10
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "red",
-                "value": -1
-              },
-              {
-                "color": "gray",
-                "value": 0
-              },
-              {
-                "color": "orange",
-                "value": 0.5
-              },
-              {
-                "color": "green",
-                "value": 1
-              }
-            ]
-          }
-        }
-      },
       "options": {
         "tooltip": {
           "mode": "multi"
@@ -1562,8 +1549,8 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_batch_events_sum{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s]) / rate(deltaforge_batch_events_count{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
-              "legendFormat": "{{pipeline}}",
+              "expr": "sum(rate(deltaforge_batch_events_sum{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])) / sum(rate(deltaforge_batch_events_count{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s]))",
+              "legendFormat": "average",
               "refId": "A"
             }
           ],
@@ -1601,8 +1588,8 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_batch_bytes_sum{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s]) / rate(deltaforge_batch_bytes_count{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])",
-              "legendFormat": "{{pipeline}}",
+              "expr": "sum(rate(deltaforge_batch_bytes_sum{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s])) / sum(rate(deltaforge_batch_bytes_count{instance=~\"$instance\", pipeline=~\"$pipeline\"}[30s]))",
+              "legendFormat": "average",
               "refId": "A"
             }
           ],
@@ -1640,8 +1627,8 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_sink_latency_seconds_sum{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s]) / rate(deltaforge_sink_latency_seconds_count{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s]) * 1000",
-              "legendFormat": "{{pipeline}} / {{sink}}",
+              "expr": "sum(rate(deltaforge_sink_latency_seconds_sum{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])) / sum(rate(deltaforge_sink_latency_seconds_count{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[30s])) * 1000",
+              "legendFormat": "average",
               "refId": "A"
             }
           ],
@@ -1693,7 +1680,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_avro_encode_total{instance=~\"$instance\", path=\"ddl\"}[1m])",
+              "expr": "sum(rate(deltaforge_avro_encode_total{instance=~\"$instance\", path=\"ddl\"}[1m]))",
               "legendFormat": "DDL (Path A)",
               "refId": "A"
             },
@@ -1702,7 +1689,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_avro_encode_total{instance=~\"$instance\", path=\"inferred\"}[1m])",
+              "expr": "sum(rate(deltaforge_avro_encode_total{instance=~\"$instance\", path=\"inferred\"}[1m]))",
               "legendFormat": "Inferred (Path C)",
               "refId": "B"
             }
@@ -1743,7 +1730,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_avro_schema_registrations_total{instance=~\"$instance\"}[1m])",
+              "expr": "sum(rate(deltaforge_avro_schema_registrations_total{instance=~\"$instance\"}[1m]))",
               "legendFormat": "registrations/s",
               "refId": "A"
             }
@@ -1783,7 +1770,7 @@
                 "type": "prometheus",
                 "uid": "${datasource}"
               },
-              "expr": "rate(deltaforge_avro_encode_failure_total{instance=~\"$instance\"}[1m])",
+              "expr": "sum by(reason)(rate(deltaforge_avro_encode_failure_total{instance=~\"$instance\"}[1m]))",
               "legendFormat": "encode failure ({{reason}})",
               "refId": "A"
             }
@@ -1837,87 +1824,7 @@
         "h": 1
       },
       "collapsed": true,
-      "panels": [
-        {
-          "id": 80,
-          "title": "Container CPU Usage",
-          "type": "timeseries",
-          "gridPos": {
-            "x": 0,
-            "y": 69,
-            "w": 12,
-            "h": 8
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "expr": "rate(container_cpu_usage_seconds_total{container_label_com_docker_compose_service=~\"deltaforge.*\"}[30s]) * 100",
-              "legendFormat": "{{container_label_com_docker_compose_service}}",
-              "refId": "A"
-            }
-          ],
-          "fieldConfig": {
-            "defaults": {
-              "unit": "percent",
-              "min": 0,
-              "custom": {
-                "lineWidth": 2
-              }
-            }
-          },
-          "options": {
-            "tooltip": {
-              "mode": "multi"
-            },
-            "legend": {
-              "displayMode": "list",
-              "placement": "bottom"
-            }
-          }
-        },
-        {
-          "id": 81,
-          "title": "Container Memory (working set)",
-          "type": "timeseries",
-          "gridPos": {
-            "x": 12,
-            "y": 69,
-            "w": 12,
-            "h": 8
-          },
-          "targets": [
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "${datasource}"
-              },
-              "expr": "container_memory_working_set_bytes{container_label_com_docker_compose_service=~\"deltaforge.*\"}",
-              "legendFormat": "{{container_label_com_docker_compose_service}}",
-              "refId": "A"
-            }
-          ],
-          "fieldConfig": {
-            "defaults": {
-              "unit": "bytes",
-              "custom": {
-                "lineWidth": 2
-              }
-            }
-          },
-          "options": {
-            "tooltip": {
-              "mode": "multi"
-            },
-            "legend": {
-              "displayMode": "list",
-              "placement": "bottom"
-            }
-          }
-        }
-      ]
+      "panels": []
     }
   ],
   "tags": [

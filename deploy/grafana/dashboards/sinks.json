@@ -38,7 +38,27 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
+      },
+      {
+        "name": "tenant",
+        "label": "Tenant",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(deltaforge_pipeline_info{instance=~\"$instance\"}, tenant)",
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "allValue": ".*"
       },
       {
         "name": "pipeline",
@@ -48,7 +68,7 @@
           "type": "prometheus",
           "uid": "${datasource}"
         },
-        "query": "label_values(deltaforge_pipeline_status{instance=~\"$instance\"}, pipeline)",
+        "query": "label_values(deltaforge_pipeline_info{instance=~\"$instance\", tenant=~\"$tenant\"}, pipeline)",
         "multi": true,
         "includeAll": true,
         "current": {
@@ -74,7 +94,8 @@
           "value": "$__all"
         },
         "refresh": 2,
-        "sort": 1
+        "sort": 1,
+        "allValue": ".*"
       }
     ]
   },
@@ -110,7 +131,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Sink events/s",
+      "title": "Sink events/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -127,7 +148,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, sink)(rate(deltaforge_sink_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_events_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -151,12 +172,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 3,
       "type": "timeseries",
-      "title": "Sink bytes/s",
+      "title": "Sink bytes/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -173,7 +195,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, sink)(rate(deltaforge_sink_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_bytes_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -197,7 +219,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 4,
@@ -257,7 +280,7 @@
     {
       "id": 5,
       "type": "timeseries",
-      "title": "Sink errors/s",
+      "title": "Sink errors/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -274,7 +297,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, sink)(rate(deltaforge_sink_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_errors_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         },
@@ -307,12 +330,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Coordinator sink timeouts/s",
+      "title": "Coordinator sink timeouts/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -329,7 +353,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, sink)(rate(deltaforge_coordinator_sink_timeout_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_coordinator_sink_timeout_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -353,12 +377,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 7,
       "type": "timeseries",
-      "title": "Sink reconnects/s",
+      "title": "Sink reconnects/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -375,7 +400,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by(pipeline, sink)(rate(deltaforge_sink_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m]))",
+          "expr": "topk(10, sum by(pipeline, sink)(rate(deltaforge_sink_reconnects_total{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}[5m])))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -399,7 +424,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 8,
@@ -479,7 +505,7 @@
     {
       "id": 10,
       "type": "timeseries",
-      "title": "Checkpoint age by sink",
+      "title": "Checkpoint age by sink (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -496,7 +522,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "time() - max by(pipeline, sink)(deltaforge_sink_last_checkpoint_ts{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"})",
+          "expr": "topk(10, time() - max by(pipeline, sink)(deltaforge_sink_last_checkpoint_ts{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -520,7 +546,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 11,
@@ -603,7 +630,7 @@
     {
       "id": 13,
       "type": "timeseries",
-      "title": "Producer queue messages",
+      "title": "Producer queue messages (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -620,7 +647,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by(pipeline, sink)(deltaforge_kafka_producer_queue_messages{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"})",
+          "expr": "topk(10, max by(pipeline, sink)(deltaforge_kafka_producer_queue_messages{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -644,12 +671,13 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 14,
       "type": "timeseries",
-      "title": "Producer queue bytes",
+      "title": "Producer queue bytes (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -666,7 +694,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by(pipeline, sink)(deltaforge_kafka_producer_queue_bytes{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"})",
+          "expr": "topk(10, max by(pipeline, sink)(deltaforge_kafka_producer_queue_bytes{instance=~\"$instance\", pipeline=~\"$pipeline\", sink=~\"$sink\"}))",
           "legendFormat": "{{pipeline}} {{sink}}",
           "refId": "A"
         }
@@ -690,7 +718,8 @@
           "mode": "multi",
           "sort": "desc"
         }
-      }
+      },
+      "description": "The 10 highest series over the selected pipelines; select pipelines to see all of theirs."
     },
     {
       "id": 15,
