@@ -124,6 +124,16 @@ serviceMonitor:
   interval: 15s
 ```
 
+The shipped Grafana dashboards can be installed as ConfigMaps for the Grafana
+dashboard sidecar:
+
+```yaml
+grafanaDashboards:
+  enabled: true
+  annotations:
+    grafana_folder: DeltaForge
+```
+
 ## Values Reference
 
 | Key | Default | Description |
@@ -146,4 +156,6 @@ serviceMonitor:
 | `resources.limits.cpu` | `2` | CPU limit |
 | `resources.limits.memory` | `1Gi` | Memory limit |
 | `serviceMonitor.enabled` | `false` | Create ServiceMonitor |
+| `grafanaDashboards.enabled` | `false` | Create one ConfigMap per shipped Grafana dashboard for the dashboard sidecar |
+| `grafanaDashboards.label` | `grafana_dashboard` | Label the sidecar watches (value `grafanaDashboards.labelValue`, default `"1"`) |
 | `securityContext.runAsUser` | `10001` | Container user ID |

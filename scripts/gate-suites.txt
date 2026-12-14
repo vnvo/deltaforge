@@ -108,6 +108,7 @@ workspace  deltaforge-core/source_handle
 workspace  processors/filter_processor_tests
 workspace  processors/flatten_processor_tests
 workspace  processors/js_processor_tests
+workspace  runner/dashboards
 workspace  runner/helm_probe_config
 workspace  runner/secret_coverage_deployment_proof
 workspace  schema-sensing/cache_hit_comparison

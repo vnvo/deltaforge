@@ -11,6 +11,50 @@ use tokio::net::TcpListener;
 
 static HANDLE: OnceCell<PrometheusHandle> = OnceCell::new();
 
+/// Which histograms are exported with buckets. Every other histogram is
+/// exported as a summary (`quantile` label), so a dashboard must query a
+/// bucketed metric with `histogram_quantile` and any other with `quantile`.
+#[derive(Clone, Copy, Debug)]
+pub enum BucketRule {
+    Suffix(&'static str),
+    Full(&'static str),
+}
+
+// Latency: 1 ms to 30 s, covering CDC e2e and sink/stage latency.
+const LATENCY_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+// WAL-feedback delay: 1 ms to 120 s (a held position waits up to the 30 s
+// fallback, or a store outage up to its 60 s stop).
+const FEEDBACK_DELAY_BUCKETS: &[f64] = &[
+    0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0,
+    120.0,
+];
+// Batch size: 1 event up to max configured batch.
+const BATCH_BUCKETS: &[f64] =
+    &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
+
+pub const HISTOGRAM_BUCKETS: &[(BucketRule, &[f64])] = &[
+    (BucketRule::Suffix("_latency_seconds"), LATENCY_BUCKETS),
+    (
+        BucketRule::Full("deltaforge_e2e_latency_seconds"),
+        LATENCY_BUCKETS,
+    ),
+    (BucketRule::Full("deltaforge_batch_events"), BATCH_BUCKETS),
+    (
+        BucketRule::Full("deltaforge_wal_feedback_delay_seconds"),
+        FEEDBACK_DELAY_BUCKETS,
+    ),
+];
+
+/// True when `name` is exported as a bucketed histogram.
+pub fn has_buckets(name: &str) -> bool {
+    HISTOGRAM_BUCKETS.iter().any(|(rule, _)| match rule {
+        BucketRule::Suffix(s) => name.ends_with(s),
+        BucketRule::Full(n) => name == *n,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub enable: bool,
@@ -32,44 +76,16 @@ pub fn init(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if HANDLE.get().is_none() {
-        // Latency buckets: 1 ms → 30 s, covering CDC e2e and sink/stage latency.
-        let latency_buckets: &[f64] = &[
-            0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
-            10.0, 30.0,
-        ];
-        // WAL-feedback delay buckets: 1 ms → 120 s (a held position waits up to
-        // the 30 s fallback, or a store outage up to its 60 s stop).
-        let feedback_delay_buckets: &[f64] = &[
-            0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0,
-            30.0, 60.0, 120.0,
-        ];
-        // Batch-size buckets: 1 event up to max configured batch.
-        let batch_buckets: &[f64] =
-            &[1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
-
-        let builder = PrometheusBuilder::new()
-            .set_buckets_for_metric(
-                Matcher::Suffix("_latency_seconds".to_string()),
-                latency_buckets,
-            )
-            .expect("invalid latency buckets")
-            .set_buckets_for_metric(
-                Matcher::Full("deltaforge_e2e_latency_seconds".to_string()),
-                latency_buckets,
-            )
-            .expect("invalid e2e latency buckets")
-            .set_buckets_for_metric(
-                Matcher::Full("deltaforge_batch_events".to_string()),
-                batch_buckets,
-            )
-            .expect("invalid batch buckets")
-            .set_buckets_for_metric(
-                Matcher::Full(
-                    "deltaforge_wal_feedback_delay_seconds".to_string(),
-                ),
-                feedback_delay_buckets,
-            )
-            .expect("invalid feedback delay buckets");
+        let mut builder = PrometheusBuilder::new();
+        for (rule, buckets) in HISTOGRAM_BUCKETS {
+            let matcher = match rule {
+                BucketRule::Suffix(s) => Matcher::Suffix(s.to_string()),
+                BucketRule::Full(n) => Matcher::Full(n.to_string()),
+            };
+            builder = builder
+                .set_buckets_for_metric(matcher, buckets)
+                .expect("invalid histogram buckets");
+        }
         let handle = builder
             .install_recorder()
             .expect("failed to install recorder");

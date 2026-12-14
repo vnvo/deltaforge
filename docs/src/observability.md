@@ -165,40 +165,56 @@ The **replication lag** metric (separate from E2E latency) uses the binlog times
 | Ready/Liveness transitions | Logs with pipeline counts and per-pipeline status when readiness changes. | Explain probe failures in log aggregation. |
 | Pipeline lifecycle counters | Counters for create/patch/stop/resume actions with success/error labels. | Auditable control-plane operations. |
 
-## Grafana Dashboard
+## Grafana dashboards
 
-A production-ready Grafana dashboard is included in the repository, optimized for fleet operations with hundreds of pipelines:
+Five dashboards ship in the repository under
+[`deploy/grafana/dashboards/`](https://github.com/vnvo/deltaforge/tree/main/deploy/grafana/dashboards).
+They share the `deltaforge` tag and link to each other, keeping the time range
+and filters.
 
-**[Download: deltaforge.json](https://github.com/vnvo/deltaforge/blob/main/chaos/grafana/dashboards/deltaforge.json)**
+| Dashboard | File | Covers |
+|-----------|------|--------|
+| **Overview** | `overview.json` | Fleet health, top pipelines, throughput, e2e latency and lag, checkpoints, DLQ, errors, batching, Avro, container resources |
+| **Snapshots** | `snapshots.json` | Snapshot rows/s per pipeline and table, queued snapshots, free snapshot connections, chunk retries, unsafe anchors |
+| **Sources** | `sources.json` | Events by operation, bytes, lag, errors, reconnects, aborted transactions, schema cache, table activation windows (MySQL and PostgreSQL), MySQL control pool and proof, PostgreSQL WAL feedback, stream recycles and TOAST |
+| **Sinks** | `sinks.json` | Per-sink events, bytes, latency, errors, timeouts, reconnects, checkpoint status and age, transactional commits and aborts, Kafka producer queue and retries, Avro schema cache, S3, ClickHouse and Elasticsearch |
+| **Operations** | `operations.json` | Open incidents, failed and paused pipelines, panics, schema drift, lifecycle, credential rotation, Vault leases, replay, oversized transactions, processors, stage latency, per-table metric admission, state store markers, build info |
 
-Import it via Grafana UI → Dashboards → Import → Upload JSON file.
+A test (`crates/runner/tests/dashboards.rs`) fails when a dashboard queries a
+metric the code does not emit, or queries a histogram in a form the exporter
+does not produce, so the dashboards track the code.
 
-### What's included
+### Installing
 
-| Row | Panels | Purpose |
-|-----|--------|---------|
-| **Fleet Overview** | Running/unhealthy count, total events/s, total data/s, max lag, DLQ total, reconnects, txn aborts, sink errors | One-glance health across all pipelines |
-| **Top Pipelines** | Top 10 laggiest, top 10 throughput, top 10 DLQ backlogs | Identify outliers without drowning in 300 series |
-| **Throughput** | Aggregate events/s, per-pipeline events/s, data throughput | Capacity planning and anomaly detection |
-| **Latency & Lag** | E2E latency p50/p95, source lag, per-table lag (top 10, with per-table detail enabled) | SLA monitoring, identify slow tables |
-| **Checkpoints & transactions** | Per-sink status, commit rate, txn commits/aborts | Transactional-commit health, checkpoint freshness |
-| **Dead Letter Queue** | Entries, events/s, saturation, overflow rate | DLQ monitoring and alerting |
-| **Errors & Reliability** | Sink errors, reconnects, pipeline state timeline | Incident detection |
-| **Batching & Kafka** | Batch size, batch bytes, sink latency (collapsed) | Tuning reference |
-| **Infrastructure** | Container CPU, memory (collapsed) | Resource monitoring |
+- **Grafana UI**: Dashboards → New → Import → upload a JSON file, then pick
+  your Prometheus data source.
+- **File provisioning**: point a dashboard provider at the directory, as the
+  chaos environment does (`docker-compose.chaos.yml`).
+- **Helm**: set `grafanaDashboards.enabled=true` to create one ConfigMap per
+  dashboard with the `grafana_dashboard: "1"` label, picked up by the Grafana
+  dashboard sidecar (kube-prometheus-stack or the grafana chart). The label,
+  namespace and annotations (for example `grafana_folder`) are configurable.
 
 ### Template variables
 
-The dashboard includes dropdown filters at the top:
+- **Data source** - the Prometheus data source to query
+- **Instance** - DeltaForge processes (from `deltaforge_build_info`)
+- **Pipeline** - pipelines (from `deltaforge_pipeline_status`)
+- **Tenant** (Overview) and **Sink** (Overview, Sinks)
 
-- **Instance** — select DeltaForge instances
-- **Tenant** — filter by tenant (from `deltaforge_pipeline_info` metric)
-- **Pipeline** — select specific pipelines
-- **Sink** — filter by sink
+### Histograms and summaries
+
+Latency histograms (`*_latency_seconds`, `deltaforge_e2e_latency_seconds`),
+`deltaforge_batch_events` and `deltaforge_wal_feedback_delay_seconds` are
+exported with buckets: query them with `histogram_quantile` over `_bucket`.
+Every other histogram (activation windows, proof scans, marker sweeps, batch
+bytes) is exported as a summary: query its `quantile` label (`0.5`, `0.9`,
+`0.95`, `0.99`, `0.999`).
 
 ### Prerequisites
 
-- Prometheus scraping DeltaForge metrics on port 9000 (`/metrics`)
-- Prometheus datasource configured in Grafana as "Prometheus"
-- For container metrics: cAdvisor scraping enabled
-
+- Prometheus scraping DeltaForge `/metrics` (port 9000 by default, see
+  `--metrics-addr`)
+- Per-table panels need per-table detail enabled for the pipeline (see
+  [Metric cardinality](#metric-cardinality-and-per-table-detail))
+- Container panels on the Overview need cAdvisor

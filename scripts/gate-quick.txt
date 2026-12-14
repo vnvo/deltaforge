@@ -22,6 +22,11 @@
 # The gate itself is tested by scripts/gate-selftest.sh and
 # scripts/gate-quick-selftest.sh, not by the suites.
 ^scripts/gate(-selftest|-quick-selftest)?\.sh$  -
+# Dashboards are checked by the runner/dashboards workspace test; the chart and
+# the chaos compose file and its Grafana provisioning have no suites.
+^deploy/(grafana|helm)/                   -
+^chaos/grafana/                           -
+^docker-compose\.chaos\.yml$              -
 
 # PostgreSQL source.
 ^crates/sources/src/postgres/             ^sources/(postgres_|pg_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib-pg$)|^runner/(publication_contract_e2e|capture_boundary_e2e|replay_pg_integration|snapshot_restart_e2e)$|^fleet-harness/(postgres_smoke|pg_qualify_smoke)$
@@ -49,6 +54,9 @@
 
 # Runner.
 ^crates/runner/(src/|Cargo\.toml$)                           ^runner/
+
+# Metrics recorder: the suites that scrape /metrics from a running process.
+^crates/o11y/(src/|Cargo\.toml$)                             ^runner/(metric_cardinality_e2e|type_parity_e2e)$|^fleet-harness/(harness_smoke|postgres_smoke)$
 
 # Harnesses.
 ^crates/fleet-harness/(src/|Cargo\.toml$)                    ^fleet-harness/
