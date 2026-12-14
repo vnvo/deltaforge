@@ -3247,11 +3247,13 @@ version = "0.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96f8722f8562635f92f8ed992f26df0532266eb03d5202607c20c0d7e9745e13"
 dependencies = [
+ "aho-corasick",
  "crossbeam-epoch",
  "crossbeam-utils",
  "hashbrown 0.16.1",
  "metrics",
  "quanta",
+ "radix_trie",
  "rand 0.9.4",
  "rand_xoshiro",
  "rapidhash",
@@ -3631,7 +3633,10 @@ dependencies = [
  "deltaforge-core",
  "metrics",
  "metrics-exporter-prometheus",
+ "metrics-util 0.20.4",
  "once_cell",
+ "prost",
+ "reqwest",
  "tokio",
  "tracing",
  "tracing-log",

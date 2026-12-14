@@ -59,6 +59,8 @@ pub fn has_buckets(name: &str) -> bool {
 pub struct Config {
     pub enable: bool,
     pub http_listener: Option<SocketAddr>,
+    /// OTLP export (off when `None`); see [`crate::otlp`].
+    pub otlp: Option<crate::otlp::Config>,
 }
 
 impl Default for Config {
@@ -66,6 +68,7 @@ impl Default for Config {
         Self {
             enable: true,
             http_listener: Some(([0, 0, 0, 0], 9000).into()),
+            otlp: None,
         }
     }
 }
@@ -86,9 +89,36 @@ pub fn init(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
                 .set_buckets_for_metric(matcher, buckets)
                 .expect("invalid histogram buckets");
         }
-        let handle = builder
-            .install_recorder()
-            .expect("failed to install recorder");
+        let prometheus = builder.build_recorder();
+        let handle = prometheus.handle();
+        match &cfg.otlp {
+            // Off by default: the Prometheus recorder alone, no fan-out cost.
+            None => metrics::set_global_recorder(prometheus)
+                .map_err(|e| format!("install the metrics recorder: {e}"))?,
+            Some(otlp) => {
+                let exporter = crate::otlp::OtlpRecorder::default();
+                let fanout = metrics_util::layers::FanoutBuilder::default()
+                    .add_recorder(prometheus)
+                    .add_recorder(exporter.clone())
+                    .build();
+                metrics::set_global_recorder(fanout).map_err(|e| {
+                    format!("install the metrics recorder: {e}")
+                })?;
+                crate::otlp::spawn_exporter(exporter, otlp.clone())?;
+            }
+        }
+        // Drain histogram samples into their summaries regularly: without it
+        // they accumulate until a scrape renders them, without bound when
+        // nothing scrapes (for example with OTLP export only).
+        let upkeep = handle.clone();
+        tokio::spawn(async move {
+            let mut tick =
+                tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                upkeep.run_upkeep();
+            }
+        });
         HANDLE.set(handle).ok();
     }
 
@@ -157,6 +187,16 @@ pub fn router_with_metrics() -> Router {
 }
 
 pub fn describe_metrics() {
+    describe_counter!(
+        "deltaforge_otlp_exports_total",
+        Unit::Count,
+        "OTLP metrics exports accepted by the collector (only with OTLP export enabled)"
+    );
+    describe_counter!(
+        "deltaforge_otlp_export_failures_total",
+        Unit::Count,
+        "OTLP metrics exports that failed (labels: reason = status, timeout, transport)"
+    );
     describe_counter!(
         "deltaforge_pipelines_total",
         Unit::Count,

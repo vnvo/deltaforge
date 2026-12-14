@@ -104,6 +104,10 @@ secrets:
 # ---------------------------------------------------------------------------
 env:
   RUST_LOG: "deltaforge=info,sources=info,sinks=info,warn"
+  # Push metrics over OTLP/HTTP as well (off when unset), for example:
+  # OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.observability:4318"
+  # OTEL_METRIC_EXPORT_INTERVAL: "15000"
+  # Put OTEL_EXPORTER_OTLP_HEADERS (API keys) in a Secret referenced from envFrom.
 
 # Additional envFrom entries (raw)
 envFrom: []

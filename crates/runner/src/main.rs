@@ -43,6 +43,14 @@ struct Args {
     /// fails startup.
     #[arg(long, default_value = "0.0.0.0:9000")]
     metrics_addr: String,
+    /// OTLP/HTTP endpoint to push metrics to as well (base URL, for example
+    /// http://otel-collector:4318). Off when unset; also enabled by the
+    /// standard OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+    /// variables, and tuned by OTEL_EXPORTER_OTLP_HEADERS,
+    /// OTEL_METRIC_EXPORT_INTERVAL, OTEL_EXPORTER_OTLP_TIMEOUT,
+    /// OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES.
+    #[arg(long)]
+    otlp_endpoint: Option<String>,
     /// Storage backend: sqlite (default), memory, or postgres
     #[arg(long, global = true, default_value = "sqlite")]
     storage_backend: String,
@@ -515,6 +523,12 @@ async fn main() -> Result<()> {
 
     // Parse listen addresses up front so an invalid value fails startup clearly.
     let metrics_addr = parse_listen_addr("metrics-addr", &args.metrics_addr)?;
+    let otlp = o11y::otlp::Config::resolve(
+        args.otlp_endpoint.as_deref(),
+        |k| std::env::var(k).ok(),
+        version::GIT_VERSION,
+    )
+    .map_err(|e| anyhow::anyhow!("OTLP export: {e}"))?;
 
     let cfg = o11y::O11yConfig {
         logging: o11y::logging::Config {
@@ -525,6 +539,7 @@ async fn main() -> Result<()> {
         metrics: o11y::df_metrics::Config {
             enable: true,
             http_listener: Some(metrics_addr),
+            otlp,
         },
         install_panic_hook: true,
     };

@@ -1,0 +1,333 @@
+//! OTLP metrics export settings, from `--otlp-endpoint` and the standard
+//! OpenTelemetry environment variables.
+
+use std::time::Duration;
+
+/// Where and how to export.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Full URL metrics are POSTed to (`.../v1/metrics`).
+    pub url: String,
+    /// Extra request headers (for example an API key).
+    pub headers: Vec<(String, String)>,
+    /// Time between exports.
+    pub interval: Duration,
+    /// Time limit of one export request.
+    pub timeout: Duration,
+    /// Resource attributes (`service.name`, ...).
+    pub resource: Vec<(String, String)>,
+}
+
+/// The default export interval (`OTEL_METRIC_EXPORT_INTERVAL`).
+pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
+/// The default request timeout (`OTEL_EXPORTER_OTLP_TIMEOUT`).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Config {
+    /// Resolve the export settings. `flag` is `--otlp-endpoint` (a base URL,
+    /// like `OTEL_EXPORTER_OTLP_ENDPOINT`); `env` looks up environment
+    /// variables. `None` when export is not configured: no endpoint, or
+    /// `OTEL_METRICS_EXPORTER` names another exporter (`none`) and no flag
+    /// was given. An unsupported protocol or a malformed value is an error.
+    pub fn resolve(
+        flag: Option<&str>,
+        env: impl Fn(&str) -> Option<String>,
+        version: &str,
+    ) -> Result<Option<Self>, String> {
+        let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+        let url = if let Some(base) = flag.filter(|f| !f.trim().is_empty()) {
+            metrics_url(base)
+        } else {
+            if get("OTEL_METRICS_EXPORTER").is_some_and(|e| e.trim() != "otlp")
+            {
+                return Ok(None);
+            }
+            match (
+                get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
+                get("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            ) {
+                (Some(url), _) => url.trim().to_string(),
+                (None, Some(base)) => metrics_url(&base),
+                (None, None) => return Ok(None),
+            }
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!(
+                "OTLP endpoint {url:?} must be an http:// or https:// URL"
+            ));
+        }
+        let protocol = get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+            .or_else(|| get("OTEL_EXPORTER_OTLP_PROTOCOL"));
+        if let Some(p) = protocol
+            && p.trim() != "http/protobuf"
+        {
+            return Err(format!(
+                "OTLP protocol {p:?} is not supported; DeltaForge exports \
+                 metrics with http/protobuf"
+            ));
+        }
+        let mut headers = Vec::new();
+        for var in [
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
+        ] {
+            if let Some(v) = get(var) {
+                for (k, v) in pairs(var, &v)? {
+                    headers.retain(|(h, _): &(String, String)| {
+                        !h.eq_ignore_ascii_case(&k)
+                    });
+                    headers.push((k, v));
+                }
+            }
+        }
+        let interval = millis(&get, "OTEL_METRIC_EXPORT_INTERVAL")?
+            .unwrap_or(DEFAULT_INTERVAL);
+        let timeout = match millis(&get, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT")?
+        {
+            Some(t) => t,
+            None => millis(&get, "OTEL_EXPORTER_OTLP_TIMEOUT")?
+                .unwrap_or(DEFAULT_TIMEOUT),
+        };
+        if interval.is_zero() || timeout.is_zero() {
+            return Err(
+                "OTLP export interval and timeout must be positive".into()
+            );
+        }
+        let mut resource = vec![
+            ("service.name".to_string(), "deltaforge".to_string()),
+            ("service.version".to_string(), version.to_string()),
+            ("service.instance.id".to_string(), instance_id(&get)),
+        ];
+        let mut set = |k: String, v: String| {
+            resource.retain(|(r, _)| *r != k);
+            resource.push((k, v));
+        };
+        if let Some(attrs) = get("OTEL_RESOURCE_ATTRIBUTES") {
+            for (k, v) in pairs("OTEL_RESOURCE_ATTRIBUTES", &attrs)? {
+                set(k, v);
+            }
+        }
+        if let Some(name) = get("OTEL_SERVICE_NAME") {
+            set("service.name".into(), name.trim().to_string());
+        }
+        Ok(Some(Self {
+            url,
+            headers,
+            interval,
+            timeout,
+            resource,
+        }))
+    }
+}
+
+/// `base` + `/v1/metrics` (the OTLP/HTTP path for a base endpoint).
+fn metrics_url(base: &str) -> String {
+    format!("{}/v1/metrics", base.trim().trim_end_matches('/'))
+}
+
+/// `k=v,k2=v2` with percent-encoded values (the OpenTelemetry list format).
+fn pairs(var: &str, list: &str) -> Result<Vec<(String, String)>, String> {
+    list.split(',')
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| {
+            let (k, v) = item
+                .split_once('=')
+                .ok_or_else(|| format!("{var}: {item:?} is not key=value"))?;
+            let k = k.trim();
+            if k.is_empty() {
+                return Err(format!("{var}: {item:?} has an empty key"));
+            }
+            Ok((k.to_string(), percent_decode(v.trim())))
+        })
+        .collect()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn millis(
+    get: &impl Fn(&str) -> Option<String>,
+    var: &str,
+) -> Result<Option<Duration>, String> {
+    get(var)
+        .map(|v| {
+            v.trim()
+                .parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| {
+                    format!("{var}: {v:?} is not a number of milliseconds")
+                })
+        })
+        .transpose()
+}
+
+/// This process: the host name (the pod name on Kubernetes) and the pid.
+fn instance_id(get: &impl Fn(&str) -> Option<String>) -> String {
+    let host = get("HOSTNAME")
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| "unknown".into());
+    format!("{host}-{}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn resolve(
+        flag: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> Result<Option<Config>, String> {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::resolve(flag, |k| vars.get(k).cloned(), "1.2.3")
+    }
+
+    #[test]
+    fn export_is_off_without_an_endpoint() {
+        assert_eq!(resolve(None, &[]), Ok(None));
+        assert_eq!(resolve(None, &[("OTEL_SERVICE_NAME", "x")]), Ok(None));
+    }
+
+    #[test]
+    fn endpoints_resolve_like_the_opentelemetry_sdks() {
+        let url = |flag, vars| resolve(flag, vars).unwrap().unwrap().url;
+        assert_eq!(
+            url(None, &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318/")]),
+            "http://c:4318/v1/metrics"
+        );
+        // The signal-specific endpoint is used as is and wins.
+        assert_eq!(
+            url(
+                None,
+                &[
+                    ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+                    ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://m/custom"),
+                ]
+            ),
+            "https://m/custom"
+        );
+        // The flag is a base endpoint and wins over the environment.
+        assert_eq!(
+            url(
+                Some("http://f:4318"),
+                &[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://m")]
+            ),
+            "http://f:4318/v1/metrics"
+        );
+    }
+
+    #[test]
+    fn another_metrics_exporter_turns_export_off_unless_the_flag_is_given() {
+        let env = [
+            ("OTEL_METRICS_EXPORTER", "none"),
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c"),
+        ];
+        assert_eq!(resolve(None, &env), Ok(None));
+        assert!(resolve(Some("http://f"), &env).unwrap().is_some());
+    }
+
+    #[test]
+    fn headers_resource_interval_and_timeout_are_read() {
+        let c = resolve(
+            None,
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c"),
+                ("OTEL_EXPORTER_OTLP_HEADERS", "api-key=a%20b, x=1"),
+                ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "X=2"),
+                ("OTEL_METRIC_EXPORT_INTERVAL", "15000"),
+                ("OTEL_EXPORTER_OTLP_TIMEOUT", "3000"),
+                (
+                    "OTEL_RESOURCE_ATTRIBUTES",
+                    "deployment.environment=prod,service.name=a",
+                ),
+                ("OTEL_SERVICE_NAME", "df-eu"),
+                ("HOSTNAME", "pod-7"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            c.headers,
+            [("api-key".into(), "a b".into()), ("X".into(), "2".into())]
+        );
+        assert_eq!(c.interval, Duration::from_secs(15));
+        assert_eq!(c.timeout, Duration::from_secs(3));
+        let r: HashMap<_, _> = c.resource.into_iter().collect();
+        assert_eq!(r["service.name"], "df-eu");
+        assert_eq!(r["service.version"], "1.2.3");
+        assert_eq!(r["deployment.environment"], "prod");
+        assert_eq!(
+            r["service.instance.id"],
+            format!("pod-7-{}", std::process::id())
+        );
+    }
+
+    #[test]
+    fn defaults_apply() {
+        let c = resolve(None, &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (c.interval, c.timeout),
+            (DEFAULT_INTERVAL, DEFAULT_TIMEOUT)
+        );
+        assert!(c.headers.is_empty());
+    }
+
+    #[test]
+    fn unsupported_or_malformed_settings_fail() {
+        let base = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c");
+        assert!(
+            resolve(None, &[base, ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])
+                .unwrap_err()
+                .contains("http/protobuf")
+        );
+        assert!(
+            resolve(None, &[base, ("OTEL_METRIC_EXPORT_INTERVAL", "15s")])
+                .is_err()
+        );
+        assert!(
+            resolve(None, &[base, ("OTEL_EXPORTER_OTLP_HEADERS", "novalue")])
+                .is_err()
+        );
+        assert!(
+            resolve(None, &[base, ("OTEL_METRIC_EXPORT_INTERVAL", "0")])
+                .is_err()
+        );
+        assert!(
+            resolve(Some("collector:4318"), &[])
+                .unwrap_err()
+                .contains("http://")
+        );
+        assert!(
+            resolve(
+                None,
+                &[base, ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")]
+            )
+            .is_ok()
+        );
+    }
+}

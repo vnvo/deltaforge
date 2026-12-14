@@ -1,5 +1,6 @@
 pub mod df_metrics;
 pub mod logging;
+pub mod otlp;
 pub mod panic;
 pub mod table_lag;
 pub mod tracing;
