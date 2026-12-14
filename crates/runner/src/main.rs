@@ -43,10 +43,11 @@ struct Args {
     /// fails startup.
     #[arg(long, default_value = "0.0.0.0:9000")]
     metrics_addr: String,
-    /// OTLP/HTTP endpoint to push metrics to as well (base URL, for example
+    /// OTLP endpoint to push metrics to as well (base URL, for example
     /// http://otel-collector:4318). Off when unset; also enabled by the
     /// standard OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
-    /// variables, and tuned by OTEL_EXPORTER_OTLP_HEADERS,
+    /// variables, and tuned by OTEL_EXPORTER_OTLP_PROTOCOL (http/protobuf or
+    /// grpc), OTEL_EXPORTER_OTLP_HEADERS,
     /// OTEL_METRIC_EXPORT_INTERVAL, OTEL_EXPORTER_OTLP_TIMEOUT,
     /// OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES.
     #[arg(long)]
@@ -608,6 +609,9 @@ async fn main() -> Result<()> {
         info!("stopping pipelines");
         manager.shutdown_all().await;
     }
+    // Final OTLP export of what the stopped pipelines recorded (no-op when
+    // export is off); it blocks for at most the export timeout.
+    let _ = tokio::task::spawn_blocking(o11y::otlp::shutdown).await;
     let released = gate.release().await;
     // A startup/serve failure is the primary error; report it over a failed release.
     if let Err(e) = served {

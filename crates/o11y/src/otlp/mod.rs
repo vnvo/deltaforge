@@ -1,71 +1,157 @@
-//! OTLP metrics export (off by default).
+//! OTLP metrics export through the OpenTelemetry SDK (off by default).
 //!
 //! When an endpoint is configured, the process recorder fans out to the
-//! Prometheus recorder and to [`OtlpRecorder`], an atomic registry with the
-//! same per-call cost. A background task snapshots that registry every
-//! interval and POSTs it as OTLP/HTTP protobuf: counters as cumulative
-//! monotonic sums, gauges as gauges, histograms as cumulative exponential
-//! histograms. Per-table lag (kept outside the recorder, see
-//! [`crate::table_lag`]) is exported as a gauge. An export that fails is
-//! logged and counted; it never blocks or slows a pipeline, and the next
-//! export carries the cumulative state.
+//! Prometheus recorder and to [`OtelRecorder`], which bridges the `metrics`
+//! facade to an OpenTelemetry meter:
+//!
+//! - counters and gauges live in atomic cells (one atomic operation per
+//!   update, as in the Prometheus recorder) that observable instruments read
+//!   at each collection, so they export as cumulative monotonic sums and
+//!   gauges with no per-update SDK cost;
+//! - histograms record into SDK histograms aggregated as base-2 exponential
+//!   histograms;
+//! - per-table lag (kept outside the recorder, see [`crate::table_lag`]) is
+//!   an observable gauge.
+//!
+//! The SDK's periodic reader exports every interval over OTLP
+//! (`http/protobuf` or `grpc`). A failed export is logged once per failure
+//! streak and counted; it never blocks a pipeline, and the next export
+//! carries the cumulative state.
 
 pub mod config;
-pub mod exp_hist;
-pub mod proto;
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use metrics::{
-    Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString,
-    Unit, counter,
+    Counter, Gauge, Histogram, HistogramFn, Key, KeyName, Metadata, Recorder,
+    SharedString, Unit, counter,
 };
-use metrics_util::registry::{AtomicStorage, Registry};
-use prost::Message as _;
+use opentelemetry::metrics::{Meter, MeterProvider as _};
+use opentelemetry::{InstrumentationScope, KeyValue};
+use opentelemetry_otlp::{
+    MetricExporter, WithExportConfig as _, WithHttpConfig as _,
+    WithTonicConfig as _,
+};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::error::{OTelSdkError, OTelSdkResult};
+use opentelemetry_sdk::metrics::data::ResourceMetrics;
+use opentelemetry_sdk::metrics::exporter::PushMetricExporter;
+use opentelemetry_sdk::metrics::{
+    Aggregation, Instrument, InstrumentKind, PeriodicReader, SdkMeterProvider,
+    Stream, Temporality,
+};
 
-pub use config::Config;
-use exp_hist::ExpHistogram;
+pub use config::{Config, Protocol};
 
 /// The instrumentation scope of every exported metric.
 const SCOPE: &str = "deltaforge";
 
-/// A recorder that keeps every series in an atomic registry for export.
+/// Label sets exported per metric before the SDK folds the rest into one
+/// overflow series (`otel.metric.overflow=true`). The SDK default (2,000) is
+/// too low for a large fleet.
+pub const CARDINALITY_LIMIT: usize = 100_000;
+
+/// The provider, kept for the life of the process (dropping it stops export).
+static PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
+
+/// The series of one counter or gauge name: label set -> atomic cell.
+type Cells = RwLock<HashMap<Key, Arc<AtomicU64>>>;
+
+/// One histogram name: its SDK instrument and a handle per label set.
+struct HistogramSeries {
+    instrument: opentelemetry::metrics::Histogram<f64>,
+    series: RwLock<HashMap<Key, Arc<OtelHistogram>>>,
+}
+
+struct OtelHistogram {
+    instrument: opentelemetry::metrics::Histogram<f64>,
+    attributes: Vec<KeyValue>,
+}
+
+impl HistogramFn for OtelHistogram {
+    fn record(&self, value: f64) {
+        self.instrument.record(value, &self.attributes);
+    }
+}
+
+/// A `metrics` recorder that exports through an OpenTelemetry meter.
 #[derive(Clone)]
-pub struct OtlpRecorder {
+pub struct OtelRecorder {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    registry: Registry<Key, AtomicStorage>,
+    meter: Meter,
     /// Name -> (unit, description) from the `describe_*` calls.
     described: Mutex<HashMap<String, (Option<Unit>, String)>>,
-    /// Cumulative histogram state, fed by draining the registry's buckets.
-    histograms: Mutex<HashMap<Key, ExpHistogram>>,
-    start_unix_nano: u64,
+    counters: RwLock<HashMap<String, Arc<Cells>>>,
+    gauges: RwLock<HashMap<String, Arc<Cells>>>,
+    histograms: RwLock<HashMap<String, Arc<HistogramSeries>>>,
 }
 
-fn unix_nanos(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos() as u64)
+/// The value for `key` in `map`, created by `make` on first use (read lock
+/// on the hot path).
+fn get_or_insert<K, V, Q>(
+    map: &RwLock<HashMap<K, Arc<V>>>,
+    key: &Q,
+    make: impl FnOnce() -> Arc<V>,
+) -> Arc<V>
+where
+    K: std::borrow::Borrow<Q> + std::hash::Hash + Eq,
+    Q: std::hash::Hash + Eq + ToOwned<Owned = K> + ?Sized,
+{
+    if let Some(v) = map.read().expect("otel map lock").get(key) {
+        return v.clone();
+    }
+    let mut w = map.write().expect("otel map lock");
+    if let Some(v) = w.get(key) {
+        return v.clone();
+    }
+    let v = make();
+    w.insert(key.to_owned(), v.clone());
+    v
 }
 
-impl Default for OtlpRecorder {
-    fn default() -> Self {
+fn attributes(key: &Key) -> Vec<KeyValue> {
+    key.labels()
+        .map(|l| KeyValue::new(l.key().to_string(), l.value().to_string()))
+        .collect()
+}
+
+impl OtelRecorder {
+    /// A recorder on `meter`. Registers the per-table lag gauge.
+    pub fn new(meter: Meter) -> Self {
+        meter
+            .f64_observable_gauge(crate::table_lag::NAME)
+            .with_description(crate::table_lag::HELP)
+            .with_unit("s")
+            .with_callback(|o| {
+                for s in crate::table_lag::global().snapshot(Instant::now()) {
+                    o.observe(
+                        s.lag_secs,
+                        &[
+                            KeyValue::new("pipeline", s.pipeline),
+                            KeyValue::new("table", s.table),
+                            KeyValue::new("table_scope", s.scope),
+                        ],
+                    );
+                }
+            })
+            .build();
         Self {
             inner: Arc::new(Inner {
-                registry: Registry::atomic(),
+                meter,
                 described: Mutex::default(),
-                histograms: Mutex::default(),
-                start_unix_nano: unix_nanos(SystemTime::now()),
+                counters: RwLock::default(),
+                gauges: RwLock::default(),
+                histograms: RwLock::default(),
             }),
         }
     }
-}
 
-impl OtlpRecorder {
     fn describe(
         &self,
         key: KeyName,
@@ -75,119 +161,96 @@ impl OtlpRecorder {
         self.inner
             .described
             .lock()
-            .expect("otlp describe lock")
+            .expect("otel describe lock")
             .insert(key.as_str().to_string(), (unit, description.into_owned()));
     }
 
-    /// Every series as OTLP metrics, at `now`: one metric per name, one
-    /// data point per label set, sorted by name. Histogram samples recorded
-    /// since the last snapshot are folded into their cumulative state.
-    pub fn snapshot(&self, now: SystemTime) -> Vec<proto::Metric> {
-        let now = unix_nanos(now);
-        let start = self.inner.start_unix_nano;
-        let mut by_name: std::collections::BTreeMap<String, proto::Metric> =
-            Default::default();
-        let described = self
-            .inner
+    /// The UCUM unit and the description of `name` (empty when undescribed).
+    fn description(&self, name: &str) -> (String, String) {
+        self.inner
             .described
             .lock()
-            .expect("otlp describe lock")
-            .clone();
-        let number = |key: &Key, value: proto::Number| proto::NumberDataPoint {
-            attributes: attributes(key),
-            start_time_unix_nano: start,
-            time_unix_nano: now,
-            value: Some(value),
-        };
-
-        self.inner.registry.visit_counters(|key, c| {
-            let point = number(
-                key,
-                proto::Number::AsInt(c.load(Ordering::Relaxed) as i64),
-            );
-            let m = entry(&mut by_name, &described, key.name());
-            match &mut m.data {
-                Some(proto::Data::Sum(s)) => s.data_points.push(point),
-                _ => {
-                    m.data = Some(proto::Data::Sum(proto::Sum {
-                        data_points: vec![point],
-                        aggregation_temporality: proto::CUMULATIVE,
-                        is_monotonic: true,
-                    }))
-                }
-            }
-        });
-        self.inner.registry.visit_gauges(|key, g| {
-            let v = f64::from_bits(g.load(Ordering::Relaxed));
-            let point = number(key, proto::Number::AsDouble(v));
-            push_gauge(entry(&mut by_name, &described, key.name()), point);
-        });
-        let mut states =
-            self.inner.histograms.lock().expect("otlp histogram lock");
-        self.inner.registry.visit_histograms(|key, bucket| {
-            let state = states.entry(key.clone()).or_default();
-            bucket.clear_with(|values| {
-                values.iter().for_each(|v| state.record(*v))
-            });
-            let mut point = state.data_point();
-            point.attributes = attributes(key);
-            point.start_time_unix_nano = start;
-            point.time_unix_nano = now;
-            let m = entry(&mut by_name, &described, key.name());
-            match &mut m.data {
-                Some(proto::Data::ExponentialHistogram(h)) => {
-                    h.data_points.push(point)
-                }
-                _ => {
-                    m.data = Some(proto::Data::ExponentialHistogram(
-                        proto::ExponentialHistogram {
-                            data_points: vec![point],
-                            aggregation_temporality: proto::CUMULATIVE,
-                        },
-                    ))
-                }
-            }
-        });
-        drop(states);
-        by_name.into_values().collect()
-    }
-}
-
-/// The metric `name` in `by_name`, created with its unit and description.
-fn entry<'a>(
-    by_name: &'a mut std::collections::BTreeMap<String, proto::Metric>,
-    described: &HashMap<String, (Option<Unit>, String)>,
-    name: &str,
-) -> &'a mut proto::Metric {
-    by_name.entry(name.to_string()).or_insert_with(|| {
-        let (unit, description) = described
+            .expect("otel describe lock")
             .get(name)
-            .map(|(u, d)| (u.map(otlp_unit).unwrap_or(""), d.clone()))
-            .unwrap_or_default();
-        proto::Metric {
-            name: name.to_string(),
-            description,
-            unit: unit.to_string(),
-            data: None,
-        }
-    })
-}
-
-fn push_gauge(m: &mut proto::Metric, point: proto::NumberDataPoint) {
-    match &mut m.data {
-        Some(proto::Data::Gauge(g)) => g.data_points.push(point),
-        _ => {
-            m.data = Some(proto::Data::Gauge(proto::Gauge {
-                data_points: vec![point],
-            }))
-        }
+            .map(|(u, d)| {
+                (u.map(otlp_unit).unwrap_or("").to_string(), d.clone())
+            })
+            .unwrap_or_default()
     }
-}
 
-fn attributes(key: &Key) -> Vec<proto::KeyValue> {
-    key.labels()
-        .map(|l| proto::kv(l.key(), l.value()))
-        .collect()
+    /// The cell of counter `key`; the first series of a name registers its
+    /// observable counter.
+    fn counter_cell(&self, key: &Key) -> Arc<AtomicU64> {
+        let name = key.name();
+        let cells = get_or_insert(&self.inner.counters, name, || {
+            let cells = Arc::new(Cells::default());
+            let read = cells.clone();
+            let (unit, description) = self.description(name);
+            self.inner
+                .meter
+                .u64_observable_counter(name.to_string())
+                .with_unit(unit)
+                .with_description(description)
+                .with_callback(move |o| {
+                    for (k, v) in read.read().expect("otel cells lock").iter() {
+                        o.observe(v.load(Ordering::Relaxed), &attributes(k));
+                    }
+                })
+                .build();
+            cells
+        });
+        get_or_insert(&cells, key, Default::default)
+    }
+
+    /// The cell (f64 bits) of gauge `key`; the first series of a name
+    /// registers its observable gauge.
+    fn gauge_cell(&self, key: &Key) -> Arc<AtomicU64> {
+        let name = key.name();
+        let cells = get_or_insert(&self.inner.gauges, name, || {
+            let cells = Arc::new(Cells::default());
+            let read = cells.clone();
+            let (unit, description) = self.description(name);
+            self.inner
+                .meter
+                .f64_observable_gauge(name.to_string())
+                .with_unit(unit)
+                .with_description(description)
+                .with_callback(move |o| {
+                    for (k, v) in read.read().expect("otel cells lock").iter() {
+                        o.observe(
+                            f64::from_bits(v.load(Ordering::Relaxed)),
+                            &attributes(k),
+                        );
+                    }
+                })
+                .build();
+            cells
+        });
+        get_or_insert(&cells, key, Default::default)
+    }
+
+    fn histogram(&self, key: &Key) -> Arc<OtelHistogram> {
+        let name = key.name();
+        let h = get_or_insert(&self.inner.histograms, name, || {
+            let (unit, description) = self.description(name);
+            Arc::new(HistogramSeries {
+                instrument: self
+                    .inner
+                    .meter
+                    .f64_histogram(name.to_string())
+                    .with_unit(unit)
+                    .with_description(description)
+                    .build(),
+                series: RwLock::default(),
+            })
+        });
+        get_or_insert(&h.series, key, || {
+            Arc::new(OtelHistogram {
+                instrument: h.instrument.clone(),
+                attributes: attributes(key),
+            })
+        })
+    }
 }
 
 /// The UCUM unit of a `metrics` unit (the OTLP convention).
@@ -213,7 +276,7 @@ fn otlp_unit(unit: Unit) -> &'static str {
     }
 }
 
-impl Recorder for OtlpRecorder {
+impl Recorder for OtelRecorder {
     fn describe_counter(
         &self,
         key: KeyName,
@@ -239,159 +302,220 @@ impl Recorder for OtlpRecorder {
         self.describe(key, unit, d)
     }
     fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-        self.inner
-            .registry
-            .get_or_create_counter(key, |c| Counter::from_arc(c.clone()))
+        Counter::from_arc(self.counter_cell(key))
     }
     fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
-        self.inner
-            .registry
-            .get_or_create_gauge(key, |g| Gauge::from_arc(g.clone()))
+        Gauge::from_arc(self.gauge_cell(key))
     }
     fn register_histogram(&self, key: &Key, _: &Metadata<'_>) -> Histogram {
-        self.inner
-            .registry
-            .get_or_create_histogram(key, |h| Histogram::from_arc(h.clone()))
+        Histogram::from_arc(self.histogram(key))
     }
 }
 
-/// The export request for one snapshot: the recorder's metrics plus the
-/// per-table lag gauge, under the configured resource.
-pub fn request(
-    recorder: &OtlpRecorder,
+/// The view applied to every instrument: the fleet-scale cardinality limit,
+/// and exponential aggregation for histograms (bounded size whatever the
+/// unit or range, no bucket boundaries to configure).
+pub fn view(i: &Instrument) -> Option<Stream> {
+    let mut stream =
+        Stream::builder().with_cardinality_limit(CARDINALITY_LIMIT);
+    if i.kind() == InstrumentKind::Histogram {
+        stream =
+            stream.with_aggregation(Aggregation::Base2ExponentialHistogram {
+                max_size: 160,
+                max_scale: 20,
+                record_min_max: true,
+            });
+    }
+    stream.build().ok()
+}
+
+/// A meter provider exporting through `exporter` every `interval`, with
+/// `resource` and the fleet [`view`].
+pub fn provider<E: PushMetricExporter>(
+    exporter: E,
+    interval: Duration,
     resource: &[(String, String)],
-    now: SystemTime,
-) -> proto::ExportMetricsServiceRequest {
-    let mut metrics = recorder.snapshot(now);
-    let lag = crate::table_lag::global().snapshot(Instant::now());
-    if !lag.is_empty() {
-        let mut m = proto::Metric {
-            name: crate::table_lag::NAME.to_string(),
-            description: crate::table_lag::HELP.to_string(),
-            unit: "s".to_string(),
-            data: None,
-        };
-        let t = unix_nanos(now);
-        for s in lag {
-            push_gauge(
-                &mut m,
-                proto::NumberDataPoint {
-                    attributes: vec![
-                        proto::kv("pipeline", s.pipeline),
-                        proto::kv("table", s.table),
-                        proto::kv("table_scope", s.scope),
-                    ],
-                    start_time_unix_nano: 0,
-                    time_unix_nano: t,
-                    value: Some(proto::Number::AsDouble(s.lag_secs)),
-                },
-            );
-        }
-        metrics.push(m);
-    }
-    proto::ExportMetricsServiceRequest {
-        resource_metrics: vec![proto::ResourceMetrics {
-            resource: Some(proto::Resource {
-                attributes: resource
-                    .iter()
-                    .map(|(k, v)| proto::kv(k, v))
-                    .collect(),
-            }),
-            scope_metrics: vec![proto::ScopeMetrics {
-                scope: Some(proto::InstrumentationScope {
-                    name: SCOPE.to_string(),
-                    version: resource
+) -> SdkMeterProvider {
+    let reader = PeriodicReader::builder(exporter)
+        .with_interval(interval)
+        .build();
+    SdkMeterProvider::builder()
+        .with_resource(
+            Resource::builder_empty()
+                .with_attributes(
+                    resource
                         .iter()
-                        .find(|(k, _)| k == "service.version")
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default(),
-                }),
-                metrics,
-            }],
-        }],
+                        .map(|(k, v)| KeyValue::new(k.clone(), v.clone())),
+                )
+                .build(),
+        )
+        .with_reader(reader)
+        .with_view(view)
+        .build()
+}
+
+/// The meter of `provider`, scoped `deltaforge` at `version`.
+pub fn meter(provider: &SdkMeterProvider, version: &str) -> Meter {
+    provider.meter_with_scope(
+        InstrumentationScope::builder(SCOPE)
+            .with_version(version.to_string())
+            .build(),
+    )
+}
+
+/// Start exporting per `cfg` and return the recorder to fan out to; export
+/// lasts for the life of the process. Must be called inside a Tokio runtime
+/// (the gRPC transport needs one).
+pub fn install(cfg: &Config) -> Result<OtelRecorder, String> {
+    let (provider, recorder) = start(cfg)?;
+    PROVIDER
+        .set(provider)
+        .map_err(|_| "OTLP export is already installed".to_string())?;
+    tracing::info!(
+        endpoint = %cfg.endpoint,
+        protocol = ?cfg.protocol,
+        interval_ms = cfg.interval.as_millis() as u64,
+        "OTLP metrics export enabled"
+    );
+    Ok(recorder)
+}
+
+/// The provider exporting per `cfg` and a recorder on it; export stops when
+/// the provider is dropped. [`install`] keeps it for the process.
+pub fn start(cfg: &Config) -> Result<(SdkMeterProvider, OtelRecorder), String> {
+    let exporter = match cfg.protocol {
+        Protocol::HttpProtobuf => MetricExporter::builder()
+            .with_http()
+            .with_endpoint(cfg.endpoint.clone())
+            .with_timeout(cfg.timeout)
+            .with_headers(cfg.headers.iter().cloned().collect())
+            .with_temporality(Temporality::Cumulative)
+            .build(),
+        Protocol::Grpc => {
+            let mut metadata =
+                opentelemetry_otlp::tonic_types::metadata::MetadataMap::new();
+            for (k, v) in &cfg.headers {
+                let key = k
+                    .to_ascii_lowercase()
+                    .parse::<tonic::metadata::MetadataKey<_>>()
+                    .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
+                let value = v
+                    .parse()
+                    .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
+                metadata.insert(key, value);
+            }
+            let mut b = MetricExporter::builder()
+                .with_tonic()
+                .with_endpoint(cfg.endpoint.clone())
+                .with_timeout(cfg.timeout)
+                .with_metadata(metadata)
+                .with_temporality(Temporality::Cumulative);
+            if cfg.endpoint.starts_with("https://") {
+                b = b.with_tls_config(
+                    opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new()
+                        .with_webpki_roots(),
+                );
+            }
+            b.build()
+        }
+    }
+    .map_err(|e| format!("OTLP exporter: {e}"))?;
+    let version = cfg
+        .resource
+        .iter()
+        .find(|(k, _)| k == "service.version")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let provider = provider(
+        Counted::new(exporter, cfg.endpoint.clone()),
+        cfg.interval,
+        &cfg.resource,
+    );
+    let recorder = OtelRecorder::new(meter(&provider, &version));
+    Ok((provider, recorder))
+}
+
+/// Export what is pending and stop (on shutdown); a no-op when export is off.
+pub fn shutdown() {
+    if let Some(p) = PROVIDER.get()
+        && let Err(e) = p.shutdown()
+    {
+        tracing::warn!(error = %e, "OTLP metrics export shutdown failed");
     }
 }
 
-/// Export `recorder` to `cfg.url` every `cfg.interval` until the runtime
-/// stops. Failures are counted (`deltaforge_otlp_export_failures_total`)
-/// and logged once per failure streak.
-pub fn spawn_exporter(
-    recorder: OtlpRecorder,
-    cfg: Config,
-) -> Result<(), String> {
-    let mut headers = reqwest::header::HeaderMap::new();
-    for (k, v) in &cfg.headers {
-        let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
-            .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
-        let value = reqwest::header::HeaderValue::from_str(v)
-            .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
-        headers.insert(name, value);
+/// An exporter that counts outcomes (`deltaforge_otlp_exports_total`,
+/// `deltaforge_otlp_export_failures_total{reason}`) and logs a failure once
+/// per streak (the SDK would otherwise stay silent or log every interval).
+struct Counted<E> {
+    inner: E,
+    endpoint: String,
+    failing: AtomicBool,
+}
+
+impl<E> Counted<E> {
+    fn new(inner: E, endpoint: String) -> Self {
+        Self {
+            inner,
+            endpoint,
+            failing: AtomicBool::new(false),
+        }
     }
-    let client = reqwest::Client::builder()
-        .timeout(cfg.timeout)
-        .default_headers(headers)
-        .build()
-        .map_err(|e| format!("OTLP client: {e}"))?;
-    tracing::info!(url = %cfg.url, interval_ms = cfg.interval.as_millis() as u64, "OTLP metrics export enabled");
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(cfg.interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        tick.tick().await;
-        let mut failing = false;
-        loop {
-            tick.tick().await;
-            let body = request(&recorder, &cfg.resource, SystemTime::now())
-                .encode_to_vec();
-            let outcome = client
-                .post(&cfg.url)
-                .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
-                .body(body)
-                .send()
-                .await;
-            let failure = match outcome {
-                Ok(r) if r.status().is_success() => None,
-                Ok(r) => Some(("status", format!("HTTP {}", r.status()))),
-                Err(e) if e.is_timeout() => Some(("timeout", e.to_string())),
-                Err(e) => Some(("transport", e.to_string())),
-            };
-            match failure {
-                None => {
-                    counter!("deltaforge_otlp_exports_total").increment(1);
-                    if failing {
-                        tracing::info!(url = %cfg.url, "OTLP metrics export recovered");
-                        failing = false;
-                    }
+}
+
+impl<E: PushMetricExporter> PushMetricExporter for Counted<E> {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        let result = self.inner.export(metrics).await;
+        match &result {
+            Ok(()) => {
+                counter!("deltaforge_otlp_exports_total").increment(1);
+                if self.failing.swap(false, Ordering::Relaxed) {
+                    tracing::info!(endpoint = %self.endpoint, "OTLP metrics export recovered");
                 }
-                Some((reason, detail)) => {
-                    counter!("deltaforge_otlp_export_failures_total", "reason" => reason)
-                        .increment(1);
-                    if !failing {
-                        tracing::warn!(url = %cfg.url, reason, %detail, "OTLP metrics export failed; retrying every interval");
-                        failing = true;
-                    }
+            }
+            Err(e) => {
+                let reason = match e {
+                    OTelSdkError::Timeout(_) => "timeout",
+                    _ => "error",
+                };
+                counter!("deltaforge_otlp_export_failures_total", "reason" => reason)
+                    .increment(1);
+                if !self.failing.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(endpoint = %self.endpoint, reason, error = %e, "OTLP metrics export failed; retrying every interval");
                 }
             }
         }
-    });
-    Ok(())
+        result
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn temporality(&self) -> Temporality {
+        self.inner.temporality()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
 
-    fn find<'a>(ms: &'a [proto::Metric], name: &str) -> &'a proto::Metric {
-        ms.iter()
-            .find(|m| m.name == name)
-            .unwrap_or_else(|| panic!("{name} missing"))
-    }
-
-    /// The production recorder's snapshot: cumulative counters, last gauge
-    /// values, cumulative histograms across snapshots, labels as
-    /// attributes, descriptions and units from `describe_*`.
+    /// The bridge on a real SDK pipeline (in-memory exporter, the production
+    /// view): cumulative counters, last gauge values, exponential
+    /// histograms, labels as attributes, units and descriptions.
     #[test]
-    fn snapshots_are_cumulative_and_labelled() {
-        let r = OtlpRecorder::default();
+    fn the_bridge_exports_cumulative_labelled_series() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider =
+            provider(exporter.clone(), Duration::from_secs(3600), &[]);
+        let r = OtelRecorder::new(meter(&provider, "1.0"));
         metrics::with_local_recorder(&r, || {
             metrics::describe_counter!("t_events_total", Unit::Count, "events");
             metrics::counter!("t_events_total", "pipeline" => "a").increment(3);
@@ -399,92 +523,100 @@ mod tests {
             metrics::gauge!("t_lag_seconds", "pipeline" => "a").set(2.5);
             metrics::histogram!("t_latency_seconds").record(0.25);
         });
-        let first = r.snapshot(SystemTime::now());
+        provider.force_flush().unwrap();
         metrics::with_local_recorder(&r, || {
             metrics::counter!("t_events_total", "pipeline" => "a").increment(2);
-            metrics::gauge!("t_lag_seconds", "pipeline" => "a").set(1.0);
+            metrics::gauge!("t_lag_seconds", "pipeline" => "a").decrement(1.5);
             metrics::histogram!("t_latency_seconds").record(4.0);
         });
-        let second = r.snapshot(SystemTime::now());
+        provider.force_flush().unwrap();
 
-        let events = find(&second, "t_events_total");
-        assert_eq!(
-            (events.unit.as_str(), events.description.as_str()),
-            ("1", "events")
-        );
-        let Some(proto::Data::Sum(sum)) = &events.data else {
+        let exports = exporter.get_finished_metrics().unwrap();
+        let last = exports.last().unwrap();
+        let scope = last.scope_metrics().next().unwrap();
+        assert_eq!(scope.scope().name(), "deltaforge");
+        assert_eq!(scope.scope().version(), Some("1.0"));
+        let find = |name: &str| {
+            scope
+                .metrics()
+                .find(|m| m.name() == name)
+                .unwrap_or_else(|| panic!("{name} missing"))
+        };
+
+        let events = find("t_events_total");
+        assert_eq!((events.unit(), events.description()), ("1", "events"));
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = events.data() else {
             panic!("sum")
         };
-        assert!(
-            sum.is_monotonic
-                && sum.aggregation_temporality == proto::CUMULATIVE
-        );
+        assert!(sum.is_monotonic());
+        assert_eq!(sum.temporality(), Temporality::Cumulative);
         let mut points: Vec<_> = sum
-            .data_points
-            .iter()
-            .map(|p| (p.attributes.clone(), p.value.clone()))
+            .data_points()
+            .map(|p| {
+                (
+                    p.attributes()
+                        .map(|a| a.value.to_string())
+                        .collect::<Vec<_>>(),
+                    p.value(),
+                )
+            })
             .collect();
-        points.sort_by_key(|(a, _)| format!("{a:?}"));
+        points.sort();
         assert_eq!(
             points,
-            [
-                (
-                    vec![proto::kv("pipeline", "a")],
-                    Some(proto::Number::AsInt(5))
-                ),
-                (
-                    vec![proto::kv("pipeline", "b")],
-                    Some(proto::Number::AsInt(1))
-                ),
-            ]
+            [(vec!["a".to_string()], 5), (vec!["b".to_string()], 1)]
         );
 
-        let Some(proto::Data::Gauge(g)) = &find(&second, "t_lag_seconds").data
+        let AggregatedMetrics::F64(MetricData::Gauge(g)) =
+            find("t_lag_seconds").data()
         else {
             panic!("gauge")
         };
-        assert_eq!(g.data_points[0].value, Some(proto::Number::AsDouble(1.0)));
+        assert_eq!(g.data_points().next().unwrap().value(), 1.0);
 
-        let hist =
-            |ms: &[proto::Metric]| match &find(ms, "t_latency_seconds").data {
-                Some(proto::Data::ExponentialHistogram(h)) => {
-                    h.data_points[0].clone()
-                }
-                _ => panic!("histogram"),
-            };
-        assert_eq!(hist(&first).count, 1);
-        let h = hist(&second);
+        let AggregatedMetrics::F64(MetricData::ExponentialHistogram(h)) =
+            find("t_latency_seconds").data()
+        else {
+            panic!("exponential histogram")
+        };
+        assert_eq!(h.temporality(), Temporality::Cumulative);
+        let p = h.data_points().next().unwrap();
         assert_eq!(
-            (h.count, h.sum, h.min, h.max),
-            (2, Some(4.25), Some(0.25), Some(4.0))
-        );
-        assert!(
-            h.start_time_unix_nano > 0
-                && h.time_unix_nano >= h.start_time_unix_nano
+            (p.count(), p.sum(), p.min(), p.max()),
+            (2, 4.25, Some(0.25), Some(4.0))
         );
     }
 
-    /// The request carries the resource and scope, and decodes as OTLP.
+    /// Past the SDK default of 2,000 label sets nothing folds into the
+    /// overflow series: a large fleet keeps every series.
     #[test]
-    fn requests_round_trip_with_the_resource() {
-        let r = OtlpRecorder::default();
+    fn a_large_fleet_keeps_every_series() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider =
+            provider(exporter.clone(), Duration::from_secs(3600), &[]);
+        let r = OtelRecorder::new(meter(&provider, "1.0"));
         metrics::with_local_recorder(&r, || {
-            metrics::counter!("t_total").increment(1)
+            for i in 0..5_000 {
+                metrics::counter!("t_tables_total", "table" => format!("t{i}"))
+                    .increment(1);
+            }
         });
-        let resource = vec![
-            ("service.name".to_string(), "deltaforge".to_string()),
-            ("service.version".to_string(), "9.9".to_string()),
-        ];
-        let bytes = request(&r, &resource, SystemTime::now()).encode_to_vec();
-        let back = proto::ExportMetricsServiceRequest::decode(bytes.as_slice())
+        provider.force_flush().unwrap();
+        let exports = exporter.get_finished_metrics().unwrap();
+        let m = exports[0]
+            .scope_metrics()
+            .next()
+            .unwrap()
+            .metrics()
+            .find(|m| m.name() == "t_tables_total")
             .unwrap();
-        let rm = &back.resource_metrics[0];
-        assert_eq!(
-            rm.resource.as_ref().unwrap().attributes[0],
-            proto::kv("service.name", "deltaforge")
-        );
-        let scope = &rm.scope_metrics[0];
-        assert_eq!(scope.scope.as_ref().unwrap().version, "9.9");
-        assert!(scope.metrics.iter().any(|m| m.name == "t_total"));
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = m.data() else {
+            panic!("sum")
+        };
+        assert_eq!(sum.data_points().count(), 5_000);
+        assert!(sum.data_points().all(|p| {
+            p.attributes()
+                .all(|a| a.key.as_str() != "otel.metric.overflow")
+        }));
     }
 }

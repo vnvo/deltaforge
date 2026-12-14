@@ -96,7 +96,7 @@ pub fn init(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
             None => metrics::set_global_recorder(prometheus)
                 .map_err(|e| format!("install the metrics recorder: {e}"))?,
             Some(otlp) => {
-                let exporter = crate::otlp::OtlpRecorder::default();
+                let exporter = crate::otlp::install(otlp)?;
                 let fanout = metrics_util::layers::FanoutBuilder::default()
                     .add_recorder(prometheus)
                     .add_recorder(exporter.clone())
@@ -104,7 +104,6 @@ pub fn init(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
                 metrics::set_global_recorder(fanout).map_err(|e| {
                     format!("install the metrics recorder: {e}")
                 })?;
-                crate::otlp::spawn_exporter(exporter, otlp.clone())?;
             }
         }
         // Drain histogram samples into their summaries regularly: without it
@@ -195,7 +194,7 @@ pub fn describe_metrics() {
     describe_counter!(
         "deltaforge_otlp_export_failures_total",
         Unit::Count,
-        "OTLP metrics exports that failed (labels: reason = status, timeout, transport)"
+        "OTLP metrics exports that failed (labels: reason = timeout, error)"
     );
     describe_counter!(
         "deltaforge_pipelines_total",

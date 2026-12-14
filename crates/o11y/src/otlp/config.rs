@@ -3,11 +3,22 @@
 
 use std::time::Duration;
 
+/// The OTLP transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    /// `http/protobuf` (the default).
+    HttpProtobuf,
+    /// `grpc`.
+    Grpc,
+}
+
 /// Where and how to export.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// Full URL metrics are POSTed to (`.../v1/metrics`).
-    pub url: String,
+    /// The metrics endpoint: the full URL (`.../v1/metrics`) for
+    /// `http/protobuf`, the collector address for `grpc`.
+    pub endpoint: String,
+    pub protocol: Protocol,
     /// Extra request headers (for example an API key).
     pub headers: Vec<(String, String)>,
     /// Time between exports.
@@ -35,8 +46,27 @@ impl Config {
         version: &str,
     ) -> Result<Option<Self>, String> {
         let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
+        let protocol = match get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+            .or_else(|| get("OTEL_EXPORTER_OTLP_PROTOCOL"))
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("http/protobuf") => Protocol::HttpProtobuf,
+            Some("grpc") => Protocol::Grpc,
+            Some(p) => {
+                return Err(format!(
+                    "OTLP protocol {p:?} is not supported; use http/protobuf \
+                     or grpc"
+                ));
+            }
+        };
+        // A base endpoint gets the signal path over HTTP; gRPC has none.
+        let signal_url = |base: &str| match protocol {
+            Protocol::HttpProtobuf => metrics_url(base),
+            Protocol::Grpc => base.trim().to_string(),
+        };
         let url = if let Some(base) = flag.filter(|f| !f.trim().is_empty()) {
-            metrics_url(base)
+            signal_url(base)
         } else {
             if get("OTEL_METRICS_EXPORTER").is_some_and(|e| e.trim() != "otlp")
             {
@@ -47,23 +77,13 @@ impl Config {
                 get("OTEL_EXPORTER_OTLP_ENDPOINT"),
             ) {
                 (Some(url), _) => url.trim().to_string(),
-                (None, Some(base)) => metrics_url(&base),
+                (None, Some(base)) => signal_url(&base),
                 (None, None) => return Ok(None),
             }
         };
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(format!(
                 "OTLP endpoint {url:?} must be an http:// or https:// URL"
-            ));
-        }
-        let protocol = get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
-            .or_else(|| get("OTEL_EXPORTER_OTLP_PROTOCOL"));
-        if let Some(p) = protocol
-            && p.trim() != "http/protobuf"
-        {
-            return Err(format!(
-                "OTLP protocol {p:?} is not supported; DeltaForge exports \
-                 metrics with http/protobuf"
             ));
         }
         let mut headers = Vec::new();
@@ -111,7 +131,8 @@ impl Config {
             set("service.name".into(), name.trim().to_string());
         }
         Ok(Some(Self {
-            url,
+            endpoint: url,
+            protocol,
             headers,
             interval,
             timeout,
@@ -213,7 +234,7 @@ mod tests {
 
     #[test]
     fn endpoints_resolve_like_the_opentelemetry_sdks() {
-        let url = |flag, vars| resolve(flag, vars).unwrap().unwrap().url;
+        let url = |flag, vars| resolve(flag, vars).unwrap().unwrap().endpoint;
         assert_eq!(
             url(None, &[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318/")]),
             "http://c:4318/v1/metrics"
@@ -298,12 +319,46 @@ mod tests {
     }
 
     #[test]
+    fn grpc_uses_the_endpoint_without_a_signal_path() {
+        let c = resolve(
+            None,
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4317"),
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (c.endpoint.as_str(), c.protocol),
+            ("http://c:4317", Protocol::Grpc)
+        );
+        // The signal-specific protocol wins.
+        let c = resolve(
+            Some("http://f:4318"),
+            &[
+                ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+                ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf"),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (c.endpoint.as_str(), c.protocol),
+            ("http://f:4318/v1/metrics", Protocol::HttpProtobuf)
+        );
+    }
+
+    #[test]
     fn unsupported_or_malformed_settings_fail() {
         let base = ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c");
         assert!(
-            resolve(None, &[base, ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")])
-                .unwrap_err()
-                .contains("http/protobuf")
+            resolve(
+                None,
+                &[base, ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")]
+            )
+            .unwrap_err()
+            .contains("http/protobuf or grpc")
         );
         assert!(
             resolve(None, &[base, ("OTEL_METRIC_EXPORT_INTERVAL", "15s")])

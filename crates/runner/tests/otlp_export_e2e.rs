@@ -1,8 +1,9 @@
 //! OTLP metrics export against a real OpenTelemetry Collector.
 //!
 //! Installs the production recorder (`o11y::df_metrics::init` with OTLP
-//! export on) pointed at a collector container whose file exporter writes
-//! what it receives as OTLP JSON to a bind-mounted directory. Asserts that
+//! export on, `http/protobuf`) pointed at a collector container whose file
+//! exporter writes what it receives as OTLP JSON to a bind-mounted
+//! directory; a second test exports over `grpc`. Asserts that
 //! counters arrive as cumulative monotonic sums (and stay cumulative across
 //! exports), gauges as gauges, histograms as exponential histograms, labels
 //! as attributes, the resource and the request headers; that Prometheus
@@ -19,7 +20,7 @@ use gate_ownership::GateOwned;
 use serde_json::Value;
 use testcontainers::core::{IntoContainerPort, Mount, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{GenericImage, ImageExt};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const COLLECTOR: (&str, &str) =
     ("otel/opentelemetry-collector-contrib", "0.115.1");
@@ -30,6 +31,9 @@ receivers:
     protocols:
       http:
         endpoint: 0.0.0.0:4318
+        include_metadata: true
+      grpc:
+        endpoint: 0.0.0.0:4317
         include_metadata: true
 processors:
   attributes/header:
@@ -106,9 +110,8 @@ fn latest_counter(out: &Path, name: &str, pipeline: &str) -> Option<i64> {
     })
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs Docker"]
-async fn metrics_reach_a_real_collector_as_otlp() {
+/// A collector writing what it receives to a fresh directory.
+async fn collector() -> (ContainerAsync<GenericImage>, tempfile::TempDir) {
     let out = tempfile::tempdir().unwrap();
     // The collector runs as an unprivileged user.
     std::fs::set_permissions(
@@ -118,6 +121,7 @@ async fn metrics_reach_a_real_collector_as_otlp() {
     .unwrap();
     let collector = GenericImage::new(COLLECTOR.0, COLLECTOR.1)
         .with_exposed_port(4318.tcp())
+        .with_exposed_port(4317.tcp())
         .with_wait_for(WaitFor::message_on_stderr("Everything is ready"))
         .with_copy_to(
             "/etc/otelcol-contrib/config.yaml",
@@ -128,10 +132,18 @@ async fn metrics_reach_a_real_collector_as_otlp() {
         .start()
         .await
         .expect("start the collector");
+    (collector, out)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn metrics_reach_a_real_collector_as_otlp() {
+    let (collector, out) = collector().await;
     let port = collector.get_host_port_ipv4(4318).await.unwrap();
 
     let otlp = o11y::otlp::Config {
-        url: format!("http://127.0.0.1:{port}/v1/metrics"),
+        endpoint: format!("http://127.0.0.1:{port}/v1/metrics"),
+        protocol: o11y::otlp::Protocol::HttpProtobuf,
         headers: vec![("x-deltaforge-test".into(), "yes".into())],
         interval: Duration::from_millis(500),
         timeout: Duration::from_secs(2),
@@ -227,6 +239,50 @@ async fn metrics_reach_a_real_collector_as_otlp() {
     metrics::counter!("deltaforge_sink_events_total", "pipeline" => "p1", "sink" => "k").increment(1);
     let text = o11y::df_metrics::metrics_handler().await;
     assert!(text.contains("deltaforge_otlp_exports_total "), "{text}");
+}
+
+/// The same export over gRPC (the production exporter, a local recorder):
+/// counters, headers as metadata, the resource.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn metrics_reach_a_real_collector_over_grpc() {
+    let (collector, out) = collector().await;
+    let port = collector.get_host_port_ipv4(4317).await.unwrap();
+    let (provider, recorder) = o11y::otlp::start(&o11y::otlp::Config {
+        endpoint: format!("http://127.0.0.1:{port}"),
+        protocol: o11y::otlp::Protocol::Grpc,
+        headers: vec![("X-DeltaForge-Test".into(), "grpc".into())],
+        interval: Duration::from_secs(3600),
+        timeout: Duration::from_secs(5),
+        resource: vec![("service.name".into(), "deltaforge".into())],
+    })
+    .expect("build the gRPC exporter");
+    metrics::with_local_recorder(&recorder, || {
+        metrics::counter!("deltaforge_sink_events_total", "pipeline" => "g")
+            .increment(4);
+    });
+    // The periodic reader exports on its own thread: flush off the runtime.
+    tokio::task::spawn_blocking(move || provider.force_flush())
+        .await
+        .unwrap()
+        .expect("export over gRPC");
+    let path = out.path();
+    wait_for("the gRPC counter value", || {
+        latest_counter(path, "deltaforge_sink_events_total", "g") == Some(4)
+    })
+    .await;
+    let m = exported(path, "deltaforge_sink_events_total")
+        .pop()
+        .unwrap();
+    assert_eq!(
+        attr(&m["resource"], "service.name").as_deref(),
+        Some("deltaforge")
+    );
+    assert_eq!(
+        attr(&m["sum"]["dataPoints"][0], "received_header").as_deref(),
+        Some("grpc"),
+        "headers are sent as gRPC metadata"
+    );
 }
 
 /// `metrics_handler` only renders: block on it inside the sync predicate.
