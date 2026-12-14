@@ -2137,6 +2137,7 @@ impl MySqlSource {
                     self.dsn.clone(),
                     self.registry.clone(),
                     &self.tenant,
+                    &self.pipeline,
                     self.registry_scope.clone(),
                 );
                 // After a failover, each snapshotted table's drift policy
@@ -2322,6 +2323,7 @@ impl MySqlSource {
             run_dsn.clone(),
             self.registry.clone(),
             &self.tenant,
+            &self.pipeline,
             self.registry_scope.clone(),
         );
 

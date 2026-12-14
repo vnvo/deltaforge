@@ -424,7 +424,9 @@ pub async fn pg_make_schema_loader(dsn: &str) -> Result<PostgresSchemaLoader> {
         dsn, &backend, &scope, "test", "test",
     )
     .await?;
-    Ok(PostgresSchemaLoader::new(dsn, registry, "test", scope))
+    Ok(PostgresSchemaLoader::new(
+        dsn, registry, "test", "test", scope,
+    ))
 }
 
 /// Build a schema loader over an existing registry, with its registry scope
@@ -445,7 +447,7 @@ pub async fn pg_scoped_loader(
     )
     .await?;
     Ok((
-        PostgresSchemaLoader::new(dsn, registry, tenant, scope.clone()),
+        PostgresSchemaLoader::new(dsn, registry, tenant, tenant, scope.clone()),
         scope,
     ))
 }

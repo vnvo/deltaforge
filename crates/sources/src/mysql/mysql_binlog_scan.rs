@@ -8046,6 +8046,7 @@ pub(crate) mod tests {
                     dsn.as_str(),
                     storage::DurableSchemaRegistry::for_testing(),
                     "acme",
+                    "acme",
                     scope,
                 );
                 let (stop, sampler) = peak(&root, "reads_u");

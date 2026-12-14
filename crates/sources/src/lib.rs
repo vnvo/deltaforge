@@ -453,6 +453,7 @@ pub fn build_schema_loader(
                 dsn.clone(),
                 registry,
                 &pipeline.metadata.tenant,
+                &pipeline.metadata.name,
                 registry_scope,
             )))
         }
@@ -461,6 +462,7 @@ pub fn build_schema_loader(
             dsn.clone(),
             registry,
             &pipeline.metadata.tenant,
+            &pipeline.metadata.name,
             registry_scope,
         ))),
     }

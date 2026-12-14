@@ -2186,6 +2186,7 @@ impl PostgresSource {
             self.dsn.clone(),
             self.registry.clone(),
             &self.tenant,
+            &self.pipeline,
             self.registry_scope.clone(),
         );
         // No schema is enumerated or loaded at a CDC start: each table is
@@ -5255,7 +5256,7 @@ mod schema_drift_policy_tests {
             "acme",
             storage::adapters::LineageDescriptor::postgres(1, 1).unwrap(),
         );
-        PostgresSchemaLoader::new(dsn, registry, "acme", scope)
+        PostgresSchemaLoader::new(dsn, registry, "acme", "acme", scope)
     }
 
     fn drift() -> SchemaDrift {

@@ -193,8 +193,13 @@ async fn mysql_loader_loads_once_and_reloads_only_tables_in_use() -> Result<()>
         "test",
     )
     .await?;
-    let loader =
-        MySqlSchemaLoader::new(&dsn, make_registry().await, "acme", scope);
+    let loader = MySqlSchemaLoader::new(
+        &dsn,
+        make_registry().await,
+        "acme",
+        "acme",
+        scope,
+    );
 
     let loads: Vec<_> = (0..16)
         .map(|_| {
@@ -241,12 +246,17 @@ async fn mysql_evicted_schema_is_rebuilt_exactly() -> Result<()> {
         "test",
     )
     .await?;
-    let loader =
-        MySqlSchemaLoader::new(&dsn, make_registry().await, "acme", scope)
-            .with_cache_budget(sources::registry_scope::CacheBudget {
-                max_entries: 1,
-                max_bytes: usize::MAX,
-            });
+    let loader = MySqlSchemaLoader::new(
+        &dsn,
+        make_registry().await,
+        "acme",
+        "acme",
+        scope,
+    )
+    .with_cache_budget(sources::registry_scope::CacheBudget {
+        max_entries: 1,
+        max_bytes: usize::MAX,
+    });
 
     let first = loader.load_schema(&db_name, "a").await?;
     loader.load_schema(&db_name, "b").await?;
@@ -302,8 +312,13 @@ async fn mysql_snapshot_patterns_match_cdc_filtering() -> Result<()> {
         "test",
     )
     .await?;
-    let loader =
-        MySqlSchemaLoader::new(&dsn, make_registry().await, "acme", scope);
+    let loader = MySqlSchemaLoader::new(
+        &dsn,
+        make_registry().await,
+        "acme",
+        "acme",
+        scope,
+    );
     let catalog = loader.expand_patterns(&[]).await?;
     for (pattern, expected) in [
         (
@@ -373,8 +388,13 @@ async fn mysql_schema_loader() -> Result<()> {
     )
     .await?;
     let orders_key = scope.current()?.key(&db_name, "orders");
-    let schema_loader =
-        MySqlSchemaLoader::new(&dsn, registry.clone(), "acme", scope.clone());
+    let schema_loader = MySqlSchemaLoader::new(
+        &dsn,
+        registry.clone(),
+        "acme",
+        "acme",
+        scope.clone(),
+    );
 
     // Test: expand exact pattern
     {
@@ -2091,6 +2111,7 @@ async fn mysql_loader_reloads_on_the_replaced_dsn() -> Result<()> {
     let loader = MySqlSchemaLoader::new(
         shared.clone(),
         make_registry().await,
+        "acme",
         "acme",
         scope,
     );

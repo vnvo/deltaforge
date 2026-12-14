@@ -81,6 +81,8 @@ pub struct PostgresSchemaLoader {
     registry: Arc<DurableSchemaRegistry>,
     scope: SharedRegistryScope,
     tenant: String,
+    /// Pipeline name: the `pipeline` label of the cache hit/miss counters.
+    pipeline: String,
     /// Single-flight per table: concurrent first uses share one load.
     flights: Arc<crate::registry_scope::LoadFlights>,
     /// Live catalog reads made by this loader (and its clones).
@@ -104,6 +106,7 @@ impl PostgresSchemaLoader {
         dsn: impl Into<crate::credentials::ProtectedDsn>,
         registry: Arc<DurableSchemaRegistry>,
         tenant: &str,
+        pipeline: &str,
         scope: SharedRegistryScope,
     ) -> Self {
         let dsn = dsn.into();
@@ -117,6 +120,7 @@ impl PostgresSchemaLoader {
             registry,
             scope,
             tenant: tenant.to_string(),
+            pipeline: pipeline.to_string(),
             flights: Default::default(),
             live_fetches: Default::default(),
         }
@@ -484,12 +488,12 @@ impl PostgresSchemaLoader {
             {
                 debug!(schema = %schema, table = %table, "schema cache hit");
                 counter!("deltaforge_source_schema_cache_hits_total",
-                    "pipeline" => self.tenant.clone(), "source" => "postgres")
+                    "pipeline" => self.pipeline.clone(), "source" => "postgres")
                 .increment(1);
                 return Ok(cached);
             }
             counter!("deltaforge_source_schema_cache_misses_total",
-                "pipeline" => self.tenant.clone(), "source" => "postgres")
+                "pipeline" => self.pipeline.clone(), "source" => "postgres")
             .increment(1);
             let _flight = self.flights.acquire(&key).await;
             if let Some(cached) =
@@ -1120,12 +1124,64 @@ mod tests {
                 "host=127.0.0.1 port=1 user=none dbname=none",
                 DurableSchemaRegistry::for_testing(),
                 "acme",
+                "orders_pipeline",
                 scope.clone(),
             )
         }
 
         fn pg(n: u64) -> LineageDescriptor {
             LineageDescriptor::postgres(n, n).unwrap()
+        }
+
+        /// Cache hits are labelled with the pipeline name, not the tenant, so
+        /// they can be filtered by pipeline like every other pipeline metric.
+        #[test]
+        fn cache_hits_are_labelled_by_pipeline() {
+            use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+            let recorder = DebuggingRecorder::new();
+            let snap = recorder.snapshotter();
+            metrics::with_local_recorder(&recorder, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let scope = SharedRegistryScope::new("src");
+                        scope.publish_for_test("acme", pg(1));
+                        let l = loader(&scope);
+                        let current = l.current_scope().unwrap();
+                        l.cache_insert(&current, key(), loaded("a")).await;
+                        l.load_schema("public", "orders").await.unwrap();
+                    });
+            });
+            let labels = snap
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .find_map(|(ck, _, _, v)| match v {
+                    DebugValue::Counter(1)
+                        if ck.key().name()
+                            == "deltaforge_source_schema_cache_hits_total" =>
+                    {
+                        let mut labels: Vec<(String, String)> = ck
+                            .key()
+                            .labels()
+                            .map(|l| {
+                                (l.key().to_string(), l.value().to_string())
+                            })
+                            .collect();
+                        labels.sort();
+                        Some(labels)
+                    }
+                    _ => None,
+                })
+                .expect("one cache hit counted");
+            assert_eq!(
+                labels,
+                [
+                    ("pipeline".to_string(), "orders_pipeline".to_string()),
+                    ("source".to_string(), "postgres".to_string()),
+                ]
+            );
         }
 
         /// Evictions are counted with truthful bounded labels: tenant, the

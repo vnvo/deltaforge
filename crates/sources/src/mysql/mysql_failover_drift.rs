@@ -1554,6 +1554,7 @@ mod tests {
             "mysql://none@127.0.0.1:1/none",
             registry.clone(),
             "t",
+            "t",
             shared.clone(),
         );
         let env = DriftEnv {
@@ -1626,6 +1627,7 @@ mod tests {
         let loader = MySqlSchemaLoader::new(
             "mysql://none@127.0.0.1:1/none",
             registry.clone(),
+            "t",
             "t",
             shared.clone(),
         );
@@ -1853,6 +1855,7 @@ mod tests {
                 loader: MySqlSchemaLoader::new(
                     dsn,
                     registry.clone(),
+                    "t",
                     "t",
                     shared,
                 ),
