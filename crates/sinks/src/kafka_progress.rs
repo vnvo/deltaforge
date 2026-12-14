@@ -223,17 +223,39 @@ pub async fn ensure_topic(
             .topics()
             .iter()
             .find(|t| t.name() == topic)
+            // Usable only once every partition has a leader: a new topic's
+            // partitions are listed before their leaders are elected, and a
+            // read or write before then fails.
+            .filter(|t| {
+                t.partitions()
+                    .iter()
+                    .all(|p| p.leader() >= 0 && p.error().is_none())
+            })
             .map(|t| t.partitions().len() as i32)
             .unwrap_or(0);
         match (unsafe_why, partitions) {
             (None, n) if n > 0 => return Ok(n),
             (why, _) if Instant::now() >= deadline => bail!(
                 "the progress topic {topic} is unsafe: {}",
-                why.unwrap_or_else(|| "it has no partitions".into())
+                why.unwrap_or_else(|| {
+                    "it has no partitions, or a partition has no leader".into()
+                })
             ),
             _ => tokio::time::sleep(Duration::from_millis(250)).await,
         }
     }
+}
+
+/// Whether `e` only says a partition's leader is moving or not elected yet.
+fn leader_moving(e: &KafkaError) -> bool {
+    matches!(
+        e.rdkafka_error_code(),
+        Some(
+            RDKafkaErrorCode::NotLeaderForPartition
+                | RDKafkaErrorCode::LeaderNotAvailable
+                | RDKafkaErrorCode::UnknownTopicOrPartition
+        )
+    )
 }
 
 /// The last committed progress record of `key` in `partition` of `topic`
@@ -257,9 +279,20 @@ pub async fn read_last(
     let consumer: StreamConsumer =
         cfg.create().context("create a progress reader")?;
     let deadline = Instant::now() + timeout;
-    let (low, high) = consumer
-        .fetch_watermarks(topic, partition, timeout)
-        .context("read the progress partition's offsets")?;
+    let (low, high) = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match consumer.fetch_watermarks(topic, partition, left) {
+            Ok(marks) => break marks,
+            // A leader change (election, broker restart) is transient: read
+            // again until the time is up.
+            Err(e) if leader_moving(&e) && !left.is_zero() => {
+                tokio::time::sleep(Duration::from_millis(250)).await
+            }
+            Err(e) => {
+                return Err(e).context("read the progress partition's offsets");
+            }
+        }
+    };
     let mut window = FIRST_WINDOW;
     loop {
         let start = (high - window).max(low);
@@ -305,6 +338,32 @@ pub async fn read_last(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A moving or not-yet-elected leader is waited out; any other error is not.
+    #[test]
+    fn only_leader_moves_are_retried() {
+        use RDKafkaErrorCode as C;
+        for code in [
+            C::NotLeaderForPartition,
+            C::LeaderNotAvailable,
+            C::UnknownTopicOrPartition,
+        ] {
+            assert!(
+                leader_moving(&KafkaError::MetadataFetch(code)),
+                "{code:?}"
+            );
+        }
+        for code in [
+            C::TopicAuthorizationFailed,
+            C::BrokerTransportFailure,
+            C::InvalidReplicationFactor,
+        ] {
+            assert!(
+                !leader_moving(&KafkaError::MetadataFetch(code)),
+                "{code:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_record_round_trips() {
