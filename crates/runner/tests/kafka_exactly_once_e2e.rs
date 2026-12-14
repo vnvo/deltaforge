@@ -26,7 +26,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const KAFKA_NAME: &str = "df-eos-e2e-kafka";
-const KAFKA_PORT: u16 = 9393;
+const KAFKA_PORT: u16 = 9390;
 const ROOT_PW: &str = "pw";
 
 static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
