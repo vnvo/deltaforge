@@ -188,8 +188,7 @@ does not produce, so the dashboards track the code.
 
 - **Grafana UI**: Dashboards → New → Import → upload a JSON file, then pick
   your Prometheus data source.
-- **File provisioning**: point a dashboard provider at the directory, as the
-  chaos environment does (`docker-compose.chaos.yml`).
+- **File provisioning**: point a dashboard provider at the directory.
 - **Helm**: set `grafanaDashboards.enabled=true` to create one ConfigMap per
   dashboard with the `grafana_dashboard: "1"` label, picked up by the Grafana
   dashboard sidecar (kube-prometheus-stack or the grafana chart). The label,

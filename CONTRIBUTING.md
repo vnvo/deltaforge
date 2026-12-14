@@ -7,7 +7,7 @@ engine; this guide covers the local workflow and the checks a change must pass.
 
 - **Rust** — the project builds and is tested on the current `stable` toolchain
   (the release images use Rust 1.91). `rust-toolchain.toml` pins `stable`.
-- **Docker** — required for the integration and chaos test suites (databases,
+- **Docker** — required for the integration test suites (databases,
   Kafka, S3 servers, Elasticsearch, etc.).
 
 ## Build & checks
@@ -36,15 +36,6 @@ cargo test -p sources --test mysql_cdc_e2e         -- --ignored --test-threads=1
 ```bash
 ./dev.sh up        # Postgres, MySQL, Kafka, Redis, NATS via docker-compose.dev.yml
 ./dev.sh help      # all dev helpers
-```
-
-## Chaos / benchmarks
-
-```bash
-./dev.sh chaos-build   # builds deltaforge:dev-debug (from Dockerfile.debug)
-docker compose -f docker-compose.chaos.yml \
-  --profile base --profile mysql-infra --profile kafka-infra --profile df up -d
-cargo run -p chaos -- --list-scenarios
 ```
 
 ## Documentation

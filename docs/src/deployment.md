@@ -13,7 +13,7 @@ docker run --rm \
 
 ## Docker Compose
 
-See the [chaos testing environment](https://github.com/vnvo/deltaforge/blob/main/docker-compose.chaos.yml) for a full Docker Compose example with MySQL, Kafka, Prometheus, Grafana, and Loki.
+See [`docker-compose.dev.yml`](https://github.com/vnvo/deltaforge/blob/main/docker-compose.dev.yml) for a Docker Compose example with MySQL, PostgreSQL, Kafka, Redis and NATS.
 
 ## Kubernetes (Helm)
 

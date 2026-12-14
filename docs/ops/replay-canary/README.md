@@ -13,15 +13,12 @@ Everything is disposable: use `docker compose -f docker-compose.dev.yml` for
 postgres + redis, drop the whole stack afterwards. You run docker manually; this
 runbook only drives verification.
 
-## Relationship to the chaos suite
+## Relationship to the test suites
 
-This is the manual/operator form of the canary. Checks 1-4 are runtime behaviours
-that also belong in the [chaos suite](../../../crates/chaos/README.md) as a
-`replay_canary` scenario (the harness already does SIGKILL/crash recovery, metric
-scraping, and sink-offset reads). Check 5 (network restriction) is a deployment
-configuration assertion, not a runtime fault, so it stays here as an operator
-check rather than a harness scenario. Until the scenario lands, run the canary
-from this runbook.
+This is the manual/operator form of the canary. Checks 1-4 are runtime
+behaviours that an automated suite could also cover; check 5 (network
+restriction) is a deployment configuration assertion, not a runtime fault, so
+it stays here as an operator check. Run the canary from this runbook.
 
 ## Topology
 

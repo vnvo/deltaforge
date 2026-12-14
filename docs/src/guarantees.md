@@ -416,8 +416,8 @@ This matrix maps guarantees to their verification. Rows marked **Exists** have a
 
 | Guarantee | Test | Type | Status |
 |-----------|------|------|--------|
-| No data loss (at-least-once) | `crash_recovery` chaos scenario | Chaos | Exists |
-| Kafka transactional atomic-batch delivery | `exactly_once` chaos scenario + `kafka_sink_exactly_once_*` | Chaos + Integration | Exists |
+| No data loss (at-least-once) | `reliability_soak_e2e` (restart, shutdown with a committed transaction in flight), `a_crash_inside_a_split_transaction_replays_all_of_it` | Unit + Integration | Exists |
+| Kafka transactional atomic-batch delivery | `kafka_exactly_once_e2e` + `kafka_sink_exactly_once_*` | Integration | Exists |
 | At-least-once across restart (committed row reaches Kafka after outage + restart) | `kafka_outage_restart_e2e` | Integration | Exists |
 | Producer fencing detection | `kafka_sink_exactly_once_producer_fencing` | Integration | Exists |
 | Per-primary-key ordering | Events keyed by PK → same Kafka partition | By design | Verified via Kafka partition assignment |
@@ -441,13 +441,13 @@ This matrix maps guarantees to their verification. Rows marked **Exists** have a
 | DLQ overflow (block) | `dlq::overflow_block_waits_for_ack` | Unit | Exists |
 | DLQ cleanup expired | `dlq::cleanup_expired_removes_old_entries` | Unit | Exists |
 | Partial batch timer flush | `test_partial_batch_flushed_by_timer` | Unit | Exists |
-| Network partition recovery | `network_partition` chaos scenario | Chaos | Exists |
-| Sink outage recovery | `sink_outage` chaos scenario | Chaos | Exists |
-| Schema drift handling | `schema_drift` chaos scenario | Chaos | Exists |
-| MySQL failover detection | `failover` chaos scenario | Chaos | Exists |
-| Postgres failover detection | `pg_failover` chaos scenario | Chaos | Exists |
-| Binlog purge detection | `binlog_purge` chaos scenario | Chaos | Exists |
-| Replication slot drop detection | `slot_dropped` chaos scenario | Chaos | Exists |
+| Source connection loss recovery | `mysql_cdc_reconnect_after_disconnect`, `postgres_a_reconnect_outlasts_an_outage_and_stops_on_cancel` | Integration | Exists |
+| Sink outage recovery | `reliability_soak_e2e` (required-sink outage), `kafka_outage_restart_e2e` | Integration | Exists |
+| Schema drift handling | `mysql_failover_schema_drift_*` (`failover_e2e`), `postgres_cdc_e2e` drift tests | Integration | Exists |
+| MySQL failover detection | `mysql_failover_*` (`failover_e2e`), `mysql_failover_drift_e2e` | Integration | Exists |
+| Postgres failover detection | `postgres_a_reconnect_to_another_cluster_is_refused`, `pg_failover_topology_e2e` | Integration | Exists |
+| Binlog purge detection | `mysql_purged_binlogs_are_a_gtid_position_incident`, `mysql_a_purged_sinks_position_blocks_until_resnapshot` | Integration | Exists |
+| Replication slot drop detection | `postgres_a_dropped_slot_is_a_continuity_incident` | Integration | Exists |
 | NATS dedup within window | Verify `Nats-Msg-Id` prevents duplicates | Integration | Planned |
 | Redis idempotency key | Verify consumer-side dedup via key | Integration | Planned |
 | Snapshot → CDC handoff | No gaps; engine-specific documented overlap | Integration | Exists |

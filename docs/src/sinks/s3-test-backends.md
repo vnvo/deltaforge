@@ -68,6 +68,3 @@ The image, credentials, readiness check and container setup live only in
 3. Adopt it only if every check passes unchanged. If a check fails, record
    the exact request, the expected AWS behavior and the actual response.
    Do not relax the assertion.
-
-The manual chaos stack (`docker-compose.chaos.yml`) still uses its own MinIO
-service. It is not part of either gate tier.
