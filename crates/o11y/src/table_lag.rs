@@ -18,7 +18,7 @@ use std::time::Instant;
 use deltaforge_core::table_metrics::{PerTablePolicy, TableLabel};
 
 pub const NAME: &str = "deltaforge_source_table_lag_seconds";
-const HELP: &str = "Replication lag of the latest event per table in each batch \
+pub const HELP: &str = "Replication lag of the latest event per table in each batch \
                     (seconds). Present only with metrics.per_table enabled.";
 
 #[derive(Debug)]
@@ -83,12 +83,10 @@ impl TableLagCollector {
             .map_or(0, |p| p.series.len())
     }
 
-    /// Prune series idle at `now`, then render the rest as Prometheus text:
-    /// one consistent snapshot (taken under one lock), HELP and TYPE once,
-    /// each series once, sorted, label values escaped. Empty when there is
-    /// no series.
-    pub fn render(&self, now: Instant) -> String {
-        let mut lines = BTreeMap::new();
+    /// Prune series idle at `now` and return the rest: one consistent
+    /// snapshot (taken under one lock), sorted by pipeline, table, scope.
+    pub fn snapshot(&self, now: Instant) -> Vec<LagSeries> {
+        let mut out = Vec::new();
         {
             let mut pipelines = self.pipelines.lock().expect("table lag lock");
             for (pipeline, p) in pipelines.iter_mut() {
@@ -97,19 +95,43 @@ impl TableLagCollector {
                     now.saturating_duration_since(*at) < idle
                 });
                 for (label, (value, _)) in &p.series {
-                    let key = format!(
-                        "pipeline=\"{}\",table=\"{}\",table_scope=\"{}\"",
-                        escape(pipeline),
-                        escape(label.table()),
-                        label.scope()
-                    );
-                    lines.insert(key, *value);
+                    out.push(LagSeries {
+                        pipeline: pipeline.clone(),
+                        table: label.table().to_string(),
+                        scope: label.scope().to_string(),
+                        lag_secs: *value,
+                    });
                 }
             }
             pipelines.retain(|_, p| !p.series.is_empty());
         }
-        if lines.is_empty() {
+        out.sort_by(|a, b| {
+            (&a.pipeline, &a.table, &a.scope).cmp(&(
+                &b.pipeline,
+                &b.table,
+                &b.scope,
+            ))
+        });
+        out
+    }
+
+    /// [`Self::snapshot`] as Prometheus text: HELP and TYPE once, each
+    /// series once, sorted, label values escaped. Empty when there is no
+    /// series.
+    pub fn render(&self, now: Instant) -> String {
+        let series = self.snapshot(now);
+        if series.is_empty() {
             return String::new();
+        }
+        let mut lines = BTreeMap::new();
+        for s in series {
+            let key = format!(
+                "pipeline=\"{}\",table=\"{}\",table_scope=\"{}\"",
+                escape(&s.pipeline),
+                escape(&s.table),
+                s.scope
+            );
+            lines.insert(key, s.lag_secs);
         }
         let mut out = format!("# HELP {NAME} {HELP}\n# TYPE {NAME} gauge\n");
         for (labels, value) in lines {
@@ -117,6 +139,15 @@ impl TableLagCollector {
         }
         out
     }
+}
+
+/// One per-table lag series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LagSeries {
+    pub pipeline: String,
+    pub table: String,
+    pub scope: String,
+    pub lag_secs: f64,
 }
 
 /// Prometheus label-value escaping: backslash, double quote, newline.

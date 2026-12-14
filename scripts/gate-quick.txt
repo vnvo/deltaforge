@@ -60,7 +60,7 @@
 ^crates/runner/(src/|Cargo\.toml$)                           ^runner/
 
 # Metrics recorder: the suites that scrape /metrics from a running process.
-^crates/o11y/(src/|Cargo\.toml$)                             ^runner/(metric_cardinality_e2e|type_parity_e2e)$|^fleet-harness/(harness_smoke|postgres_smoke)$
+^crates/o11y/(src/|Cargo\.toml$)                             ^runner/(metric_cardinality_e2e|type_parity_e2e|otlp_export_e2e)$|^fleet-harness/(harness_smoke|postgres_smoke)$
 
 # Harnesses.
 ^crates/fleet-harness/(src/|Cargo\.toml$)                    ^fleet-harness/

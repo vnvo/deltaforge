@@ -13,6 +13,32 @@ The metrics listener honors `--metrics-addr` (`host:port`). It defaults to `0.0.
 > **Exposure.** The `/metrics` endpoint has **no authentication**. Binding to `0.0.0.0` exposes it on every interface. Where the scraper is local, restrict it to loopback (`--metrics-addr 127.0.0.1:9000`); otherwise confine it with a firewall, Kubernetes NetworkPolicy, or a private interface. (The `/metrics` path is also merged onto the REST API port, so the same network restrictions that protect the API apply there too.)
 
 An invalid `--metrics-addr` (not `host:port`) or an unavailable one (port already in use) **fails startup** with a clear error rather than leaving the process running without a metrics endpoint.
+
+### OpenTelemetry (OTLP) export
+
+DeltaForge can also push every metric to an OpenTelemetry Collector or any OTLP endpoint (`http/protobuf` or `grpc`), using the OpenTelemetry SDK. It is off by default; Prometheus `/metrics` keeps working either way. Enable it with `--otlp-endpoint http://collector:4318` or the standard variables:
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL; `/v1/metrics` is appended over `http/protobuf` | unset (export off) |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full metrics URL, used as is; wins over the base URL | unset |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | Request headers (gRPC metadata over `grpc`), `key=value,...` (values percent-encoded), for example an API key | none |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between exports | `60000` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` | Milliseconds per export request | `10000` |
+| `OTEL_SERVICE_NAME` | `service.name` resource attribute | `deltaforge` |
+| `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, `key=value,...` | none |
+| `OTEL_METRICS_EXPORTER` | Any value other than `otlp` (for example `none`) turns export off unless `--otlp-endpoint` is given | `otlp` |
+
+The flag wins over the variables. Another protocol (`http/json`) fails startup, as does a malformed value; an `https://` endpoint uses TLS with the public root certificates. The resource also carries `service.version` and `service.instance.id` (host name and process id).
+
+Metric names and labels are the Prometheus ones (labels become attributes). Counters are cumulative monotonic sums, gauges are gauges, and histograms are cumulative base-2 exponential histograms (at most 160 buckets per sign; the resolution drops as the range widens), so no bucket layout is assumed. Per-table lag is exported as a gauge when per-table detail is enabled. Each metric keeps up to 100,000 label sets; beyond that the SDK folds new ones into a single series labelled `otel.metric.overflow=true`.
+
+Export runs in the background and never slows or stops a pipeline. A failed export is logged once per failure streak and counted in `deltaforge_otlp_export_failures_total{reason}` (`timeout`, `error`); successful ones in `deltaforge_otlp_exports_total`. The next export carries the cumulative values, so an outage loses no counts, only resolution. On shutdown a final export sends what the stopped pipelines recorded.
+
+With OTLP on, every metric update is recorded by both exporters. Measured on one core: a labelled counter update costs about 240 ns instead of 120 ns, and a histogram sample about 335 ns instead of 140 ns (about 21 ns and 132 ns through a kept handle). With OTLP off there is no extra cost.
+
+On Kubernetes set the variables through the chart's `env` and keep headers with credentials in a Secret referenced from `envFrom`.
 - Structured logging via `tracing_subscriber` with JSON output by default, optional targets, and support for `RUST_LOG` overrides.
 - Panic hook increments a `deltaforge_panics_total` counter and logs captured panics before delegating to the default hook.
 

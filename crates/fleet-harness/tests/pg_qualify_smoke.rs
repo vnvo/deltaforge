@@ -165,6 +165,7 @@ async fn serve_deltaforge(store: &std::path::Path) -> String {
     o11y::df_metrics::init(&o11y::df_metrics::Config {
         enable: true,
         http_listener: None,
+        otlp: None,
     })
     .expect("metrics");
     let backend: storage::ArcStorageBackend =
