@@ -136,7 +136,6 @@ A run whose checks fail is invalid and is reported as a failure, not as a number
 | Tool | Use | Not used for |
 |---|---|---|
 | `runner/throughput_e2e`, `runner/mysql_throughput_e2e` | regression floors on a single-table drain (in-process measurement) | comparisons: their RSS includes the test harness |
-| chaos `backlog-drain` | development tuning against the chaos stack | published numbers: it reports from a developer machine and stdout notes |
 | Criterion benches (`processors`, `runner/pipeline_e2e`, `schema-sensing`) | component costs | end-to-end throughput |
 | `scale-harness` | storage-operation shape at catalog scale | throughput |
 
@@ -153,6 +152,5 @@ A run whose checks fail is invalid and is reported as a failure, not as a number
 - **Incorrect compatibility claim (documentation follow-up):** `README.md` (Debezium compatibility note and the migration tip) and `docs/src/envelopes.md` (Debezium envelope) state that the `debezium` envelope's `{"schema": null, "payload": ...}` output matches `JsonConverter` with `schemas.enable=false`, and advise `envelope: { type: debezium }` for drop-in compatibility with such consumers. With `schemas.enable=false`, Connect emits the payload object without a wrapper, which matches the native envelope's shape; the wrapped form matches schemas-enabled output structurally, which carries a full schema instead of `null`. Both documents need correcting.
 
 - `docs/src/sinks/kafka.md` does not document the sink's `key`, `envelope`, `encoding` or topic templates.
-- The chaos documentation refers to compose profiles that do not exist (`soak`, `pg-soak`, `avro-soak`) and gives a stale `--drain-max-events` default.
 - `crates/processors/benches/flatten_processor_bench.rs` benchmarks the outbox processor, not flatten.
 - `docs/specs/roadmap-competitive.md` quotes competitor throughput and memory figures that no in-repository benchmark supports; they are not to be used until runs following this design exist.

@@ -6,7 +6,7 @@
 //! IAM-flavoured auth flows that real AWS exercises.
 //!
 //! Scope is intentionally narrow (one test): MinIO is the workhorse for
-//! integration / chaos testing; MiniStack is the independent verification
+//! integration testing; MiniStack is the independent verification
 //! gate. If this test diverges from the MinIO equivalent, we have a real
 //! AWS-fidelity problem to investigate.
 //!

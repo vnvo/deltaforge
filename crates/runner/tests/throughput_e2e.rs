@@ -1,7 +1,6 @@
 //! Reliable end-to-end throughput / backlog-drain baseline.
 //!
-//! Self-provisioning (testcontainers) replacement for the chaos `backlog-drain`
-//! scenario. It wires the real production pipeline - `PostgresSource` ->
+//! Self-provisioning (testcontainers). It wires the real production pipeline - `PostgresSource` ->
 //! `Coordinator` -> `KafkaSink` through the production `PerSinkCheckpointProxy` -
 //! against real PostgreSQL and Kafka containers, with no manual pipeline apply
 //! and no toxiproxy. The PostgreSQL container uses a dynamic mapped host port;

@@ -95,7 +95,7 @@ fn emitted_names() -> HashSet<String> {
         let krate = e.unwrap().path();
         let name = krate.file_name().unwrap().to_string_lossy().into_owned();
         // Harnesses read metric names; they do not emit them.
-        if name.contains("harness") || name == "chaos" {
+        if name.contains("harness") {
             continue;
         }
         let src = krate.join("src");
