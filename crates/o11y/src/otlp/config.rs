@@ -1,5 +1,5 @@
-//! OTLP metrics export settings, from `--otlp-endpoint` and the standard
-//! OpenTelemetry environment variables.
+//! OTLP export settings for one signal (metrics or traces), from
+//! `--otlp-endpoint` and the standard OpenTelemetry environment variables.
 
 use std::time::Duration;
 
@@ -12,16 +12,55 @@ pub enum Protocol {
     Grpc,
 }
 
+/// The exported signal: selects the signal-specific variables
+/// (`OTEL_EXPORTER_OTLP_<SIGNAL>_*`, `OTEL_<SIGNAL>_EXPORTER`) and the
+/// OTLP/HTTP path (`/v1/<signal>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Metrics,
+    Traces,
+}
+
+impl Signal {
+    fn upper(self) -> &'static str {
+        match self {
+            Signal::Metrics => "METRICS",
+            Signal::Traces => "TRACES",
+        }
+    }
+
+    fn path(self) -> &'static str {
+        match self {
+            Signal::Metrics => "metrics",
+            Signal::Traces => "traces",
+        }
+    }
+
+    /// The export interval variable and its default.
+    fn interval(self) -> (&'static str, Duration) {
+        match self {
+            Signal::Metrics => {
+                ("OTEL_METRIC_EXPORT_INTERVAL", DEFAULT_INTERVAL)
+            }
+            Signal::Traces => {
+                ("OTEL_BSP_SCHEDULE_DELAY", DEFAULT_TRACES_INTERVAL)
+            }
+        }
+    }
+}
+
 /// Where and how to export.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
-    /// The metrics endpoint: the full URL (`.../v1/metrics`) for
-    /// `http/protobuf`, the collector address for `grpc`.
+    /// The signal endpoint: the full URL (`.../v1/metrics`,
+    /// `.../v1/traces`) for `http/protobuf`, the collector address for
+    /// `grpc`.
     pub endpoint: String,
     pub protocol: Protocol,
     /// Extra request headers (for example an API key).
     pub headers: Vec<(String, String)>,
-    /// Time between exports.
+    /// Time between exports (metrics), or the longest a finished span
+    /// waits in the export queue (traces).
     pub interval: Duration,
     /// Time limit of one export request.
     pub timeout: Duration,
@@ -31,22 +70,27 @@ pub struct Config {
 
 /// The default export interval (`OTEL_METRIC_EXPORT_INTERVAL`).
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(60);
+/// The default span export delay (`OTEL_BSP_SCHEDULE_DELAY`).
+pub const DEFAULT_TRACES_INTERVAL: Duration = Duration::from_secs(5);
 /// The default request timeout (`OTEL_EXPORTER_OTLP_TIMEOUT`).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Config {
-    /// Resolve the export settings. `flag` is `--otlp-endpoint` (a base URL,
-    /// like `OTEL_EXPORTER_OTLP_ENDPOINT`); `env` looks up environment
-    /// variables. `None` when export is not configured: no endpoint, or
-    /// `OTEL_METRICS_EXPORTER` names another exporter (`none`) and no flag
-    /// was given. An unsupported protocol or a malformed value is an error.
+    /// Resolve the export settings of `signal`. `flag` is `--otlp-endpoint`
+    /// (a base URL, like `OTEL_EXPORTER_OTLP_ENDPOINT`); `env` looks up
+    /// environment variables. `None` when export is not configured: no
+    /// endpoint, or `OTEL_<SIGNAL>_EXPORTER` names another exporter
+    /// (`none`). An unsupported protocol or a malformed value is an error.
     pub fn resolve(
+        signal: Signal,
         flag: Option<&str>,
         env: impl Fn(&str) -> Option<String>,
         version: &str,
     ) -> Result<Option<Self>, String> {
         let get = |k: &str| env(k).filter(|v| !v.trim().is_empty());
-        let protocol = match get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+        let sig = signal.upper();
+        let var = |suffix: &str| format!("OTEL_EXPORTER_OTLP_{sig}_{suffix}");
+        let protocol = match get(&var("PROTOCOL"))
             .or_else(|| get("OTEL_EXPORTER_OTLP_PROTOCOL"))
             .as_deref()
             .map(str::trim)
@@ -62,20 +106,19 @@ impl Config {
         };
         // A base endpoint gets the signal path over HTTP; gRPC has none.
         let signal_url = |base: &str| match protocol {
-            Protocol::HttpProtobuf => metrics_url(base),
+            Protocol::HttpProtobuf => signal_path(base, signal),
             Protocol::Grpc => base.trim().to_string(),
         };
+        // `OTEL_<SIGNAL>_EXPORTER=none` turns one signal off, flag or not.
+        if get(&format!("OTEL_{sig}_EXPORTER"))
+            .is_some_and(|e| e.trim() != "otlp")
+        {
+            return Ok(None);
+        }
         let url = if let Some(base) = flag.filter(|f| !f.trim().is_empty()) {
             signal_url(base)
         } else {
-            if get("OTEL_METRICS_EXPORTER").is_some_and(|e| e.trim() != "otlp")
-            {
-                return Ok(None);
-            }
-            match (
-                get("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"),
-                get("OTEL_EXPORTER_OTLP_ENDPOINT"),
-            ) {
+            match (get(&var("ENDPOINT")), get("OTEL_EXPORTER_OTLP_ENDPOINT")) {
                 (Some(url), _) => url.trim().to_string(),
                 (None, Some(base)) => signal_url(&base),
                 (None, None) => return Ok(None),
@@ -87,12 +130,9 @@ impl Config {
             ));
         }
         let mut headers = Vec::new();
-        for var in [
-            "OTEL_EXPORTER_OTLP_HEADERS",
-            "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-        ] {
-            if let Some(v) = get(var) {
-                for (k, v) in pairs(var, &v)? {
+        for name in ["OTEL_EXPORTER_OTLP_HEADERS".to_string(), var("HEADERS")] {
+            if let Some(v) = get(&name) {
+                for (k, v) in pairs(&name, &v)? {
                     headers.retain(|(h, _): &(String, String)| {
                         !h.eq_ignore_ascii_case(&k)
                     });
@@ -100,10 +140,9 @@ impl Config {
                 }
             }
         }
-        let interval = millis(&get, "OTEL_METRIC_EXPORT_INTERVAL")?
-            .unwrap_or(DEFAULT_INTERVAL);
-        let timeout = match millis(&get, "OTEL_EXPORTER_OTLP_METRICS_TIMEOUT")?
-        {
+        let (interval_var, default_interval) = signal.interval();
+        let interval = millis(&get, interval_var)?.unwrap_or(default_interval);
+        let timeout = match millis(&get, &var("TIMEOUT"))? {
             Some(t) => t,
             None => millis(&get, "OTEL_EXPORTER_OTLP_TIMEOUT")?
                 .unwrap_or(DEFAULT_TIMEOUT),
@@ -141,9 +180,9 @@ impl Config {
     }
 }
 
-/// `base` + `/v1/metrics` (the OTLP/HTTP path for a base endpoint).
-fn metrics_url(base: &str) -> String {
-    format!("{}/v1/metrics", base.trim().trim_end_matches('/'))
+/// `base` + `/v1/<signal>` (the OTLP/HTTP path for a base endpoint).
+fn signal_path(base: &str, signal: Signal) -> String {
+    format!("{}/v1/{}", base.trim().trim_end_matches('/'), signal.path())
 }
 
 /// `k=v,k2=v2` with percent-encoded values (the OpenTelemetry list format).
@@ -215,7 +254,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn resolve(
+    fn resolve_signal(
+        signal: Signal,
         flag: Option<&str>,
         vars: &[(&str, &str)],
     ) -> Result<Option<Config>, String> {
@@ -223,7 +263,14 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Config::resolve(flag, |k| vars.get(k).cloned(), "1.2.3")
+        Config::resolve(signal, flag, |k| vars.get(k).cloned(), "1.2.3")
+    }
+
+    fn resolve(
+        flag: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> Result<Option<Config>, String> {
+        resolve_signal(Signal::Metrics, flag, vars)
     }
 
     #[test]
@@ -261,13 +308,51 @@ mod tests {
     }
 
     #[test]
-    fn another_metrics_exporter_turns_export_off_unless_the_flag_is_given() {
+    fn another_exporter_turns_one_signal_off() {
         let env = [
             ("OTEL_METRICS_EXPORTER", "none"),
             ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c"),
         ];
         assert_eq!(resolve(None, &env), Ok(None));
-        assert!(resolve(Some("http://f"), &env).unwrap().is_some());
+        assert_eq!(resolve(Some("http://f"), &env), Ok(None));
+        // The other signal still exports.
+        let traces = resolve_signal(Signal::Traces, Some("http://f"), &env);
+        assert!(traces.unwrap().is_some());
+    }
+
+    #[test]
+    fn traces_read_their_own_variables() {
+        let t = |vars| resolve_signal(Signal::Traces, None, vars).unwrap();
+        let cfg = t(&[
+            ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+            ("OTEL_EXPORTER_OTLP_HEADERS", "a=1"),
+            ("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "b=2"),
+            ("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "m=3"),
+            ("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "750"),
+            ("OTEL_METRIC_EXPORT_INTERVAL", "1"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.endpoint, "http://c:4318/v1/traces");
+        assert_eq!(
+            cfg.headers,
+            vec![("a".into(), "1".into()), ("b".into(), "2".into())]
+        );
+        assert_eq!(cfg.timeout, Duration::from_millis(750));
+        assert_eq!(cfg.interval, DEFAULT_TRACES_INTERVAL);
+        let cfg = t(&[
+            ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "https://t/x"),
+            ("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc"),
+            ("OTEL_BSP_SCHEDULE_DELAY", "250"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.endpoint, "https://t/x");
+        assert_eq!(cfg.protocol, Protocol::Grpc);
+        assert_eq!(cfg.interval, Duration::from_millis(250));
+        // A metrics-only endpoint does not turn traces on.
+        assert_eq!(
+            t(&[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "http://m")]),
+            None
+        );
     }
 
     #[test]

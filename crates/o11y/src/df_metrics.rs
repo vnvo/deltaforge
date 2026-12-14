@@ -189,12 +189,17 @@ pub fn describe_metrics() {
     describe_counter!(
         "deltaforge_otlp_exports_total",
         Unit::Count,
-        "OTLP metrics exports accepted by the collector (only with OTLP export enabled)"
+        "OTLP exports accepted by the collector (only with OTLP export enabled; labels: signal = metrics, traces)"
     );
     describe_counter!(
         "deltaforge_otlp_export_failures_total",
         Unit::Count,
-        "OTLP metrics exports that failed (labels: reason = timeout, error)"
+        "OTLP exports that failed (labels: signal = metrics, traces; reason = timeout, error)"
+    );
+    describe_counter!(
+        "deltaforge_otlp_spans_dropped_total",
+        Unit::Count,
+        "Finished spans dropped because the trace export queue was full (only with OTLP trace export enabled)"
     );
     describe_counter!(
         "deltaforge_pipelines_total",
