@@ -35,6 +35,8 @@ storage:
   dsn: "host=localhost dbname=deltaforge_storage user=df password=secret"
 ```
 
+The PostgreSQL backend connects with TLS as its DSN's libpq settings say, `verify-full` by default, with the same `sslmode`, `sslrootcert`, `sslcert` and `sslkey` settings as the [PostgreSQL source](sources/postgres.md#tls); a database without TLS needs `sslmode=disable`.
+
 The SQLite backend creates the database file and parent directories automatically on first start. The PostgreSQL backend runs schema migrations on first connect - no manual table creation is needed.
 
 > **PostgreSQL backend** is implemented and available under the `postgres` feature flag, but has not yet received the same crash and recovery validation as the SQLite backend. Treat it as beta for production use.

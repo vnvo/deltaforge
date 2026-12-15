@@ -259,6 +259,46 @@ dsn: "postgres://user:pass@localhost:5432/mydb"
 dsn: "host=localhost port=5432 user=deltaforge password=pass dbname=mydb"
 ```
 
+### TLS
+
+Every connection the source opens (the replication stream, catalog and
+snapshot reads, health checks) uses TLS as the DSN's libpq settings say, and
+**`verify-full` is the default**: without settings, the server must present a
+certificate trusted by the public (Mozilla) roots and valid for the DSN's
+host.
+
+| `sslmode` | Encrypted | Server certificate |
+|---|---|---|
+| `verify-full` (default) | yes | chain and host name verified |
+| `verify-ca` | yes | chain verified, host name not |
+| `require` | yes | not verified |
+| `disable` | no | none |
+
+- `sslrootcert`: a PEM file of the CAs to trust instead of the public roots
+  (for a private CA or a managed service's CA bundle).
+- `sslcert` and `sslkey`: a client certificate and its key (PEM), for
+  `cert` authentication in `pg_hba.conf`. Both or neither.
+- `prefer` and `allow` are refused: they fall back to plaintext without an
+  error. A setting is either applied or the source does not start.
+- A host given as an IP address is verified against the certificate's IP
+  addresses.
+- Certificate files are read at every connect, so a replaced file is used by
+  the next connection.
+- A TLS failure (untrusted or expired certificate, wrong host name,
+  unreadable file) stops the source with the reason; it is a configuration
+  problem and is not retried.
+
+```yaml
+# A private CA, with a client certificate
+dsn: "host=db.internal dbname=shop user=deltaforge sslrootcert=/etc/deltaforge/tls/ca.pem sslcert=/etc/deltaforge/tls/df.pem sslkey=/etc/deltaforge/tls/df.key"
+
+# The URL form
+dsn: "postgres://deltaforge@db.internal/shop?sslmode=verify-full&sslrootcert=/etc/deltaforge/tls/ca.pem"
+
+# A local development database without TLS
+dsn: "postgres://deltaforge:pass@localhost:5432/shop?sslmode=disable"
+```
+
 ### Table Patterns
 
 The `tables` field supports flexible pattern matching:

@@ -124,7 +124,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
 
 fn store_dsn(port: u16) -> String {
     format!(
-        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres sslmode=disable"
     )
 }
 

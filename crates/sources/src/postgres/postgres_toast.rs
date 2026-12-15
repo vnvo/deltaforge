@@ -16,7 +16,6 @@
 
 use common::AllowList;
 use deltaforge_core::{SourceError, SourceResult};
-use tokio_postgres::NoTls;
 
 /// The incident class of a table that cannot send complete rows.
 pub(crate) const CLASS: &str = "toast_without_full_identity";
@@ -156,12 +155,9 @@ pub(crate) async fn preflight(
     publications: &[String],
     allow: &AllowList,
 ) -> SourceResult<()> {
-    let (client, conn) =
-        tokio_postgres::connect(dsn, NoTls).await.map_err(|e| {
-            SourceError::Connect {
-                details: format!("complete-rows preflight: {e}").into(),
-            }
-        })?;
+    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+        crate::postgres::connect_error("complete-rows preflight", e)
+    })?;
     tokio::spawn(async move {
         let _ = conn.await;
     });

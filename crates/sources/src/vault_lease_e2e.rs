@@ -199,10 +199,10 @@ fn pg_env() -> Option<PgEnv> {
 /// non-auth transport failure.
 async fn pg_can_connect(env: &PgEnv, user: &str, pass: &str) -> Result<bool> {
     let dsn = format!(
-        "host={} port={} dbname={} user={} password={} connect_timeout=5",
+        "host={} port={} dbname={} user={} password={} connect_timeout=5 sslmode=disable",
         env.host, env.port, env.db, user, pass
     );
-    match tokio_postgres::connect(&dsn, tokio_postgres::NoTls).await {
+    match pg_tls::connect(&dsn).await {
         Ok((client, conn)) => {
             let jh = tokio::spawn(async move {
                 let _ = conn.await;

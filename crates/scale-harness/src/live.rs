@@ -303,7 +303,7 @@ async fn start_db(engine: Engine) -> Result<Db> {
 
 fn pg_dsn(port: u16) -> String {
     format!(
-        "host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres sslmode=disable"
     )
 }
 

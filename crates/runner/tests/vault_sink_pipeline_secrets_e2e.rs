@@ -53,7 +53,7 @@ fn spec(vault_addr: &str, token_path: &str) -> PipelineSpec {
         "spec": {
             "source": { "type": "postgres", "config": {
                 "id": "pg",
-                "dsn": "host=127.0.0.1 port=5432 dbname=db",
+                "dsn": "host=127.0.0.1 port=5432 dbname=db sslmode=disable",
                 "publication": "p",
                 "slot": "s",
                 "tables": ["public.t"]

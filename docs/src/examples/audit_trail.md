@@ -313,7 +313,7 @@ kafka-topics.sh --create \
 ### 1. Set Environment Variables
 
 ```bash
-export POSTGRES_DSN="postgres://user:password@localhost:5432/app"
+export POSTGRES_DSN="postgres://user:password@localhost:5432/app?sslmode=disable"
 export KAFKA_BROKERS="kafka1:9092,kafka2:9092,kafka3:9092"
 ```
 

@@ -230,10 +230,9 @@ impl PostgresSource {
         ctx: &RunCtx,
         tables: Vec<(String, String)>,
     ) -> SourceResult<Vec<PlanItem>> {
-        let (client, conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Other(e.into()))?;
+        let (client, conn) = pg_tls::connect(self.dsn.expose())
+            .await
+            .map_err(|e| SourceError::Other(e.into()))?;
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });

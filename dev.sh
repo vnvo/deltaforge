@@ -412,7 +412,7 @@ cmd_run_nats()      { echo "cargo run -p runner -- --config examples/dev.nats.ya
 cmd_run_envelopes() { echo "cargo run -p runner -- --config examples/dev.envelopes.yaml"; cargo run -p runner -- --config examples/dev.envelopes.yaml; }
 
 cmd_run_pg_storage() {
-  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw}"
+  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw sslmode=disable}"
   echo "cargo run -p runner -- --config examples/dev.yaml --storage-backend postgres --storage-dsn '$dsn'"
   cargo run -p runner -- --config examples/dev.yaml --storage-backend postgres --storage-dsn "$dsn"
 }
@@ -486,7 +486,7 @@ cmd_storage_pg_setup() {
 
 cmd_storage_pg_status() {
   require_svc postgres PostgreSQL
-  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw}"
+  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw sslmode=disable}"
   psql "$dsn" <<'SQL'
 SELECT 'df_kv'    as table, COUNT(*) as rows FROM df_kv    UNION ALL
 SELECT 'df_log',             COUNT(*)         FROM df_log   UNION ALL
@@ -503,7 +503,7 @@ SQL
 
 cmd_storage_pg_sh() {
   require_svc postgres PostgreSQL
-  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw}"
+  local dsn="${STORAGE_DSN:-host=localhost dbname=deltaforge_storage user=df password=dfpw sslmode=disable}"
   echo "psql $dsn"
   echo "Useful queries:"
   echo "  SELECT * FROM df_kv WHERE ns='checkpoints';"

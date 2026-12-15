@@ -1065,11 +1065,9 @@ async fn verify_live(
     use crate::incident_drafts::{
         publication_changed, publication_enforcement,
     };
-    let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .map_err(|e| deltaforge_core::SourceError::Connect {
-            details: format!("publication verification: {e}").into(),
-        })?;
+    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+        crate::postgres::connect_error("publication verification", e)
+    })?;
     let task = tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -1297,7 +1295,7 @@ pub mod fixtures {
 
 /// A connection for the administration commands (driven in the background).
 pub async fn connect(dsn: &str) -> Result<Client> {
-    let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("connect to the database")?;
     tokio::spawn(async move {

@@ -183,7 +183,7 @@ fn events_seen(pipeline: &str) -> f64 {
 
 async fn client(port: u16) -> tokio_postgres::Client {
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={DB}"
+        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={DB} sslmode=disable"
     );
     let (c, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
     tokio::spawn(async move {
@@ -212,7 +212,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
     let port = c.get_host_port_ipv4(5432).await.expect("pg port");
     sleep(Duration::from_secs(3)).await;
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
     );
     let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
     tokio::spawn(async move {
@@ -303,7 +303,7 @@ spec:
     type: postgres
     config:
       id: src-{name}
-      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={DB}"
+      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={DB} sslmode=disable"
       slot: slot_{name}
       publication: pub_{schema}
       tables: ["{schema}.*"]

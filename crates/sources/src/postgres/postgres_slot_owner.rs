@@ -18,7 +18,6 @@ use checkpoints::CheckpointStore;
 use deltaforge_core::SourceError;
 use pgwire_replication::Lsn;
 use serde::{Deserialize, Serialize};
-use tokio_postgres::NoTls;
 use tracing::{info, warn};
 
 /// Schema version of the persisted ownership record.
@@ -95,9 +94,7 @@ pub fn ownership_proven(
 }
 
 pub(super) async fn connect(dsn: &str) -> Result<tokio_postgres::Client> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
-        .await
-        .context("connect")?;
+    let (client, conn) = pg_tls::connect(dsn).await.context("connect")?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             warn!(error = %e, "slot-owner control connection error");
@@ -385,9 +382,9 @@ pub async fn prepare_snapshot_slot_anchor(
     backend: &storage::ArcStorageBackend,
     generation: u64,
 ) -> Result<Lsn, SourceError> {
-    let client = connect(dsn).await.map_err(|e| SourceError::Connect {
-        details: e.to_string().into(),
-    })?;
+    let client = connect(dsn)
+        .await
+        .map_err(|e| crate::postgres::connect_error_in("slot owner", e))?;
     let id = fetch_identity(&client).await.map_err(SourceError::Other)?;
 
     match slot_status(&client, slot)
@@ -502,9 +499,9 @@ pub async fn hold_snapshot_slot(
     chkpt: &Arc<dyn CheckpointStore>,
     floor: Lsn,
 ) -> Result<std::result::Result<Lsn, &'static str>, SourceError> {
-    let client = connect(dsn).await.map_err(|e| SourceError::Connect {
-        details: e.to_string().into(),
-    })?;
+    let client = connect(dsn)
+        .await
+        .map_err(|e| crate::postgres::connect_error_in("slot owner", e))?;
     let id = fetch_identity(&client).await.map_err(SourceError::Other)?;
     let row = client
         .query_opt(

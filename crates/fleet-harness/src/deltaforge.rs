@@ -64,7 +64,7 @@ pub fn render_spec(
         Dialect::Postgres => json!({"type": "postgres", "config": {
             "id": format!("src-{}", server.name),
             "dsn": format!(
-                "postgresql://{}:{}@{host}:{port}/{}",
+                "postgresql://{}:{}@{host}:{port}/{}?sslmode=disable",
                 d.cdc_user, d.cdc_password, cfg.topology.postgres_database
             ),
             "publication": publication_name(server),
@@ -348,7 +348,10 @@ pub(crate) mod tests {
         assert_eq!(source["type"], "postgres");
         let src = &source["config"];
         assert_eq!(src["id"], "src-pg-a1");
-        assert_eq!(src["dsn"], "postgresql://df:df@127.0.0.1:5432/fleet");
+        assert_eq!(
+            src["dsn"],
+            "postgresql://df:df@127.0.0.1:5432/fleet?sslmode=disable"
+        );
         assert_eq!(src["publication"], "df_pub_pg_a1");
         assert_eq!(src["slot"], "df_slot_pg_a1");
         assert_eq!(src["tables"][0], "cust_*.*");

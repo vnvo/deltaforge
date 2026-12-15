@@ -16,7 +16,6 @@ use testcontainers::{
 };
 use tokio::sync::OnceCell;
 use tokio::time::{Duration, sleep};
-use tokio_postgres::NoTls;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use mysql_async::{Opts, Pool as MySQLPool, prelude::Queryable};
@@ -314,25 +313,78 @@ pub const PG_CDC_PASS: &str = "dfpw";
 pub static PG_CONTAINER: OnceCell<(ContainerAsync<GenericImage>, u16)> =
     OnceCell::const_new();
 
+/// The shared container's TLS: a test CA and a server certificate for
+/// `127.0.0.1` and `localhost`; the CA file is what the helper DSNs trust.
+pub struct PgTestTls {
+    pub ca_file: String,
+    server_cert: String,
+    server_key: String,
+}
+
+static PG_TLS: std::sync::OnceLock<PgTestTls> = std::sync::OnceLock::new();
+
+pub fn pg_test_tls() -> &'static PgTestTls {
+    PG_TLS.get_or_init(|| {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair,
+        };
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name.push(DnType::CommonName, "df test CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let srv = CertificateParams::new(vec![
+            "127.0.0.1".to_string(),
+            "localhost".to_string(),
+        ])
+        .unwrap();
+        let srv_key = KeyPair::generate().unwrap();
+        let srv = srv.signed_by(&srv_key, &ca, &ca_key).unwrap();
+        let dir = std::env::temp_dir()
+            .join(format!("df-pg-test-tls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_file = dir.join("ca.pem");
+        std::fs::write(&ca_file, ca.pem()).unwrap();
+        PgTestTls {
+            ca_file: ca_file.display().to_string(),
+            server_cert: srv.pem(),
+            server_key: srv_key.serialize_pem(),
+        }
+    })
+}
+
 async fn pg_container_and_port() -> &'static (ContainerAsync<GenericImage>, u16)
 {
     PG_CONTAINER
         .get_or_init(|| async {
+            let tls = pg_test_tls();
+            // TLS on (the helper DSNs verify it); plaintext stays allowed
+            // for DSNs that say sslmode=disable. The server key must belong
+            // to postgres with mode 0600.
+            let start = "install -d -o postgres /tls && \
+                install -o postgres -m 600 /in/server.key /tls/server.key && \
+                install -o postgres -m 644 /in/server.pem /tls/server.pem && \
+                exec docker-entrypoint.sh postgres -c ssl=on \
+                -c ssl_cert_file=/tls/server.pem \
+                -c ssl_key_file=/tls/server.key \
+                -c wal_level=logical -c max_replication_slots=10 \
+                -c max_wal_senders=10";
             let img = GenericImage::new("postgres", "17")
                 .with_wait_for(WaitFor::message_on_stderr(
                     "database system is ready",
                 ))
+                .with_entrypoint("bash")
                 .with_env_var("POSTGRES_USER", PG_USER)
                 .with_env_var("POSTGRES_PASSWORD", PG_PASS)
-                .with_cmd(vec![
-                    "postgres",
-                    "-c",
-                    "wal_level=logical",
-                    "-c",
-                    "max_replication_slots=10",
-                    "-c",
-                    "max_wal_senders=10",
-                ]);
+                .with_cmd(vec!["-c", start])
+                .with_copy_to(
+                    "/in/server.pem",
+                    tls.server_cert.clone().into_bytes(),
+                )
+                .with_copy_to(
+                    "/in/server.key",
+                    tls.server_key.clone().into_bytes(),
+                );
             // No fixed port — let Docker assign one to avoid conflicts.
             let c = img.gate_owned().start().await.expect("start postgres");
             let port = c.get_host_port_ipv4(5432).await.expect("get pg port");
@@ -353,8 +405,7 @@ pub async fn pg_port() -> u16 {
 
 async fn pg_setup_cdc_user(port: u16) -> Result<()> {
     let (client, conn) =
-        tokio_postgres::connect(&pg_admin_dsn_on("postgres", port), NoTls)
-            .await?;
+        pg_tls::connect(&pg_admin_dsn_on("postgres", port)).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -377,13 +428,17 @@ async fn pg_setup_cdc_user(port: u16) -> Result<()> {
 /// DSN helpers — async variants resolve the dynamic port from the container.
 fn pg_admin_dsn_on(dbname: &str, port: u16) -> String {
     format!(
-        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={dbname}"
+        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={dbname} \
+         sslmode=verify-full sslrootcert={}",
+        pg_test_tls().ca_file
     )
 }
 
 fn pg_cdc_dsn_on(dbname: &str, port: u16) -> String {
     format!(
-        "host=127.0.0.1 port={port} user={PG_CDC_USER} password={PG_CDC_PASS} dbname={dbname}"
+        "host=127.0.0.1 port={port} user={PG_CDC_USER} password={PG_CDC_PASS} dbname={dbname} \
+         sslmode=verify-full sslrootcert={}",
+        pg_test_tls().ca_file
     )
 }
 
@@ -408,7 +463,7 @@ pub async fn pg_create_db(
     let db = format!("df_test_{prefix}_{}", rand_suffix());
 
     let (admin, conn) =
-        tokio_postgres::connect(&pg_admin_dsn("postgres").await, NoTls).await?;
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -423,8 +478,7 @@ pub async fn pg_create_db(
         )
         .await?;
 
-    let (client, conn) =
-        tokio_postgres::connect(&pg_admin_dsn(&db).await, NoTls).await?;
+    let (client, conn) = pg_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -450,7 +504,7 @@ pub async fn pg_setup(
 /// Drop a test database (best-effort, WITH FORCE).
 pub async fn pg_drop_db(db: &str) {
     if let Ok((admin, conn)) =
-        tokio_postgres::connect(&pg_admin_dsn("postgres").await, NoTls).await
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await
     {
         tokio::spawn(async move {
             conn.await.ok();

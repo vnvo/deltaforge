@@ -12,7 +12,6 @@ use gate_ownership::GateOwned;
 use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
-use tokio_postgres::NoTls;
 
 const MAJORS: [&str; 5] = ["14", "15", "16", "17", "18"];
 
@@ -117,10 +116,10 @@ async fn prove(major: &str) -> Result<()> {
         .with_context(|| format!("start postgres:{major}"))?;
     let port = container.get_host_port_ipv4(5432).await?;
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres sslmode=disable"
     );
     let (c, conn) = loop {
-        match tokio_postgres::connect(&dsn, NoTls).await {
+        match pg_tls::connect(&dsn).await {
             Ok(x) => break x,
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await

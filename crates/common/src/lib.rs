@@ -65,8 +65,8 @@ pub use routing::{
 // =============================================================================
 
 pub use dsn::{
-    DsnComponents, extract_host_from_url, redact_auth_token, redact_dsn,
-    redact_keyvalue_password, redact_url_password,
+    DsnComponents, PgSsl, PgSslMode, extract_host_from_url, redact_auth_token,
+    redact_dsn, redact_keyvalue_password, redact_url_password, split_pg_ssl,
 };
 
 // =============================================================================

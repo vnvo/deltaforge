@@ -50,6 +50,9 @@
 # Configuration (its own tests run in the workspace step).
 ^crates/deltaforge-config/(src/|Cargo\.toml$)                ^sources/source_credentials$|^runner/(preflight_e2e|store_gate_cli|store_gate_pg_cli)$
 
+# PostgreSQL client TLS: every PostgreSQL connection (sources, state store).
+^crates/pg-tls/(src/|tests/|Cargo\.toml$)                    ^pg-tls/|^sources/(postgres_|pg_|lib-pg$)|^storage/|^runner/(replay_pg_integration|store_gate_pg_cli)$
+
 # Storage.
 ^crates/storage/(src/|Cargo\.toml$)                          ^storage/|^sources/lib-pg$|^runner/(replay_pg_integration|store_gate_cli|store_gate_pg_cli)$
 

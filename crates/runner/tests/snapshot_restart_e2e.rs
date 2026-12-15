@@ -264,7 +264,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
     sleep(Duration::from_secs(3)).await;
     let (pg, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
         ),
         NoTls,
     )
@@ -292,7 +292,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
 async fn pg_insert(port: u16, id: i64) {
     let (pg, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
         ),
         NoTls,
     )
@@ -326,7 +326,7 @@ spec:
     type: postgres
     config:
       id: pg-src
-      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
       slot: snap_slot
       publication: snap_pub
       tables: [public.orders]
@@ -744,7 +744,7 @@ async fn postgres_store() -> (ContainerAsync<GenericImage>, ArcStorageBackend) {
     let port = c.get_host_port_ipv4(5432).await.expect("store port");
     sleep(Duration::from_secs(3)).await;
     let backend = storage::PostgresStorageBackend::connect(&format!(
-        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
     ))
     .await
     .unwrap();
@@ -857,7 +857,7 @@ spec:
     type: postgres
     config:
       id: pg-src
-      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
       slot: snap_slot
       publication: snap_pub
       tables: [public.orders]
@@ -1305,7 +1305,7 @@ async fn a_lost_slot_blocks_the_generation() -> Result<()> {
     reached.notified().await;
     let (pg, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
         ),
         NoTls,
     )
@@ -1383,7 +1383,7 @@ async fn a_purged_anchor_binlog_blocks_the_generation() -> Result<()> {
 async fn pg_admin(port: u16) -> tokio_postgres::Client {
     let (pg, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
         ),
         NoTls,
     )
@@ -2536,7 +2536,7 @@ fn cdc_spec(
             r#"    type: postgres
     config:
       id: pg-src
-      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
       slot: snap_slot
       publication: snap_pub
       tables: [public.orders]"#

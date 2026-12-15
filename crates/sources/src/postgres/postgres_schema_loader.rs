@@ -15,7 +15,6 @@ use schema_registry::SourceSchema;
 use storage::DurableSchemaRegistry;
 use storage::adapters::LineageDescriptor;
 use tokio::sync::RwLock;
-use tokio_postgres::NoTls;
 use tracing::{debug, info, warn};
 
 use deltaforge_core::op_trace::LongOp;
@@ -274,10 +273,9 @@ impl PostgresSchemaLoader {
 
     /// Get a database connection.
     async fn connect(&self) -> SourceResult<tokio_postgres::Client> {
-        let (client, conn) = tokio_postgres::connect(self.dsn.expose(), NoTls)
-            .await
-            .map_err(|e| SourceError::Connect {
-                details: format!("postgres connect: {}", e).into(),
+        let (client, conn) =
+            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                crate::postgres::connect_error("postgres connect", e)
             })?;
 
         tokio::spawn(async move {
@@ -1162,7 +1160,7 @@ mod tests {
 
         fn loader(scope: &SharedRegistryScope) -> PostgresSchemaLoader {
             PostgresSchemaLoader::new(
-                "host=127.0.0.1 port=1 user=none dbname=none",
+                "host=127.0.0.1 port=1 user=none dbname=none sslmode=disable",
                 DurableSchemaRegistry::for_testing(),
                 "acme",
                 "orders_pipeline",

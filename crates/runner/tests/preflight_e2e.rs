@@ -51,7 +51,7 @@ async fn start_pg() -> (ContainerAsync<GenericImage>, u16) {
 
 fn pg_dsn(port: u16) -> String {
     format!(
-        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres sslmode=disable"
     )
 }
 
@@ -76,7 +76,7 @@ spec:
     type: postgres
     config:
       id: {SOURCE_ID}
-      dsn: "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres"
+      dsn: "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres sslmode=disable"
       slot: {SLOT}
       publication: df_pf_pub
       tables:
@@ -264,7 +264,7 @@ spec:
     type: postgres
     config:
       id: s
-      dsn: "host=127.0.0.1 port=59999 user=none dbname=none connect_timeout=1"
+      dsn: "host=127.0.0.1 port=59999 user=none dbname=none connect_timeout=1 sslmode=disable"
       slot: s_slot
       publication: s_pub
       tables:

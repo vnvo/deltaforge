@@ -679,6 +679,27 @@ async fn postgres_cdc_basic_events() -> Result<()> {
         info!("✓ DELETE event payload verified");
     }
 
+    // The source's sessions, its replication stream among them, are
+    // encrypted (the helper DSN is verify-full against the test CA).
+    let plain: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity a JOIN pg_stat_ssl s \
+             USING (pid) WHERE a.usename = $1 AND NOT s.ssl",
+            &[&PG_CDC_USER],
+        )
+        .await?
+        .get(0);
+    assert_eq!(plain, 0, "a plaintext source session");
+    let streams: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_stat_replication r JOIN pg_stat_ssl s \
+             USING (pid) WHERE r.usename = $1 AND s.ssl",
+            &[&PG_CDC_USER],
+        )
+        .await?
+        .get(0);
+    assert!(streams > 0, "the replication stream is not encrypted");
+
     handle.stop();
     handle.join().await.ok();
     cleanup_repl(&client, "pub_basic", "slot_basic").await;
@@ -2217,7 +2238,7 @@ async fn postgres_cdc_auth_failure() -> Result<()> {
 
     // Use wrong password
     let bad_dsn = format!(
-        "postgres://{}:WRONG_PASSWORD@127.0.0.1:{}/{db}",
+        "postgres://{}:WRONG_PASSWORD@127.0.0.1:{}/{db}?sslmode=disable",
         PG_CDC_USER,
         pg_port().await
     );
@@ -2254,6 +2275,69 @@ async fn postgres_cdc_auth_failure() -> Result<()> {
     }
 
     cleanup_repl(&client, "pub_auth", "slot_auth").await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
+/// A server certificate the source does not trust stops it at once with a
+/// TLS error: a configuration or identity problem, never retried.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn postgres_cdc_untrusted_server_certificate_stops_the_source()
+-> Result<()> {
+    let (db, client) = pg_setup("tls_untrusted").await?;
+    client
+        .execute("CREATE TABLE orders (id INT PRIMARY KEY)", &[])
+        .await?;
+    client
+        .execute(&format!("GRANT SELECT ON orders TO {PG_CDC_USER}"), &[])
+        .await?;
+    create_pub_slot(&client, "pub_tls", "slot_tls", &["orders"]).await?;
+
+    // Another CA than the one that signed the server's certificate.
+    let other = {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let mut p = CertificateParams::new(Vec::<String>::new())?;
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = p.self_signed(&KeyPair::generate()?)?;
+        let path = std::env::temp_dir()
+            .join(format!("df-other-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, ca.pem())?;
+        path.display().to_string()
+    };
+    let mut src = make_source(
+        "tls-untrusted",
+        &db,
+        "slot_tls",
+        "pub_tls",
+        vec!["public.orders".into()],
+        AllowList::default(),
+    )
+    .await;
+    src.dsn = pg_cdc_dsn(&db)
+        .await
+        .replace(&test_common::pg_test_tls().ca_file, &other)
+        .into();
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, _rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, ckpt).await;
+
+    let result = timeout(Duration::from_secs(30), handle.join)
+        .await
+        .expect("a TLS failure stops the source, it is not retried")
+        .expect("the source task ends");
+    match result {
+        Err(deltaforge_core::SourceError::Incompatible { details }) => {
+            assert!(details.contains("TLS"), "{details}");
+            assert!(
+                details.to_lowercase().contains("unknown"),
+                "names the untrusted issuer: {details}"
+            );
+        }
+        other => panic!("expected a TLS incompatibility, got {other:?}"),
+    }
+
+    cleanup_repl(&client, "pub_tls", "slot_tls").await;
     pg_drop_db(&db).await;
     Ok(())
 }
@@ -2385,11 +2469,8 @@ async fn postgres_cdc_publication_missing_then_created() -> Result<()> {
     let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
     // A separate superuser session on another database: reads statistics
     // and slot state without adding sessions to the test database.
-    let (admin, admin_conn) = tokio_postgres::connect(
-        &pg_admin_dsn("postgres").await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (admin, admin_conn) =
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2426,11 +2507,8 @@ async fn postgres_cdc_publication_missing_then_created() -> Result<()> {
     // to wait for it to reach a consistent point. While it waits the slot is
     // already `active`: the readiness condition this test used to rely on,
     // under which a row is written but never decoded.
-    let (blocker, blocker_conn) = tokio_postgres::connect(
-        &pg_admin_dsn(&db).await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (blocker, blocker_conn) =
+        pg_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         blocker_conn.await.ok();
     });
@@ -2585,11 +2663,8 @@ async fn pg_idle_acknowledgement_reaches_the_slot_promptly() -> Result<()> {
         &["orders"],
     )
     .await?;
-    let (admin, admin_conn) = tokio_postgres::connect(
-        &pg_admin_dsn("postgres").await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (admin, admin_conn) =
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2723,11 +2798,8 @@ async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
         &["orders"],
     )
     .await?;
-    let (admin, admin_conn) = tokio_postgres::connect(
-        &pg_admin_dsn("postgres").await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (admin, admin_conn) =
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2783,11 +2855,8 @@ async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
     ckpt.put_raw(&src.id, commit.as_bytes()).await?;
 
     // A captured transaction opened now stays open across the idle period.
-    let (open_tx, open_conn) = tokio_postgres::connect(
-        &pg_admin_dsn(&db).await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (open_tx, open_conn) =
+        pg_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         open_conn.await.ok();
     });
@@ -3366,11 +3435,8 @@ async fn pg_reconnect_revalidates_complete_rows() -> Result<()> {
     // The stream drops; while it is down the identity drops to DEFAULT and
     // a row is updated. The reconnected session's Relation message is
     // revalidated: the source stops before that row.
-    let (admin, admin_conn) = tokio_postgres::connect(
-        &pg_admin_dsn("postgres").await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (admin, admin_conn) =
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -3421,11 +3487,8 @@ async fn pg_full_identity_reconstructs_after_a_reconnect() -> Result<()> {
         .await?
         .get(0);
 
-    let (admin, admin_conn) = tokio_postgres::connect(
-        &pg_admin_dsn("postgres").await,
-        tokio_postgres::NoTls,
-    )
-    .await?;
+    let (admin, admin_conn) =
+        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -3565,7 +3628,7 @@ async fn postgres_cdc_connection_refused() -> Result<()> {
     let _ = pg_get_container().await;
 
     let bad_dsn = format!(
-        "postgres://{}:{}@127.0.0.1:59999/testdb",
+        "postgres://{}:{}@127.0.0.1:59999/testdb?sslmode=disable",
         PG_CDC_USER,
         test_common::PG_CDC_PASS
     );
@@ -6452,11 +6515,8 @@ mod event_schema_identity {
 
         /// From another database: a session cannot refuse its own.
         async fn allow_connections(&self, allow: bool) -> Result<()> {
-            let (other, conn) = tokio_postgres::connect(
-                &pg_admin_dsn("postgres").await,
-                tokio_postgres::NoTls,
-            )
-            .await?;
+            let (other, conn) =
+                pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
             tokio::spawn(conn);
             other
                 .batch_execute(&format!(

@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use storage::adapters::SchemaKey;
 use storage::{ArcStorageBackend, LogTruncateRequest};
-use tokio_postgres::NoTls;
 use tracing::{debug, warn};
 
 use super::postgres_helpers::StreamToken;
@@ -335,6 +334,11 @@ pub(crate) struct CatalogSession {
 }
 
 impl CatalogSession {
+    /// The TLS connector of its DSN (a cancel request needs it too).
+    fn tls(&self) -> pg_tls::MakePgTls {
+        pg_tls::MakePgTls::from_dsn(self.dsn.expose()).1
+    }
+
     pub(crate) fn new(dsn: crate::credentials::ProtectedDsn) -> Self {
         Self {
             dsn,
@@ -384,11 +388,9 @@ impl CatalogSession {
     async fn client(&mut self) -> SourceResult<&tokio_postgres::Client> {
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
             let (client, conn) =
-                tokio_postgres::connect(self.dsn.expose(), NoTls)
-                    .await
-                    .map_err(|e| SourceError::Connect {
-                        details: format!("catalog session: {e}").into(),
-                    })?;
+                pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                    crate::postgres::connect_error("catalog session", e)
+                })?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -732,11 +734,12 @@ async fn capture_once(
     table: &str,
 ) -> SourceResult<Result<Read, &'static str>> {
     let statement = session.statement(PROOF_SQL).await?;
+    let tls = session.tls();
     let client = session.client().await?;
     // Dropping this future (cancellation) while the server still waits for
     // the lock or runs the read sends a cancel request, so the backend
     // releases everything at once instead of at its timeout.
-    let mut cancel = CancelOnDrop(Some(client.cancel_token()));
+    let mut cancel = CancelOnDrop(Some((client.cancel_token(), tls)));
     let begin = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
          SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'; \
@@ -755,15 +758,15 @@ async fn capture_once(
 }
 
 /// Sends a cancel request when dropped armed.
-struct CancelOnDrop(Option<tokio_postgres::CancelToken>);
+struct CancelOnDrop(Option<(tokio_postgres::CancelToken, pg_tls::MakePgTls)>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        if let Some(t) = self.0.take()
+        if let Some((t, tls)) = self.0.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn(async move {
-                let _ = t.cancel_query(NoTls).await;
+                let _ = t.cancel_query(tls).await;
             });
         }
     }
@@ -879,6 +882,7 @@ async fn capture_batch_once(
     tables: &[(String, String)],
 ) -> SourceResult<Result<Vec<Read>, &'static str>> {
     let statement = session.statement(PROOF_BATCH_SQL).await?;
+    let tls = session.tls();
     let client = session.client().await?;
     let schemas: Vec<&str> = tables.iter().map(|(s, _)| s.as_str()).collect();
     let names: Vec<&str> = tables.iter().map(|(_, t)| t.as_str()).collect();
@@ -893,7 +897,7 @@ async fn capture_batch_once(
         existing.iter().filter_map(|i| tables.get(*i)).collect();
     locked.sort();
     locked.dedup();
-    let mut cancel = CancelOnDrop(Some(client.cancel_token()));
+    let mut cancel = CancelOnDrop(Some((client.cancel_token(), tls)));
     let mut begin = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; \
          SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'; \
@@ -1309,10 +1313,7 @@ mod live {
                 .expect("start postgres");
             let port = c.get_host_port_ipv4(5432).await.unwrap();
             for _ in 0..60 {
-                if tokio_postgres::connect(&dsn(port, "postgres"), NoTls)
-                    .await
-                    .is_ok()
-                {
+                if pg_tls::connect(&dsn(port, "postgres")).await.is_ok() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1326,14 +1327,12 @@ mod live {
 
     fn dsn(port: u16, db: &str) -> String {
         format!(
-            "host=127.0.0.1 port={port} user=postgres password=pw dbname={db}"
+            "host=127.0.0.1 port={port} user=postgres password=pw dbname={db} sslmode=disable"
         )
     }
 
     async fn connect(port: u16, db: &str) -> tokio_postgres::Client {
-        let (c, conn) = tokio_postgres::connect(&dsn(port, db), NoTls)
-            .await
-            .unwrap();
+        let (c, conn) = pg_tls::connect(&dsn(port, db)).await.unwrap();
         tokio::spawn(async move {
             let _ = conn.await;
         });

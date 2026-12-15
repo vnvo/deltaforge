@@ -1049,7 +1049,7 @@ impl Infra {
     async fn pg_dsn(&self) -> String {
         let port = self.pg.get_host_port_ipv4(5432).await.unwrap();
         format!(
-            "host=127.0.0.1 port={port} user=postgres password={PW} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PW} dbname=postgres sslmode=disable"
         )
     }
 
@@ -1057,7 +1057,7 @@ impl Infra {
         let c = self.state.as_ref()?;
         let port = c.get_host_port_ipv4(5432).await.ok()?;
         Some(format!(
-            "host=127.0.0.1 port={port} user=postgres password={PW} dbname={db}"
+            "host=127.0.0.1 port={port} user=postgres password={PW} dbname={db} sslmode=disable"
         ))
     }
 

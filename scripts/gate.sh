@@ -508,7 +508,7 @@ serial_lane() {
       done
       sleep 2
       while read -r name args; do
-        DELTAFORGE_IT_PG_DSN="host=127.0.0.1 port=$port user=postgres password=pg dbname=postgres" \
+        DELTAFORGE_IT_PG_DSN="host=127.0.0.1 port=$port user=postgres password=pg dbname=postgres sslmode=disable" \
           suite "$name" $args
       done < <(lane serial-pg)
       docker rm -f -v "$pg" >/dev/null 2>&1

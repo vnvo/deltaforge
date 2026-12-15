@@ -95,7 +95,7 @@ SELECT * FROM pg_publication_tables WHERE pubname = 'users_pub';
 ### 1. Set Environment Variables
 
 ```bash
-export POSTGRES_DSN="postgres://user:password@localhost:5432/mydb"
+export POSTGRES_DSN="postgres://user:password@localhost:5432/mydb?sslmode=disable"
 export NATS_URL="nats://localhost:4222"
 ```
 

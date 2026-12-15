@@ -30,6 +30,7 @@ checkpoints = { path = "../checkpoints" }
 schema-registry = { path = "../schema-registry" }
 storage ={ path = "../storage"}
 common = { path = "../common" }
+pg-tls = { path = "../pg-tls" }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -58,6 +59,8 @@ storage = { path = "../storage", features = ["testing"] }
 ctor = "0.6"
 metrics-util = "0.19"
 testcontainers = "0.25"
+# The shared PostgreSQL test container serves TLS with a generated CA.
+rcgen = "0.13"
 # The window memory test measures its peak allocation with jemalloc.
 tikv-jemallocator = "0.6"
 tikv-jemalloc-sys = { version = "0.6", features = ["stats"] }

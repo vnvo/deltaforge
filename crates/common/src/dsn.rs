@@ -994,3 +994,225 @@ mod tests {
         }
     }
 }
+
+// =============================================================================
+// PostgreSQL TLS settings
+// =============================================================================
+
+/// How a PostgreSQL connection uses TLS (the libpq `sslmode` values this
+/// product accepts). There is no `prefer` or `allow`: a connection is
+/// encrypted as configured or refused, never silently in plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSslMode {
+    /// Plaintext; a server that requires TLS refuses the connection.
+    Disable,
+    /// Encrypted, the server certificate not verified.
+    Require,
+    /// Encrypted, the certificate chain verified, not the host name.
+    VerifyCa,
+    /// Encrypted, the chain and the host name verified (the default).
+    VerifyFull,
+}
+
+impl PgSslMode {
+    /// Whether the connection is encrypted.
+    pub fn encrypts(self) -> bool {
+        self != Self::Disable
+    }
+
+    /// The libpq name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disable => "disable",
+            Self::Require => "require",
+            Self::VerifyCa => "verify-ca",
+            Self::VerifyFull => "verify-full",
+        }
+    }
+}
+
+/// The TLS settings of a PostgreSQL DSN: `sslmode` (default `verify-full`),
+/// `sslrootcert`, `sslcert` and `sslkey` (PEM file paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgSsl {
+    pub mode: PgSslMode,
+    /// Trusted CA certificates; `None`: the public (Mozilla) roots.
+    pub root_cert: Option<String>,
+    /// A client certificate chain, with its key (both or neither).
+    pub cert: Option<String>,
+    pub key: Option<String>,
+}
+
+const PG_SSL_KEYS: [&str; 4] = ["sslmode", "sslrootcert", "sslcert", "sslkey"];
+
+/// Split a PostgreSQL DSN (URL or libpq `key=value`) into its TLS settings and
+/// the DSN without them, with `sslmode` set to the value `tokio_postgres`
+/// understands (`disable`, or `require` with verification left to the TLS
+/// connector). Refuses `prefer`, `allow`, an unknown mode, a lone
+/// `sslcert`/`sslkey`, and certificate files with `sslmode=disable`.
+pub fn split_pg_ssl(dsn: &str) -> Result<(String, PgSsl), String> {
+    let trimmed = dsn.trim_start();
+    let is_url = trimmed.starts_with("postgres://")
+        || trimmed.starts_with("postgresql://");
+    let mut found: Vec<(String, String)> = Vec::new();
+    let rest = if is_url {
+        let mut url = Url::parse(trimmed).map_err(|e| e.to_string())?;
+        let mut kept: Vec<(String, String)> = Vec::new();
+        for (k, v) in url.query_pairs() {
+            if PG_SSL_KEYS.contains(&k.as_ref()) {
+                found.push((k.into_owned(), v.into_owned()));
+            } else {
+                kept.push((k.into_owned(), v.into_owned()));
+            }
+        }
+        url.set_query(None);
+        let ssl = pg_ssl(&found)?;
+        kept.push(("sslmode".into(), wire_mode(ssl.mode).into()));
+        url.query_pairs_mut().extend_pairs(kept);
+        return Ok((url.to_string(), ssl));
+    } else {
+        let pairs = tokenize_libpq(dsn)
+            .map_err(|_| "malformed libpq key=value DSN".to_string())?;
+        let mut kept = Vec::with_capacity(pairs.len() + 1);
+        for (k, v) in pairs {
+            if PG_SSL_KEYS.contains(&k.to_lowercase().as_str()) {
+                found.push((k.to_lowercase(), v));
+            } else {
+                kept.push(format!("{k}={}", quote_libpq_if_needed(&v)));
+            }
+        }
+        kept
+    };
+    let ssl = pg_ssl(&found)?;
+    let mut out = rest;
+    out.push(format!("sslmode={}", wire_mode(ssl.mode)));
+    Ok((out.join(" "), ssl))
+}
+
+fn wire_mode(mode: PgSslMode) -> &'static str {
+    if mode.encrypts() {
+        "require"
+    } else {
+        "disable"
+    }
+}
+
+fn pg_ssl(found: &[(String, String)]) -> Result<PgSsl, String> {
+    let get = |key: &str| {
+        found
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let mode = match get("sslmode").as_deref() {
+        None | Some("verify-full") => PgSslMode::VerifyFull,
+        Some("verify-ca") => PgSslMode::VerifyCa,
+        Some("require") => PgSslMode::Require,
+        Some("disable") => PgSslMode::Disable,
+        Some(m @ ("prefer" | "allow")) => {
+            return Err(format!(
+                "sslmode={m} is not supported: it falls back to plaintext \
+                 silently; use disable, require, verify-ca or verify-full"
+            ));
+        }
+        Some(m) => {
+            return Err(format!(
+                "invalid sslmode '{m}': use disable, require, verify-ca or \
+                 verify-full"
+            ));
+        }
+    };
+    let ssl = PgSsl {
+        mode,
+        root_cert: get("sslrootcert"),
+        cert: get("sslcert"),
+        key: get("sslkey"),
+    };
+    if ssl.cert.is_some() != ssl.key.is_some() {
+        return Err("sslcert and sslkey must be set together".into());
+    }
+    if !mode.encrypts() && (ssl.root_cert.is_some() || ssl.cert.is_some()) {
+        return Err(
+            "sslrootcert, sslcert and sslkey need an encrypting sslmode, \
+             not disable"
+                .into(),
+        );
+    }
+    Ok(ssl)
+}
+
+#[cfg(test)]
+mod pg_ssl_tests {
+    use super::*;
+
+    #[test]
+    fn a_dsn_without_sslmode_is_verify_full() {
+        let (dsn, ssl) =
+            split_pg_ssl("host=db user=df password='a b' dbname=x").unwrap();
+        assert_eq!(ssl.mode, PgSslMode::VerifyFull);
+        assert_eq!(ssl.root_cert, None);
+        assert_eq!(
+            dsn,
+            "host=db user=df password='a b' dbname=x sslmode=require"
+        );
+    }
+
+    #[test]
+    fn libpq_settings_are_taken_out() {
+        let (dsn, ssl) = split_pg_ssl(
+            "host=db sslmode=verify-ca sslrootcert=/c/ca.pem \
+             sslcert=/c/df.pem sslkey=/c/df.key dbname=x",
+        )
+        .unwrap();
+        assert_eq!(dsn, "host=db dbname=x sslmode=require");
+        assert_eq!(
+            ssl,
+            PgSsl {
+                mode: PgSslMode::VerifyCa,
+                root_cert: Some("/c/ca.pem".into()),
+                cert: Some("/c/df.pem".into()),
+                key: Some("/c/df.key".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn url_settings_are_taken_out() {
+        let (dsn, ssl) = split_pg_ssl(
+            "postgres://df:p%40ss@db:5433/x?application_name=a&sslmode=disable",
+        )
+        .unwrap();
+        assert_eq!(ssl.mode, PgSslMode::Disable);
+        assert_eq!(
+            dsn,
+            "postgres://df:p%40ss@db:5433/x?application_name=a&sslmode=disable"
+        );
+        let (dsn, ssl) =
+            split_pg_ssl("postgresql://df@db/x?sslrootcert=%2Fc%2Fca.pem")
+                .unwrap();
+        assert_eq!(ssl.mode, PgSslMode::VerifyFull);
+        assert_eq!(ssl.root_cert.as_deref(), Some("/c/ca.pem"));
+        assert_eq!(dsn, "postgresql://df@db/x?sslmode=require");
+    }
+
+    #[test]
+    fn fallback_and_unknown_modes_are_refused() {
+        for m in ["prefer", "allow", "verify_full", "on"] {
+            let e = split_pg_ssl(&format!("host=db sslmode={m}")).unwrap_err();
+            assert!(e.contains(m), "{e}");
+        }
+        assert!(split_pg_ssl("postgres://db/x?sslmode=prefer").is_err());
+    }
+
+    #[test]
+    fn inconsistent_files_are_refused() {
+        assert!(split_pg_ssl("host=db sslcert=/c/df.pem").is_err());
+        assert!(split_pg_ssl("host=db sslkey=/c/df.key").is_err());
+        assert!(
+            split_pg_ssl("host=db sslmode=disable sslrootcert=/c/ca.pem")
+                .is_err()
+        );
+    }
+}
