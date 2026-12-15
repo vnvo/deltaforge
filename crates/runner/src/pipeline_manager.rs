@@ -919,9 +919,17 @@ impl PipelineRuntime {
         self.sources.first().and_then(|s| s.boundary.get().cloned())
     }
 
+    /// Whether a task of this run (its coordinator or a source) has not
+    /// ended yet.
+    fn tasks_running(&self) -> bool {
+        self.join.as_ref().is_some_and(|j| !j.is_finished())
+            || self.sources.iter().any(|s| !s.join.is_finished())
+    }
+
     /// The status reported by the API: `failed` wins; an operator intent to
     /// run is `starting` until the current run publishes its capture
-    /// boundary, then `running`.
+    /// boundary, then `running`; a stop is `stopping` until the run's tasks
+    /// have ended (the last checkpoint commit included), then `stopped`.
     pub(crate) fn status_str(&self) -> &'static str {
         if self.is_failed() {
             "failed"
@@ -929,6 +937,9 @@ impl PipelineRuntime {
             && self.capture_start().is_none()
         {
             "starting"
+        } else if self.status == PipelineStatus::Stopped && self.tasks_running()
+        {
+            "stopping"
         } else {
             self.status.as_str()
         }
@@ -5300,6 +5311,34 @@ spec:
             .await,
             Err(PipelineAPIError::Conflict(_))
         ));
+    }
+
+    /// An interactive stop returns before the pipeline's tasks end (the
+    /// coordinator may still commit its last checkpoint): the pipeline is
+    /// `stopping` until they have, then `stopped`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_pipeline_is_stopping_until_its_tasks_end() {
+        let mgr = PipelineManager::for_testing();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let join: JoinHandle<Result<()>> = tokio::spawn(async move {
+            let _ = finished.await;
+            Ok(())
+        });
+        let mut rt = bare_runtime(spec_dead("ps"), Some(join));
+        rt.status = PipelineStatus::Running;
+        mgr.pipelines.write().insert("ps".into(), rt);
+
+        let info = mgr.stop("ps").await.expect("stop succeeds");
+        assert_eq!(info.status, "stopping");
+        assert_eq!(mgr.pipelines.read()["ps"].info().status, "stopping");
+
+        finish.send(()).unwrap();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while mgr.pipelines.read()["ps"].info().status != "stopped" {
+            assert!(tokio::time::Instant::now() < deadline, "never stopped");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     // ── Blocker 1: resume awaits stopped tasks before respawning ──
