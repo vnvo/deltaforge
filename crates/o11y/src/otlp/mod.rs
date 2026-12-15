@@ -497,13 +497,19 @@ pub fn install_traces(
     cfg: &Config,
     ratio: f64,
     queue: usize,
+    slow: std::time::Duration,
 ) -> Result<(), String> {
     let provider = start_traces(cfg, ratio, queue)?;
-    trace::install(provider, &service_version(cfg))?;
+    trace::install(
+        provider,
+        &service_version(cfg),
+        trace::OpPolicy { ratio, slow },
+    )?;
     tracing::info!(
         endpoint = %cfg.endpoint,
         protocol = ?cfg.protocol,
         batch_ratio = ratio,
+        slow_ms = slow.as_millis() as u64,
         "OTLP trace export enabled"
     );
     Ok(())

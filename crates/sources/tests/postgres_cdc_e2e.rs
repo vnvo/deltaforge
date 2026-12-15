@@ -6220,6 +6220,8 @@ mod event_schema_identity {
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
         let _metrics = metrics::set_default_local_recorder(&recorder);
+        test_common::record_ops();
+        let since = std::time::SystemTime::now();
         let ddl = tables_ddl(20);
         let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
         let es = Es::new("eswin", &ddl).await?.with_tables(&["public.w*"]);
@@ -6249,6 +6251,23 @@ mod event_schema_identity {
                 m.phases
             );
         }
+        // The window is one trace, its phases its children in order.
+        let traced = test_common::ops(
+            deltaforge_core::op_trace::CATALOG_ACTIVATION,
+            since,
+        );
+        assert_eq!(traced.len(), 1, "{traced:#?}");
+        let f = &traced[0];
+        assert_eq!(f.root.error, None);
+        let names: Vec<_> = f.children.iter().map(|c| c.name).collect();
+        assert_eq!(names, WINDOW_PHASES, "{f:#?}");
+        for pair in f.children.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "{f:#?}");
+        }
+        assert_eq!(
+            test_common::op_attr(&f.root, "deltaforge.tables"),
+            Some(&deltaforge_core::op_trace::Value::Int(20))
+        );
         for i in [1, 20] {
             let t = format!("w{i}");
             assert_eq!(es.stream_of(BINDING_NS, &t).await?.len(), 1, "{t}");

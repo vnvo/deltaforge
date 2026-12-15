@@ -323,6 +323,62 @@ async fn an_online_snapshot_never_goes_back_and_ends_at_the_source_state()
     Ok(())
 }
 
+/// Each table's snapshot is one trace, at either strategy: the table, and
+/// each chunk read as its child.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn snapshot_tables_are_traced() -> Result<()> {
+    let _server = SERVER.read().await;
+    test_common::record_ops();
+    for (id, strategy, cfg) in [
+        (
+            "traced-pit",
+            "point_in_time",
+            SnapshotCfg {
+                strategy: SnapshotStrategy::PointInTime,
+                ..online_cfg(100)
+            },
+        ),
+        ("traced-online", "online", online_cfg(100)),
+    ] {
+        let since = std::time::SystemTime::now();
+        let (db, pool, _) = mysql_setup(&id.replace('-', "_")).await?;
+        let mut conn = pool.get_conn().await?;
+        conn.query_drop(format!(
+            "CREATE TABLE {db}.t (id BIGINT PRIMARY KEY, v BIGINT NOT NULL)"
+        ))
+        .await?;
+        seed(&mut conn, &db, 250).await?;
+        let backend = test_common::make_storage_backend().await;
+        let src = source(backend.clone(), id, &db, &["t"], cfg).await;
+        let ckpt: Arc<dyn CheckpointStore> =
+            Arc::new(MemCheckpointStore::new()?);
+        let (tx, mut rx) = acked_channel(&src, &ckpt, &src.id, 4096);
+        let handle = src.run(tx, Arc::clone(&ckpt)).await;
+        let mut model = Model::default();
+        let ran = run_to_source_state(
+            &mut rx, &mut model, &backend, &src.id, &pool, &db, None,
+        )
+        .await;
+        handle.stop();
+        let _ = handle.join().await;
+        ran?;
+        assert_eq!(model.reads, 250);
+
+        let tables =
+            test_common::ops(deltaforge_core::op_trace::SNAPSHOT_TABLE, since);
+        test_common::assert_table_trace(
+            &tables,
+            &format!("{db}.t"),
+            strategy,
+            250,
+            100,
+        );
+        mysql_drop_db(&pool, &db).await;
+    }
+    Ok(())
+}
+
 /// The same with a window of two keys: chunks overlapped by writes are read
 /// again until one is not, and the copy still ends at the source state.
 #[tokio::test]

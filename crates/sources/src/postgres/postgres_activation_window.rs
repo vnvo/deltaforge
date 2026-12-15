@@ -259,19 +259,26 @@ fn use_settled(
     picked
 }
 
-/// Times consecutive phases of a window into [`PHASE_SECONDS`].
+/// Times consecutive phases of a window into [`PHASE_SECONDS`], and into
+/// the window's trace as its children.
 struct PhaseClock {
     pipeline: String,
     source: String,
     last: std::time::Instant,
+    op: deltaforge_core::op_trace::LongOp,
+    /// `last` on the wall clock (traced only).
+    wall: Option<std::time::SystemTime>,
 }
 
 impl PhaseClock {
     fn starting(ctx: &RunCtx, at: std::time::Instant) -> Self {
+        let op = ctx.window_op.clone();
         Self {
             pipeline: ctx.pipeline.clone(),
             source: ctx.source_id.clone(),
             last: at,
+            wall: op.now().map(|now| now - at.elapsed()),
+            op,
         }
     }
 
@@ -286,6 +293,8 @@ impl PhaseClock {
         )
         .record(now.duration_since(self.last).as_secs_f64());
         self.last = now;
+        self.op.child(phase, self.wall, Vec::new);
+        self.wall = self.op.now();
     }
 }
 
@@ -593,6 +602,7 @@ async fn open(
     head: Head,
 ) -> Result<(), LoopControl> {
     let started = std::time::Instant::now();
+    ctx.window_op = crate::op_traces::activation(&ctx.pipeline, "postgres");
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(WINDOW_MS);
     let mut final_lsn = ctx
@@ -679,6 +689,7 @@ async fn open(
     let admitted = match decided {
         Ok(n) => n,
         Err(e) => {
+            std::mem::take(&mut ctx.window_op).end_err(&e);
             // Nothing of the window is dispatched.
             ctx.lookahead.clear();
             discard_ahead(ctx);
@@ -715,6 +726,16 @@ async fn open(
     metrics::histogram!(WINDOW_TABLES_METRIC, &labels).record(admitted as f64);
     metrics::histogram!(WINDOW_SECONDS, &labels)
         .record(started.elapsed().as_secs_f64());
+    let op = std::mem::take(&mut ctx.window_op);
+    if op.is_on() {
+        op.attr("deltaforge.tables", w.candidates.len());
+        op.attr("deltaforge.activation.resends", w.resends.len());
+        op.attr("deltaforge.activation.admitted", admitted);
+        op.attr("deltaforge.activation.events", events);
+        op.attr("deltaforge.activation.bytes", bytes);
+        op.attr("deltaforge.activation.closed_by", closed_by);
+        op.end_ok();
+    }
     debug!(
         source_id = %ctx.source_id,
         tables = w.candidates.len(),

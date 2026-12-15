@@ -69,6 +69,9 @@ pub mod replay;
 
 pub mod table_metrics;
 
+/// Long operations recorded for trace export.
+pub mod op_trace;
+
 // ============================================================================
 // Operation Type
 // ============================================================================

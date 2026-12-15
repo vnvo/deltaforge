@@ -362,6 +362,8 @@ fn count(r: &serde_json::Value, field: &str) -> u64 {
 /// rows arrive correctly decoded. Without windows this costs 200 captures
 /// and 200 scan requests.
 async fn burst(gtid: bool) {
+    test_common::record_ops();
+    let since = std::time::SystemTime::now();
     let (container, port) = start(gtid).await;
     let mut c = conn(port).await;
     let n = 200;
@@ -405,6 +407,23 @@ async fn burst(gtid: bool) {
     let tabled: u64 = windows.iter().map(|w| count(w, "tables")).sum();
     assert_eq!(tabled, n as u64, "every table in exactly one window");
     assert!(windows.len() <= 4, "{} windows: {windows:?}", windows.len());
+    // Each window is one trace: its read, then its admission.
+    let traced =
+        test_common::ops(deltaforge_core::op_trace::CATALOG_ACTIVATION, since);
+    assert_eq!(traced.len(), windows.len(), "{traced:#?}");
+    let mut traced_tables = 0;
+    for f in &traced {
+        assert_eq!(f.root.error, None);
+        let names: Vec<_> = f.children.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["read", "admit"], "{f:#?}");
+        let Some(&deltaforge_core::op_trace::Value::Int(t)) =
+            test_common::op_attr(&f.root, "deltaforge.tables")
+        else {
+            panic!("{f:#?}");
+        };
+        traced_tables += t;
+    }
+    assert_eq!(traced_tables, n as i64);
     for w in &windows {
         assert_eq!(count(w, "capture_attempts"), 1, "{w}");
         assert!(count(w, "stream_openings") <= 2, "{w}");
@@ -695,6 +714,8 @@ async fn a_schema_change_closes_the_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn capture_contention_fails_closed() {
+    test_common::record_ops();
+    let since = std::time::SystemTime::now();
     let (container, port) = start(true).await;
     let mut c = conn(port).await;
     tables(&mut c, 3).await;
@@ -743,6 +764,13 @@ async fn capture_contention_fails_closed() {
     );
     assert!(r.firsts.lock().unwrap().is_empty(), "nothing of the window");
     assert!(records(&r.id, "window").is_empty(), "no window completed");
+    // Its trace is failed, and stops before an admission.
+    let traced =
+        test_common::ops(deltaforge_core::op_trace::CATALOG_ACTIVATION, since);
+    assert_eq!(traced.len(), 1, "{traced:#?}");
+    assert!(traced[0].root.error.is_some(), "{traced:#?}");
+    let names: Vec<_> = traced[0].children.iter().map(|c| c.name).collect();
+    assert_eq!(names, ["read"]);
     assert!(
         records(&r.id, "proof").is_empty(),
         "no per-table capture or proof"

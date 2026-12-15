@@ -26,8 +26,10 @@ use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, anyhow};
+use deltaforge_core::op_trace::LongOp;
 use deltaforge_core::{
     Barrier, BarrierKind, CheckpointMeta, Event, SourceBoundary, SourceError,
     SourceItem,
@@ -67,6 +69,8 @@ const MAX_READER_FAILURES: u32 = 10;
 
 /// What an engine gives an online copy.
 pub(crate) trait Engine: Sized + Send + Sync + 'static {
+    /// The source kind (`deltaforge.source` of its traces).
+    const SOURCE: &'static str;
     /// A decoded transaction's identity.
     type Tx: Clone + Eq + Hash + Debug + Send + Sync;
     /// What one chunk's read could see.
@@ -411,6 +415,14 @@ struct Work<E: Engine> {
     /// The last key emitted (`None`: none yet).
     after: Option<Key>,
     phase: Phase<E>,
+    /// The table's trace (`None`: not started; started with its first
+    /// chunk).
+    op: Option<LongOp>,
+    /// When the chunk being read was first asked for (traced only).
+    chunk_started: Option<SystemTime>,
+    /// Rows emitted and chunks read again (traced only).
+    copied: u64,
+    retries: u64,
 }
 
 /// One lane: its reader (own connection) and the table it copies.
@@ -719,6 +731,10 @@ impl<E: Engine> ChunkDriver<E> {
             item,
             after,
             phase: Phase::Idle,
+            op: None,
+            chunk_started: None,
+            copied: 0,
+            retries: 0,
         }))
     }
 
@@ -755,7 +771,10 @@ impl<E: Engine> ChunkDriver<E> {
     /// Ask for lane `i`'s next chunk, opening its window first.
     fn request(&mut self, i: usize, seen: E::Seen) -> anyhow::Result<()> {
         let (item, after) = {
-            let w = self.lanes[i].work.as_ref().expect("a lane with work");
+            let w = self.lanes[i].work.as_mut().expect("a lane with work");
+            if w.chunk_started.is_none() {
+                w.chunk_started = w.op.as_ref().and_then(LongOp::now);
+            }
             (w.item.clone(), w.after.clone())
         };
         let identity: Vec<KeyColumn> =
@@ -859,7 +878,12 @@ pub(crate) fn accept<E: Engine>(
         }
         Err(e) => {
             let e = match read_failure(e) {
-                ReadFailure::Stop(e) => return Err(e),
+                ReadFailure::Stop(e) => {
+                    if let Some(op) = &work.op {
+                        op.end_err(&e);
+                    }
+                    return Err(e);
+                }
                 ReadFailure::Retry(e) => e,
             };
             d.reader_failures += 1;
@@ -892,11 +916,19 @@ pub(crate) async fn drive<E: Engine, S: Stream<E>>(
             s.set_progress(Some(d.members()));
         }
         for i in 0..d.lanes.len() {
-            if d.lanes[i]
+            if let Some(w) = d.lanes[i]
                 .work
-                .as_ref()
-                .is_some_and(|w| matches!(w.phase, Phase::Idle))
+                .as_mut()
+                .filter(|w| matches!(w.phase, Phase::Idle))
             {
+                w.op.get_or_insert_with(|| {
+                    crate::op_traces::snapshot_table(
+                        s.pipeline(),
+                        E::SOURCE,
+                        &format!("{}.{}", w.item.qualifier, w.item.table),
+                        crate::op_traces::ONLINE,
+                    )
+                });
                 d.request(i, s.seen()).map_err(fail)?;
             }
         }
@@ -1001,6 +1033,9 @@ async fn emit<E: Engine, S: Stream<E>>(
     let table = format!("{}.{}", window.schema, window.table);
     let Some(keep) = window.keep(&read.view, &read.keys) else {
         d.retries += 1;
+        if let Some(w) = d.lanes[lane].work.as_mut() {
+            w.retries += 1;
+        }
         if d.retries.is_multiple_of(RETRY_WARN_EVERY) {
             warn!(
                 source_id = %s.source_id(),
@@ -1028,12 +1063,16 @@ async fn emit<E: Engine, S: Stream<E>>(
     // boundary): the stream resumes there.
     s.received(pos);
     d.seq += 1;
-    {
+    let traced = {
         let work = d.lanes[lane].work.as_mut().expect("a lane with work");
         if read.last.is_some() {
             work.after = read.last.clone();
         }
-    }
+        work.op.clone().filter(LongOp::is_on).map(|op| {
+            work.copied += keep.iter().filter(|k| **k).count() as u64;
+            (op, work.chunk_started.take(), work.copied, work.retries)
+        })
+    };
     if read.end {
         d.lanes[lane].work = None;
     }
@@ -1082,6 +1121,14 @@ async fn emit<E: Engine, S: Stream<E>>(
         )
     )
     .increment(kept);
+    if let Some((op, started, copied, retries)) = traced {
+        crate::op_traces::chunk(&op, started, kept as usize);
+        if read.end {
+            op.attr("deltaforge.rows", copied);
+            op.attr("deltaforge.snapshot.chunk_retries", retries);
+            op.end_ok();
+        }
+    }
     if read.end {
         info!(
             source_id = %s.source_id(),
@@ -1243,6 +1290,7 @@ mod tests {
     struct T;
 
     impl Engine for T {
+        const SOURCE: &'static str = "test";
         type Tx = u32;
         type View = u32;
         type Pos = u64;

@@ -23,6 +23,9 @@ pub struct TracesConfig {
     pub batch_ratio: f64,
     /// The span export queue length ([`otlp::trace::queue_len`]).
     pub queue: usize,
+    /// Long operations at least this slow are always exported
+    /// ([`otlp::trace::slow_threshold`]).
+    pub slow: std::time::Duration,
 }
 
 impl Default for O11yConfig {
@@ -40,7 +43,7 @@ pub fn init_all(cfg: &O11yConfig) -> Result<(), Box<dyn std::error::Error>> {
     logging::init(&cfg.logging)?;
     df_metrics::init(&cfg.metrics)?;
     if let Some(t) = &cfg.traces {
-        otlp::install_traces(&t.otlp, t.batch_ratio, t.queue)?;
+        otlp::install_traces(&t.otlp, t.batch_ratio, t.queue, t.slow)?;
     }
     if cfg.install_panic_hook {
         panic::install_hook();

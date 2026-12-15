@@ -529,7 +529,8 @@ fn traces_from_env() {
         };
         if let Some(ratio) = o11y::otlp::trace::batch_ratio(env).unwrap() {
             let queue = o11y::otlp::trace::queue_len(env).unwrap();
-            o11y::otlp::install_traces(&cfg, ratio, queue).unwrap();
+            let slow = o11y::otlp::trace::slow_threshold(env).unwrap();
+            o11y::otlp::install_traces(&cfg, ratio, queue, slow).unwrap();
             eprintln!("batch traces on: ratio {ratio}, {}", cfg.endpoint);
         }
     });

@@ -808,6 +808,7 @@ impl MyOnlineAnchor {
 }
 
 impl Engine for My {
+    const SOURCE: &'static str = "mysql";
     type Tx = String;
     type View = GtidSet;
     type Pos = GtidSet;

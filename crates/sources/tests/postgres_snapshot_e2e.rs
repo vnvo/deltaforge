@@ -1922,6 +1922,64 @@ async fn a_proven_hardened_legacy_snapshot_is_upgraded_in_place() -> Result<()>
     Ok(())
 }
 
+/// Each table's snapshot is one trace, at either strategy: the table, and
+/// each chunk read as its child; the catalog read of its schema is a trace
+/// of its own.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_snapshot_tables_are_traced() -> Result<()> {
+    let _probe = PROBED_RUN.read().await;
+    test_common::record_ops();
+    for (id, cfg, strategy) in [
+        (
+            "snap_traced_pit",
+            SnapshotCfg {
+                chunk_size: 100,
+                ..initial_cfg()
+            },
+            "point_in_time",
+        ),
+        ("snap_traced_online", chunked_cfg(100), "online"),
+    ] {
+        let since = std::time::SystemTime::now();
+        let (db, client) = pg_setup(id).await?;
+        client
+            .batch_execute(
+                "CREATE TABLE traced (id BIGINT PRIMARY KEY, v INT);
+                 INSERT INTO traced SELECT g, g FROM generate_series(1, 250) g",
+            )
+            .await?;
+        let backend = test_common::make_storage_backend().await;
+        let src = pg_source(&db, &client, id, &["public.traced"], cfg, backend)
+            .await?;
+        let ckpt: Arc<dyn CheckpointStore> =
+            Arc::new(MemCheckpointStore::new()?);
+        let (events, err) = run_until(&src, &ckpt, 250, true).await?;
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(events.len(), 250);
+
+        let tables =
+            test_common::ops(deltaforge_core::op_trace::SNAPSHOT_TABLE, since);
+        test_common::assert_table_trace(
+            &tables,
+            "public.traced",
+            strategy,
+            250,
+            100,
+        );
+        let loads =
+            test_common::ops(deltaforge_core::op_trace::SCHEMA_LOAD, since);
+        assert!(
+            loads.iter().any(|f| f.root.error.is_none()),
+            "{strategy}: {loads:#?}"
+        );
+
+        drop_slot(&client, &src).await;
+        pg_drop_db(&db).await;
+    }
+    Ok(())
+}
+
 // ============================================================================
 // Online strategy
 // ============================================================================

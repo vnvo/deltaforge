@@ -4835,29 +4835,6 @@ mod tests {
         );
     }
 
-    /// The process tracer for batch-trace tests: every batch sampled, spans
-    /// kept in memory (installed once; other tests' batches land there too,
-    /// so each test reads only its own pipeline's traces).
-    fn traced() -> &'static opentelemetry_sdk::trace::InMemorySpanExporter {
-        static SPANS: std::sync::OnceLock<
-            opentelemetry_sdk::trace::InMemorySpanExporter,
-        > = std::sync::OnceLock::new();
-        SPANS.get_or_init(|| {
-            let spans =
-                opentelemetry_sdk::trace::InMemorySpanExporter::default();
-            let provider = o11y::otlp::trace::provider(
-                spans.clone(),
-                Arc::default(),
-                1.0,
-                1 << 20,
-                Duration::from_secs(3600),
-                &[],
-            );
-            o11y::otlp::trace::install(provider, "test").unwrap();
-            spans
-        })
-    }
-
     /// The finished spans of `pipeline`'s batch traces: (root, children).
     fn batch_traces(
         pipeline: &str,
@@ -4865,31 +4842,7 @@ mod tests {
         opentelemetry_sdk::trace::SpanData,
         Vec<opentelemetry_sdk::trace::SpanData>,
     )> {
-        o11y::otlp::trace::force_flush();
-        let spans = traced().get_finished_spans().unwrap();
-        let tag = opentelemetry::KeyValue::new(
-            "deltaforge.pipeline",
-            pipeline.to_string(),
-        );
-        spans
-            .iter()
-            .filter(|s| {
-                s.name == o11y::otlp::trace::BATCH
-                    && s.attributes.contains(&tag)
-            })
-            .map(|root| {
-                let children = spans
-                    .iter()
-                    .filter(|s| {
-                        s.parent_span_id == root.span_context.span_id()
-                            && s.span_context.trace_id()
-                                == root.span_context.trace_id()
-                    })
-                    .cloned()
-                    .collect();
-                (root.clone(), children)
-            })
-            .collect()
+        crate::test_traces::traces(o11y::otlp::trace::BATCH, pipeline)
     }
 
     fn traced_coord(
@@ -4931,7 +4884,7 @@ mod tests {
     #[tokio::test]
     async fn a_delivered_batch_is_one_trace() {
         use checkpoints::MemCheckpointStore;
-        traced();
+        crate::test_traces::traced();
         let store = Arc::new(MemCheckpointStore::new().unwrap());
         let sinks = [MockSink::new("kafka", true), MockSink::new("s3", false)];
         feed_and_run(
@@ -4988,7 +4941,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_delivery_marks_the_batch_trace_failed() {
         use checkpoints::MemCheckpointStore;
-        traced();
+        crate::test_traces::traced();
         let store = Arc::new(MemCheckpointStore::new().unwrap());
         let sink = MockSink::new("kafka", true);
         sink.set_fail(true);

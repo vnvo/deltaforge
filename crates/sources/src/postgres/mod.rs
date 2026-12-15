@@ -484,6 +484,8 @@ pub(crate) struct RunCtx {
     /// The catalog session of the window captured ahead: `Some` when this
     /// run captures one window ahead (`activation_capture_concurrency`).
     pub(crate) catalog_ahead: Option<postgres_catalog_capture::CatalogSession>,
+    /// The open activation window's trace (its phases are its children).
+    pub(crate) window_op: deltaforge_core::op_trace::LongOp,
     /// The next window's capture, started before the current window's
     /// admission (`postgres_activation_window`).
     pub(crate) ahead: Option<postgres_activation_window::Ahead>,
@@ -2420,6 +2422,7 @@ impl PostgresSource {
             stream_relations: Default::default(),
             stream_relations_epoch: 0,
             catalog_ahead: None,
+            window_op: Default::default(),
             ahead: None,
             chunked: None,
             progress_members: None,

@@ -31,6 +31,7 @@ use crate::schema_loader::{
     LoadedSchema as ApiLoadedSchema, SchemaListEntry, SourceSchemaLoader,
 };
 use common::redact_url_password as redact_password;
+use deltaforge_core::op_trace::LongOp;
 use deltaforge_core::{SourceError, SourceResult};
 
 /// Loaded schema with metadata.
@@ -452,6 +453,17 @@ impl MySqlSchemaLoader {
         &self,
         tables: &[(String, String)],
     ) -> SourceResult<Vec<Arc<LoadedSchema>>> {
+        let mut op = LongOp::default();
+        let loaded = self.load_schemas_traced(tables, &mut op).await;
+        op.end(&loaded);
+        loaded
+    }
+
+    async fn load_schemas_traced(
+        &self,
+        tables: &[(String, String)],
+        op: &mut LongOp,
+    ) -> SourceResult<Vec<Arc<LoadedSchema>>> {
         'attempt: for _ in 0..SCOPE_ATTEMPTS {
             let scope = self.current_scope()?;
             let mut out: Vec<Option<Arc<LoadedSchema>>> =
@@ -468,6 +480,13 @@ impl MySqlSchemaLoader {
                 }
             }
             if !missing.is_empty() {
+                if !op.is_on() {
+                    *op = crate::op_traces::schema_load(
+                        &self.pipeline,
+                        "mysql",
+                        missing.len(),
+                    );
+                }
                 let storage::adapters::LineageDescriptor::Mysql { server_uuid } =
                     &scope.lineage().descriptor
                 else {
@@ -575,6 +594,21 @@ impl MySqlSchemaLoader {
         table: &str,
         checkpoint: Option<&[u8]>,
     ) -> SourceResult<Arc<LoadedSchema>> {
+        let mut op = LongOp::default();
+        let loaded = self
+            .load_schema_traced(db, table, checkpoint, &mut op)
+            .await;
+        op.end(&loaded);
+        loaded
+    }
+
+    async fn load_schema_traced(
+        &self,
+        db: &str,
+        table: &str,
+        checkpoint: Option<&[u8]>,
+        op: &mut LongOp,
+    ) -> SourceResult<Arc<LoadedSchema>> {
         let key = (db.to_string(), table.to_string());
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = self.current_scope()?;
@@ -590,6 +624,12 @@ impl MySqlSchemaLoader {
             counter!("deltaforge_source_schema_cache_misses_total",
                 "pipeline" => self.pipeline.clone(), "source" => "mysql")
             .increment(1);
+            if !op.is_on() {
+                *op = crate::op_traces::schema_load(&self.pipeline, "mysql", 1);
+                if op.is_on() {
+                    op.attr("deltaforge.table", format!("{db}.{table}"));
+                }
+            }
             let _flight = self.flights.acquire(&key).await;
             if let Some(cached) =
                 self.cache.read().await.get(scope.generation(), &key)
