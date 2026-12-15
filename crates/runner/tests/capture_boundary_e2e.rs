@@ -521,9 +521,21 @@ async fn mysql_a_stop_while_starting_is_never_marked_running() -> Result<()> {
         .expect("held");
     assert_eq!(info(&mgr, "mystop").await.status, "starting");
     PipelineController::stop(&mgr, "mystop").await.unwrap();
-    until_status(&mgr, "mystop", "stopped").await;
-    // The stopped run proceeds past its hold (a late signal).
+    // Its source task is still held, so the pipeline is stopping.
+    stays(&mgr, "mystop", "stopping", Duration::from_secs(1)).await;
+    // The stopped run proceeds past its hold (a late signal): it ends
+    // without ever being marked running.
     release.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = info(&mgr, "mystop").await.status;
+        assert_ne!(status, "running", "a stopped start is never running");
+        if status == "stopped" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never stopped (last {status})");
+        sleep(Duration::from_millis(20)).await;
+    }
     stays(&mgr, "mystop", "stopped", Duration::from_secs(5)).await;
 
     mgr.resume("mystop").await.unwrap();
