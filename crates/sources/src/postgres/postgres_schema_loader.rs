@@ -18,6 +18,7 @@ use tokio::sync::RwLock;
 use tokio_postgres::NoTls;
 use tracing::{debug, info, warn};
 
+use deltaforge_core::op_trace::LongOp;
 use deltaforge_core::{SourceError, SourceResult};
 
 use super::postgres_helpers::redact_password;
@@ -413,6 +414,21 @@ impl PostgresSchemaLoader {
         client: &tokio_postgres::Client,
         tables: &[(String, String)],
     ) -> SourceResult<Vec<LoadedSchema>> {
+        let op = crate::op_traces::schema_load(
+            &self.pipeline,
+            "postgres",
+            tables.len(),
+        );
+        let loaded = self.load_schemas_on_untraced(client, tables).await;
+        op.end(&loaded);
+        loaded
+    }
+
+    async fn load_schemas_on_untraced(
+        &self,
+        client: &tokio_postgres::Client,
+        tables: &[(String, String)],
+    ) -> SourceResult<Vec<LoadedSchema>> {
         'attempt: for _ in 0..SCOPE_ATTEMPTS {
             let scope = self.current_scope()?;
             if let Some(live) = self.other_lineage_on(client, &scope).await? {
@@ -480,6 +496,21 @@ impl PostgresSchemaLoader {
         table: &str,
         checkpoint: Option<&[u8]>,
     ) -> SourceResult<LoadedSchema> {
+        let mut op = LongOp::default();
+        let loaded = self
+            .load_schema_traced(schema, table, checkpoint, &mut op)
+            .await;
+        op.end(&loaded);
+        loaded
+    }
+
+    async fn load_schema_traced(
+        &self,
+        schema: &str,
+        table: &str,
+        checkpoint: Option<&[u8]>,
+        op: &mut LongOp,
+    ) -> SourceResult<LoadedSchema> {
         let key = (schema.to_string(), table.to_string());
         for _ in 0..SCOPE_ATTEMPTS {
             let scope = self.current_scope()?;
@@ -495,6 +526,16 @@ impl PostgresSchemaLoader {
             counter!("deltaforge_source_schema_cache_misses_total",
                 "pipeline" => self.pipeline.clone(), "source" => "postgres")
             .increment(1);
+            if !op.is_on() {
+                *op = crate::op_traces::schema_load(
+                    &self.pipeline,
+                    "postgres",
+                    1,
+                );
+                if op.is_on() {
+                    op.attr("deltaforge.table", format!("{schema}.{table}"));
+                }
+            }
             let _flight = self.flights.acquire(&key).await;
             if let Some(cached) =
                 self.cache.read().await.get(scope.generation(), &key)

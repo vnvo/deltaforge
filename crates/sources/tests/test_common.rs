@@ -23,6 +23,83 @@ use mysql_async::{Opts, Pool as MySQLPool, prelude::Queryable};
 use sources::postgres::PostgresSchemaLoader;
 
 // ============================================================================
+// Long-operation traces - shared
+// ============================================================================
+
+static OPS: std::sync::Mutex<Vec<deltaforge_core::op_trace::Finished>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record every long operation of this test process from now on, as the
+/// trace exporter would receive them (call before the source runs).
+pub fn record_ops() {
+    let _ = deltaforge_core::op_trace::install(|f| {
+        OPS.lock().expect("not poisoned").push(f)
+    });
+}
+
+/// The recorded operations named `name` that started at or after `since`.
+pub fn ops(
+    name: &str,
+    since: std::time::SystemTime,
+) -> Vec<deltaforge_core::op_trace::Finished> {
+    OPS.lock()
+        .expect("not poisoned")
+        .iter()
+        .filter(|f| f.root.name == name && f.root.start >= since)
+        .cloned()
+        .collect()
+}
+
+/// The value of attribute `key` of `span`.
+pub fn op_attr<'a>(
+    span: &'a deltaforge_core::op_trace::Span,
+    key: &str,
+) -> Option<&'a deltaforge_core::op_trace::Value> {
+    span.attrs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+/// Assert that `ops` holds one snapshot trace of `table` at `strategy`:
+/// `rows` rows in chunks of at most `chunk` rows, each chunk a child.
+pub fn assert_table_trace(
+    ops: &[deltaforge_core::op_trace::Finished],
+    table: &str,
+    strategy: &str,
+    rows: u64,
+    chunk: u64,
+) {
+    use deltaforge_core::op_trace::{SNAPSHOT_CHUNK, Value};
+    let traced: Vec<_> = ops
+        .iter()
+        .filter(|f| {
+            op_attr(&f.root, "deltaforge.table") == Some(&Value::from(table))
+                && op_attr(&f.root, "deltaforge.snapshot.strategy")
+                    == Some(&Value::from(strategy))
+        })
+        .collect();
+    assert_eq!(traced.len(), 1, "{ops:#?}");
+    let f = traced[0];
+    assert_eq!(f.root.error, None);
+    assert_eq!(
+        op_attr(&f.root, "deltaforge.rows"),
+        Some(&Value::from(rows))
+    );
+    let mut sum = 0;
+    for c in &f.children {
+        assert_eq!(c.name, SNAPSHOT_CHUNK);
+        assert!(f.root.start <= c.start && c.start <= c.end);
+        assert!(c.end <= f.root.end);
+        let Some(&Value::Int(n)) = op_attr(c, "deltaforge.rows") else {
+            panic!("{c:?}");
+        };
+        assert!(n as u64 <= chunk, "{c:?}");
+        sum += n as u64;
+    }
+    assert_eq!(f.children_total, f.children.len() as u64);
+    assert_eq!(sum, rows, "{f:#?}");
+    assert!(f.children.len() as u64 >= rows.div_ceil(chunk));
+}
+
+// ============================================================================
 // Tracing - shared
 // ============================================================================
 

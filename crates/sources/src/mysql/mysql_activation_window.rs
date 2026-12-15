@@ -559,6 +559,8 @@ pub(super) async fn maybe_window(
     // from.
     let cfg = ctx.proofs.clone();
     let started = Instant::now();
+    let op = crate::op_traces::activation(&ctx.pipeline, "mysql");
+    let read_started = op.now();
     let deadline =
         ctx.last_received + Duration::from_millis(cfg.activation_window_ms);
     let mut queue: VecDeque<(EventHeader, EventData)> = VecDeque::new();
@@ -663,6 +665,7 @@ pub(super) async fn maybe_window(
         }
     };
     let read = started.elapsed();
+    op.child("read", read_started, Vec::new);
     if batch.is_empty() {
         // A speculative window none of whose tables is required (all
         // proven or governed): discarded unused, its events dispatched in
@@ -779,6 +782,7 @@ pub(super) async fn maybe_window(
     super::mysql_event::barrier(ctx)
         .await
         .map_err(LoopControl::Fail)?;
+    let admit_started = op.now();
     let admission = async {
         match pending {
             Some(p) => admit_speculated(ctx, p, &lineage, &batch, order).await,
@@ -810,10 +814,31 @@ pub(super) async fn maybe_window(
             return Err(LoopControl::Stop);
         }
         Some(Err(control)) => {
+            if let LoopControl::Fail(e) = &control {
+                op.end_err(e);
+            }
             ctx.pending.clear();
             return Err(control);
         }
     };
+    op.child("admit", admit_started, || {
+        let ms = |d: Duration| d.as_millis() as u64;
+        vec![
+            (
+                "deltaforge.activation.capture_attempts",
+                admitted.attempts.into(),
+            ),
+            (
+                "deltaforge.activation.capture_ms",
+                ms(admitted.captured).into(),
+            ),
+            ("deltaforge.activation.scan_ms", ms(admitted.scanned).into()),
+            (
+                "deltaforge.activation.commit_ms",
+                ms(admitted.committed).into(),
+            ),
+        ]
+    });
     let commit_unix_us = unix_us();
     ctx.window_seq += 1;
     if let Some(order) = admitted_order {
@@ -886,6 +911,13 @@ pub(super) async fn maybe_window(
         commit_unix_us,
         queued: ctx.pending.len(),
     };
+    if op.is_on() {
+        op.attr("deltaforge.tables", trace.tables);
+        op.attr("deltaforge.activation.events", trace.events);
+        op.attr("deltaforge.activation.bytes", trace.bytes);
+        op.attr("deltaforge.activation.closed_by", trace.closed_by);
+        op.end_ok();
+    }
     observe_window(&ctx.source_id, &trace, read, &admitted);
     Ok(if held_head {
         let (received, seq) = head_receipt;

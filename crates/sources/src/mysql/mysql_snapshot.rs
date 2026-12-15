@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use checkpoints::CheckpointStore;
 use deltaforge_config::SnapshotCfg;
+use deltaforge_core::op_trace::LongOp;
 use deltaforge_core::{
     Event, EventId, Op, SourceInfo, SourceItem, SourcePosition,
 };
@@ -507,6 +508,7 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
                     publisher: Arc::clone(&publisher),
                     schema_loader: schema_loader.clone(),
                     cancel: stop.clone(),
+                    op: Default::default(),
                 };
                 match worker.run().await {
                     Ok((rows, back)) => {
@@ -1002,6 +1004,8 @@ struct TableWorker {
     publisher: Arc<GenerationPublisher>,
     schema_loader: MySqlSchemaLoader,
     cancel: CancellationToken,
+    /// The table's trace (set in `run`).
+    op: LongOp,
 }
 
 /// The table a worker reads and what its rows become events with (apart
@@ -1035,6 +1039,22 @@ impl TableWorker {
     /// snapshot transaction for the next table in its bucket. The caller commits
     /// once when the bucket is done.
     async fn run(mut self) -> Result<(u64, mysql_async::Conn)> {
+        self.op = crate::op_traces::snapshot_table(
+            &self.shape.pipeline,
+            "mysql",
+            &fqn(&self.shape.db, &self.shape.table),
+            crate::op_traces::POINT_IN_TIME,
+        );
+        let op = self.op.clone();
+        let copied = self.copy().await;
+        if let Ok(rows) = &copied {
+            op.attr("deltaforge.rows", *rows);
+        }
+        op.end(&copied);
+        copied.map(|rows| (rows, self.conn))
+    }
+
+    async fn copy(&mut self) -> Result<u64> {
         info!(pipeline=%self.shape.pipeline, source_id=%self.source_id, db=%self.shape.db, table=%self.shape.table, "snapshot worker starting");
         let table_fqn = fqn(&self.shape.db, &self.shape.table);
         let t0 = Instant::now();
@@ -1089,7 +1109,7 @@ impl TableWorker {
             "table done"
         );
 
-        Ok((rows_sent, self.conn))
+        Ok(rows_sent)
     }
 
     // ── Integer-key chunking ──────────────────────────────────────────────────
@@ -1123,6 +1143,7 @@ impl TableWorker {
             if self.cancel.is_cancelled() {
                 anyhow::bail!("snapshot cancelled");
             }
+            let started = self.op.now();
             let rows: Vec<Row> =
                 self.conn.exec(&sql, (from,)).await.with_context(|| {
                     format!("rows from key {from} of {table_fqn}")
@@ -1145,6 +1166,7 @@ impl TableWorker {
                 .publish_chunk(events)
                 .await
                 .map_err(|e| anyhow!(e))?;
+            crate::op_traces::chunk(&self.op, started, n);
             // A short chunk is the end; so is the largest key of the type.
             match last.succ() {
                 Some(next) if n == chunk => from = next,
@@ -1176,6 +1198,7 @@ impl TableWorker {
             .with_context(|| format!("full scan of {table_fqn}"))?;
         let mut n = 0u64;
         let mut rows = Vec::with_capacity(chunk);
+        let mut started = self.op.now();
         loop {
             if self.cancel.is_cancelled() {
                 anyhow::bail!("snapshot cancelled");
@@ -1189,13 +1212,16 @@ impl TableWorker {
                 rows.push(row);
             }
             if rows.len() >= chunk || (end && !rows.is_empty()) {
-                n += rows.len() as u64;
+                let read = rows.len();
+                n += read as u64;
                 let events =
                     self.shape.rows_to_events(std::mem::take(&mut rows))?;
                 self.publisher
                     .publish_chunk(events)
                     .await
                     .map_err(|e| anyhow!(e))?;
+                crate::op_traces::chunk(&self.op, started, read);
+                started = self.op.now();
             }
             if end {
                 break;

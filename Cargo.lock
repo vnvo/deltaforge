@@ -3695,6 +3695,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "rand 0.9.4",
  "tokio",
  "tonic",
  "tracing",

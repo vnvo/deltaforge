@@ -12,12 +12,17 @@
 //! spans wait in a bounded queue for the batch exporter: a full queue drops
 //! the span (counted in `deltaforge_otlp_spans_dropped_total`), never
 //! blocking a pipeline.
+//!
+//! Long operations ([`deltaforge_core::op_trace`]) are decided when they
+//! end ([`keep`]): failed and slow ones (`DELTAFORGE_TRACE_SLOW_MS`,
+//! default [`DEFAULT_SLOW`]) always, the rest at the batch-trace ratio.
 
 use std::fmt::Display;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
+use deltaforge_core::op_trace;
 use opentelemetry::trace::{
     Link, Span as _, SpanKind, Status, TraceContextExt as _, TraceId,
     Tracer as _, TracerProvider as _,
@@ -39,6 +44,10 @@ pub const DEFAULT_BATCH_RATIO: f64 = 0.01;
 
 /// The span queue length when `OTEL_BSP_MAX_QUEUE_SIZE` is unset.
 pub const DEFAULT_QUEUE: usize = 2048;
+
+/// A long operation at least this slow is always exported, when
+/// `DELTAFORGE_TRACE_SLOW_MS` is unset.
+pub const DEFAULT_SLOW: Duration = Duration::from_secs(1);
 
 static TRACER: OnceLock<SdkTracer> = OnceLock::new();
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
@@ -89,6 +98,87 @@ pub fn queue_len(
             )),
         },
     }
+}
+
+/// The long-operation threshold (`DELTAFORGE_TRACE_SLOW_MS`): a long
+/// operation (snapshot table, schema load, activation window) at least
+/// this slow is always exported.
+pub fn slow_threshold(
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Duration, String> {
+    match env("DELTAFORGE_TRACE_SLOW_MS").filter(|v| !v.trim().is_empty()) {
+        None => Ok(DEFAULT_SLOW),
+        Some(v) => {
+            v.trim()
+                .parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| {
+                    format!(
+                        "DELTAFORGE_TRACE_SLOW_MS: {v:?} is not a number of \
+                     milliseconds"
+                    )
+                })
+        }
+    }
+}
+
+/// Which ended long operations are exported.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpPolicy {
+    /// The share of the rest exported (the batch-trace ratio).
+    pub ratio: f64,
+    /// At least this slow: always exported.
+    pub slow: Duration,
+}
+
+/// Whether the ended operation `f` is exported, `roll` being a uniform
+/// draw in `[0, 1)`: one exported whatever its outcome, a failed one and
+/// a slow one always; the rest at the ratio.
+pub fn keep(f: &op_trace::Finished, policy: OpPolicy, roll: f64) -> bool {
+    f.always
+        || f.root.error.is_some()
+        || f.root.end.duration_since(f.root.start).unwrap_or_default()
+            >= policy.slow
+        || roll < policy.ratio
+}
+
+fn value(v: op_trace::Value) -> Value {
+    match v {
+        op_trace::Value::Int(i) => i.into(),
+        op_trace::Value::Str(s) => s.into(),
+        op_trace::Value::Bool(b) => b.into(),
+    }
+}
+
+fn span_on(parent: &Trace, s: op_trace::Span) {
+    let t = parent.child(s.name, || s.start);
+    for (k, v) in s.attrs {
+        t.attr(k, value(v));
+    }
+    if let Some(e) = s.error {
+        t.error(e);
+    }
+    t.end_at(s.end);
+}
+
+/// Export the ended operation `f` on `tracer`: a root span and its kept
+/// children, at their recorded times.
+pub fn emit(tracer: &SdkTracer, f: op_trace::Finished) {
+    let root = Trace::root_on(tracer, f.root.name, f.root.start);
+    for (k, v) in f.root.attrs {
+        root.attr(k, value(v));
+    }
+    if f.children_total > f.children.len() as u64 {
+        root.attr("deltaforge.children", f.children_total as i64);
+        root.attr("deltaforge.children_exported", f.children.len() as i64);
+    }
+    if let Some(e) = f.root.error {
+        root.error(e);
+    }
+    for c in f.children {
+        span_on(&root, c);
+    }
+    root.end_at(f.root.end);
 }
 
 /// Roots: batch traces at the ratio, everything else always. (Wrapped in
@@ -252,16 +342,24 @@ pub fn tracer(provider: &SdkTracerProvider, version: &str) -> SdkTracer {
 }
 
 /// Make `provider` the process tracer: [`Trace`] exports through it from
-/// now on.
+/// now on, and so do the long operations `policy` keeps.
 pub fn install(
     provider: SdkTracerProvider,
     version: &str,
+    policy: OpPolicy,
 ) -> Result<(), String> {
     let t = tracer(&provider, version);
     PROVIDER
         .set(provider)
         .map_err(|_| "OTLP trace export is already installed".to_string())?;
     let _ = TRACER.set(t);
+    op_trace::install(move |f| {
+        if keep(&f, policy, rand::random::<f64>())
+            && let Some(t) = TRACER.get()
+        {
+            emit(t, f);
+        }
+    });
     Ok(())
 }
 
@@ -535,5 +633,106 @@ mod tests {
             })
             .sum();
         assert_eq!(dropped, 3);
+    }
+
+    fn finished(
+        took: Duration,
+        error: Option<&str>,
+        always: bool,
+    ) -> op_trace::Finished {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        op_trace::Finished {
+            root: op_trace::Span {
+                name: op_trace::SNAPSHOT_TABLE,
+                start,
+                end: start + took,
+                attrs: vec![("deltaforge.table", "db.t".into())],
+                error: error.map(str::to_string),
+            },
+            children: Vec::new(),
+            children_total: 0,
+            always,
+        }
+    }
+
+    #[test]
+    fn the_slow_threshold_reads_its_variable() {
+        assert_eq!(slow_threshold(env(&[])), Ok(DEFAULT_SLOW));
+        assert_eq!(
+            slow_threshold(env(&[("DELTAFORGE_TRACE_SLOW_MS", "250")])),
+            Ok(Duration::from_millis(250))
+        );
+        assert!(
+            slow_threshold(env(&[("DELTAFORGE_TRACE_SLOW_MS", "1s")])).is_err()
+        );
+    }
+
+    #[test]
+    fn failed_slow_and_always_operations_are_kept_and_the_rest_sampled() {
+        let policy = OpPolicy {
+            ratio: 0.25,
+            slow: Duration::from_secs(1),
+        };
+        let fast = finished(Duration::from_millis(999), None, false);
+        assert!(keep(&fast, policy, 0.2), "sampled in");
+        assert!(!keep(&fast, policy, 0.25), "sampled out");
+        let slow = finished(Duration::from_secs(1), None, false);
+        assert!(keep(&slow, policy, 0.99));
+        let failed = finished(Duration::ZERO, Some("lost"), false);
+        assert!(keep(&failed, policy, 0.99));
+        let always = finished(Duration::ZERO, None, true);
+        assert!(keep(&always, policy, 0.99));
+    }
+
+    #[test]
+    fn an_operation_is_exported_as_one_trace_at_its_recorded_times() {
+        let (provider, tracer, exporter) = local(0.0, 1024);
+        let mut f = finished(Duration::from_secs(3), Some("chunk 2"), false);
+        let start = f.root.start;
+        f.children = vec![op_trace::Span {
+            name: op_trace::SNAPSHOT_CHUNK,
+            start: start + Duration::from_secs(1),
+            end: start + Duration::from_secs(2),
+            attrs: vec![("deltaforge.rows", 7u64.into())],
+            error: None,
+        }];
+        f.children_total = 5;
+        emit(&tracer, f);
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let root = spans
+            .iter()
+            .find(|s| s.name == op_trace::SNAPSHOT_TABLE)
+            .unwrap();
+        let chunk = spans
+            .iter()
+            .find(|s| s.name == op_trace::SNAPSHOT_CHUNK)
+            .unwrap();
+        assert_eq!(spans.len(), 2);
+        assert_eq!(chunk.parent_span_id, root.span_context.span_id());
+        assert_eq!(
+            (root.start_time, root.end_time),
+            (start, start + Duration::from_secs(3))
+        );
+        assert_eq!(
+            (chunk.start_time, chunk.end_time),
+            (
+                start + Duration::from_secs(1),
+                start + Duration::from_secs(2)
+            )
+        );
+        assert_eq!(root.status, Status::error("chunk 2"));
+        for kv in [
+            KeyValue::new("deltaforge.table", "db.t"),
+            KeyValue::new("deltaforge.children", 5),
+            KeyValue::new("deltaforge.children_exported", 1),
+        ] {
+            assert!(root.attributes.contains(&kv), "{kv:?}");
+        }
+        assert!(
+            chunk
+                .attributes
+                .contains(&KeyValue::new("deltaforge.rows", 7))
+        );
     }
 }

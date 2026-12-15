@@ -16,7 +16,7 @@ An invalid `--metrics-addr` (not `host:port`) or an unavailable one (port alread
 
 ### OpenTelemetry (OTLP) export
 
-DeltaForge can also push metrics and batch traces to an OpenTelemetry Collector or any OTLP endpoint (`http/protobuf` or `grpc`), using the OpenTelemetry SDK. It is off by default; Prometheus `/metrics` keeps working either way. Enable it with `--otlp-endpoint http://collector:4318` or the standard variables. In the table, `<SIGNAL>` is `METRICS` or `TRACES`:
+DeltaForge can also push metrics and traces to an OpenTelemetry Collector or any OTLP endpoint (`http/protobuf` or `grpc`), using the OpenTelemetry SDK. It is off by default; Prometheus `/metrics` keeps working either way. Enable it with `--otlp-endpoint http://collector:4318` or the standard variables. In the table, `<SIGNAL>` is `METRICS` or `TRACES`:
 
 | Variable | Meaning | Default |
 |---|---|---|
@@ -29,6 +29,7 @@ DeltaForge can also push metrics and batch traces to an OpenTelemetry Collector 
 | `OTEL_BSP_MAX_QUEUE_SIZE` | Finished spans waiting for export; more are dropped | `2048` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT` | Milliseconds per export request | `10000` |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Batch trace sampling, see [Traces](#traces) | 1% of batches |
+| `DELTAFORGE_TRACE_SLOW_MS` | A long operation at least this slow is always traced, see [Long operations](#long-operations) | `1000` |
 | `OTEL_SERVICE_NAME` | `service.name` resource attribute | `deltaforge` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, `key=value,...` | none |
 | `OTEL_METRICS_EXPORTER`, `OTEL_TRACES_EXPORTER` | Any value other than `otlp` (for example `none`) turns that signal off, also with `--otlp-endpoint` | `otlp` |
@@ -59,6 +60,19 @@ The root carries `deltaforge.pipeline`, `deltaforge.batch.trigger` (why the batc
 Only these spans are exported: log spans and spans of libraries never reach the exporter, and nothing is traced per event.
 
 By default 1% of batches are traced (by trace id), so a fleet of 1,000 pipelines cutting 10 batches per second each exports about 100 traces per second. `OTEL_TRACES_SAMPLER` changes the batch ratio: `always_on` traces every batch, `traceidratio` or `parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG` (0 to 1) sets it, and `always_off` turns traces off. Other samplers fail startup.
+
+##### Long operations
+
+Work that takes longer than a batch is traced as traces of its own:
+
+| Root span | Covers | Children | Attributes |
+|---|---|---|---|
+| `snapshot.table` | One table of a snapshot, from its first read to its last chunk (both strategies) | `snapshot.chunk` per chunk: its read and its publication (`deltaforge.rows`) | `deltaforge.table`, `deltaforge.snapshot.strategy`, `deltaforge.rows`; online also `deltaforge.snapshot.chunk_retries` |
+| `schema.load` | Schemas read from the source catalog and registered (a cache miss, or a snapshot's catalog read) | | `deltaforge.tables`, `deltaforge.table` for one table |
+| `catalog.activation` | An activation window: newly seen tables captured and admitted together | PostgreSQL: `read`, `state_read`, `capture`, `plan`, `commit`, `annotate`; MySQL: `read`, `admit` (with the capture, scan and commit times) | `deltaforge.tables`, `deltaforge.activation.closed_by`, events and bytes |
+| `replay.range` | A replay job's run | `replay.deliver` (the requested range and the catch-up), `replay.handoff` (ingestion paused to the live restore) | `deltaforge.replay.from_seq`, `deltaforge.replay.through_seq`, `deltaforge.replay.dry_run`, `deltaforge.replay.cancelled` |
+
+Every root also carries `deltaforge.pipeline` and `deltaforge.source` (`mysql` or `postgres`). An operation is decided when it ends, so a snapshot of a million tables does not queue a million traces: a failed one and one at least `DELTAFORGE_TRACE_SLOW_MS` slow are always exported, the rest at the batch ratio; replay runs always. A table keeps its 64 slowest chunks; when it had more, `deltaforge.children` and `deltaforge.children_exported` say how many.
 
 Finished spans wait in a bounded queue (`OTEL_BSP_MAX_QUEUE_SIZE`) for the background exporter; when it is full, new spans are dropped and counted in `deltaforge_otlp_spans_dropped_total`, never slowing a pipeline. Trace context is not added to the messages a sink writes.
 

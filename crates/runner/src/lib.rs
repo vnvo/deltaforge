@@ -24,6 +24,8 @@ mod schema_provider;
 mod sensing_api;
 pub mod state_binding;
 pub mod storage_secrets;
+#[cfg(test)]
+mod test_traces;
 
 pub use schema_provider::{
     ArcSchemaProvider, AvroSchemaProviderImpl, ColumnSchemaInfo,

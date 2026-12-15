@@ -625,6 +625,7 @@ impl PgOnlineAnchor {
 }
 
 impl Engine for Pg {
+    const SOURCE: &'static str = "postgres";
     type Tx = u32;
     type View = XidSnapshot;
     type Pos = Lsn;

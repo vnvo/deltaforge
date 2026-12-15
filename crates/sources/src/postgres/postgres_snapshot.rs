@@ -18,6 +18,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use deltaforge_config::SnapshotCfg;
+use deltaforge_core::op_trace::LongOp;
 use deltaforge_core::{
     Event, EventId, IdentityKind, Op, SourceInfo, SourcePosition,
 };
@@ -310,6 +311,7 @@ pub async fn copy_generation(ctx: &PgCopyCtx<'_>) -> Result<()> {
             permits: Arc::clone(&ctx.permits),
             type_mapping: ctx.type_mapping,
             read: None,
+            op: Default::default(),
         };
         let task = running.spawn(worker.run());
         tasks.insert(task.id(), (table, attempt, permit));
@@ -689,6 +691,8 @@ struct TableWorker {
     type_mapping: deltaforge_core::TypeMapping,
     /// How rows are read and decoded, set in `run` before any scan.
     read: Option<Arc<SnapshotRead>>,
+    /// The table's trace (set in `run`).
+    op: LongOp,
 }
 
 /// The connections a generation's copy reads on. Every table is read in a
@@ -803,6 +807,22 @@ async fn ensure_not_rewritten(
 
 impl TableWorker {
     async fn run(mut self) -> Result<u64> {
+        self.op = crate::op_traces::snapshot_table(
+            &self.pipeline,
+            "postgres",
+            &fqn(&self.schema, &self.table),
+            crate::op_traces::POINT_IN_TIME,
+        );
+        let op = self.op.clone();
+        let copied = self.copy().await;
+        if let Ok(rows) = &copied {
+            op.attr("deltaforge.rows", *rows);
+        }
+        op.end(&copied);
+        copied
+    }
+
+    async fn copy(&mut self) -> Result<u64> {
         info!(pipeline=%self.pipeline, source_id=%self.source_id, schema=%self.schema, table=%self.table, "snapshot worker starting");
         let fqn = fqn(&self.schema, &self.table);
         let t0 = Instant::now();
@@ -984,6 +1004,7 @@ impl TableWorker {
             publisher: Arc::clone(&self.publisher),
             cancel: self.cancel.clone(),
             chunk: self.cfg.chunk_size.max(1),
+            op: self.op.clone(),
         }
     }
 
@@ -1022,6 +1043,7 @@ impl TableWorker {
             if self.cancel.is_cancelled() {
                 anyhow::bail!("snapshot cancelled");
             }
+            let started = self.op.now();
             let end_page = (page + pages_per_chunk).min(total_pages);
             // ctid drives pagination ONLY; identity comes from the explicit
             // native identity columns, never ctid.
@@ -1046,11 +1068,13 @@ impl TableWorker {
                 events.push(self.reader().build_event(&row)?);
             }
 
-            total_sent += events.len() as u64;
+            let n = events.len();
+            total_sent += n as u64;
             self.publisher
                 .publish_chunk(events)
                 .await
                 .map_err(|e| anyhow!(e))?;
+            crate::op_traces::chunk(&self.op, started, n);
             page = end_page;
         }
 
@@ -1085,6 +1109,8 @@ struct RangeReader {
     cancel: CancellationToken,
     /// Rows per read.
     chunk: usize,
+    /// The table's trace.
+    op: LongOp,
 }
 
 impl std::ops::Deref for RangeReader {
@@ -1146,6 +1172,7 @@ impl RangeReader {
             if self.cancel.is_cancelled() {
                 bail!("snapshot cancelled");
             }
+            let started = self.op.now();
             let rows = client.query(&sql, &[&start, &to]).await.with_context(
                 || format!("read keys [{start},{to}] from {fqn}"),
             )?;
@@ -1164,6 +1191,7 @@ impl RangeReader {
                 .publish_chunk(events)
                 .await
                 .map_err(|e| anyhow!(e))?;
+            crate::op_traces::chunk(&self.op, started, n);
             // A short read is the end of the range; so is its last key.
             match last.checked_add(1) {
                 Some(next) if n == self.chunk && last < to => start = next,

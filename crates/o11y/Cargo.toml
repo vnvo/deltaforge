@@ -14,6 +14,7 @@ metrics-util = { version = "0.20", default-features = false, features = ["layers
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics", "trace"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "trace"] }
 opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["metrics", "trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
+rand = "0.9"
 tonic = { version = "0.14", default-features = false }
 axum.workspace = true
 tokio.workspace = true

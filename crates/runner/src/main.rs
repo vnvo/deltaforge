@@ -545,11 +545,14 @@ async fn main() -> Result<()> {
         .map_err(traces_err)?;
         let ratio = o11y::otlp::trace::batch_ratio(env).map_err(traces_err)?;
         let queue = o11y::otlp::trace::queue_len(env).map_err(traces_err)?;
+        let slow =
+            o11y::otlp::trace::slow_threshold(env).map_err(traces_err)?;
         otlp.zip(ratio)
             .map(|(otlp, batch_ratio)| o11y::TracesConfig {
                 otlp,
                 batch_ratio,
                 queue,
+                slow,
             })
     };
 

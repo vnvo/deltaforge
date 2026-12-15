@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use deltaforge_core::op_trace::{self, LongOp};
 use deltaforge_core::replay::StoredReplayEnvelope;
 use deltaforge_core::{ArcDynSink, CheckpointMeta, Event, SinkBatchContext};
 use parking_lot::Mutex;
@@ -27,7 +28,9 @@ use tracing::{info, warn};
 
 use crate::coordinator::{ProcessBatchFn, SchemaSensorState};
 use crate::replay_gate::ReplaySinkGate;
-use crate::replay_job::{ReplayJob, ReplayJobStore, ReplayPhase};
+use crate::replay_job::{
+    ReplayJob, ReplayJobStore, ReplayPhase, StoredReplayJob,
+};
 use crate::replay_journal::JournalLog;
 use crate::replay_worker::{
     ReplayDelivery, ReplayWorker, ResolvedEncoderSchema,
@@ -415,6 +418,28 @@ impl ReplayController {
             Some(s) if s.job.is_active() => s,
             _ => return Ok(()),
         };
+        // Replay runs are rare: every one is exported.
+        let op = LongOp::always(op_trace::REPLAY_RANGE);
+        if op.is_on() {
+            op.attr("deltaforge.pipeline", self.pipeline.as_str());
+            op.attr("deltaforge.replay.phase", stored.job.phase.name());
+            op.attr("deltaforge.replay.from_seq", stored.job.cursor);
+            if let Some(through) = stored.job.through_seq {
+                op.attr("deltaforge.replay.through_seq", through);
+            }
+            op.attr("deltaforge.replay.dry_run", stored.job.dry_run);
+        }
+        let run = self.run_job(stored, &op).await;
+        op.attr("deltaforge.replay.cancelled", self.cancel.is_cancelled());
+        op.end(&run);
+        run
+    }
+
+    async fn run_job(
+        &self,
+        stored: StoredReplayJob,
+        op: &LongOp,
+    ) -> Result<()> {
         // Pin retention at the seq the job still needs, so retention cannot truncate
         // envelopes ahead of the cursor while the job runs.
         if let Some(pin) = stored.job.pin_seq() {
@@ -431,10 +456,14 @@ impl ReplayController {
             stored.job.phase,
             ReplayPhase::Running | ReplayPhase::CatchingUp
         ) {
+            let started = op.now();
             let phase = match self.worker.run_catch_up().await? {
                 Some(p) => p,
                 None => return Ok(()),
             };
+            op.child("replay.deliver", started, || {
+                vec![("deltaforge.replay.phase", phase.name().into())]
+            });
             if self.cancel.is_cancelled() {
                 return Ok(());
             }
@@ -450,7 +479,10 @@ impl ReplayController {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
-        self.handoff().await
+        let started = op.now();
+        let handoff = self.handoff().await;
+        op.child("replay.handoff", started, Vec::new);
+        handoff
     }
 
     /// Drive the handoff to completion from whatever phase the durable job is in, so a
@@ -745,6 +777,92 @@ mod tests {
         // Ingestion was quiesced once and resumed at least once.
         assert_eq!(ingestion.quiesced.load(Ordering::SeqCst), 1);
         assert!(ingestion.resumed.load(Ordering::SeqCst) >= 1);
+    }
+
+    fn traced_controller(
+        store: &ReplayJobStore,
+        jl: Arc<dyn JournalLog>,
+        delivery: Arc<dyn ReplayDelivery>,
+        pipeline: &str,
+    ) -> ReplayController {
+        crate::test_traces::traced();
+        ReplayController::new(
+            store.clone(),
+            jl,
+            Arc::new(ReplaySinkGate::new()),
+            Arc::new(MockIngestion::default()),
+            delivery,
+            Arc::new(AtomicU64::new(u64::MAX)),
+            CancellationToken::new(),
+            10,
+            pipeline,
+        )
+    }
+
+    /// A replay run is one trace: its delivery, then its handoff.
+    #[tokio::test]
+    async fn a_replay_run_is_one_trace() {
+        let (be, jl, _) = journal_with(3).await;
+        let store = ReplayJobStore::new(be, "p", "inc-1");
+        store.create(&job(false)).await.unwrap();
+        let delivery = Arc::new(RecordingDelivery::default());
+        traced_controller(&store, jl, delivery, "replay-traced")
+            .run()
+            .await
+            .unwrap();
+
+        let traces =
+            crate::test_traces::traces(op_trace::REPLAY_RANGE, "replay-traced");
+        assert_eq!(traces.len(), 1);
+        let (root, children) = &traces[0];
+        assert_eq!(root.status, opentelemetry::trace::Status::Unset);
+        for kv in [
+            opentelemetry::KeyValue::new("deltaforge.replay.from_seq", 0),
+            opentelemetry::KeyValue::new("deltaforge.replay.dry_run", false),
+            opentelemetry::KeyValue::new("deltaforge.replay.cancelled", false),
+        ] {
+            assert!(root.attributes.contains(&kv), "{kv:?}");
+        }
+        let mut children = children.clone();
+        children.sort_by_key(|c| c.start_time);
+        let names: Vec<_> = children.iter().map(|c| c.name.as_ref()).collect();
+        assert_eq!(names, ["replay.deliver", "replay.handoff"]);
+        assert!(children[0].end_time <= children[1].start_time);
+        assert!(root.start_time <= children[0].start_time);
+        assert!(children[1].end_time <= root.end_time);
+    }
+
+    /// A failed replay run is traced failed, without a handoff.
+    #[tokio::test]
+    async fn a_failed_replay_run_is_traced_failed() {
+        let (be, jl, _) = journal_with(2).await;
+        let store = ReplayJobStore::new(be, "p", "inc-1");
+        store.create(&job(false)).await.unwrap();
+        traced_controller(
+            &store,
+            jl,
+            Arc::new(FailingDelivery),
+            "replay-traced-failed",
+        )
+        .run()
+        .await
+        .unwrap_err();
+
+        let traces = crate::test_traces::traces(
+            op_trace::REPLAY_RANGE,
+            "replay-traced-failed",
+        );
+        assert_eq!(traces.len(), 1);
+        let (root, children) = &traces[0];
+        let opentelemetry::trace::Status::Error { description } = &root.status
+        else {
+            panic!("{:?}", root.status);
+        };
+        assert!(
+            description.contains("replay delivery failed"),
+            "{description}"
+        );
+        assert!(children.is_empty(), "{children:?}");
     }
 
     #[tokio::test]
