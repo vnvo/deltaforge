@@ -30,7 +30,8 @@ checkpoints = { path = "../checkpoints" }
 schema-registry = { path = "../schema-registry" }
 storage ={ path = "../storage"}
 common = { path = "../common" }
-pg-tls = { path = "../pg-tls" }
+df-tls = { path = "../df-tls" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -39,7 +40,7 @@ serde.workspace = true
 serde_json.workspace = true
 mysql-binlog-connector-rust = "0.3"
 crc32fast = "1.5"
-mysql_async = "0.36"
+mysql_async = { version = "0.36", features = ["rustls-tls", "ring", "tls12"] }
 base64.workspace = true
 url.workspace = true
 mysql_common = { version = "0.35", features = ["binlog"] }

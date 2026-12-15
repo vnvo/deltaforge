@@ -1065,7 +1065,7 @@ async fn verify_live(
     use crate::incident_drafts::{
         publication_changed, publication_enforcement,
     };
-    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+    let (client, conn) = df_tls::connect(dsn).await.map_err(|e| {
         crate::postgres::connect_error("publication verification", e)
     })?;
     let task = tokio::spawn(async move {
@@ -1295,7 +1295,7 @@ pub mod fixtures {
 
 /// A connection for the administration commands (driven in the background).
 pub async fn connect(dsn: &str) -> Result<Client> {
-    let (client, conn) = pg_tls::connect(dsn)
+    let (client, conn) = df_tls::connect(dsn)
         .await
         .context("connect to the database")?;
     tokio::spawn(async move {

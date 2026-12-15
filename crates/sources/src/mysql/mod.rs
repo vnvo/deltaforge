@@ -54,6 +54,14 @@ mod mysql_selection;
 mod mysql_session;
 mod mysql_signal;
 mod mysql_signature;
+pub(crate) mod mysql_tls;
+
+/// The `mysql_async` options for a MySQL DSN with its TLS settings
+/// (`ssl-mode`, `ssl-ca`, `ssl-cert`, `ssl-key`) applied: how every MySQL
+/// connection of this crate is built, for callers that open their own.
+pub fn connect_opts(dsn: &str) -> Result<mysql_async::Opts, String> {
+    mysql_tls::opts(dsn)
+}
 mod mysql_window_budget;
 mod mysql_window_speculation;
 use mysql_helpers::{checkpoint_lineage, prepare_client};
@@ -1796,11 +1804,10 @@ impl MySqlSource {
                 Class::Catalog.wait(),
             )
             .await
-            .map_err(|e| SourceError::Connect {
-                details: format!(
-                    "discover tables to check snapshot progress: {e}"
+            .map_err(|e| {
+                e.into_connect_error(
+                    "discover tables to check snapshot progress",
                 )
-                .into(),
             })?;
         let mut discovery = crate::snapshot_discovery::Discovery::new(
             &self.tables,
@@ -1855,9 +1862,7 @@ impl MySqlSource {
                 Class::Position.wait(),
             )
             .await
-            .map_err(|e| SourceError::Connect {
-                details: e.to_string().into(),
-            })?;
+            .map_err(|e| e.into_connect_error("read the server position"))?;
         let uuid: Option<String> = conn
             .query_first("SELECT @@global.server_uuid")
             .await
@@ -3907,6 +3912,10 @@ async fn fetch_identity_verified(
         {
             Ok(mut conn) => {
                 mysql_health::fetch_server_identity_on(&mut conn).await
+            }
+            // TLS fails the same way on every attempt.
+            Err(e) if e.is_tls() => {
+                return Err(e.into_connect_error("fetch server identity"));
             }
             Err(e) => Err(anyhow::anyhow!("connect: {e}")),
         };

@@ -1216,3 +1216,184 @@ mod pg_ssl_tests {
         );
     }
 }
+
+// =============================================================================
+// MySQL TLS settings
+// =============================================================================
+
+/// How a MySQL connection uses TLS (the MySQL client's `ssl-mode` values
+/// this product accepts). There is no `PREFERRED`: a connection is encrypted
+/// as configured or refused, never silently in plaintext. There is no
+/// `VERIFY_CA` yet: the MySQL driver (`mysql_async` with rustls) does not
+/// apply it (it verifies the host name anyway).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MySqlSslMode {
+    /// Plaintext.
+    Disabled,
+    /// Encrypted, the server certificate not verified.
+    Required,
+    /// Encrypted, the chain and the host name verified (the default).
+    VerifyIdentity,
+}
+
+impl MySqlSslMode {
+    /// Whether the connection is encrypted.
+    pub fn encrypts(self) -> bool {
+        self != Self::Disabled
+    }
+}
+
+/// The TLS settings of a MySQL DSN: `ssl-mode` (default `VERIFY_IDENTITY`),
+/// `ssl-ca`, `ssl-cert` and `ssl-key` (PEM file paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlSsl {
+    pub mode: MySqlSslMode,
+    /// Trusted CA certificates; `None`: the public (Mozilla) roots.
+    pub ca: Option<String>,
+    /// A client certificate chain, with its key (both or neither).
+    pub cert: Option<String>,
+    pub key: Option<String>,
+}
+
+const MYSQL_SSL_KEYS: [&str; 4] = ["ssl-mode", "ssl-ca", "ssl-cert", "ssl-key"];
+
+/// The MySQL driver's own TLS parameters: refused, so every connection
+/// follows one policy.
+const MYSQL_DRIVER_TLS_KEYS: [&str; 4] = [
+    "require_ssl",
+    "verify_ca",
+    "verify_identity",
+    "built_in_roots",
+];
+
+/// Split a MySQL URL DSN into its TLS settings and the URL without them.
+/// Refuses `PREFERRED`, an unknown mode, a lone `ssl-cert`/`ssl-key`,
+/// certificate files with `DISABLED`, and the driver's own TLS parameters.
+pub fn split_mysql_ssl(dsn: &str) -> Result<(String, MySqlSsl), String> {
+    let mut url = Url::parse(dsn.trim()).map_err(|e| e.to_string())?;
+    let mut found: Vec<(String, String)> = Vec::new();
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for (k, v) in url.query_pairs() {
+        let key = k.to_lowercase().replace('_', "-");
+        if MYSQL_SSL_KEYS.contains(&key.as_str()) {
+            found.push((key, v.into_owned()));
+        } else if MYSQL_DRIVER_TLS_KEYS.contains(&k.as_ref()) {
+            return Err(format!(
+                "'{k}' is not supported: use ssl-mode, ssl-ca, ssl-cert and \
+                 ssl-key"
+            ));
+        } else {
+            kept.push((k.into_owned(), v.into_owned()));
+        }
+    }
+    let get = |key: &str| {
+        found
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let mode = match get("ssl-mode").map(|m| m.to_uppercase()).as_deref() {
+        None | Some("VERIFY_IDENTITY") => MySqlSslMode::VerifyIdentity,
+        Some("VERIFY_CA") => {
+            return Err(
+                "ssl-mode=VERIFY_CA is not supported yet: use VERIFY_IDENTITY \
+                 with a certificate valid for the host, or REQUIRED"
+                    .into(),
+            );
+        }
+        Some("REQUIRED") => MySqlSslMode::Required,
+        Some("DISABLED") => MySqlSslMode::Disabled,
+        Some("PREFERRED") => {
+            return Err(
+                "ssl-mode=PREFERRED is not supported: it falls back to \
+                 plaintext silently; use DISABLED, REQUIRED, VERIFY_CA or \
+                 VERIFY_IDENTITY"
+                    .into(),
+            );
+        }
+        Some(m) => {
+            return Err(format!(
+                "invalid ssl-mode '{m}': use DISABLED, REQUIRED, VERIFY_CA or \
+                 VERIFY_IDENTITY"
+            ));
+        }
+    };
+    let ssl = MySqlSsl {
+        mode,
+        ca: get("ssl-ca"),
+        cert: get("ssl-cert"),
+        key: get("ssl-key"),
+    };
+    if ssl.cert.is_some() != ssl.key.is_some() {
+        return Err("ssl-cert and ssl-key must be set together".into());
+    }
+    if !mode.encrypts() && (ssl.ca.is_some() || ssl.cert.is_some()) {
+        return Err(
+            "ssl-ca, ssl-cert and ssl-key need an encrypting ssl-mode, not \
+             DISABLED"
+                .into(),
+        );
+    }
+    url.set_query(None);
+    if !kept.is_empty() {
+        url.query_pairs_mut().extend_pairs(kept);
+    }
+    Ok((url.to_string(), ssl))
+}
+
+#[cfg(test)]
+mod mysql_ssl_tests {
+    use super::*;
+
+    #[test]
+    fn a_dsn_without_ssl_mode_is_verify_identity() {
+        let (dsn, ssl) =
+            split_mysql_ssl("mysql://df:p%40ss@db:3306/shop").unwrap();
+        assert_eq!(ssl.mode, MySqlSslMode::VerifyIdentity);
+        assert_eq!(ssl.ca, None);
+        assert_eq!(dsn, "mysql://df:p%40ss@db:3306/shop");
+    }
+
+    #[test]
+    fn settings_are_taken_out_and_the_rest_kept() {
+        let (dsn, ssl) = split_mysql_ssl(
+            "mysql://df@db/shop?prefer_socket=false&ssl-mode=verify_identity\
+             &ssl-ca=%2Fc%2Fca.pem&ssl_cert=/c/df.pem&ssl-key=/c/df.key",
+        )
+        .unwrap();
+        assert_eq!(dsn, "mysql://df@db/shop?prefer_socket=false");
+        assert_eq!(
+            ssl,
+            MySqlSsl {
+                mode: MySqlSslMode::VerifyIdentity,
+                ca: Some("/c/ca.pem".into()),
+                cert: Some("/c/df.pem".into()),
+                key: Some("/c/df.key".into()),
+            }
+        );
+        let (_, ssl) =
+            split_mysql_ssl("mysql://db/?ssl-mode=DISABLED").unwrap();
+        assert_eq!(ssl.mode, MySqlSslMode::Disabled);
+    }
+
+    #[test]
+    fn fallback_unknown_and_driver_settings_are_refused() {
+        for q in [
+            "ssl-mode=PREFERRED",
+            "ssl-mode=preferred",
+            "ssl-mode=VERIFY_CA",
+            "ssl-mode=on",
+            "require_ssl=true",
+            "verify_identity=false",
+            "ssl-cert=/c/df.pem",
+            "ssl-mode=DISABLED&ssl-ca=/c/ca.pem",
+        ] {
+            assert!(
+                split_mysql_ssl(&format!("mysql://db/?{q}")).is_err(),
+                "{q}"
+            );
+        }
+    }
+}

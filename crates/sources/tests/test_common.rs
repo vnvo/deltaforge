@@ -18,7 +18,7 @@ use tokio::sync::OnceCell;
 use tokio::time::{Duration, sleep};
 use tracing_subscriber::{EnvFilter, fmt};
 
-use mysql_async::{Opts, Pool as MySQLPool, prelude::Queryable};
+use mysql_async::{Pool as MySQLPool, prelude::Queryable};
 use sources::postgres::PostgresSchemaLoader;
 
 // ============================================================================
@@ -313,18 +313,20 @@ pub const PG_CDC_PASS: &str = "dfpw";
 pub static PG_CONTAINER: OnceCell<(ContainerAsync<GenericImage>, u16)> =
     OnceCell::const_new();
 
-/// The shared container's TLS: a test CA and a server certificate for
-/// `127.0.0.1` and `localhost`; the CA file is what the helper DSNs trust.
-pub struct PgTestTls {
+/// The shared containers' TLS (PostgreSQL and MySQL): a test CA and a
+/// server certificate for `127.0.0.1` and `localhost`; the CA file is what
+/// the helper DSNs trust.
+pub struct TestTls {
     pub ca_file: String,
+    ca_pem: String,
     server_cert: String,
     server_key: String,
 }
 
-static PG_TLS: std::sync::OnceLock<PgTestTls> = std::sync::OnceLock::new();
+static TEST_TLS: std::sync::OnceLock<TestTls> = std::sync::OnceLock::new();
 
-pub fn pg_test_tls() -> &'static PgTestTls {
-    PG_TLS.get_or_init(|| {
+pub fn test_tls() -> &'static TestTls {
+    TEST_TLS.get_or_init(|| {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, IsCa, KeyPair,
         };
@@ -345,8 +347,9 @@ pub fn pg_test_tls() -> &'static PgTestTls {
         std::fs::create_dir_all(&dir).unwrap();
         let ca_file = dir.join("ca.pem");
         std::fs::write(&ca_file, ca.pem()).unwrap();
-        PgTestTls {
+        TestTls {
             ca_file: ca_file.display().to_string(),
+            ca_pem: ca.pem(),
             server_cert: srv.pem(),
             server_key: srv_key.serialize_pem(),
         }
@@ -357,7 +360,7 @@ async fn pg_container_and_port() -> &'static (ContainerAsync<GenericImage>, u16)
 {
     PG_CONTAINER
         .get_or_init(|| async {
-            let tls = pg_test_tls();
+            let tls = test_tls();
             // TLS on (the helper DSNs verify it); plaintext stays allowed
             // for DSNs that say sslmode=disable. The server key must belong
             // to postgres with mode 0600.
@@ -405,7 +408,7 @@ pub async fn pg_port() -> u16 {
 
 async fn pg_setup_cdc_user(port: u16) -> Result<()> {
     let (client, conn) =
-        pg_tls::connect(&pg_admin_dsn_on("postgres", port)).await?;
+        df_tls::connect(&pg_admin_dsn_on("postgres", port)).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -430,7 +433,7 @@ fn pg_admin_dsn_on(dbname: &str, port: u16) -> String {
     format!(
         "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={dbname} \
          sslmode=verify-full sslrootcert={}",
-        pg_test_tls().ca_file
+        test_tls().ca_file
     )
 }
 
@@ -438,7 +441,7 @@ fn pg_cdc_dsn_on(dbname: &str, port: u16) -> String {
     format!(
         "host=127.0.0.1 port={port} user={PG_CDC_USER} password={PG_CDC_PASS} dbname={dbname} \
          sslmode=verify-full sslrootcert={}",
-        pg_test_tls().ca_file
+        test_tls().ca_file
     )
 }
 
@@ -463,7 +466,7 @@ pub async fn pg_create_db(
     let db = format!("df_test_{prefix}_{}", rand_suffix());
 
     let (admin, conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -478,7 +481,7 @@ pub async fn pg_create_db(
         )
         .await?;
 
-    let (client, conn) = pg_tls::connect(&pg_admin_dsn(&db).await).await?;
+    let (client, conn) = df_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -504,7 +507,7 @@ pub async fn pg_setup(
 /// Drop a test database (best-effort, WITH FORCE).
 pub async fn pg_drop_db(db: &str) {
     if let Ok((admin, conn)) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await
+        df_tls::connect(&pg_admin_dsn("postgres").await).await
     {
         tokio::spawn(async move {
             conn.await.ok();
@@ -681,12 +684,27 @@ async fn mysql_container_and_port()
 -> &'static (ContainerAsync<GenericImage>, u16) {
     MYSQL_CONTAINER
         .get_or_init(|| async {
+            // TLS with the test CA (the helper DSNs verify it); plaintext
+            // stays allowed for DSNs that say ssl-mode=DISABLED.
+            let tls = test_tls();
             let image = GenericImage::new("mysql", "8.4")
                 .with_wait_for(WaitFor::message_on_stderr(
                     "ready for connections",
                 ))
                 .with_env_var("MYSQL_ROOT_PASSWORD", MYSQL_ROOT_PASSWORD)
+                .with_copy_to("/tls/ca.pem", tls.ca_pem.clone().into_bytes())
+                .with_copy_to(
+                    "/tls/server.pem",
+                    tls.server_cert.clone().into_bytes(),
+                )
+                .with_copy_to(
+                    "/tls/server.key",
+                    tls.server_key.clone().into_bytes(),
+                )
                 .with_cmd(vec![
+                    "--ssl-ca=/tls/ca.pem",
+                    "--ssl-cert=/tls/server.pem",
+                    "--ssl-key=/tls/server.key",
                     "--server-id=999",
                     "--log-bin=/var/lib/mysql/mysql-bin.log",
                     "--binlog-format=ROW",
@@ -822,7 +840,8 @@ where
 
 /// One authenticated query as root.
 async fn mysql_ready_attempt(port: u16) -> Result<(), mysql_async::Error> {
-    let opts = Opts::from_url(&mysql_root_dsn_on(port))?;
+    let opts = sources::mysql::connect_opts(&mysql_root_dsn_on(port))
+        .expect("the root DSN");
     let mut conn = mysql_async::Conn::new(opts).await?;
     conn.query_drop("SELECT 1").await?;
     conn.disconnect().await
@@ -840,7 +859,10 @@ async fn container_logs(c: &ContainerAsync<GenericImage>) -> String {
 }
 
 async fn mysql_provision_cdc_user(port: u16) -> Result<()> {
-    let pool = MySQLPool::new(Opts::from_url(&mysql_root_dsn_on(port))?);
+    let pool = MySQLPool::new(
+        sources::mysql::connect_opts(&mysql_root_dsn_on(port))
+            .map_err(anyhow::Error::msg)?,
+    );
     let mut conn = pool.get_conn().await?;
     conn.query_drop(format!(
         "CREATE USER IF NOT EXISTS '{}'@'%' IDENTIFIED BY '{}'",
@@ -869,13 +891,22 @@ async fn mysql_provision_cdc_user(port: u16) -> Result<()> {
 // ============================================================================
 
 fn mysql_root_dsn_on(port: u16) -> String {
-    format!("mysql://root:{}@127.0.0.1:{}/", MYSQL_ROOT_PASSWORD, port)
+    format!(
+        "mysql://root:{}@127.0.0.1:{}/?ssl-mode=VERIFY_IDENTITY&ssl-ca={}",
+        MYSQL_ROOT_PASSWORD,
+        port,
+        test_tls().ca_file
+    )
 }
 
 fn mysql_cdc_dsn_on(db: &str, port: u16) -> String {
     format!(
-        "mysql://{}:{}@127.0.0.1:{}/{}",
-        MYSQL_CDC_USER, MYSQL_CDC_PASSWORD, port, db
+        "mysql://{}:{}@127.0.0.1:{}/{}?ssl-mode=VERIFY_IDENTITY&ssl-ca={}",
+        MYSQL_CDC_USER,
+        MYSQL_CDC_PASSWORD,
+        port,
+        db,
+        test_tls().ca_file
     )
 }
 
@@ -894,7 +925,10 @@ pub async fn mysql_cdc_dsn(db: &str) -> String {
 pub async fn mysql_create_db(test_name: &str) -> Result<(String, MySQLPool)> {
     mysql_get_container().await;
     let db = format!("test_{}", test_name.replace('-', "_"));
-    let pool = MySQLPool::new(Opts::from_url(&mysql_root_dsn().await)?);
+    let pool = MySQLPool::new(
+        sources::mysql::connect_opts(&mysql_root_dsn().await)
+            .map_err(anyhow::Error::msg)?,
+    );
     let mut conn = pool.get_conn().await?;
     conn.query_drop(format!("DROP DATABASE IF EXISTS {db}"))
         .await?;
@@ -936,7 +970,10 @@ pub struct Busy {
 impl Busy {
     pub async fn start(dsn: &str, db: &str) -> Self {
         let busy = "busy (id BIGINT AUTO_INCREMENT PRIMARY KEY, v INT)";
-        let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+        let mut c =
+            mysql_async::Conn::new(sources::mysql::connect_opts(dsn).unwrap())
+                .await
+                .unwrap();
         for s in [
             format!("CREATE TABLE IF NOT EXISTS {db}.{busy}"),
             format!("CREATE DATABASE IF NOT EXISTS {db}_other"),
@@ -952,7 +989,11 @@ impl Busy {
                 let q = format!("INSERT INTO {target} (v) VALUES (1)");
                 let (dsn, stop) = (dsn.to_string(), stop.clone());
                 tasks.push(tokio::spawn(async move {
-                    let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        sources::mysql::connect_opts(&dsn).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     let mut n = 0;
                     while !stop.load(std::sync::atomic::Ordering::SeqCst) {
                         c.query_drop(&q).await.unwrap();
@@ -1152,7 +1193,10 @@ pub fn mysql_connections_reset(id: &str) {
 /// The server's `Connections` status: every connection attempt since it
 /// started (this one included).
 pub async fn mysql_server_connections(dsn: &str) -> u64 {
-    let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+    let mut c =
+        mysql_async::Conn::new(sources::mysql::connect_opts(dsn).unwrap())
+            .await
+            .unwrap();
     let row: Option<(String, u64)> = c
         .query_first("SHOW GLOBAL STATUS LIKE 'Connections'")
         .await

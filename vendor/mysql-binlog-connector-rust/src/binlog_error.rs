@@ -36,4 +36,9 @@ pub enum BinlogError {
     /// the parser (the vendored code panicked).
     #[error("rows event for table id {0} without a table map")]
     UnmappedTableId(u64),
+
+    /// DeltaForge patch: TLS could not be set up or its handshake failed
+    /// (refused by the server, certificate verification).
+    #[error("TLS error: {0}")]
+    TlsError(String),
 }

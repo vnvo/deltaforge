@@ -433,10 +433,11 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.expect("mysql port");
     sleep(Duration::from_secs(3)).await;
-    let mut root =
-        mysql_conn(&format!("mysql://root:rootpw@127.0.0.1:{port}/"))
-            .await
-            .unwrap();
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
     for sql in [
         "CREATE DATABASE shop".to_string(),
         "CREATE USER 'df'@'%' IDENTIFIED BY 'dfpw'".to_string(),
@@ -456,15 +457,17 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
     }
     // Prime the CDC user's caching_sha2_password cache (the binlog client
     // does not do the first, uncached authentication over plaintext).
-    let mut df = mysql_conn(&format!("mysql://df:dfpw@127.0.0.1:{port}/shop"))
-        .await
-        .unwrap();
+    let mut df = mysql_conn(&format!(
+        "mysql://df:dfpw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
     df.query_drop("SELECT 1").await.unwrap();
     (c, port)
 }
 
 async fn mysql_conn(dsn: &str) -> Result<mysql_async::Conn> {
-    let opts = mysql_async::Opts::from_url(dsn)?;
+    let opts = sources::mysql::connect_opts(dsn).map_err(anyhow::Error::msg)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match mysql_async::Conn::new(opts.clone()).await {
@@ -494,7 +497,7 @@ spec:
     type: mysql
     config:
       id: my-src
-      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop"
+      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
       tables: [shop.orders]
       snapshot:
         mode: initial
@@ -534,10 +537,11 @@ async fn mysql_restart_after_the_snapshot_was_read_but_not_committed()
 }
 
 async fn mysql_insert(port: u16, id: i64) {
-    let mut root =
-        mysql_conn(&format!("mysql://root:rootpw@127.0.0.1:{port}/"))
-            .await
-            .unwrap();
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
     root.query_drop(format!("INSERT INTO shop.orders VALUES ({id}, 'new')"))
         .await
         .unwrap();
@@ -891,7 +895,7 @@ spec:
     type: mysql
     config:
       id: my-src
-      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop"
+      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
       tables: [shop.orders]
       snapshot:
         mode: initial
@@ -1351,8 +1355,10 @@ async fn a_purged_anchor_binlog_blocks_the_generation() -> Result<()> {
     ))
     .await?;
     reached.notified().await;
-    let mut root =
-        mysql_conn(&format!("mysql://root:rootpw@127.0.0.1:{port}/")).await?;
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await?;
     root.query_drop("FLUSH BINARY LOGS").await?;
     let current: String = root
         .query_first::<mysql_async::Row, _>("SHOW BINARY LOG STATUS")
@@ -1677,8 +1683,10 @@ async fn mysql_resnapshot_recovers_a_blocked_generation_and_a_purged_binlog()
         &mgr, &backend, "myrec", "my-src", &hook,
     )
     .await;
-    let mut root =
-        mysql_conn(&format!("mysql://root:rootpw@127.0.0.1:{port}/")).await?;
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await?;
     root.query_drop("FLUSH BINARY LOGS").await?;
     let current: String = root
         .query_first::<mysql_async::Row, _>("SHOW BINARY LOG STATUS")
@@ -2529,7 +2537,7 @@ fn cdc_spec(
             r#"    type: mysql
     config:
       id: my-src
-      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop"
+      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
       tables: [shop.orders]"#
         ),
         _ => format!(

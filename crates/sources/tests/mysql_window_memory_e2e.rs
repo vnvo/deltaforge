@@ -101,7 +101,7 @@ fn peak() -> u64 {
 }
 
 fn dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn start() -> (ContainerAsync<GenericImage>, u16) {
@@ -124,11 +124,20 @@ async fn start() -> (ContainerAsync<GenericImage>, u16) {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
-    while mysql_async::Conn::from_url(dsn(port, "")).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
-    let mut c0 = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c0 = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     c0.query_drop(format!("CREATE DATABASE {DB}"))
         .await
         .unwrap();
@@ -187,7 +196,11 @@ async fn burst_peak(port: u16, id: &str, row: i64) -> u64 {
         sleep(Duration::from_millis(50)).await;
     }
     handle.pause();
-    let mut c = mysql_async::Conn::from_url(dsn(port, DB)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, DB)).unwrap(),
+    )
+    .await
+    .unwrap();
     for i in 0..TABLES {
         c.query_drop(format!("INSERT INTO t{i:04} (id) VALUES ({row})"))
             .await

@@ -43,8 +43,8 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
 }
 
 fn opts(port: u16) -> mysql_async::Opts {
-    mysql_async::Opts::from_url(&format!(
-        "mysql://root:rootpw@127.0.0.1:{port}/"
+    sources::mysql::connect_opts(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
     ))
     .unwrap()
 }

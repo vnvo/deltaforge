@@ -1456,7 +1456,12 @@ mod tests {
                 .expect("start mysql");
             let port = c.get_host_port_ipv4(3306).await.unwrap();
             for _ in 0..60 {
-                if mysql_async::Conn::from_url(dsn(port, "")).await.is_ok() {
+                if mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn(port, "")).unwrap(),
+                )
+                .await
+                .is_ok()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1470,12 +1475,15 @@ mod tests {
         }
 
         fn dsn(port: u16, db: &str) -> String {
-            format!("mysql://root:pw@127.0.0.1:{port}/{db}")
+            format!("mysql://root:pw@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
         }
 
         async fn sql(port: u16, stmts: &[String]) {
-            let mut c =
-                mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(&dsn(port, "")).unwrap(),
+            )
+            .await
+            .unwrap();
             for s in stmts {
                 c.query_drop(s).await.unwrap_or_else(|e| panic!("{s}: {e}"));
             }
@@ -1880,7 +1888,11 @@ mod tests {
             dsn: &str,
         ) -> crate::mysql::mysql_control::ControlConn {
             use crate::mysql::mysql_control::{Budget, Class, ControlPool};
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             let uuid: String = c
                 .query_first("SELECT @@GLOBAL.server_uuid")
                 .await

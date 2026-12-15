@@ -52,6 +52,11 @@ version = "1.4.3"
 [dependencies.dotenv]
 version = "0.15.0"
 
+[dependencies.futures-rustls]
+version = "0.26"
+default-features = false
+features = ["ring", "tls12", "logging"]
+
 [dependencies.lazy_static]
 version = "1.4.0"
 

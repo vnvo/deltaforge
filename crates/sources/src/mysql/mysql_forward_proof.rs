@@ -281,7 +281,10 @@ fn decide(e: &ProofError) -> Decision {
                     ProofError::Read(..) => Retry::Read,
                     _ => Retry::Transport,
                 }),
-                Failure::Authentication | Failure::Authorization => {
+                // TLS fails the same way on every attempt.
+                Failure::Authentication
+                | Failure::Authorization
+                | Failure::Tls => {
                     Decision::Stop(Stop::Denied(*class, String::new()))
                 }
                 Failure::Protocol => Decision::Defer("protocol"),
@@ -3391,7 +3394,12 @@ mod tests {
                 .expect("start mysql");
             let port = c.get_host_port_ipv4(3306).await.unwrap();
             for _ in 0..60 {
-                if mysql_async::Conn::from_url(dsn(port)).await.is_ok() {
+                if mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn(port)).unwrap(),
+                )
+                .await
+                .is_ok()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3405,11 +3413,15 @@ mod tests {
         }
 
         fn dsn(port: u16) -> String {
-            format!("mysql://root:pw@127.0.0.1:{port}/")
+            format!("mysql://root:pw@127.0.0.1:{port}/?ssl-mode=DISABLED")
         }
 
         async fn sql(port: u16, stmts: &[&str]) {
-            let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(&dsn(port)).unwrap(),
+            )
+            .await
+            .unwrap();
             for s in stmts {
                 c.query_drop(*s)
                     .await
@@ -3657,7 +3669,11 @@ mod tests {
             dsn: &str,
         ) -> crate::mysql::mysql_control::ControlConn {
             use crate::mysql::mysql_control::{Budget, Class, ControlPool};
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             let uuid: String = c
                 .query_first("SELECT @@GLOBAL.server_uuid")
                 .await
@@ -4744,8 +4760,11 @@ mod tests {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_micros() as u64;
-                let mut held =
-                    mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+                let mut held = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn(port)).unwrap(),
+                )
+                .await
+                .unwrap();
                 for q in [
                     format!(
                         "SET GTID_NEXT = 'aaaaaaaa-0000-4000-8000-00000000beef:{gno}'"
@@ -4823,7 +4842,11 @@ mod tests {
 
         /// The capture sessions waiting at their ends for an owned GTID.
         async fn end_waiters(port: u16) -> u64 {
-            let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(&dsn(port)).unwrap(),
+            )
+            .await
+            .unwrap();
             let n: Option<u64> = c
                 .query_first(
                     "SELECT COUNT(*) FROM information_schema.processlist \
@@ -5231,7 +5254,9 @@ mod tests {
                 ],
             )
             .await;
-            let user_dsn = format!("mysql://{user}:pw@127.0.0.1:{port}/");
+            let user_dsn = format!(
+                "mysql://{user}:pw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+            );
             let st = state(Arc::new(MemoryStorageBackend::new())).await;
             let t = format!("{db}.t");
             let r = run_as(&st, &user_dsn, db, &[&t], limits()).await;

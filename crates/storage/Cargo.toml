@@ -10,7 +10,7 @@ default = ["sqlite", "postgres"]
 # Phase timings of the store, for measurement builds only.
 perf-phases = []
 sqlite = ["rusqlite"]
-postgres = ["deadpool-postgres", "pg-tls"]
+postgres = ["deadpool-postgres", "df-tls"]
 # Exposes `adapters::test_util` (fault-injecting backend) to dependent crates' tests.
 testing = []
 
@@ -34,7 +34,7 @@ rustix = { version = "1", features = ["fs"] }
 
 rusqlite = { version = "0.38", features = ["bundled"], optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
-pg-tls = { path = "../pg-tls", optional = true }
+df-tls = { path = "../df-tls", optional = true }
 
 # Adapters
 checkpoints = { path = "../checkpoints" }

@@ -230,16 +230,16 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
 }
 
 fn root_dsn(port: u16) -> String {
-    format!("mysql://root:rootpw@127.0.0.1:{port}/")
+    format!("mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 fn cdc_dsn(port: u16) -> String {
-    format!("mysql://df:dfpw@127.0.0.1:{port}/orders")
+    format!("mysql://df:dfpw@127.0.0.1:{port}/orders?ssl-mode=DISABLED")
 }
 
 async fn mysql_conn(dsn: &str) -> Result<mysql_async::Conn> {
     // Retry briefly: the server can refuse connections right after the banner.
-    let opts = mysql_async::Opts::from_url(dsn)?;
+    let opts = sources::mysql::connect_opts(dsn).map_err(anyhow::Error::msg)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match mysql_async::Conn::new(opts.clone()).await {

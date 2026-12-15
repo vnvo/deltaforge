@@ -202,7 +202,7 @@ fn log_tail(container: &str) -> String {
 async fn wait_ready(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok((c, conn)) = pg_tls::connect(&dsn(port, "postgres")).await {
+        if let Ok((c, conn)) = df_tls::connect(&dsn(port, "postgres")).await {
             tokio::spawn(conn);
             if c.simple_query("SELECT 1").await.is_ok() {
                 // Past the entrypoint's init restart.
@@ -224,7 +224,7 @@ fn dsn(port: u16, db: &str) -> String {
 }
 
 async fn admin(port: u16, db: &str) -> tokio_postgres::Client {
-    let (client, conn) = pg_tls::connect(&dsn(port, db)).await.unwrap();
+    let (client, conn) = df_tls::connect(&dsn(port, db)).await.unwrap();
     tokio::spawn(async move {
         conn.await.ok();
     });

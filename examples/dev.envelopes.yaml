@@ -12,7 +12,7 @@ spec:
     type: mysql
     config:
       id: mysql-shop
-      dsn: "mysql://df:dfpw@127.0.0.1:3306"
+      dsn: "mysql://df:dfpw@127.0.0.1:3306/?ssl-mode=DISABLED"
       tables: ["orders.orders", "orders.order_items"]
 
   processors: []

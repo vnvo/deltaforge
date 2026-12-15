@@ -105,6 +105,42 @@ impl From<SessionError> for ControlError {
 }
 
 impl ControlError {
+    /// Whether the connection failed on TLS (never retried).
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(
+            self,
+            Self::Session(SessionError::Connect(
+                crate::mysql::mysql_failure::Failure::Tls,
+                _
+            ))
+        )
+    }
+
+    /// The source error of an unverified connection for `what`: a TLS
+    /// failure is `Incompatible` (not retried), anything else a connection
+    /// error.
+    pub(crate) fn into_connect_error(
+        self,
+        what: &str,
+    ) -> deltaforge_core::SourceError {
+        match self {
+            Self::Session(SessionError::Connect(
+                crate::mysql::mysql_failure::Failure::Tls,
+                why,
+            )) => deltaforge_core::SourceError::Incompatible {
+                details: format!("{what}: TLS: {why}").into(),
+            },
+            Self::Session(SessionError::Connect(_, why)) => {
+                deltaforge_core::SourceError::Connect {
+                    details: format!("{what}: {why}").into(),
+                }
+            }
+            other => deltaforge_core::SourceError::Connect {
+                details: format!("{what}: {other}").into(),
+            },
+        }
+    }
+
     /// As a session error: saturation is a (retryable) connect failure.
     pub(crate) fn into_session(self) -> SessionError {
         match self {
@@ -886,9 +922,8 @@ impl ControlPool {
     ) -> Result<ControlConn, ControlError> {
         self.checkout(class, UNVERIFIED, wait, |t| async move {
             use crate::mysql::mysql_failure::{Failure, of_mysql};
-            let opts = mysql_async::Opts::from_url(dsn).map_err(|e| {
-                SessionError::Connect(Failure::Other, e.to_string())
-            })?;
+            let opts = crate::mysql::mysql_tls::opts(dsn)
+                .map_err(|e| SessionError::Connect(Failure::Other, e))?;
             tokio::time::timeout(t, mysql_async::Conn::new(opts))
                 .await
                 .map_err(|_| {

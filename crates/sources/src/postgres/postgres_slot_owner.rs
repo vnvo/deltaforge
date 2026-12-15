@@ -94,7 +94,7 @@ pub fn ownership_proven(
 }
 
 pub(super) async fn connect(dsn: &str) -> Result<tokio_postgres::Client> {
-    let (client, conn) = pg_tls::connect(dsn).await.context("connect")?;
+    let (client, conn) = df_tls::connect(dsn).await.context("connect")?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             warn!(error = %e, "slot-owner control connection error");

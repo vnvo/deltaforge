@@ -70,9 +70,11 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
 }
 
 async fn provision_mysql_cdc_user(port: u16) {
-    let dsn = format!("mysql://root:{MYSQL_ROOT_PASSWORD}@127.0.0.1:{port}/");
+    let dsn = format!(
+        "mysql://root:{MYSQL_ROOT_PASSWORD}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    );
     let pool =
-        mysql_async::Pool::new(mysql_async::Opts::from_url(&dsn).unwrap());
+        mysql_async::Pool::new(sources::mysql::connect_opts(&dsn).unwrap());
     // Retry connection — MySQL logs "ready for connections" before TCP is
     // fully accepting, so the container may look ready while connections fail.
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -98,18 +100,20 @@ async fn provision_mysql_cdc_user(port: u16) {
 }
 
 fn mysql_root_dsn(port: u16) -> String {
-    format!("mysql://root:{MYSQL_ROOT_PASSWORD}@127.0.0.1:{port}/")
+    format!(
+        "mysql://root:{MYSQL_ROOT_PASSWORD}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    )
 }
 
 fn mysql_cdc_dsn(port: u16, db: &str) -> String {
     format!(
-        "mysql://{MYSQL_CDC_USER}:{MYSQL_CDC_PASSWORD}@127.0.0.1:{port}/{db}"
+        "mysql://{MYSQL_CDC_USER}:{MYSQL_CDC_PASSWORD}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED"
     )
 }
 
 async fn mysql_root_pool(port: u16) -> mysql_async::Pool {
     mysql_async::Pool::new(
-        mysql_async::Opts::from_url(&mysql_root_dsn(port)).unwrap(),
+        sources::mysql::connect_opts(&mysql_root_dsn(port)).unwrap(),
     )
 }
 
@@ -186,7 +190,7 @@ async fn pg_admin_client(port: u16, db: &str) -> tokio_postgres::Client {
     let dsn = format!(
         "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db} sslmode=disable"
     );
-    let (client, conn) = pg_tls::connect(&dsn).await.unwrap();
+    let (client, conn) = df_tls::connect(&dsn).await.unwrap();
     tokio::spawn(async move {
         conn.await.ok();
     });

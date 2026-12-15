@@ -38,7 +38,7 @@ pub(crate) enum SessionError {
 impl SessionError {
     /// The source error for a session that must not be used. Identity
     /// failures are typed lineage errors (never retried); connect failures
-    /// stay retryable.
+    /// stay retryable, except TLS ones.
     pub(crate) fn into_source_error(self, expected: &str) -> SourceError {
         match self {
             Self::OtherServer { found } => SourceError::Lineage {
@@ -52,6 +52,10 @@ impl SessionError {
                     "could not verify the connection is server {expected}: {why}"
                 )
                 .into(),
+            },
+            // TLS fails the same way on every attempt: not retried.
+            Self::Connect(Failure::Tls, why) => SourceError::Incompatible {
+                details: format!("TLS: {why}").into(),
             },
             Self::Connect(_, why) => SourceError::Connect {
                 details: why.into(),
@@ -161,8 +165,11 @@ async fn open_session(
     } else {
         60
     };
+    let tls = super::mysql_tls::binlog_tls(&client.url)
+        .map_err(|e| SessionError::Connect(Failure::Tls, e))?;
     let mut channel = Authenticator::new(&client.url, timeout_secs, None)
         .map_err(connect)?
+        .with_tls(tls)
         .connect()
         .await
         .map_err(connect)?;
@@ -261,8 +268,8 @@ pub(crate) async fn open_control_connection(
     expected_uuid: &str,
     connect_timeout: Duration,
 ) -> Result<mysql_async::Conn, SessionError> {
-    let opts = mysql_async::Opts::from_url(dsn)
-        .map_err(|e| SessionError::Connect(Failure::Other, e.to_string()))?;
+    let opts = super::mysql_tls::opts(dsn)
+        .map_err(|e| SessionError::Connect(Failure::Other, e))?;
     let mut conn =
         tokio::time::timeout(connect_timeout, mysql_async::Conn::new(opts))
             .await

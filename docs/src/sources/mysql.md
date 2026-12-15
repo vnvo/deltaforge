@@ -73,6 +73,46 @@ Set `spec.source.type` to `mysql` and provide a config object:
 | `decode_workers` | integer | No | Threads that decode row images off the source task. Absent: the available cores (the container's CPU quota counts) minus two, at most four. `0` decodes on the source task. At most 64. Events leave the source in binlog order whatever the value. |
 | `selection_cache_bytes` | integer | No | Byte bound of the source's selection cache: the validated timelines and selected schemas of its active tables. Absent: a quarter of the process's memory limit (its cgroup's), 256 MiB to 8 GiB, or 1 GiB without a limit; the bound in force is logged at start and exported as `deltaforge_mysql_selection_cache_limit_bytes`. 16 MiB to 10 GiB (about 1M active tables of distinct definitions at about 9.5 KB each; tables sharing a definition take about 2.7 KB). Size it to the active tables: when they do not fit, the cache evicts, every miss reloads a table from the state store on the source's path, and the source logs a warning (at most every 5 minutes). See [Capacity envelope](../capacity-envelope.md). |
 
+### TLS
+
+Every connection the source opens (the replication session, catalog,
+snapshot and control connections, health checks) uses TLS as the DSN's
+settings say, and **`VERIFY_IDENTITY` is the default**: without settings, the
+server must present a certificate trusted by the public (Mozilla) roots and
+valid for the DSN's host.
+
+| `ssl-mode` | Encrypted | Server certificate |
+|---|---|---|
+| `VERIFY_IDENTITY` (default) | yes | chain and host name verified |
+| `REQUIRED` | yes | not verified |
+| `DISABLED` | no | none |
+
+- `ssl-ca`: a PEM file of the CAs to trust instead of the public roots.
+- `ssl-cert` and `ssl-key`: a client certificate and its key (PEM), for
+  accounts created `REQUIRE X509` (or `SUBJECT`/`ISSUER`). The key must be an
+  RSA key (PKCS#1 or PKCS#8). Both or neither.
+- `PREFERRED` is refused: it falls back to plaintext without an error.
+  `VERIFY_CA` is not supported yet (the MySQL driver would check the host
+  name anyway): use `VERIFY_IDENTITY` with a certificate valid for the host,
+  or `REQUIRED`. The driver's own parameters (`require_ssl`, `verify_ca`,
+  `verify_identity`, `built_in_roots`) are refused.
+- A host given as an IP address is verified against the certificate's IP
+  addresses.
+- Certificate files are read when a connection is made, so a replaced file
+  is used by the next connection.
+- A TLS failure (untrusted or expired certificate, wrong host name, a server
+  without TLS) stops the source with the reason; it is a configuration
+  problem and is not retried. The replication session authenticates only
+  after the TLS handshake, so credentials never cross the network in clear.
+
+```yaml
+# A private CA, with a client certificate
+dsn: "mysql://deltaforge:pw@db.internal:3306/?ssl-ca=/etc/deltaforge/tls/ca.pem&ssl-cert=/etc/deltaforge/tls/df.pem&ssl-key=/etc/deltaforge/tls/df.key"
+
+# A local development server without TLS
+dsn: "mysql://deltaforge:pw@localhost:3306/?ssl-mode=DISABLED"
+```
+
 ### Table Patterns
 
 The `tables` field takes table patterns; the initial snapshot and CDC select exactly the same tables:

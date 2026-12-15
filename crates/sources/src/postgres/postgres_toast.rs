@@ -155,7 +155,7 @@ pub(crate) async fn preflight(
     publications: &[String],
     allow: &AllowList,
 ) -> SourceResult<()> {
-    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+    let (client, conn) = df_tls::connect(dsn).await.map_err(|e| {
         crate::postgres::connect_error("complete-rows preflight", e)
     })?;
     tokio::spawn(async move {

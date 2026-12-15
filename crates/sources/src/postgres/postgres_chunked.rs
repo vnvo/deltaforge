@@ -232,7 +232,7 @@ impl Reader {
     }
 
     async fn connect(&self) -> anyhow::Result<tokio_postgres::Client> {
-        let (client, conn) = pg_tls::connect(self.dsn.expose())
+        let (client, conn) = df_tls::connect(self.dsn.expose())
             .await
             .context("connect the chunk reader")?;
         tokio::spawn(async move {

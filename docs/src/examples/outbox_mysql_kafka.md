@@ -150,7 +150,7 @@ Full Debezium envelope. Both flow through the same pipeline - the outbox process
 ### 2. Set Environment Variables
 
 ```bash
-export MYSQL_DSN="mysql://deltaforge:dfpw@localhost:3306/shop"
+export MYSQL_DSN="mysql://deltaforge:dfpw@localhost:3306/shop?ssl-mode=DISABLED"
 export KAFKA_BROKERS="localhost:9092"
 ```
 

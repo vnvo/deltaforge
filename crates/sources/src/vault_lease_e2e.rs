@@ -202,7 +202,7 @@ async fn pg_can_connect(env: &PgEnv, user: &str, pass: &str) -> Result<bool> {
         "host={} port={} dbname={} user={} password={} connect_timeout=5 sslmode=disable",
         env.host, env.port, env.db, user, pass
     );
-    match pg_tls::connect(&dsn).await {
+    match df_tls::connect(&dsn).await {
         Ok((client, conn)) => {
             let jh = tokio::spawn(async move {
                 let _ = conn.await;
@@ -426,10 +426,10 @@ async fn mysql_can_connect(
 ) -> Result<bool> {
     use mysql_async::prelude::Queryable;
     let url = format!(
-        "mysql://{}:{}@{}:{}/{}",
+        "mysql://{}:{}@{}:{}/{}?ssl-mode=DISABLED",
         user, pass, env.host, env.port, env.db
     );
-    let Ok(opts) = mysql_async::Opts::from_url(&url) else {
+    let Ok(opts) = crate::mysql::mysql_tls::opts(&url) else {
         return Ok(false);
     };
     match mysql_async::Conn::new(opts).await {

@@ -956,7 +956,7 @@ async fn pg_mode_always_delivers_deletes_made_while_stopped() -> Result<()> {
 
     // First run: the copy, then a streamed insert.
     let (writer_client, conn) =
-        pg_tls::connect(&pg_admin_dsn(&db).await).await?;
+        df_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(conn);
     let writer = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -2075,7 +2075,7 @@ fn spawn_writer_on(
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> tokio::task::JoinHandle<Result<u64>> {
     tokio::spawn(async move {
-        let (client, conn) = pg_tls::connect(&dsn).await?;
+        let (client, conn) = df_tls::connect(&dsn).await?;
         tokio::spawn(conn);
         let mut writes = 0u64;
         let mut v = 1_000_000i64;
@@ -2264,7 +2264,7 @@ async fn a_received_transaction_not_yet_visible_holds_the_chunk() -> Result<()>
 
     // Commits wait for a standby that never answers; only the writer's.
     let writer_dsn = pg_admin_dsn(&db).await;
-    let (admin, conn) = pg_tls::connect(&writer_dsn).await?;
+    let (admin, conn) = df_tls::connect(&writer_dsn).await?;
     tokio::spawn(conn);
     // ALTER SYSTEM runs outside a transaction block: one statement each.
     for sql in [
@@ -2275,7 +2275,7 @@ async fn a_received_transaction_not_yet_visible_holds_the_chunk() -> Result<()>
     ] {
         admin.batch_execute(sql).await?;
     }
-    let (wc, conn) = pg_tls::connect(&writer_dsn).await?;
+    let (wc, conn) = df_tls::connect(&writer_dsn).await?;
     tokio::spawn(conn);
     let pid: i32 = wc.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
     let held = tokio::spawn(async move {
@@ -2390,7 +2390,7 @@ async fn a_table_rewritten_during_an_online_copy_is_read_again() -> Result<()> {
     }
 
     // The rewrite holds its lock until the reader waits for it.
-    let (wc, conn) = pg_tls::connect(&pg_admin_dsn(&db).await).await?;
+    let (wc, conn) = df_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(conn);
     wc.batch_execute("BEGIN; ALTER TABLE t ALTER COLUMN v TYPE INTEGER")
         .await?;

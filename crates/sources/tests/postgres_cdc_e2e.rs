@@ -2316,7 +2316,7 @@ async fn postgres_cdc_untrusted_server_certificate_stops_the_source()
     .await;
     src.dsn = pg_cdc_dsn(&db)
         .await
-        .replace(&test_common::pg_test_tls().ca_file, &other)
+        .replace(&test_common::test_tls().ca_file, &other)
         .into();
     let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
     let (tx, _rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
@@ -2470,7 +2470,7 @@ async fn postgres_cdc_publication_missing_then_created() -> Result<()> {
     // A separate superuser session on another database: reads statistics
     // and slot state without adding sessions to the test database.
     let (admin, admin_conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2508,7 +2508,7 @@ async fn postgres_cdc_publication_missing_then_created() -> Result<()> {
     // already `active`: the readiness condition this test used to rely on,
     // under which a row is written but never decoded.
     let (blocker, blocker_conn) =
-        pg_tls::connect(&pg_admin_dsn(&db).await).await?;
+        df_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         blocker_conn.await.ok();
     });
@@ -2664,7 +2664,7 @@ async fn pg_idle_acknowledgement_reaches_the_slot_promptly() -> Result<()> {
     )
     .await?;
     let (admin, admin_conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2799,7 +2799,7 @@ async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
     )
     .await?;
     let (admin, admin_conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -2856,7 +2856,7 @@ async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
 
     // A captured transaction opened now stays open across the idle period.
     let (open_tx, open_conn) =
-        pg_tls::connect(&pg_admin_dsn(&db).await).await?;
+        df_tls::connect(&pg_admin_dsn(&db).await).await?;
     tokio::spawn(async move {
         open_conn.await.ok();
     });
@@ -3436,7 +3436,7 @@ async fn pg_reconnect_revalidates_complete_rows() -> Result<()> {
     // a row is updated. The reconnected session's Relation message is
     // revalidated: the source stops before that row.
     let (admin, admin_conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -3488,7 +3488,7 @@ async fn pg_full_identity_reconstructs_after_a_reconnect() -> Result<()> {
         .get(0);
 
     let (admin, admin_conn) =
-        pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
     tokio::spawn(async move {
         admin_conn.await.ok();
     });
@@ -6516,7 +6516,7 @@ mod event_schema_identity {
         /// From another database: a session cannot refuse its own.
         async fn allow_connections(&self, allow: bool) -> Result<()> {
             let (other, conn) =
-                pg_tls::connect(&pg_admin_dsn("postgres").await).await?;
+                df_tls::connect(&pg_admin_dsn("postgres").await).await?;
             tokio::spawn(conn);
             other
                 .batch_execute(&format!(

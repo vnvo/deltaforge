@@ -246,7 +246,7 @@ processInvalidations().catch(console.error);
 ### 1. Set Environment Variables
 
 ```bash
-export MYSQL_DSN="mysql://user:password@localhost:3306/app"
+export MYSQL_DSN="mysql://user:password@localhost:3306/app?ssl-mode=DISABLED"
 export REDIS_URI="redis://localhost:6379"
 ```
 

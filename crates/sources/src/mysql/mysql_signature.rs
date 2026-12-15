@@ -763,7 +763,9 @@ mod tests {
             table: &str,
         ) -> TableMapEvent {
             let client = BinlogClient {
-                url: format!("mysql://root:pw@127.0.0.1:{port}/"),
+                url: format!(
+                    "mysql://root:pw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+                ),
                 server_id: 4_100_001,
                 binlog_filename: file,
                 binlog_position: pos,
@@ -801,10 +803,13 @@ mod tests {
                 .await
                 .unwrap();
             let port = c.get_host_port_ipv4(3306).await.unwrap();
-            let dsn = format!("mysql://root:pw@127.0.0.1:{port}/");
+            let dsn =
+                format!("mysql://root:pw@127.0.0.1:{port}/?ssl-mode=DISABLED");
             let mut conn = loop {
-                if let Ok(conn) =
-                    mysql_async::Conn::from_url(dsn.as_str()).await
+                if let Ok(conn) = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+                )
+                .await
                 {
                     break conn;
                 }
@@ -832,8 +837,11 @@ mod tests {
                 let (file, pos): (String, u64) =
                     (row.get(0).unwrap(), row.get(1).unwrap());
                 // A fresh session sees the new global value.
-                let mut w =
-                    mysql_async::Conn::from_url(dsn.as_str()).await.unwrap();
+                let mut w = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+                )
+                .await
+                .unwrap();
                 let id = if full { 1 } else { 2 };
                 w.query_drop(format!("INSERT INTO sig.t (id) VALUES ({id})"))
                     .await

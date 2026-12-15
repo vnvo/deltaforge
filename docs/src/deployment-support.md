@@ -219,16 +219,15 @@ DeltaForge resolves credentials from typed secret references and never stores re
 
 ## Network and TLS
 
-Plan the network on the basis that **DeltaForge's MySQL source connections, its Kafka and Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**: do not deploy DeltaForge where transport encryption is required. PostgreSQL connections (source and state store) use TLS, `verify-full` by default.
+Plan the network on the basis that **DeltaForge's Kafka and Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**: do not deploy DeltaForge where transport encryption is required. Source connections (PostgreSQL and MySQL) and the PostgreSQL state store use TLS, verified by default.
 
 > **Warning: security settings that are accepted but not applied.** These settings pass configuration validation but change nothing, so do not rely on them:
 >
 > - **ClickHouse `tls.ca_file`** is ignored: a custom CA is never loaded, so a server signed by a private CA fails verification.
 > - **ClickHouse and Elasticsearch `tls.enabled`** are ignored: the URL scheme alone decides. `tls.enabled: true` with an `http://` URL connects **in plaintext without an error**; `tls.enabled: false` with `https://` still uses TLS.
-> - **TLS parameters in a MySQL DSN** do not enable TLS in this build; whether a given parameter is refused or silently ignored has not been verified, so assume plaintext.
 
 - **PostgreSQL connections are encrypted and verified by default.** Every PostgreSQL source connection, the replication stream included, and the PostgreSQL state store use TLS with `sslmode=verify-full` unless the DSN says otherwise; `prefer` and `allow` are refused. See [PostgreSQL TLS](sources/postgres.md#tls).
-- **MySQL source connections are not encrypted.** The MySQL source does not establish TLS in this build. Run DeltaForge on a trusted/private network segment with the database, or place an encrypted tunnel (for example a service mesh sidecar, stunnel, or a cloud private link) between them. Do not rely on TLS parameters in a MySQL DSN.
+- **MySQL connections are encrypted and verified by default.** Every MySQL source connection, the replication session included, uses TLS with `ssl-mode=VERIFY_IDENTITY` unless the DSN says otherwise; `PREFERRED` is refused and `VERIFY_CA` is not supported yet. See [MySQL TLS](sources/mysql.md#tls).
 - **REST API is unauthenticated and binds all interfaces by default.** The default `--api-addr` is `0.0.0.0:8080` (every interface), so an unrestricted deployment exposes the unauthenticated API on the network. Bind it to loopback (`--api-addr 127.0.0.1:8080`) where the client is local, or confine it with a firewall / Kubernetes NetworkPolicy; do not expose it publicly.
 - **Metrics endpoint is unauthenticated** and defaults to `0.0.0.0:9000` (all interfaces). Bind it to loopback (`--metrics-addr 127.0.0.1:9000`) where the scraper is local, or confine it with a firewall/NetworkPolicy. **`/metrics` is also served on the API listener**, so restricting `--metrics-addr` alone does not hide it. See [Observability](observability.md#metrics-endpoint-address-and-exposure).
 - **Recovery admin listener**: `deltaforge recover` uses a separate listener (`--admin-addr`, default `127.0.0.1:9091`, loopback only) that starts only when `--admin-token-file` is given and requires that bearer token.

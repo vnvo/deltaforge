@@ -58,7 +58,7 @@ pub fn render_spec(
     let source = match cfg.topology.dialect {
         Dialect::Mysql => json!({"type": "mysql", "config": {
             "id": format!("src-{}", server.name),
-            "dsn": format!("mysql://{}:{}@{host}:{port}/", d.cdc_user, d.cdc_password),
+            "dsn": format!("mysql://{}:{}@{host}:{port}/?ssl-mode=DISABLED", d.cdc_user, d.cdc_password),
             "tables": [naming.table_pattern()],
         }}),
         Dialect::Postgres => json!({"type": "postgres", "config": {
@@ -315,7 +315,10 @@ pub(crate) mod tests {
         assert_eq!(spec["metadata"]["name"], "fleet-c01");
         let src = &spec["spec"]["source"]["config"];
         assert_eq!(src["tables"][0], "cust_*.*");
-        assert_eq!(src["dsn"], "mysql://df:df@127.0.0.1:3306/");
+        assert_eq!(
+            src["dsn"],
+            "mysql://df:df@127.0.0.1:3306/?ssl-mode=DISABLED"
+        );
         assert_eq!(spec["spec"]["batch"]["max_events"], 4000);
         assert!(
             spec["spec"]["sinks"].is_null(),
@@ -374,7 +377,7 @@ pub(crate) mod tests {
             render_spec(&cfg, &cfg.topology.servers[0], &naming).unwrap();
         assert_eq!(
             spec["spec"]["source"]["config"]["dsn"],
-            "mysql://df:df@toxiproxy:23306/"
+            "mysql://df:df@toxiproxy:23306/?ssl-mode=DISABLED"
         );
     }
 }

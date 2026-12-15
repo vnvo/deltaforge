@@ -65,8 +65,10 @@ pub use routing::{
 // =============================================================================
 
 pub use dsn::{
-    DsnComponents, PgSsl, PgSslMode, extract_host_from_url, redact_auth_token,
-    redact_dsn, redact_keyvalue_password, redact_url_password, split_pg_ssl,
+    DsnComponents, MySqlSsl, MySqlSslMode, PgSsl, PgSslMode,
+    extract_host_from_url, redact_auth_token, redact_dsn,
+    redact_keyvalue_password, redact_url_password, split_mysql_ssl,
+    split_pg_ssl,
 };
 
 // =============================================================================

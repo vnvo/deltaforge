@@ -77,7 +77,12 @@ async fn start(gtid: bool) -> Server {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mysql_async::Conn::from_url(dsn(port, "")).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
@@ -90,11 +95,15 @@ async fn server(gtid: bool) -> u16 {
 }
 
 fn dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn sql(port: u16, db: &str, stmts: &[&str]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port, db)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, db)).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(*s)
             .await
@@ -104,7 +113,11 @@ async fn sql(port: u16, db: &str, stmts: &[&str]) {
 }
 
 async fn lineage_hash(port: u16) -> String {
-    let mut c = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let u: String = c
         .query_first("SELECT @@GLOBAL.server_uuid")
         .await

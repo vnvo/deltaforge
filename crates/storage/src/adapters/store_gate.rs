@@ -1373,7 +1373,7 @@ mod tests {
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let db = format!("gate_{tag}_{}", uuid::Uuid::new_v4().simple());
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .batch_execute(&format!("CREATE DATABASE {db}"))
@@ -1510,7 +1510,7 @@ mod tests {
         let epoch = stalled.holder().epoch;
 
         // A connection of the old holder, in the middle of a write.
-        let (writer, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (writer, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         writer
             .batch_execute(&format!(
@@ -1572,7 +1572,7 @@ mod tests {
             acquire_with(&old, GateRole::Server, &opts).await.unwrap();
 
         // A store connection of the old holder that stops mid-transaction.
-        let (writer, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (writer, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         writer
             .batch_execute(&format!(

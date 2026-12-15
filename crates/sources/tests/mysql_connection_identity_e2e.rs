@@ -100,9 +100,11 @@ async fn start(gtid: bool, server_id: u32) -> Server {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mysql_async::Conn::from_url(root_dsn(port, ""))
-        .await
-        .is_err()
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+    )
+    .await
+    .is_err()
     {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
@@ -127,13 +129,15 @@ async fn pair(gtid: bool) -> (u16, u16) {
 }
 
 fn root_dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn sql(port: u16, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(root_dsn(port, ""))
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s).await.unwrap_or_else(|e| panic!("{s}: {e}"));
     }
@@ -141,9 +145,11 @@ async fn sql(port: u16, stmts: &[String]) {
 }
 
 async fn uuid(port: u16) -> String {
-    let mut c = mysql_async::Conn::from_url(root_dsn(port, ""))
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let u: String = c
         .query_first("SELECT @@GLOBAL.server_uuid")
         .await
@@ -293,9 +299,11 @@ impl DumpWatch {
         );
         let (s, st) = (seen.clone(), stop.clone());
         let task = tokio::spawn(async move {
-            let mut c = mysql_async::Conn::from_url(root_dsn(port, ""))
-                .await
-                .unwrap();
+            let mut c = mysql_async::Conn::new(
+                sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+            )
+            .await
+            .unwrap();
             while !st.load(Ordering::SeqCst) {
                 let n: Option<i64> = c
                     .query_first(
@@ -959,7 +967,11 @@ async fn a_genuine_online_failover_is_reconciled_then_streams() {
     // checkpoint exactly (a promoted replica that applied everything).
 
     // C executed everything A did (a promoted replica).
-    let mut conn = mysql_async::Conn::from_url(root_dsn(a, "")).await.unwrap();
+    let mut conn = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(a, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let executed: String = conn
         .query_first("SELECT @@GLOBAL.gtid_executed")
         .await
@@ -1098,9 +1110,11 @@ async fn a_failover_rejected_by_reconciliation_changes_nothing_durable() {
 
 /// A's `@@GLOBAL.gtid_executed`.
 async fn executed(port: u16) -> String {
-    let mut c = mysql_async::Conn::from_url(root_dsn(port, ""))
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let s: String = c
         .query_first("SELECT @@GLOBAL.gtid_executed")
         .await
@@ -1489,9 +1503,11 @@ async fn replication_user(ports: &[u16], user: &str) {
 
 /// Users of the binlog dump threads on `port`.
 async fn dump_users(port: u16) -> Vec<String> {
-    let mut c = mysql_async::Conn::from_url(root_dsn(port, ""))
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let users: Vec<String> = c
         .query(
             "SELECT USER FROM information_schema.PROCESSLIST \
@@ -1531,7 +1547,10 @@ async fn rotation_connections_prove_the_server() {
     let mut proj = Projected::new("rot_init", "pw_rot_init");
     let cfg = MysqlSrcCfg {
         id: "ident-rot".into(),
-        dsn: Some(format!("mysql://127.0.0.1:{}/{db}", proxy.port)),
+        dsn: Some(format!(
+            "mysql://127.0.0.1:{}/{db}?ssl-mode=DISABLED",
+            proxy.port
+        )),
         dsn_secret: None,
         credentials: Some(SourceCredentialsCfg {
             username: Some(proj.key("username")),
