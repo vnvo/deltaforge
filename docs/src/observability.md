@@ -16,27 +16,53 @@ An invalid `--metrics-addr` (not `host:port`) or an unavailable one (port alread
 
 ### OpenTelemetry (OTLP) export
 
-DeltaForge can also push every metric to an OpenTelemetry Collector or any OTLP endpoint (`http/protobuf` or `grpc`), using the OpenTelemetry SDK. It is off by default; Prometheus `/metrics` keeps working either way. Enable it with `--otlp-endpoint http://collector:4318` or the standard variables:
+DeltaForge can also push metrics and batch traces to an OpenTelemetry Collector or any OTLP endpoint (`http/protobuf` or `grpc`), using the OpenTelemetry SDK. It is off by default; Prometheus `/metrics` keeps working either way. Enable it with `--otlp-endpoint http://collector:4318` or the standard variables. In the table, `<SIGNAL>` is `METRICS` or `TRACES`:
 
 | Variable | Meaning | Default |
 |---|---|---|
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL; `/v1/metrics` is appended over `http/protobuf` | unset (export off) |
-| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_METRICS_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
-| `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` | Full metrics URL, used as is; wins over the base URL | unset |
-| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_METRICS_HEADERS` | Request headers (gRPC metadata over `grpc`), `key=value,...` (values percent-encoded), for example an API key | none |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between exports | `60000` |
-| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_METRICS_TIMEOUT` | Milliseconds per export request | `10000` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | Base URL for both signals; `/v1/metrics` and `/v1/traces` are appended over `http/protobuf` | unset (export off) |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_EXPORTER_OTLP_<SIGNAL>_PROTOCOL` | `http/protobuf` or `grpc` | `http/protobuf` |
+| `OTEL_EXPORTER_OTLP_<SIGNAL>_ENDPOINT` | Full URL of one signal, used as is; wins over the base URL and turns on only that signal | unset |
+| `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_<SIGNAL>_HEADERS` | Request headers (gRPC metadata over `grpc`), `key=value,...` (values percent-encoded), for example an API key | none |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between metric exports | `60000` |
+| `OTEL_BSP_SCHEDULE_DELAY` | Longest a finished span waits before export, in milliseconds | `5000` |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | Finished spans waiting for export; more are dropped | `2048` |
+| `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT` | Milliseconds per export request | `10000` |
+| `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Batch trace sampling, see [Traces](#traces) | 1% of batches |
 | `OTEL_SERVICE_NAME` | `service.name` resource attribute | `deltaforge` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, `key=value,...` | none |
-| `OTEL_METRICS_EXPORTER` | Any value other than `otlp` (for example `none`) turns export off unless `--otlp-endpoint` is given | `otlp` |
+| `OTEL_METRICS_EXPORTER`, `OTEL_TRACES_EXPORTER` | Any value other than `otlp` (for example `none`) turns that signal off, also with `--otlp-endpoint` | `otlp` |
 
-The flag wins over the variables. Another protocol (`http/json`) fails startup, as does a malformed value; an `https://` endpoint uses TLS with the public root certificates. The resource also carries `service.version` and `service.instance.id` (host name and process id).
+The flag wins over the endpoint variables. Another protocol (`http/json`) fails startup, as does a malformed value; an `https://` endpoint uses TLS with the public root certificates. Both signals share one resource, which also carries `service.version` and `service.instance.id` (host name and process id).
+
+#### Metrics
 
 Metric names and labels are the Prometheus ones (labels become attributes). Counters are cumulative monotonic sums, gauges are gauges, and histograms are cumulative base-2 exponential histograms (at most 160 buckets per sign; the resolution drops as the range widens), so no bucket layout is assumed. Per-table lag is exported as a gauge when per-table detail is enabled. Each metric keeps up to 100,000 label sets; beyond that the SDK folds new ones into a single series labelled `otel.metric.overflow=true`.
 
-Export runs in the background and never slows or stops a pipeline. A failed export is logged once per failure streak and counted in `deltaforge_otlp_export_failures_total{reason}` (`timeout`, `error`); successful ones in `deltaforge_otlp_exports_total`. The next export carries the cumulative values, so an outage loses no counts, only resolution. On shutdown a final export sends what the stopped pipelines recorded.
+Export runs in the background and never slows or stops a pipeline. A failed export is logged once per failure streak and counted in `deltaforge_otlp_export_failures_total{signal, reason}` (`reason` is `timeout` or `error`); successful ones in `deltaforge_otlp_exports_total{signal}`. The next metric export carries the cumulative values, so an outage loses no counts, only resolution. On shutdown a final export sends what the stopped pipelines recorded and the spans still queued.
 
 With OTLP on, every metric update is recorded by both exporters. Measured on one core: a labelled counter update costs about 240 ns instead of 120 ns, and a histogram sample about 335 ns instead of 140 ns (about 21 ns and 132 ns through a kept handle). With OTLP off there is no extra cost.
+
+#### Traces
+
+A delivered batch is one trace. Its root span `pipeline.batch` starts when the batch's first event was received and ends when its checkpoint is committed (or delivery fails). Its children:
+
+| Span | Covers | Attributes |
+|---|---|---|
+| `source.batch` | First event received to the batch being cut | |
+| `processors` | The pipeline's processors | |
+| `sink.deliver` | One per sink: the sink's delivery of the batch | `deltaforge.sink`, `deltaforge.sink.required`, `deltaforge.sink.failed_rows` |
+| `checkpoint.commit` | The per-sink checkpoint commits | `deltaforge.checkpoint.sinks` |
+
+The root carries `deltaforge.pipeline`, `deltaforge.batch.trigger` (why the batch was cut), `deltaforge.batch.source_events` and `deltaforge.batch.source_bytes` (as read) and `deltaforge.batch.events` and `deltaforge.batch.bytes` (after processors). A gap between `source.batch` and `processors` is time the batch waited behind earlier ones. A failed processor, sink delivery or commit sets the span status to error with the error message, and so does the root.
+
+Only these spans are exported: log spans and spans of libraries never reach the exporter, and nothing is traced per event.
+
+By default 1% of batches are traced (by trace id), so a fleet of 1,000 pipelines cutting 10 batches per second each exports about 100 traces per second. `OTEL_TRACES_SAMPLER` changes the batch ratio: `always_on` traces every batch, `traceidratio` or `parentbased_traceidratio` with `OTEL_TRACES_SAMPLER_ARG` (0 to 1) sets it, and `always_off` turns traces off. Other samplers fail startup.
+
+Finished spans wait in a bounded queue (`OTEL_BSP_MAX_QUEUE_SIZE`) for the background exporter; when it is full, new spans are dropped and counted in `deltaforge_otlp_spans_dropped_total`, never slowing a pipeline. Trace context is not added to the messages a sink writes.
+
+Cost, measured on the coordinator benchmark (10,000 events into a counting sink; the spans are exported to a local collector). With traces off, or traced at the default 1%, throughput does not change measurably: at most a few hundred nanoseconds per batch, within the noise even for batches of 10 events. Tracing every batch (`always_on`) costs about 3.7 microseconds per batch: 17% of the throughput with 10-event batches, under 1% (not measurable) with 100-event batches. Use it as a diagnostic setting, not a default.
 
 On Kubernetes set the variables through the chart's `env` and keep headers with credentials in a Secret referenced from `envFrom`.
 - Structured logging via `tracing_subscriber` with JSON output by default, optional targets, and support for `RUST_LOG` overrides.

@@ -43,13 +43,15 @@ struct Args {
     /// fails startup.
     #[arg(long, default_value = "0.0.0.0:9000")]
     metrics_addr: String,
-    /// OTLP endpoint to push metrics to as well (base URL, for example
+    /// OTLP endpoint to push metrics and traces to (base URL, for example
     /// http://otel-collector:4318). Off when unset; also enabled by the
-    /// standard OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
-    /// variables, and tuned by OTEL_EXPORTER_OTLP_PROTOCOL (http/protobuf or
-    /// grpc), OTEL_EXPORTER_OTLP_HEADERS,
-    /// OTEL_METRIC_EXPORT_INTERVAL, OTEL_EXPORTER_OTLP_TIMEOUT,
+    /// standard OTEL_EXPORTER_OTLP_ENDPOINT and per-signal
+    /// OTEL_EXPORTER_OTLP_{METRICS,TRACES}_ENDPOINT variables, and tuned by
+    /// OTEL_EXPORTER_OTLP_PROTOCOL (http/protobuf or grpc),
+    /// OTEL_EXPORTER_OTLP_HEADERS, OTEL_METRIC_EXPORT_INTERVAL,
+    /// OTEL_EXPORTER_OTLP_TIMEOUT, OTEL_TRACES_SAMPLER(_ARG),
     /// OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES.
+    /// OTEL_{METRICS,TRACES}_EXPORTER=none turns one signal off.
     #[arg(long)]
     otlp_endpoint: Option<String>,
     /// Storage backend: sqlite (default), memory, or postgres
@@ -524,12 +526,32 @@ async fn main() -> Result<()> {
 
     // Parse listen addresses up front so an invalid value fails startup clearly.
     let metrics_addr = parse_listen_addr("metrics-addr", &args.metrics_addr)?;
+    let env = |k: &str| std::env::var(k).ok();
     let otlp = o11y::otlp::Config::resolve(
+        o11y::otlp::Signal::Metrics,
         args.otlp_endpoint.as_deref(),
-        |k| std::env::var(k).ok(),
+        env,
         version::GIT_VERSION,
     )
     .map_err(|e| anyhow::anyhow!("OTLP export: {e}"))?;
+    let traces = {
+        let traces_err = |e| anyhow::anyhow!("OTLP trace export: {e}");
+        let otlp = o11y::otlp::Config::resolve(
+            o11y::otlp::Signal::Traces,
+            args.otlp_endpoint.as_deref(),
+            env,
+            version::GIT_VERSION,
+        )
+        .map_err(traces_err)?;
+        let ratio = o11y::otlp::trace::batch_ratio(env).map_err(traces_err)?;
+        let queue = o11y::otlp::trace::queue_len(env).map_err(traces_err)?;
+        otlp.zip(ratio)
+            .map(|(otlp, batch_ratio)| o11y::TracesConfig {
+                otlp,
+                batch_ratio,
+                queue,
+            })
+    };
 
     let cfg = o11y::O11yConfig {
         logging: o11y::logging::Config {
@@ -542,6 +564,7 @@ async fn main() -> Result<()> {
             http_listener: Some(metrics_addr),
             otlp,
         },
+        traces,
         install_panic_hook: true,
     };
     // Fail startup if observability init fails (e.g. the metrics port is taken).
@@ -611,7 +634,11 @@ async fn main() -> Result<()> {
     }
     // Final OTLP export of what the stopped pipelines recorded (no-op when
     // export is off); it blocks for at most the export timeout.
-    let _ = tokio::task::spawn_blocking(o11y::otlp::shutdown).await;
+    let _ = tokio::task::spawn_blocking(|| {
+        o11y::otlp::trace::shutdown();
+        o11y::otlp::shutdown();
+    })
+    .await;
     let released = gate.release().await;
     // A startup/serve failure is the primary error; report it over a failed release.
     if let Err(e) = served {

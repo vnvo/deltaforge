@@ -11,9 +11,9 @@ tracing-log = "0.2"
 metrics.workspace = true
 metrics-exporter-prometheus = "0.17"
 metrics-util = { version = "0.20", default-features = false, features = ["layers"] }
-opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics"] }
-opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics"] }
-opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["metrics", "http-proto", "reqwest-blocking-client", "reqwest-rustls", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
+opentelemetry = { version = "=0.33.1", default-features = false, features = ["metrics", "trace"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "trace"] }
+opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["metrics", "trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
 tonic = { version = "0.14", default-features = false }
 axum.workspace = true
 tokio.workspace = true
@@ -24,5 +24,6 @@ deltaforge-core = { path = "../deltaforge-core" }
 workspace = true
 
 [dev-dependencies]
+metrics-util = { version = "0.20", default-features = false, features = ["layers", "debugging"] }
 deltaforge-core = { path = "../deltaforge-core", features = ["test-fixtures"] }
-opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "testing"] }
+opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["metrics", "trace", "testing"] }

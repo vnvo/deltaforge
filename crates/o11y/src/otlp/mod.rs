@@ -19,6 +19,7 @@
 //! carries the cumulative state.
 
 pub mod config;
+pub mod trace;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -44,7 +45,7 @@ use opentelemetry_sdk::metrics::{
     Stream, Temporality,
 };
 
-pub use config::{Config, Protocol};
+pub use config::{Config, Protocol, Signal};
 
 /// The instrumentation scope of every exported metric.
 const SCOPE: &str = "deltaforge";
@@ -380,6 +381,41 @@ pub fn install(cfg: &Config) -> Result<OtelRecorder, String> {
     Ok(recorder)
 }
 
+/// Request headers as gRPC metadata.
+fn grpc_metadata(
+    headers: &[(String, String)],
+) -> Result<opentelemetry_otlp::tonic_types::metadata::MetadataMap, String> {
+    let mut metadata =
+        opentelemetry_otlp::tonic_types::metadata::MetadataMap::new();
+    for (k, v) in headers {
+        let key = k
+            .to_ascii_lowercase()
+            .parse::<tonic::metadata::MetadataKey<_>>()
+            .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
+        let value = v.parse().map_err(|e| format!("OTLP header {k:?}: {e}"))?;
+        metadata.insert(key, value);
+    }
+    Ok(metadata)
+}
+
+/// TLS with the public roots for an `https://` gRPC endpoint.
+fn grpc_tls(
+    endpoint: &str,
+) -> Option<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig> {
+    endpoint.starts_with("https://").then(|| {
+        opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new()
+            .with_webpki_roots()
+    })
+}
+
+fn service_version(cfg: &Config) -> String {
+    cfg.resource
+        .iter()
+        .find(|(k, _)| k == "service.version")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default()
+}
+
 /// The provider exporting per `cfg` and a recorder on it; export stops when
 /// the provider is dropped. [`install`] keeps it for the process.
 pub fn start(cfg: &Config) -> Result<(SdkMeterProvider, OtelRecorder), String> {
@@ -392,47 +428,119 @@ pub fn start(cfg: &Config) -> Result<(SdkMeterProvider, OtelRecorder), String> {
             .with_temporality(Temporality::Cumulative)
             .build(),
         Protocol::Grpc => {
-            let mut metadata =
-                opentelemetry_otlp::tonic_types::metadata::MetadataMap::new();
-            for (k, v) in &cfg.headers {
-                let key = k
-                    .to_ascii_lowercase()
-                    .parse::<tonic::metadata::MetadataKey<_>>()
-                    .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
-                let value = v
-                    .parse()
-                    .map_err(|e| format!("OTLP header {k:?}: {e}"))?;
-                metadata.insert(key, value);
-            }
             let mut b = MetricExporter::builder()
                 .with_tonic()
                 .with_endpoint(cfg.endpoint.clone())
                 .with_timeout(cfg.timeout)
-                .with_metadata(metadata)
+                .with_metadata(grpc_metadata(&cfg.headers)?)
                 .with_temporality(Temporality::Cumulative);
-            if cfg.endpoint.starts_with("https://") {
-                b = b.with_tls_config(
-                    opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new()
-                        .with_webpki_roots(),
-                );
+            if let Some(tls) = grpc_tls(&cfg.endpoint) {
+                b = b.with_tls_config(tls);
             }
             b.build()
         }
     }
     .map_err(|e| format!("OTLP exporter: {e}"))?;
-    let version = cfg
-        .resource
-        .iter()
-        .find(|(k, _)| k == "service.version")
-        .map(|(_, v)| v.clone())
-        .unwrap_or_default();
     let provider = provider(
-        Counted::new(exporter, cfg.endpoint.clone()),
+        Counted::new(exporter, cfg.endpoint.clone(), "metrics"),
         cfg.interval,
         &cfg.resource,
     );
-    let recorder = OtelRecorder::new(meter(&provider, &version));
+    let recorder = OtelRecorder::new(meter(&provider, &service_version(cfg)));
     Ok((provider, recorder))
+}
+
+/// The tracer provider exporting per `cfg`, sampling batch traces at
+/// `ratio`, with a `queue`-span export queue. Must be called inside a Tokio
+/// runtime (the gRPC transport needs one).
+pub fn start_traces(
+    cfg: &Config,
+    ratio: f64,
+    queue: usize,
+) -> Result<opentelemetry_sdk::trace::SdkTracerProvider, String> {
+    let exporter = match cfg.protocol {
+        Protocol::HttpProtobuf => opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_endpoint(cfg.endpoint.clone())
+            .with_timeout(cfg.timeout)
+            .with_headers(cfg.headers.iter().cloned().collect())
+            .build(),
+        Protocol::Grpc => {
+            let mut b = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(cfg.endpoint.clone())
+                .with_timeout(cfg.timeout)
+                .with_metadata(grpc_metadata(&cfg.headers)?);
+            if let Some(tls) = grpc_tls(&cfg.endpoint) {
+                b = b.with_tls_config(tls);
+            }
+            b.build()
+        }
+    }
+    .map_err(|e| format!("OTLP span exporter: {e}"))?;
+    let pending = Arc::new(trace::Pending::default());
+    Ok(trace::provider(
+        Released {
+            inner: Counted::new(exporter, cfg.endpoint.clone(), "traces"),
+            pending: pending.clone(),
+        },
+        pending,
+        ratio,
+        queue,
+        cfg.interval,
+        &cfg.resource,
+    ))
+}
+
+/// Start trace export per `cfg` for the life of the process.
+pub fn install_traces(
+    cfg: &Config,
+    ratio: f64,
+    queue: usize,
+) -> Result<(), String> {
+    let provider = start_traces(cfg, ratio, queue)?;
+    trace::install(provider, &service_version(cfg))?;
+    tracing::info!(
+        endpoint = %cfg.endpoint,
+        protocol = ?cfg.protocol,
+        batch_ratio = ratio,
+        "OTLP trace export enabled"
+    );
+    Ok(())
+}
+
+/// A span exporter that releases each exported batch from the queue
+/// accounting of [`trace::Bounded`], whatever the outcome.
+#[derive(Debug)]
+struct Released<E> {
+    inner: E,
+    pending: Arc<trace::Pending>,
+}
+
+impl<E: opentelemetry_sdk::trace::SpanExporter>
+    opentelemetry_sdk::trace::SpanExporter for Released<E>
+{
+    async fn export(
+        &self,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> OTelSdkResult {
+        let n = batch.len();
+        let result = self.inner.export(batch).await;
+        self.pending.release(n);
+        result
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
+    }
 }
 
 /// Export what is pending and stop (on shutdown); a no-op when export is off.
@@ -445,32 +553,35 @@ pub fn shutdown() {
 }
 
 /// An exporter that counts outcomes (`deltaforge_otlp_exports_total`,
-/// `deltaforge_otlp_export_failures_total{reason}`) and logs a failure once
-/// per streak (the SDK would otherwise stay silent or log every interval).
+/// `deltaforge_otlp_export_failures_total{reason}`, both by `signal`) and
+/// logs a failure once per streak (the SDK would otherwise stay silent or
+/// log every interval).
+#[derive(Debug)]
 struct Counted<E> {
     inner: E,
     endpoint: String,
+    signal: &'static str,
     failing: AtomicBool,
 }
 
 impl<E> Counted<E> {
-    fn new(inner: E, endpoint: String) -> Self {
+    fn new(inner: E, endpoint: String, signal: &'static str) -> Self {
         Self {
             inner,
             endpoint,
+            signal,
             failing: AtomicBool::new(false),
         }
     }
-}
 
-impl<E: PushMetricExporter> PushMetricExporter for Counted<E> {
-    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
-        let result = self.inner.export(metrics).await;
-        match &result {
+    fn record(&self, result: &OTelSdkResult) {
+        let signal = self.signal;
+        match result {
             Ok(()) => {
-                counter!("deltaforge_otlp_exports_total").increment(1);
+                counter!("deltaforge_otlp_exports_total", "signal" => signal)
+                    .increment(1);
                 if self.failing.swap(false, Ordering::Relaxed) {
-                    tracing::info!(endpoint = %self.endpoint, "OTLP metrics export recovered");
+                    tracing::info!(endpoint = %self.endpoint, signal, "OTLP export recovered");
                 }
             }
             Err(e) => {
@@ -478,13 +589,20 @@ impl<E: PushMetricExporter> PushMetricExporter for Counted<E> {
                     OTelSdkError::Timeout(_) => "timeout",
                     _ => "error",
                 };
-                counter!("deltaforge_otlp_export_failures_total", "reason" => reason)
+                counter!("deltaforge_otlp_export_failures_total", "signal" => signal, "reason" => reason)
                     .increment(1);
                 if !self.failing.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(endpoint = %self.endpoint, reason, error = %e, "OTLP metrics export failed; retrying every interval");
+                    tracing::warn!(endpoint = %self.endpoint, signal, reason, error = %e, "OTLP export failed; retrying on the next export");
                 }
             }
         }
+    }
+}
+
+impl<E: PushMetricExporter> PushMetricExporter for Counted<E> {
+    async fn export(&self, metrics: &ResourceMetrics) -> OTelSdkResult {
+        let result = self.inner.export(metrics).await;
+        self.record(&result);
         result
     }
 
@@ -498,6 +616,31 @@ impl<E: PushMetricExporter> PushMetricExporter for Counted<E> {
 
     fn temporality(&self) -> Temporality {
         self.inner.temporality()
+    }
+}
+
+impl<E: opentelemetry_sdk::trace::SpanExporter>
+    opentelemetry_sdk::trace::SpanExporter for Counted<E>
+{
+    async fn export(
+        &self,
+        batch: Vec<opentelemetry_sdk::trace::SpanData>,
+    ) -> OTelSdkResult {
+        let result = self.inner.export(batch).await;
+        self.record(&result);
+        result
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
+        self.inner.shutdown_with_timeout(timeout)
+    }
+
+    fn force_flush(&self) -> OTelSdkResult {
+        self.inner.force_flush()
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.inner.set_resource(resource);
     }
 }
 

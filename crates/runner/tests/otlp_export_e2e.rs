@@ -1,4 +1,4 @@
-//! OTLP metrics export against a real OpenTelemetry Collector.
+//! OTLP metrics and trace export against a real OpenTelemetry Collector.
 //!
 //! Installs the production recorder (`o11y::df_metrics::init` with OTLP
 //! export on, `http/protobuf`) pointed at a collector container whose file
@@ -8,7 +8,8 @@
 //! exports), gauges as gauges, histograms as exponential histograms, labels
 //! as attributes, the resource and the request headers; that Prometheus
 //! `/metrics` keeps working beside the export; and that a collector outage
-//! is counted, not fatal.
+//! is counted, not fatal. A third test exports a batch trace over both
+//! protocols: span names, parenting, status, resource and headers.
 //!
 //! Run: cargo test -p runner --test otlp_export_e2e -- --include-ignored --test-threads=1
 
@@ -45,12 +46,19 @@ exporters:
   file:
     path: /out/metrics.json
     flush_interval: 100ms
+  file/traces:
+    path: /out/traces.json
+    flush_interval: 100ms
 service:
   pipelines:
     metrics:
       receivers: [otlp]
       processors: [attributes/header]
       exporters: [file]
+    traces:
+      receivers: [otlp]
+      processors: [attributes/header]
+      exporters: [file/traces]
 "#;
 
 /// Every exported metric named `name`, newest export last.
@@ -238,7 +246,11 @@ async fn metrics_reach_a_real_collector_as_otlp() {
     .await;
     metrics::counter!("deltaforge_sink_events_total", "pipeline" => "p1", "sink" => "k").increment(1);
     let text = o11y::df_metrics::metrics_handler().await;
-    assert!(text.contains("deltaforge_otlp_exports_total "), "{text}");
+    assert!(
+        text.lines().any(|l| l
+            .starts_with("deltaforge_otlp_exports_total{signal=\"metrics\"} ")),
+        "{text}"
+    );
 }
 
 /// The same export over gRPC (the production exporter, a local recorder):
@@ -283,6 +295,109 @@ async fn metrics_reach_a_real_collector_over_grpc() {
         Some("grpc"),
         "headers are sent as gRPC metadata"
     );
+}
+
+/// Every exported span, with its resource.
+fn exported_spans(out: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(out.join("traces.json")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        for rs in v["resourceSpans"].as_array().into_iter().flatten() {
+            for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
+                for sp in ss["spans"].as_array().into_iter().flatten() {
+                    let mut sp = sp.clone();
+                    sp["resource"] = rs["resource"].clone();
+                    found.push(sp);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A batch trace exported by the production exporter over each protocol:
+/// the root and its children in one trace, a failed child's status, the
+/// resource, the request headers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn traces_reach_a_real_collector() {
+    use o11y::otlp::trace::{BATCH, Trace};
+    use std::time::SystemTime;
+
+    let (collector, out) = collector().await;
+    for (protocol, port, endpoint, pipeline) in [
+        (
+            o11y::otlp::Protocol::HttpProtobuf,
+            4318,
+            "/v1/traces",
+            "http",
+        ),
+        (o11y::otlp::Protocol::Grpc, 4317, "", "grpc"),
+    ] {
+        let port = collector.get_host_port_ipv4(port).await.unwrap();
+        let cfg = o11y::otlp::Config {
+            endpoint: format!("http://127.0.0.1:{port}{endpoint}"),
+            protocol,
+            headers: vec![("X-DeltaForge-Test".into(), pipeline.into())],
+            interval: Duration::from_secs(3600),
+            timeout: Duration::from_secs(5),
+            resource: vec![("service.name".into(), "deltaforge".into())],
+        };
+        let provider = o11y::otlp::start_traces(&cfg, 1.0, 64)
+            .expect("build the span exporter");
+        let tracer = o11y::otlp::trace::tracer(&provider, "1");
+        let root = Trace::root_on(&tracer, BATCH, SystemTime::now());
+        root.attr("deltaforge.pipeline", pipeline);
+        root.child("processors", SystemTime::now).end();
+        let sink = root.child("sink.deliver", SystemTime::now);
+        sink.error("sink down");
+        sink.end();
+        root.error("sink down");
+        root.end();
+        tokio::task::spawn_blocking(move || provider.force_flush())
+            .await
+            .unwrap()
+            .expect("export the spans");
+
+        let path = out.path();
+        let mine = || {
+            exported_spans(path)
+                .into_iter()
+                .filter(|s| {
+                    attr(s, "received_header").as_deref() == Some(pipeline)
+                })
+                .collect::<Vec<_>>()
+        };
+        wait_for("the exported spans", || mine().len() == 3).await;
+        let spans = mine();
+        let by_name = |n: &str| {
+            spans
+                .iter()
+                .find(|s| s["name"] == n)
+                .unwrap_or_else(|| panic!("{n} exported: {spans:?}"))
+        };
+        let root = by_name(BATCH);
+        assert_eq!(
+            attr(root, "deltaforge.pipeline").as_deref(),
+            Some(pipeline)
+        );
+        assert_eq!(
+            attr(&root["resource"], "service.name").as_deref(),
+            Some("deltaforge")
+        );
+        assert_eq!(root["status"]["code"], 2, "the batch failed");
+        for child in ["processors", "sink.deliver"] {
+            let c = by_name(child);
+            assert_eq!(c["traceId"], root["traceId"], "{child} in the trace");
+            assert_eq!(c["parentSpanId"], root["spanId"], "{child} parent");
+        }
+        assert_eq!(by_name("sink.deliver")["status"]["message"], "sink down");
+    }
 }
 
 /// `metrics_handler` only renders: block on it inside the sync predicate.

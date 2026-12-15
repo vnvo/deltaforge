@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use checkpoints::CheckpointStore;
 use futures::future::{BoxFuture, join_all};
 use metrics::{counter, gauge, histogram};
+use o11y::otlp::trace::Trace;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio::time::{Instant, interval};
@@ -358,6 +359,24 @@ struct Processed<Tok> {
     /// The batch's source boundary (its delivery context).
     boundary: Option<deltaforge_core::SourceBoundary>,
     reason: &'static str,
+    /// The batch's trace (`pipeline.batch`); empty unless exported.
+    trace: Trace,
+}
+
+/// The wall-clock time of `at` (span timestamps are wall-clock).
+fn wall(at: Instant) -> std::time::SystemTime {
+    std::time::SystemTime::now() - at.elapsed()
+}
+
+/// When a batch started: its first event's receive time, else when the
+/// batch was opened.
+fn batch_start(b: &BuildingBatch) -> std::time::SystemTime {
+    b.raw
+        .first()
+        .map(|e| e.received_at_ms)
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms as u64))
+        .unwrap_or_else(|| wall(b.started_at))
 }
 
 /// A delivery item with its processors run: a barrier, or a processed
@@ -396,6 +415,8 @@ struct Accumulator {
 struct DeliveryItem {
     batch: BuildingBatch,
     reason: &'static str,
+    /// When the batch was cut (the end of its `source.batch` span).
+    cut_at: Instant,
     /// A checkpoint barrier, delivered instead of the (empty) batch.
     barrier: Option<deltaforge_core::Barrier>,
 }
@@ -726,6 +747,7 @@ async fn send_to_delivery(
         .send(DeliveryItem {
             batch,
             reason,
+            cut_at: Instant::now(),
             barrier: None,
         })
         .await
@@ -753,6 +775,7 @@ async fn send_barrier_to_delivery(
         .send(DeliveryItem {
             batch: BuildingBatch::with_capacity(0),
             reason: "barrier",
+            cut_at: Instant::now(),
             barrier: Some(barrier),
         })
         .await
@@ -1706,7 +1729,13 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                     match item.barrier {
                         Some(barrier) => Staged::Barrier(barrier),
                         None => Staged::Batch(
-                            coord.process_stage(item.batch, item.reason).await,
+                            coord
+                                .process_stage(
+                                    item.batch,
+                                    item.reason,
+                                    item.cut_at,
+                                )
+                                .await,
                         ),
                     }
                 }
@@ -2305,6 +2334,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         &self,
         mut b: BuildingBatch,
         reason: &'static str,
+        cut_at: Instant,
     ) -> Result<Processed<Tok>> {
         let legacy = !self.batch_cfg_eff.respect_source_tx.unwrap_or(true);
         // Non-aligned batching: a commit-only batch's checkpoint is its
@@ -2312,12 +2342,27 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         let commit_only_cp = (legacy && is_commit_only(&b))
             .then(|| b.boundary.as_ref().map(|bd| bd.checkpoint.clone()))
             .flatten();
+        // One trace per delivered batch: from its first event, through the
+        // source (to this cut), processors, sinks and checkpoint commit.
+        let trace = Trace::root(o11y::otlp::trace::BATCH, || batch_start(&b));
+        if trace.is_on() {
+            trace.attr("deltaforge.pipeline", self.pipeline_name.to_string());
+            trace.attr("deltaforge.batch.trigger", reason);
+            trace.attr("deltaforge.batch.source_events", b.raw.len() as i64);
+            trace.attr("deltaforge.batch.source_bytes", b.bytes as i64);
+            trace
+                .child("source.batch", || batch_start(&b))
+                .end_at(wall(cut_at));
+        }
         // 1) PROCESS: processors can modify/duplicate/drop events
         let proc_start = Instant::now();
+        let proc_trace = trace.child("processors", || wall(proc_start));
         let processed =
             match (self.process_batch)(std::mem::take(&mut b.raw)).await {
                 Ok(p) => p,
                 Err(e) => {
+                    proc_trace.error(format!("{e:#}"));
+                    trace.error(format!("{e:#}"));
                     warn!(
                         pipeline=%self.pipeline_name,
                         error=%e,
@@ -2335,6 +2380,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             "trigger" => reason.to_string()
         )
         .record(proc_start.elapsed().as_secs_f64());
+        proc_trace.end();
 
         debug!(
             pipeline=%self.pipeline_name,
@@ -2346,17 +2392,36 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             commit_only_cp,
             boundary: b.boundary.take(),
             reason,
+            trace,
         })
     }
 
     /// Deliver a processed batch to the sinks and commit its checkpoint per
     /// the commit policy: the second stage.
-    async fn deliver_and_maybe_commit(&self, p: Processed<Tok>) -> Result<()> {
+    async fn deliver_and_maybe_commit(
+        &self,
+        mut p: Processed<Tok>,
+    ) -> Result<()> {
+        let trace = std::mem::take(&mut p.trace);
+        let result = self.deliver_traced(p, &trace).await;
+        if let Err(e) = &result {
+            trace.error(format!("{e:#}"));
+        }
+        trace.end();
+        result
+    }
+
+    async fn deliver_traced(
+        &self,
+        p: Processed<Tok>,
+        trace: &Trace,
+    ) -> Result<()> {
         let Processed {
             processed,
             commit_only_cp,
             boundary,
             reason,
+            trace: _,
         } = p;
         let last_cp = processed
             .last_checkpoint
@@ -2505,6 +2570,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         )
         .increment(bytes as u64);
 
+        if trace.is_on() {
+            trace.attr("deltaforge.batch.events", events.len() as i64);
+            trace.attr("deltaforge.batch.bytes", bytes as i64);
+        }
+
         // 3) FREEZE for zero-copy sharing
         let frozen = FrozenBatch {
             id: Uuid::now_v7(),
@@ -2568,6 +2638,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             let sink_id = sink.id().to_string();
             let pipeline = pipeline_name_str.clone();
             let ctx = Arc::clone(&ctx);
+            let span = trace.child("sink.deliver", || wall(start));
+            if span.is_on() {
+                span.attr("deltaforge.sink", sink_id.clone());
+                span.attr("deltaforge.sink.required", required);
+            }
 
             async move {
                 let result = match deadline {
@@ -2604,6 +2679,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                     }
                     None => sink.send_batch_with_context(&events, &ctx).await,
                 };
+                match &result {
+                    Ok(r) => span.attr(
+                        "deltaforge.sink.failed_rows",
+                        r.dlq_failures.len() as i64,
+                    ),
+                    Err(e) => span.error(e),
+                }
+                span.end();
                 (sink_id, required, start.elapsed(), result)
             }
         });
@@ -2886,6 +2969,8 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         // Commits run concurrently to avoid serializing latency across sinks.
         if let Some(cp) = last_cp {
             let commit_start = Instant::now();
+            let commit_trace =
+                trace.child("checkpoint.commit", || wall(commit_start));
 
             // Build futures for all successful sinks that have a commit fn.
             let commit_futs: Vec<_> = sink_results
@@ -2911,6 +2996,16 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                     .map(|(sink_id, fut)| async move { (sink_id, fut.await) }),
             )
             .await;
+            if commit_trace.is_on() {
+                commit_trace
+                    .attr("deltaforge.checkpoint.sinks", results.len() as i64);
+                if let Some((sink, Err(e))) =
+                    results.iter().find(|(_, r)| r.is_err())
+                {
+                    commit_trace.error(format_args!("{sink}: {e:#}"));
+                }
+            }
+            commit_trace.end();
 
             let mut committed = 0u64;
             let mut first_err: Option<anyhow::Error> = None;
@@ -4737,6 +4832,201 @@ mod tests {
         assert!(
             store.get_raw("src::sink::s3").await.unwrap().is_none(),
             "excluded sink checkpoint did not advance"
+        );
+    }
+
+    /// The process tracer for batch-trace tests: every batch sampled, spans
+    /// kept in memory (installed once; other tests' batches land there too,
+    /// so each test reads only its own pipeline's traces).
+    fn traced() -> &'static opentelemetry_sdk::trace::InMemorySpanExporter {
+        static SPANS: std::sync::OnceLock<
+            opentelemetry_sdk::trace::InMemorySpanExporter,
+        > = std::sync::OnceLock::new();
+        SPANS.get_or_init(|| {
+            let spans =
+                opentelemetry_sdk::trace::InMemorySpanExporter::default();
+            let provider = o11y::otlp::trace::provider(
+                spans.clone(),
+                Arc::default(),
+                1.0,
+                1 << 20,
+                Duration::from_secs(3600),
+                &[],
+            );
+            o11y::otlp::trace::install(provider, "test").unwrap();
+            spans
+        })
+    }
+
+    /// The finished spans of `pipeline`'s batch traces: (root, children).
+    fn batch_traces(
+        pipeline: &str,
+    ) -> Vec<(
+        opentelemetry_sdk::trace::SpanData,
+        Vec<opentelemetry_sdk::trace::SpanData>,
+    )> {
+        o11y::otlp::trace::force_flush();
+        let spans = traced().get_finished_spans().unwrap();
+        let tag = opentelemetry::KeyValue::new(
+            "deltaforge.pipeline",
+            pipeline.to_string(),
+        );
+        spans
+            .iter()
+            .filter(|s| {
+                s.name == o11y::otlp::trace::BATCH
+                    && s.attributes.contains(&tag)
+            })
+            .map(|root| {
+                let children = spans
+                    .iter()
+                    .filter(|s| {
+                        s.parent_span_id == root.span_context.span_id()
+                            && s.span_context.trace_id()
+                                == root.span_context.trace_id()
+                    })
+                    .cloned()
+                    .collect();
+                (root.clone(), children)
+            })
+            .collect()
+    }
+
+    fn traced_coord(
+        pipeline: &str,
+        store: Arc<checkpoints::MemCheckpointStore>,
+        sinks: &[Arc<MockSink>],
+    ) -> Coordinator<CheckpointMeta> {
+        let mut b = Coordinator::builder(pipeline)
+            .sinks(
+                sinks
+                    .iter()
+                    .map(|s| Arc::clone(s) as ArcDynSink)
+                    .collect::<Vec<_>>(),
+            )
+            .batch_config(Some(BatchConfig {
+                max_events: Some(1000),
+                max_ms: Some(60_000),
+                respect_source_tx: Some(true),
+                max_inflight: Some(1),
+                ..BatchConfig::default()
+            }))
+            .commit_policy(Some(CommitPolicy::Required))
+            .process_fn(build_batch_processor(
+                Arc::from(vec![]),
+                pipeline.to_string(),
+            ));
+        for s in sinks {
+            b = b.commit_fn(
+                &s.id,
+                build_commit_fn(store.clone(), format!("src::sink::{}", s.id)),
+            );
+        }
+        b.build()
+    }
+
+    /// A delivered batch is one trace: a `pipeline.batch` root whose
+    /// children are its source time, processors, one delivery per sink and
+    /// the checkpoint commit, all inside the root.
+    #[tokio::test]
+    async fn a_delivered_batch_is_one_trace() {
+        use checkpoints::MemCheckpointStore;
+        traced();
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let sinks = [MockSink::new("kafka", true), MockSink::new("s3", false)];
+        feed_and_run(
+            traced_coord("trace-ok", store, &sinks),
+            vec![
+                begin("t1"),
+                SourceItem::event(tx_event(1, "t1", b"r1")),
+                SourceItem::event(tx_event(2, "t1", b"r2")),
+                commit("t1", b"cp-1"),
+            ],
+        )
+        .await
+        .expect("the batch is delivered");
+
+        let traces = batch_traces("trace-ok");
+        assert_eq!(traces.len(), 1, "one trace per delivered batch");
+        let (root, children) = &traces[0];
+        assert_eq!(root.status, opentelemetry::trace::Status::Unset);
+        assert!(root.attributes.contains(&opentelemetry::KeyValue::new(
+            "deltaforge.batch.events",
+            2i64
+        )));
+        let mut names: Vec<_> =
+            children.iter().map(|s| s.name.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "checkpoint.commit",
+                "processors",
+                "sink.deliver",
+                "sink.deliver",
+                "source.batch"
+            ]
+        );
+        for c in children {
+            assert!(
+                c.start_time >= root.start_time && c.end_time <= root.end_time,
+                "{} lies inside the batch span",
+                c.name
+            );
+        }
+        let sink_ids: std::collections::BTreeSet<_> = children
+            .iter()
+            .filter(|s| s.name == "sink.deliver")
+            .flat_map(|s| s.attributes.iter())
+            .filter(|kv| kv.key.as_str() == "deltaforge.sink")
+            .map(|kv| kv.value.to_string())
+            .collect();
+        assert_eq!(sink_ids, ["kafka".to_string(), "s3".to_string()].into());
+    }
+
+    /// A failed delivery marks the sink's span and the batch trace failed.
+    #[tokio::test]
+    async fn a_failed_delivery_marks_the_batch_trace_failed() {
+        use checkpoints::MemCheckpointStore;
+        traced();
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let sink = MockSink::new("kafka", true);
+        sink.set_fail(true);
+        feed_and_run(
+            traced_coord("trace-fail", store, std::slice::from_ref(&sink)),
+            vec![
+                begin("t1"),
+                SourceItem::event(tx_event(1, "t1", b"r1")),
+                commit("t1", b"cp-1"),
+            ],
+        )
+        .await
+        .expect_err("a required sink failure stops the coordinator");
+
+        let traces = batch_traces("trace-fail");
+        assert_eq!(traces.len(), 1);
+        let (root, children) = &traces[0];
+        assert!(
+            matches!(root.status, opentelemetry::trace::Status::Error { .. }),
+            "{:?}",
+            root.status
+        );
+        let deliver = children
+            .iter()
+            .find(|s| s.name == "sink.deliver")
+            .expect("the sink's delivery span");
+        assert!(
+            matches!(
+                &deliver.status,
+                opentelemetry::trace::Status::Error { description }
+                    if description.contains("mock failure")
+            ),
+            "{:?}",
+            deliver.status
+        );
+        assert!(
+            children.iter().all(|s| s.name != "checkpoint.commit"),
+            "nothing is committed"
         );
     }
 

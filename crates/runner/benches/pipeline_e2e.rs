@@ -10,6 +10,10 @@
 //! - `event_size_impact`: Small/medium/large event payload overhead
 //! - `envelope_overhead`: Serialization cost of Native vs Debezium vs CloudEvents
 //! - `schema_sensing_*`: Schema inference overhead benchmarks
+//!
+//! Batch traces: with `OTEL_EXPORTER_OTLP_ENDPOINT` set, every coordinator
+//! exports batch traces there as a pipeline does (sampling from
+//! `OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG`), to measure their cost.
 
 use criterion::{
     BenchmarkId, Criterion, Throughput, criterion_group, criterion_main,
@@ -509,11 +513,34 @@ fn make_sensing_config_with_sampling(
     }
 }
 
+/// Install trace export once when the OpenTelemetry variables ask for it.
+fn traces_from_env() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let env = |k: &str| std::env::var(k).ok();
+        let Some(cfg) = o11y::otlp::Config::resolve(
+            o11y::otlp::Signal::Traces,
+            None,
+            env,
+            "bench",
+        )
+        .unwrap() else {
+            return;
+        };
+        if let Some(ratio) = o11y::otlp::trace::batch_ratio(env).unwrap() {
+            let queue = o11y::otlp::trace::queue_len(env).unwrap();
+            o11y::otlp::install_traces(&cfg, ratio, queue).unwrap();
+            eprintln!("batch traces on: ratio {ratio}, {}", cfg.endpoint);
+        }
+    });
+}
+
 async fn run_coordinator_bench(
     events: Vec<Event>,
     sinks: Vec<ArcDynSink>,
     batch_config: Option<BatchConfig>,
 ) -> Result<()> {
+    traces_from_env();
     let (tx, rx) = mpsc::channel::<SourceItem>(events.len() + 100);
     let cancel = CancellationToken::new();
     let (_pause_tx, pause_rx) = watch::channel(PauseState::default());
