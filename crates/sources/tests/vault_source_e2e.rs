@@ -165,7 +165,7 @@ fn vault_pipeline_spec(
                 "type": "postgres",
                 "config": {
                     "id": "pg-vault-rot",
-                    "dsn": format!("host=127.0.0.1 port={port} dbname={db}"),
+                    "dsn": format!("host=127.0.0.1 port={port} dbname={db} sslmode=disable"),
                     "credentials": {
                         "username": { "provider": "vault", "location": "secret/db", "selector": "username" },
                         "password": { "provider": "vault", "location": "secret/db", "selector": "password" }

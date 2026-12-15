@@ -8,7 +8,7 @@ use testcontainers::core::WaitFor;
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::OnceCell;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 
 use super::*;
 
@@ -30,7 +30,7 @@ async fn start(version: &str) -> (ContainerAsync<GenericImage>, u16) {
         .expect("start postgres");
     let port = c.get_host_port_ipv4(5432).await.unwrap();
     for _ in 0..60 {
-        if tokio_postgres::connect(&dsn(port, "postgres", "postgres"), NoTls)
+        if pg_tls::connect(&dsn(port, "postgres", "postgres"))
             .await
             .is_ok()
         {
@@ -43,13 +43,13 @@ async fn start(version: &str) -> (ContainerAsync<GenericImage>, u16) {
 }
 
 fn dsn(port: u16, db: &str, user: &str) -> String {
-    format!("host=127.0.0.1 port={port} user={user} password=pw dbname={db}")
+    format!(
+        "host=127.0.0.1 port={port} user={user} password=pw dbname={db} sslmode=disable"
+    )
 }
 
 async fn connect(port: u16, db: &str, user: &str) -> Client {
-    let (c, conn) = tokio_postgres::connect(&dsn(port, db, user), NoTls)
-        .await
-        .unwrap();
+    let (c, conn) = pg_tls::connect(&dsn(port, db, user)).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });

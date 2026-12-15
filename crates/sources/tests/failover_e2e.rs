@@ -32,7 +32,6 @@ use testcontainers::{
 };
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep, timeout};
-use tokio_postgres::NoTls;
 use tracing::info;
 
 mod test_common;
@@ -185,9 +184,9 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
 
 async fn pg_admin_client(port: u16, db: &str) -> tokio_postgres::Client {
     let dsn = format!(
-        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db}"
+        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db} sslmode=disable"
     );
-    let (client, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+    let (client, conn) = pg_tls::connect(&dsn).await.unwrap();
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -196,7 +195,7 @@ async fn pg_admin_client(port: u16, db: &str) -> tokio_postgres::Client {
 
 fn pg_dsn(port: u16, db: &str) -> String {
     format!(
-        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db}"
+        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db} sslmode=disable"
     )
 }
 

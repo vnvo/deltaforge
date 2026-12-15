@@ -264,7 +264,9 @@ fn pg_rotation_cfg(
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: "pg-rot".to_string(),
-        dsn: Some(format!("host=127.0.0.1 port={port} dbname={db}")),
+        dsn: Some(format!(
+            "host=127.0.0.1 port={port} dbname={db} sslmode=disable"
+        )),
         dsn_secret: None,
         credentials: Some(SourceCredentialsCfg {
             username: Some(proj.key_ref("username")),
@@ -799,7 +801,7 @@ fn pipeline_spec_with_rotation(proj: &Projected) -> PipelineSpec {
                 "type": "postgres",
                 "config": {
                     "id": "pg",
-                    "dsn": "host=127.0.0.1 dbname=d",
+                    "dsn": "host=127.0.0.1 dbname=d sslmode=disable",
                     "credentials": {
                         "username": { "provider": "file", "location": proj.root.join("username").to_str().unwrap() },
                         "password": { "provider": "file", "location": proj.root.join("password").to_str().unwrap() }
@@ -834,7 +836,7 @@ fn cfg_with_file_creds(
         max_stream_relations: deltaforge_config::DEFAULT_MAX_STREAM_RELATIONS,
         idle_checkpoint_secs: deltaforge_config::DEFAULT_IDLE_CHECKPOINT_SECS,
         id: "pg".to_string(),
-        dsn: Some("host=127.0.0.1 dbname=d".to_string()),
+        dsn: Some("host=127.0.0.1 dbname=d sslmode=disable".to_string()),
         dsn_secret: None,
         credentials: Some(SourceCredentialsCfg {
             username: Some(SecretReference::new(

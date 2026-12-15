@@ -73,7 +73,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
 
 async fn client(port: u16, db: &str) -> tokio_postgres::Client {
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={db}"
+        "host=127.0.0.1 port={port} user=postgres password={PASS} dbname={db} sslmode=disable"
     );
     let (c, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
     tokio::spawn(async move {
@@ -181,7 +181,7 @@ spec:
     type: postgres
     config:
       id: pg-src
-      dsn: "host=127.0.0.1 port={pg_port} user=postgres password={PASS} dbname={DB}"
+      dsn: "host=127.0.0.1 port={pg_port} user=postgres password={PASS} dbname={DB} sslmode=disable"
       slot: inc_slot
       publication: inc_pub
       tables: [public.orders]

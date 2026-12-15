@@ -232,10 +232,9 @@ impl Reader {
     }
 
     async fn connect(&self) -> anyhow::Result<tokio_postgres::Client> {
-        let (client, conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .context("connect the chunk reader")?;
+        let (client, conn) = pg_tls::connect(self.dsn.expose())
+            .await
+            .context("connect the chunk reader")?;
         tokio::spawn(async move {
             if let Err(e) = conn.await {
                 debug!(error = %e, "chunk reader connection ended");

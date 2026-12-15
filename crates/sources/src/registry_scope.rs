@@ -789,7 +789,7 @@ mod tests {
         let scope = SharedRegistryScope::new("src");
         // The DSN is never contacted: the scope check comes first.
         let pg = crate::postgres::PostgresSchemaLoader::new(
-            "host=127.0.0.1 port=1 user=none dbname=none",
+            "host=127.0.0.1 port=1 user=none dbname=none sslmode=disable",
             registry.clone(),
             "acme",
             "acme",

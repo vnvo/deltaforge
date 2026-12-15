@@ -1,0 +1,26 @@
+[package]
+name = "pg-tls"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+description = "TLS for DeltaForge's PostgreSQL client connections (rustls)"
+
+[dependencies]
+common = { path = "../common" }
+tokio = { workspace = true }
+tokio-postgres = "0.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+rcgen = "0.13"
+testcontainers = "0.25"
+gate-ownership = { path = "../gate-ownership" }
+# The state store pool over TLS (a dev-only cycle: storage depends on this).
+storage = { path = "../storage" }
+
+[lints]
+workspace = true

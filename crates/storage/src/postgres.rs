@@ -16,9 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use deadpool_postgres::{
-    Config, Hook, HookError, Pool, Runtime, tokio_postgres::NoTls,
-};
+use deadpool_postgres::{Config, Hook, HookError, Pool, Runtime};
 use tokio::task::JoinHandle;
 use tracing::{error, info};
 
@@ -284,12 +282,13 @@ impl PostgresStorageBackend {
     /// `dsn` is a libpq connection string, e.g.
     /// `"host=localhost dbname=deltaforge user=df password=secret"`
     pub async fn connect(dsn: &str) -> Result<Arc<Self>> {
+        let (dsn, tls) = pg_tls::MakePgTls::from_dsn(dsn);
         let mut cfg = Config::new();
-        cfg.url = Some(dsn.to_string());
+        cfg.url = Some(dsn);
         let fence = Arc::new(GateFence::default());
         let (on_create, on_recycle) = (Arc::clone(&fence), Arc::clone(&fence));
         let pool = cfg
-            .builder(NoTls)
+            .builder(tls)
             .map_err(|e| anyhow!("pool config: {e}"))?
             .runtime(Runtime::Tokio1)
             .post_create(Hook::async_fn(move |client, _| {
@@ -318,7 +317,10 @@ impl PostgresStorageBackend {
         // multi-statement blob on ';', which a comment/literal semicolon would break).
         // One process at a time: two that connect at once (a server and a CLI)
         // would otherwise race on the same catalog rows.
-        let client = pool.get().await.map_err(|e| anyhow!("pool get: {e}"))?;
+        let client = pool
+            .get()
+            .await
+            .map_err(|e| anyhow!("pool get: {}", pg_tls::describe(&e)))?;
         client
             .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])
             .await
@@ -658,7 +660,7 @@ macro_rules! client {
             .pool
             .get()
             .await
-            .map_err(|e| anyhow!("pool get: {e}"))?
+            .map_err(|e| anyhow!("pool get: {}", pg_tls::describe(&e)))?
     }};
 }
 
@@ -1985,12 +1987,11 @@ mod tests {
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_batch_preconditions_see_a_writer_that_committed_while_the_batch_waited()
      {
-        use deadpool_postgres::tokio_postgres;
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let be = PostgresStorageBackend::connect(&dsn).await.unwrap();
         let ns = format!("schemas.v1.it{}_stale", now_ms());
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2041,7 +2042,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_guarded_kv_writes_serialize_with_batches() {
-        use deadpool_postgres::tokio_postgres;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
@@ -2049,7 +2049,7 @@ mod tests {
         let key = format!("it{}_guarded", now_ms());
         let ns = "schemas.v1.index";
         be.kv_put(ns, &key, b"v1").await.unwrap();
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2114,7 +2114,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_guarded_writers_wait_for_the_store_lock_and_others_do_not() {
-        use deadpool_postgres::tokio_postgres;
         use std::time::Duration;
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
@@ -2131,7 +2130,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2213,7 +2212,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_marker_lookup_and_sweep_follow_the_store_lock() {
-        use deadpool_postgres::tokio_postgres;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
@@ -2230,7 +2228,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .execute(
@@ -2476,12 +2474,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_store_lock_qualification_across_sources() {
-        use deadpool_postgres::tokio_postgres;
         use std::time::{Duration, Instant};
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let be = PostgresStorageBackend::connect(&dsn).await.unwrap();
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         let run = now_ms();
         for sources in [1usize, 8, 32] {
@@ -2639,9 +2636,8 @@ mod tests {
     async fn non_c_database(
         dsn: &str,
     ) -> (String, deadpool_postgres::tokio_postgres::Client, String) {
-        use deadpool_postgres::tokio_postgres;
         let db = format!("collate_it_{}", now_ms());
-        let (admin, conn) = tokio_postgres::connect(dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .batch_execute(&format!(
@@ -2651,7 +2647,7 @@ mod tests {
             .await
             .unwrap();
         let db_dsn = format!("{dsn} dbname={db}");
-        let (c, conn) = tokio_postgres::connect(&db_dsn, NoTls).await.unwrap();
+        let (c, conn) = pg_tls::connect(&db_dsn).await.unwrap();
         tokio::spawn(conn);
         let collation: String = c
             .query_one(
@@ -2669,8 +2665,7 @@ mod tests {
     }
 
     async fn drop_database(dsn: &str, db: &str) {
-        use deadpool_postgres::tokio_postgres;
-        let (admin, conn) = tokio_postgres::connect(dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(dsn).await.unwrap();
         tokio::spawn(conn);
         let _ = admin
             .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))

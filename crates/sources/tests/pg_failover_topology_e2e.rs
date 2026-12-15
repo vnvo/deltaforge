@@ -29,7 +29,6 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::mpsc;
 use tokio::time::{Duration, sleep, timeout};
-use tokio_postgres::NoTls;
 
 mod test_common;
 use test_common::{PG_PASS, PG_USER, init_test_tracing};
@@ -136,7 +135,7 @@ async fn start_topology(version: &str) -> Topology {
     // configuration uses the physical slot and a dbname in primary_conninfo
     // for slot synchronization), then runs as the postgres user.
     let conninfo = format!(
-        "host={primary_name} user={PG_USER} password={PG_PASS} dbname=postgres"
+        "host={primary_name} user={PG_USER} password={PG_PASS} dbname=postgres sslmode=disable"
     );
     let mut args = server_args().join(" ");
     if version.parse::<u32>().unwrap_or(0) >= 17 {
@@ -203,9 +202,7 @@ fn log_tail(container: &str) -> String {
 async fn wait_ready(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Ok((c, conn)) =
-            tokio_postgres::connect(&dsn(port, "postgres"), NoTls).await
-        {
+        if let Ok((c, conn)) = pg_tls::connect(&dsn(port, "postgres")).await {
             tokio::spawn(conn);
             if c.simple_query("SELECT 1").await.is_ok() {
                 // Past the entrypoint's init restart.
@@ -222,14 +219,12 @@ async fn wait_ready(port: u16) {
 
 fn dsn(port: u16, db: &str) -> String {
     format!(
-        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db}"
+        "host=127.0.0.1 port={port} user={PG_USER} password={PG_PASS} dbname={db} sslmode=disable"
     )
 }
 
 async fn admin(port: u16, db: &str) -> tokio_postgres::Client {
-    let (client, conn) = tokio_postgres::connect(&dsn(port, db), NoTls)
-        .await
-        .unwrap();
+    let (client, conn) = pg_tls::connect(&dsn(port, db)).await.unwrap();
     tokio::spawn(async move {
         conn.await.ok();
     });

@@ -120,7 +120,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, u16) {
 async fn admin(port: u16) -> tokio_postgres::Client {
     let (pg, conn) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+            "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
         ),
         NoTls,
     )
@@ -156,7 +156,7 @@ spec:
     type: postgres
     config:
       id: pc-src
-      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres"
+      dsn: "host=127.0.0.1 port={port} user=postgres password={PASS} dbname=postgres sslmode=disable"
       slot: pc_slot
       publication: pc_pub
       tables: [public.orders]

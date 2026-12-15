@@ -227,7 +227,7 @@ impl ServerCtx {
             opts,
             dialect: t.dialect,
             pg_dsn: format!(
-                "host={} port={} user={} password={} dbname={}",
+                "host={} port={} user={} password={} dbname={} sslmode=disable",
                 server.host,
                 server.port,
                 t.admin_user,

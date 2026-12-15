@@ -11,7 +11,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
-use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -118,7 +117,7 @@ pub async fn run_preflight<S: AsRef<str>>(
     max_parallel_tables: usize,
     batch_size: usize,
 ) -> Result<PreflightReport> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("preflight: failed to connect")?;
     tokio::spawn(async move {
@@ -364,7 +363,7 @@ pub async fn verify_slot_still_healthy(
     dsn: &str,
     slot_name: &str,
 ) -> Result<()> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("final slot check: failed to connect")?;
     tokio::spawn(async move {
@@ -441,9 +440,7 @@ pub fn spawn_wal_slot_guard(
                 _ = interval.tick() => {}
             }
 
-            let client = match tokio_postgres::connect(dsn.expose(), NoTls)
-                .await
-            {
+            let client = match pg_tls::connect(dsn.expose()).await {
                 Ok((c, conn)) => {
                     tokio::spawn(async move {
                         let _ = conn.await;
@@ -564,7 +561,7 @@ pub struct PostgresServerIdentity {
 pub async fn fetch_server_identity(
     dsn: &str,
 ) -> Result<Option<PostgresServerIdentity>> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("fetch_server_identity: connect failed")?;
     tokio::spawn(async move {
@@ -589,7 +586,7 @@ pub async fn fetch_server_identity(
 /// trip. `Ok(None)` when `pg_control_system()` is restricted/unsupported or the
 /// database row is missing. Callers treat `None` and zero values as unverifiable.
 pub async fn fetch_registry_lineage(dsn: &str) -> Result<Option<(i64, i64)>> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("fetch_registry_lineage: connect failed")?;
     tokio::spawn(async move {
@@ -610,7 +607,7 @@ pub async fn fetch_registry_lineage(dsn: &str) -> Result<Option<(i64, i64)>> {
 /// The name of the database `dsn` connects to: `source.db` of the source's
 /// events.
 pub async fn current_database(dsn: &str) -> Result<String> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("current_database: connect failed")?;
     tokio::spawn(async move {
@@ -627,7 +624,7 @@ pub async fn current_database(dsn: &str) -> Result<String> {
 /// CDC) requires `wal_level = logical`; a deployment preflight uses this to catch
 /// a misconfigured server before a pipeline is started.
 pub async fn fetch_wal_level(dsn: &str) -> Result<String> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls)
+    let (client, conn) = pg_tls::connect(dsn)
         .await
         .context("fetch_wal_level: connect failed")?;
     tokio::spawn(async move {
@@ -710,7 +707,7 @@ pub fn classify_slot(
 /// Whether a PostgreSQL client error is plausibly transient: no server-side
 /// error answer (the connection failed, closed or timed out).
 pub fn is_transient(e: &tokio_postgres::Error) -> bool {
-    e.as_db_error().is_none()
+    e.as_db_error().is_none() && !pg_tls::is_tls_error(e)
 }
 
 /// Check whether a saved LSN checkpoint is still reachable via the replication
@@ -720,7 +717,7 @@ pub async fn check_position_reachability(
     dsn: &str,
     slot_name: &str,
 ) -> Result<PositionReachability> {
-    let (client, conn) = match tokio_postgres::connect(dsn, NoTls).await {
+    let (client, conn) = match pg_tls::connect(dsn).await {
         Ok(pair) => pair,
         Err(e) => {
             return Ok(PositionReachability::Unknown {

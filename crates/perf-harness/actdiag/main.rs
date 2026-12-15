@@ -386,7 +386,7 @@ impl Fresh {
     async fn state_dsn(&self) -> Result<Option<String>> {
         Ok(match &self.state {
             Some(c) => Some(format!(
-                "host=127.0.0.1 port={} user=postgres password={PW} dbname=postgres",
+                "host=127.0.0.1 port={} user=postgres password={PW} dbname=postgres sslmode=disable",
                 c.get_host_port_ipv4(5432).await?
             )),
             None => None,

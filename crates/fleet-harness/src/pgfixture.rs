@@ -84,7 +84,7 @@ fn publication_statements(
 
 fn dsn(cfg: &RunConfig, server: &Server, database: &str) -> String {
     format!(
-        "host={} port={} user={} password={} dbname={database}",
+        "host={} port={} user={} password={} dbname={database} sslmode=disable",
         server.host,
         server.port,
         cfg.topology.admin_user,

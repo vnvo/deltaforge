@@ -47,7 +47,7 @@ async fn start() -> (ContainerAsync<GenericImage>, String) {
         .expect("start postgres");
     let port = c.get_host_port_ipv4(5432).await.unwrap();
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password=pg dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=pg dbname=postgres sslmode=disable"
     );
     // The image restarts its server once after initialization.
     let deadline = Instant::now() + Duration::from_secs(60);

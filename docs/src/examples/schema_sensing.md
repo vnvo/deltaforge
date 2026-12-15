@@ -168,7 +168,7 @@ INSERT INTO product_variants (product_id, variant_name, attributes, pricing) VAL
 ### 1. Set Environment Variables
 
 ```bash
-export POSTGRES_DSN="postgres://user:password@localhost:5432/shop"
+export POSTGRES_DSN="postgres://user:password@localhost:5432/shop?sslmode=disable"
 export KAFKA_BROKERS="localhost:9092"
 ```
 

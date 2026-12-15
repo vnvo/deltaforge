@@ -143,7 +143,9 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, String) {
         .await
         .expect("start postgres");
     let port = c.get_host_port_ipv4(5432).await.expect("postgres port");
-    let dsn = format!("postgres://postgres:password@127.0.0.1:{port}/postgres");
+    let dsn = format!(
+        "postgres://postgres:password@127.0.0.1:{port}/postgres?sslmode=disable"
+    );
     let deadline = Instant::now() + Duration::from_secs(60);
     while tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await

@@ -13,7 +13,7 @@
 //! falsely pass). Run with, e.g.:
 //!
 //! ```text
-//! DELTAFORGE_IT_PG_DSN='host=127.0.0.1 port=55432 user=postgres password=postgres dbname=postgres' \
+//! DELTAFORGE_IT_PG_DSN='host=127.0.0.1 port=55432 user=postgres password=postgres dbname=postgres sslmode=disable' \
 //!   cargo test -p runner --test replay_pg_integration -- --ignored
 //! ```
 //!

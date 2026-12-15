@@ -272,6 +272,47 @@ pub(crate) enum PgResumePosition {
     Progress(PostgresCheckpoint),
 }
 
+/// Whether an `anyhow` chain holds a TLS failure of a connect.
+pub(crate) fn is_tls_in(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<pg_tls::ConnectError>()
+            .is_some_and(pg_tls::ConnectError::is_tls)
+    })
+}
+
+/// A failed operation for `what` whose error may hold a failed connect
+/// (an `anyhow` chain): a TLS failure in it is `Incompatible`, anything else
+/// a connection error.
+pub(crate) fn connect_error_in(what: &str, e: anyhow::Error) -> SourceError {
+    if is_tls_in(&e) {
+        SourceError::Incompatible {
+            details: format!("{what}: TLS: {e:#}").into(),
+        }
+    } else {
+        SourceError::Connect {
+            details: format!("{what}: {e:#}").into(),
+        }
+    }
+}
+
+/// A failed PostgreSQL connect for `what`: a TLS failure is a
+/// configuration or identity problem (`Incompatible`, not retried), any
+/// other one a connection error.
+pub(crate) fn connect_error(
+    what: &str,
+    e: pg_tls::ConnectError,
+) -> SourceError {
+    if e.is_tls() {
+        SourceError::Incompatible {
+            details: format!("{what}: TLS: {e}").into(),
+        }
+    } else {
+        SourceError::Connect {
+            details: format!("{what}: {e}").into(),
+        }
+    }
+}
+
 /// Classify stored checkpoint bytes; anything else fails closed.
 pub(crate) fn classify_pg_checkpoint(
     raw: &[u8],
@@ -681,11 +722,9 @@ impl PostgresSource {
     /// The source lineage snapshot ids are minted from.
     async fn snapshot_lineage(&self) -> SourceResult<PersistedLineage> {
         let (client, conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Connect {
-                    details: format!("read the snapshot lineage: {e}").into(),
-                })?;
+            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                crate::postgres::connect_error("read the snapshot lineage", e)
+            })?;
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -872,7 +911,6 @@ impl PostgresSource {
         catalog: Option<&tokio_postgres::Client>,
     ) -> SourceResult<crate::snapshot_queue::PlanSummary> {
         use crate::snapshot_driver::incidents as drafts;
-        use tokio_postgres::NoTls;
 
         let queue = self.queue();
         let started = std::time::Instant::now();
@@ -886,7 +924,7 @@ impl PostgresSource {
             Some(client) => (client, None),
             None => {
                 let (client, conn) =
-                    tokio_postgres::connect(self.dsn.expose(), NoTls)
+                    pg_tls::connect(self.dsn.expose())
                         .await
                         .map_err(|e| SourceError::Other(e.into()))?;
                 let conn_task = tokio::spawn(async move {
@@ -1050,11 +1088,9 @@ impl PostgresSource {
         generation: u64,
     ) -> SourceResult<i64> {
         let (client, conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Connect {
-                    details: format!("size the snapshot plan: {e}").into(),
-                })?;
+            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                crate::postgres::connect_error("size the snapshot plan", e)
+            })?;
         let task = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1256,11 +1292,9 @@ impl PostgresSource {
         crate::snapshot_probe::before_anchor().await;
         let anchor_started = std::time::Instant::now();
         let (coord, coord_conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Connect {
-                    details: format!("snapshot coordinator: {e}").into(),
-                })?;
+            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                crate::postgres::connect_error("snapshot coordinator", e)
+            })?;
         let coord_task = tokio::spawn(async move {
             if let Err(e) = coord_conn.await {
                 error!(error = %e, "snapshot coordinator connection dropped");
@@ -1618,14 +1652,9 @@ impl PostgresSource {
     ) -> SourceResult<(Lsn, PgAnchor)> {
         let other = |e: anyhow::Error| SourceError::Other(e);
         let facts = |what: &'static str| async move {
-            let (client, conn) = tokio_postgres::connect(
-                self.dsn.expose(),
-                tokio_postgres::NoTls,
-            )
-            .await
-            .map_err(|e| SourceError::Connect {
-                details: format!("{what}: {e}").into(),
-            })?;
+            let (client, conn) = pg_tls::connect(self.dsn.expose())
+                .await
+                .map_err(|e| crate::postgres::connect_error(what, e))?;
             let task = tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -1906,14 +1935,12 @@ impl PostgresSource {
         progress: &postgres_snapshot::SnapshotProgress,
     ) -> SourceResult<bool> {
         let (client, conn) =
-            tokio_postgres::connect(self.dsn.expose(), tokio_postgres::NoTls)
-                .await
-                .map_err(|e| SourceError::Connect {
-                    details: format!(
-                        "discover tables to check snapshot progress: {e}"
-                    )
-                    .into(),
-                })?;
+            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                crate::postgres::connect_error(
+                    "discover tables to check snapshot progress",
+                    e,
+                )
+            })?;
         let conn_task = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -3689,6 +3716,10 @@ async fn fetch_pg_lineage_verified(
                 )));
             }
             Err(e) => {
+                // A TLS failure meets the same answer on every attempt.
+                if is_tls_in(&e) {
+                    return Err(connect_error_in("fetch server identity", e));
+                }
                 attempt += 1;
                 if attempt >= IDENTITY_FETCH_ATTEMPTS {
                     return Err(SourceError::Other(anyhow::anyhow!(
@@ -4535,8 +4566,7 @@ async fn fetch_slot_confirmed_lsn(
     dsn: &str,
     slot: &str,
 ) -> anyhow::Result<Lsn> {
-    let (client, conn) =
-        tokio_postgres::connect(dsn, tokio_postgres::NoTls).await?;
+    let (client, conn) = pg_tls::connect(dsn).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });
@@ -5273,7 +5303,7 @@ mod schema_drift_policy_tests {
     #[tokio::test]
     async fn halt_fails_closed_with_typed_actionable_error() {
         // DSN is unused on the Halt path (no reload).
-        let l = loader("host=127.0.0.1 port=1 dbname=x").await;
+        let l = loader("host=127.0.0.1 port=1 dbname=x sslmode=disable").await;
         let err = apply_schema_drift(&l, &OnSchemaDrift::Halt, &drift(), "src")
             .await
             .expect_err("halt must fail closed");
@@ -5305,7 +5335,7 @@ mod schema_drift_policy_tests {
     async fn adapt_accepts_without_a_catalog_read() {
         // Unreachable DSN: Adapt never reads the catalog. The changed table's
         // event schema comes from its new Relation at the next row.
-        let l = loader("host=127.0.0.1 port=1 dbname=x").await;
+        let l = loader("host=127.0.0.1 port=1 dbname=x sslmode=disable").await;
         apply_schema_drift(&l, &OnSchemaDrift::Adapt, &drift(), "src")
             .await
             .expect("adapt accepts the drift");
@@ -5328,8 +5358,7 @@ mod identity_fail_closed_tests {
 
     // Port 1 is not bound; a replication/identity connect fails fast rather than
     // hanging, and the short connect_timeout bounds the OS-level wait.
-    const UNREACHABLE_DSN: &str =
-        "host=127.0.0.1 port=1 user=none dbname=none connect_timeout=1";
+    const UNREACHABLE_DSN: &str = "host=127.0.0.1 port=1 user=none dbname=none connect_timeout=1 sslmode=disable";
 
     fn pg_identity(n: i64) -> ServerIdentity {
         ServerIdentity::Postgres(PostgresServerIdentity {
@@ -5619,7 +5648,7 @@ mod identity_fail_closed_tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         drop(l);
-        format!("host=127.0.0.1 port={port} user=u dbname=d")
+        format!("host=127.0.0.1 port={port} user=u dbname=d sslmode=disable")
     }
 
     fn memory_incidents() -> IncidentStore {
@@ -5748,7 +5777,9 @@ mod identity_fail_closed_tests {
                 let _ = sock.write_all(&msg).await;
             }
         });
-        let dsn = format!("host=127.0.0.1 port={port} user=u dbname=d");
+        let dsn = format!(
+            "host=127.0.0.1 port={port} user=u dbname=d sslmode=disable"
+        );
         let started = Instant::now();
         let r = verify_resume_position(
             &dsn,

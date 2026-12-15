@@ -152,7 +152,7 @@ async fn start_postgres() -> (ContainerAsync<GenericImage>, String) {
         .expect("start postgres");
     let port = c.get_host_port_ipv4(5432).await.expect("postgres port");
     let dsn = format!(
-        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres"
+        "host=127.0.0.1 port={port} user=postgres password=password dbname=postgres sslmode=disable"
     );
     // The first banner is the init server's; wait for the real one.
     let deadline = Instant::now() + Duration::from_secs(60);

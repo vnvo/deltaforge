@@ -258,6 +258,15 @@ impl LoopControl {
 
     /// Classify tokio_postgres errors (control plane queries).
     pub fn from_tokio_postgres_error(err: &tokio_postgres::Error) -> Self {
+        // A TLS failure (refused setting, certificate, verification) is a
+        // configuration or identity problem: a retry meets it again.
+        if pg_tls::is_tls_error(err) {
+            let msg = pg_tls::describe(err);
+            error!(error = %msg, "TLS error");
+            return Self::Fail(SourceError::Incompatible {
+                details: format!("TLS: {msg}").into(),
+            });
+        }
         if let Some(db_err) = err.as_db_error() {
             let code = db_err.code().code();
             if code.starts_with("28") {

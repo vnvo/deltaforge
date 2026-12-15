@@ -1370,11 +1370,10 @@ mod tests {
     async fn pg_db(
         tag: &str,
     ) -> (String, deadpool_postgres::tokio_postgres::Client, String) {
-        use deadpool_postgres::tokio_postgres::{self, NoTls};
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let db = format!("gate_{tag}_{}", uuid::Uuid::new_v4().simple());
-        let (admin, conn) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .batch_execute(&format!("CREATE DATABASE {db}"))
@@ -1500,7 +1499,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_takeover_waits_for_a_write_in_flight() {
-        use deadpool_postgres::tokio_postgres::{self, NoTls};
         let (dsn, admin, db) = pg_db("inflight").await;
         let old: ArcStorageBackend =
             crate::PostgresStorageBackend::connect(&dsn).await.unwrap();
@@ -1512,8 +1510,7 @@ mod tests {
         let epoch = stalled.holder().epoch;
 
         // A connection of the old holder, in the middle of a write.
-        let (writer, conn) =
-            tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (writer, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         writer
             .batch_execute(&format!(
@@ -1565,7 +1562,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
     async fn pg_a_holder_stopped_inside_a_write_does_not_block_a_takeover() {
-        use deadpool_postgres::tokio_postgres::{self, NoTls};
         let (dsn, admin, db) = pg_db("stopped").await;
         let old: ArcStorageBackend =
             crate::PostgresStorageBackend::connect(&dsn).await.unwrap();
@@ -1576,8 +1572,7 @@ mod tests {
             acquire_with(&old, GateRole::Server, &opts).await.unwrap();
 
         // A store connection of the old holder that stops mid-transaction.
-        let (writer, conn) =
-            tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        let (writer, conn) = pg_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         writer
             .batch_execute(&format!(

@@ -9,7 +9,6 @@ use deltaforge_core::{CheckpointMeta, SourceError, SourceResult};
 use pgwire_replication::{
     Lsn, PgWireError, ReplicationClient, ReplicationConfig, TlsConfig,
 };
-use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -43,15 +42,53 @@ pub const BUFFER_EVENTS: usize = 8192;
 
 // ----------------------------- Public Helpers -----------------------------
 
-/// Parse DSN and extract connection components.
-pub(super) fn parse_dsn(dsn: &str) -> PostgresSourceResult<DsnComponents> {
-    if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
-        DsnComponents::from_url(dsn, 5432)
-            .map_err(PostgresSourceError::InvalidDsn)
+/// A replication DSN: where to connect and with what TLS.
+#[derive(Debug, Clone)]
+pub(super) struct PgDsn {
+    pub(super) components: DsnComponents,
+    pub(super) ssl: common::PgSsl,
+}
+
+/// Parse a DSN into its connection components and TLS settings (a TLS
+/// setting this product refuses, such as `sslmode=prefer`, is an invalid
+/// DSN).
+pub(super) fn parse_dsn(dsn: &str) -> PostgresSourceResult<PgDsn> {
+    let (_, ssl) =
+        common::split_pg_ssl(dsn).map_err(PostgresSourceError::InvalidDsn)?;
+    let components =
+        if dsn.starts_with("postgres://") || dsn.starts_with("postgresql://") {
+            DsnComponents::from_url(dsn, 5432)
+                .map_err(PostgresSourceError::InvalidDsn)?
+        } else {
+            DsnComponents::from_keyvalue(dsn, 5432, "postgres", "postgres")
+        };
+    Ok(PgDsn { components, ssl })
+}
+
+/// The replication stream's TLS for `ssl` (the same roots and checks as
+/// every other PostgreSQL connection).
+fn replication_tls(ssl: &common::PgSsl, host: &str) -> TlsConfig {
+    use common::PgSslMode;
+    let root = ssl.root_cert.as_ref().map(std::path::PathBuf::from);
+    let tls = match ssl.mode {
+        PgSslMode::Disable => return TlsConfig::disabled(),
+        PgSslMode::Require => TlsConfig::require(),
+        PgSslMode::VerifyCa => TlsConfig::verify_ca(root),
+        PgSslMode::VerifyFull => TlsConfig::verify_full(root),
+    };
+    // An IP host is verified against the certificate's IP addresses, like
+    // every other PostgreSQL connection (pgwire-replication refuses an IP
+    // literal for verify-full unless it is given as the name to verify).
+    let tls = if ssl.mode == PgSslMode::VerifyFull
+        && host.parse::<std::net::IpAddr>().is_ok()
+    {
+        tls.with_sni_hostname(host)
     } else {
-        Ok(DsnComponents::from_keyvalue(
-            dsn, 5432, "postgres", "postgres",
-        ))
+        tls
+    };
+    match (&ssl.cert, &ssl.key) {
+        (Some(cert), Some(key)) => tls.with_client_cert(cert, key),
+        _ => tls,
     }
 }
 
@@ -68,7 +105,8 @@ pub(super) async fn prepare_replication_client(
     Option<PostgresCheckpoint>,
     bool,
 )> {
-    let components = parse_dsn(dsn)?;
+    let parsed = parse_dsn(dsn)?;
+    let components = parsed.components.clone();
 
     // A snapshot position is not a stream position: no checkpoint to resume
     // from, and the snapshot it belongs to never completed.
@@ -108,7 +146,7 @@ pub(super) async fn prepare_replication_client(
     };
 
     let config =
-        build_replication_config(&components, slot, publication, start_lsn);
+        build_replication_config(&parsed, slot, publication, start_lsn);
 
     Ok((components, config, last_checkpoint, incomplete_snapshot))
 }
@@ -118,13 +156,14 @@ pub(super) async fn prepare_replication_client(
 /// startup and credential-rotation reconnects, so a rotated stream is opened with
 /// exactly the production settings.
 pub(super) fn build_replication_config(
-    components: &DsnComponents,
+    dsn: &PgDsn,
     slot: &str,
     publication: &str,
     start_lsn: Lsn,
 ) -> ReplicationConfig {
     // ReplicationConfig is #[non_exhaustive] as of 0.4.0 — build it via the
     // constructor + builder methods rather than a struct literal.
+    let components = &dsn.components;
     ReplicationConfig::new(
         components.host.clone(),
         components.user.clone(),
@@ -134,7 +173,7 @@ pub(super) fn build_replication_config(
         publication,
     )
     .with_port(components.port)
-    .with_tls(TlsConfig::disabled())
+    .with_tls(replication_tls(&dsn.ssl, &components.host))
     .with_start_lsn(start_lsn)
     .with_status_interval(Duration::from_secs(STATUS_INTERVAL_SECS))
     .with_wakeup_interval(Duration::from_secs(IDLE_WAKEUP_INTERVAL_SECS))
@@ -744,12 +783,24 @@ impl StreamProof {
     pub(super) async fn check_bounds(&self, f: Lsn) -> SourceResult<()> {
         let bounds = read_slot_bounds(self.dsn.expose(), &self.slot)
             .await
-            .map_err(|e| SourceError::Connect {
-                details: format!(
-                    "read replication slot '{}' before streaming: {e}",
+            .map_err(|e| {
+                let what = format!(
+                    "read replication slot '{}' before streaming",
                     self.slot
-                )
-                .into(),
+                );
+                if pg_tls::is_tls_error(&e) {
+                    SourceError::Incompatible {
+                        details: format!(
+                            "{what}: TLS: {}",
+                            pg_tls::describe(&e)
+                        )
+                        .into(),
+                    }
+                } else {
+                    SourceError::Connect {
+                        details: format!("{what}: {e}").into(),
+                    }
+                }
             })?;
         let (class, restart, confirmed) = match bounds {
             None => ("slot_missing", None, None),
@@ -780,8 +831,17 @@ impl StreamProof {
     }
 }
 
-/// A failure to read the session's facts: retried like a connection failure.
+/// A failure to read the session's facts: retried like a connection failure,
+/// except a TLS failure (configuration or identity, never transient).
 fn session_error(slot: &str, e: PgWireError) -> SourceError {
+    if let PgWireError::Tls(msg) = &e {
+        return SourceError::Incompatible {
+            details: format!(
+                "replication session for slot '{slot}': TLS: {msg}"
+            )
+            .into(),
+        };
+    }
     SourceError::Connect {
         details: format!(
             "read the replication session's server, timeline and slot \
@@ -874,7 +934,7 @@ async fn read_slot_bounds(
     dsn: &str,
     slot: &str,
 ) -> Result<SlotBounds, tokio_postgres::Error> {
-    let (client, conn) = tokio_postgres::connect(dsn, NoTls).await?;
+    let (client, conn) = pg_tls::connect(dsn).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -1102,11 +1162,10 @@ pub(super) async fn ensure_slot_and_publication(
 ) -> Result<Lsn, super::postgres_errors::LoopControl> {
     use super::postgres_errors::LoopControl;
 
-    let (client, conn) =
-        tokio_postgres::connect(dsn, NoTls).await.map_err(|e| {
-            error!(error = %e, "control plane connect failed");
-            LoopControl::from_tokio_postgres_error(&e)
-        })?;
+    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+        error!(error = %e, "control plane connect failed");
+        LoopControl::from_tokio_postgres_error(&e)
+    })?;
 
     tokio::spawn(async move {
         if let Err(e) = conn.await {
@@ -1226,11 +1285,10 @@ pub(super) async fn ensure_publication_exists(
 ) -> Result<(), super::postgres_errors::LoopControl> {
     use super::postgres_errors::LoopControl;
 
-    let (client, conn) =
-        tokio_postgres::connect(dsn, NoTls).await.map_err(|e| {
-            error!(error = %e, "control plane connect failed");
-            LoopControl::from_tokio_postgres_error(&e)
-        })?;
+    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+        error!(error = %e, "control plane connect failed");
+        LoopControl::from_tokio_postgres_error(&e)
+    })?;
     tokio::spawn(async move {
         if let Err(e) = conn.await {
             warn!("control plane connection error: {}", e);

@@ -4059,6 +4059,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "pg-tls"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "gate-ownership",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "storage",
+ "testcontainers",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "webpki-roots 1.0.7",
+]
+
+[[package]]
 name = "pgwire-replication"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4672,6 +4689,19 @@ checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
+]
+
+[[package]]
+name = "rcgen"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75e669e5202259b5314d1ea5397316ad400819437857b90861765f24c4cf80a2"
+dependencies = [
+ "pem",
+ "ring",
+ "rustls-pki-types",
+ "time",
+ "yasna",
 ]
 
 [[package]]
@@ -5949,9 +5979,11 @@ dependencies = [
  "mysql-binlog-connector-rust",
  "mysql_async",
  "mysql_common 0.35.5",
+ "pg-tls",
  "pgwire-replication",
  "processors",
  "rand 0.9.4",
+ "rcgen",
  "reqwest 0.12.28",
  "runner",
  "scale-harness",
@@ -6028,6 +6060,7 @@ dependencies = [
  "lru 0.12.5",
  "metrics",
  "percent-encoding",
+ "pg-tls",
  "rusqlite",
  "rustix 1.1.4",
  "schema-registry",
@@ -7654,6 +7687,15 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yasna"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
+dependencies = [
+ "time",
+]
 
 [[package]]
 name = "yoke"

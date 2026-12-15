@@ -46,7 +46,7 @@ docker compose -f docker-compose.dev.yml exec -T postgres \
 Start the runner against the canary spec (env expands inside the YAML):
 
 ```bash
-export POSTGRES_DSN="postgres://postgres:postgres@127.0.0.1:5432/postgres"
+export POSTGRES_DSN="postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"
 export REDIS_URI="redis://127.0.0.1:6379"
 # storage: sqlite file is fine for a canary; use a fresh path so restart reuses it
 cargo run -p runner -- \

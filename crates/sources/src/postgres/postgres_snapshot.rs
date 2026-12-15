@@ -35,7 +35,6 @@ use crate::snapshot_queue::{PlanItem, QueueStore};
 use metrics::counter;
 use scopeguard;
 use serde::{Deserialize, Serialize};
-use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -518,7 +517,7 @@ async fn check_slot(
     dsn: &crate::credentials::ProtectedDsn,
     slot: &str,
 ) -> Result<GuardFinding> {
-    let (client, conn) = tokio_postgres::connect(dsn.expose(), NoTls).await?;
+    let (client, conn) = pg_tls::connect(dsn.expose()).await?;
     let task = tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -734,7 +733,7 @@ impl ViewConns {
     }
 
     async fn connect(&self, what: &str) -> Result<tokio_postgres::Client> {
-        let (client, conn) = tokio_postgres::connect(self.dsn.expose(), NoTls)
+        let (client, conn) = pg_tls::connect(self.dsn.expose())
             .await
             .with_context(|| format!("connect for {what}"))?;
         tokio::spawn(async move {
