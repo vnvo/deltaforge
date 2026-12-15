@@ -11,12 +11,12 @@ use std::{
 use std::sync::Arc;
 
 use async_std::{future::timeout, net::TcpStream, prelude::*};
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use futures_rustls::{
     client::TlsStream,
     rustls::{pki_types::ServerName, ClientConfig},
     TlsConnector,
 };
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use log::{trace, warn};
 
 use crate::binlog_error::BinlogError;
@@ -390,6 +390,22 @@ impl PacketChannel {
     }
 }
 
+/// DeltaForge patch: an error with its causes (a handshake error's cause is
+/// the certificate's reason).
+fn describe(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let s = c.to_string();
+        if !out.ends_with(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cause = c.source();
+    }
+    out
+}
+
 /// DeltaForge patch: reads are cancel-safe.
 #[cfg(test)]
 mod tests {
@@ -647,20 +663,4 @@ mod tests {
             assert_eq!(ch.read().await.unwrap(), b"next".to_vec());
         });
     }
-}
-
-/// DeltaForge patch: an error with its causes (a handshake error's cause is
-/// the certificate's reason).
-fn describe(e: &(dyn std::error::Error + 'static)) -> String {
-    let mut out = e.to_string();
-    let mut cause = e.source();
-    while let Some(c) = cause {
-        let s = c.to_string();
-        if !out.ends_with(&s) {
-            out.push_str(": ");
-            out.push_str(&s);
-        }
-        cause = c.source();
-    }
-    out
 }
