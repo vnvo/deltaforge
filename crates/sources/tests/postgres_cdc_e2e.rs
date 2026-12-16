@@ -7586,3 +7586,185 @@ async fn pg_stream_recycle_waits_for_the_transaction_boundary() -> Result<()> {
     pg_drop_db(&db).await;
     Ok(())
 }
+
+/// The slot of a source whose captured tables get no writes still moves
+/// forward while other WAL is written: in the same database (a table that
+/// is not captured) and in another database of the same cluster. Idle
+/// checkpoints confirm the server position, so the slot releases that WAL:
+/// `confirmed_flush_lsn` passes the end of the other writes and the WAL that
+/// `restart_lsn` retains stays bounded.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn pg_slot_advances_while_the_captured_tables_are_idle() -> Result<()> {
+    /// WAL written outside the captured tables, in each database.
+    const OTHER_WAL_ROWS: i32 = 40_000;
+    /// The largest WAL the slot may retain after the other writes.
+    const RETAINED_BOUND: i64 = 16 * 1024 * 1024;
+
+    let (db, client) = pg_setup("idle_slot").await?;
+    client
+        .batch_execute(&format!(
+            "CREATE TABLE orders (id INT PRIMARY KEY, name TEXT); \
+             ALTER TABLE orders REPLICA IDENTITY FULL; \
+             GRANT SELECT ON orders TO {PG_CDC_USER}; \
+             CREATE TABLE audit (id INT PRIMARY KEY, body TEXT);"
+        ))
+        .await?;
+    sources::postgres::postgres_publication::fixtures::recreate_registered(
+        &client,
+        "idle_slot_pub",
+        &["orders"],
+    )
+    .await?;
+    let (other_db, other) = pg_setup("idle_slot_other").await?;
+    other
+        .batch_execute("CREATE TABLE busy (id INT PRIMARY KEY, body TEXT)")
+        .await?;
+    let (admin, admin_conn) =
+        df_tls::connect(&pg_admin_dsn("postgres").await).await?;
+    tokio::spawn(async move {
+        admin_conn.await.ok();
+    });
+
+    let src = make_source(
+        "idle-slot",
+        &db,
+        "slot_idle_slot",
+        "idle_slot_pub",
+        vec!["public.orders".into()],
+        AllowList::default(),
+    )
+    .await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
+
+    // Readiness: a probe row delivered through the stream.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut probe = 1000;
+    'ready: loop {
+        assert!(
+            Instant::now() < deadline,
+            "no probe row was delivered within 60 s: {}",
+            slot_diagnostics(&admin, "slot_idle_slot").await
+        );
+        probe += 1;
+        client
+            .execute(
+                "INSERT INTO orders (id, name) VALUES ($1, 'probe')",
+                &[&probe],
+            )
+            .await?;
+        while let Some(ev) = next_event(&mut rx, Duration::from_secs(2)).await {
+            if has_id(&ev, probe) {
+                break 'ready;
+            }
+        }
+    }
+
+    // The coordinator's part: persist every delivered position, as a sink
+    // acknowledgement does. A captured row here is a test failure.
+    let source_id = src.id.clone();
+    let store = Arc::clone(&ckpt);
+    let captured = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&captured);
+    let drain = tokio::spawn(async move {
+        while let Some(item) = rx.recv().await {
+            let checkpoint = match item {
+                SourceItem::Boundary { boundary } => boundary.checkpoint,
+                SourceItem::TxCommit { boundary, .. } => boundary.checkpoint,
+                SourceItem::Event(_) => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    continue;
+                }
+                _ => continue,
+            };
+            if store
+                .put_raw(&source_id, checkpoint.as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+
+    let slot = |column: &str| {
+        format!(
+            "SELECT {column}::text FROM pg_replication_slots \
+             WHERE slot_name = 'slot_idle_slot'"
+        )
+    };
+    let start_restart = query_lsn(&admin, &slot("restart_lsn"))
+        .await?
+        .expect("restart_lsn");
+
+    // Other WAL only: the captured table gets no writes.
+    let fill = format!(
+        "SELECT g, repeat('x', 1000) FROM generate_series(1, {OTHER_WAL_ROWS}) g"
+    );
+    client
+        .batch_execute(&format!("INSERT INTO audit {fill}"))
+        .await?;
+    other
+        .batch_execute(&format!("INSERT INTO busy {fill}"))
+        .await?;
+    let end_of_writes = query_lsn(&admin, "SELECT pg_current_wal_lsn()::text")
+        .await?
+        .expect("wal position");
+    let written = end_of_writes - start_restart;
+    assert!(
+        written > 2 * RETAINED_BOUND as u64,
+        "the other writes made only {written} bytes of WAL"
+    );
+
+    // Within a few idle-checkpoint intervals, the slot confirms past the
+    // other writes, and its restart position follows. A CHECKPOINT logs the
+    // running transactions that let restart_lsn move.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        admin.batch_execute("CHECKPOINT").await?;
+        let confirmed = query_lsn(&admin, &slot("confirmed_flush_lsn")).await?;
+        let retained: i64 = admin
+            .query_one(
+                "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint \
+                 FROM pg_replication_slots WHERE slot_name = 'slot_idle_slot'",
+                &[],
+            )
+            .await?
+            .get(0);
+        if confirmed.is_some_and(|c| c >= end_of_writes)
+            && retained < RETAINED_BOUND
+        {
+            info!(
+                written_wal_bytes = written,
+                retained_wal_bytes = retained,
+                "✓ the slot moved forward while the captured tables were idle"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the slot did not move past the other writes within 90 s \
+             (retained {retained} bytes of {written}): {}",
+            slot_diagnostics(&admin, "slot_idle_slot").await
+        );
+        sleep(Duration::from_secs(2)).await;
+    }
+    assert_eq!(
+        captured.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "rows of tables that are not captured were delivered"
+    );
+
+    handle.stop();
+    let _ = timeout(Duration::from_secs(5), handle.join()).await;
+    drain.abort();
+    admin
+        .batch_execute("SELECT pg_drop_replication_slot('slot_idle_slot')")
+        .await
+        .ok();
+    pg_drop_db(&other_db).await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
