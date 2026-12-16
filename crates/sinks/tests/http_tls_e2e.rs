@@ -12,6 +12,7 @@ use deltaforge_core::encoding::EncodingError;
 use deltaforge_core::encoding::avro::SchemaRegistryClient;
 use deltaforge_core::{Sink, SinkError};
 use df_tls::TlsCfg;
+use object_store::ObjectStoreExt as _;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair,
 };
@@ -165,7 +166,8 @@ async fn serve(
                 let body = r#"{"id":1}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                     etag: \"1\"\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = tls.write_all(resp.as_bytes()).await;
@@ -401,4 +403,120 @@ async fn the_schema_registry_uses_its_tls_block() {
     // A TLS failure stops the sink.
     assert!(matches!(e.into_sink_error(), SinkError::Fatal { .. }));
     assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+// --- S3 ---------------------------------------------------------------------
+
+fn s3_params(port: u16, tls: Option<TlsCfg>) -> sinks::s3::ObjectStoreParams {
+    let mut p = sinks::s3::ObjectStoreParams::s3_compatible(
+        "bucket",
+        format!("https://localhost:{port}"),
+        "key",
+        "secret",
+    );
+    p.tls = tls;
+    p
+}
+
+async fn s3_put(
+    params: &sinks::s3::ObjectStoreParams,
+) -> object_store::Result<object_store::PutResult> {
+    let store = sinks::s3::build_object_store(params).expect("store");
+    store
+        .put(&object_store::path::Path::from("t/a.json"), "x".into())
+        .await
+}
+
+#[tokio::test]
+async fn s3_a_trusted_ca_puts_an_object() {
+    let ca = ca("s3-ca");
+    let (cert, key) = leaf(&ca, &["localhost"]);
+    let (port, requests) = serve(&cert, &key, None).await;
+    s3_put(&s3_params(port, trust(&ca))).await.expect("put");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn s3_an_untrusted_certificate_fails_at_once_and_is_recorded() {
+    let ca = ca("s3-untrusted-ca");
+    let (cert, key) = leaf(&ca, &["localhost"]);
+    let (port, requests) = serve(&cert, &key, None).await;
+    let params = s3_params(port, None);
+    let started = Instant::now();
+    s3_put(&params).await.expect_err("an untrusted server");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "retried for {:?}",
+        started.elapsed()
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    let why = params.tls_watch.failure().expect("a recorded TLS failure");
+    assert!(why.to_lowercase().contains("unknownissuer"), "{why}");
+}
+
+#[tokio::test]
+async fn s3_a_client_certificate_puts_and_its_absence_fails() {
+    let ca = ca("s3-mtls-ca");
+    let (cert, key) = leaf(&ca, &["localhost"]);
+    let (client, client_key) = leaf(&ca, &["df-client"]);
+    let (port, _) = serve(&cert, &key, Some(&ca.pem)).await;
+    let with_cert = TlsCfg {
+        ca_file: Some(ca.file.clone()),
+        cert_file: Some(write("s3-client.pem", &client)),
+        key_file: Some(write("s3-client.key", &client_key)),
+        ..TlsCfg::default()
+    };
+    s3_put(&s3_params(port, Some(with_cert)))
+        .await
+        .expect("put");
+    let params = s3_params(port, trust(&ca));
+    s3_put(&params).await.expect_err("no client certificate");
+    assert!(params.tls_watch.failure().is_some());
+}
+
+#[test]
+fn s3_a_tls_block_with_an_http_endpoint_is_refused() {
+    let ca = ca("s3-http-ca");
+    let mut params = s3_params(1, trust(&ca));
+    params.endpoint = Some("http://localhost:1".into());
+    let err = sinks::s3::build_object_store(&params).expect_err("refused");
+    assert!(err.to_string().contains("does not select TLS"), "{err:#}");
+}
+
+#[test]
+fn s3_a_missing_ca_file_is_refused_at_startup() {
+    let params = s3_params(
+        1,
+        Some(TlsCfg {
+            ca_file: Some("/nonexistent/s3-ca.pem".into()),
+            ..TlsCfg::default()
+        }),
+    );
+    let err = sinks::s3::build_object_store(&params).expect_err("refused");
+    assert!(
+        format!("{err:#}").contains("/nonexistent/s3-ca.pem"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn s3_a_durable_startup_read_names_the_tls_failure() {
+    let ca = ca("s3-durable-ca");
+    let (cert, key) = leaf(&ca, &["localhost"]);
+    let (port, _) = serve(&cert, &key, None).await;
+    let cfg: deltaforge_config::S3SinkCfg = serde_yaml::from_str(&format!(
+        "id: s3-tls\nbucket: bucket\nendpoint: https://localhost:{port}\n\
+         region: us-east-1\naccess_key_id: key\nsecret_access_key: secret\n"
+    ))
+    .unwrap();
+    let err = sinks::s3::durable_state(
+        &cfg,
+        &sinks::ResolvedSinkCreds::default(),
+        "p",
+    )
+    .await
+    .expect_err("an untrusted server");
+    let text = format!("{err:#}");
+    assert!(text.contains("s3 TLS failure"), "{text}");
+    assert!(text.to_lowercase().contains("unknownissuer"), "{text}");
 }

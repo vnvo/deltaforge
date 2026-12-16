@@ -236,6 +236,7 @@ fn make_order(
 
 fn s3_cfg(format: S3FileFormat, prefix: &str, max_events: u64) -> S3SinkCfg {
     S3SinkCfg {
+        tls: None,
         id: "e2e-s3".into(),
         bucket: BUCKET.into(),
         prefix: prefix.into(),

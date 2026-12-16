@@ -3745,6 +3745,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "deltaforge-core",
+ "df-tls",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-util 0.20.4",
@@ -3753,6 +3754,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rand 0.9.4",
+ "reqwest 0.13.5",
  "tokio",
  "tonic",
  "tracing",
@@ -5099,6 +5101,7 @@ dependencies = [
  "parking_lot",
  "parquet",
  "processors",
+ "rcgen",
  "rdkafka",
  "reqwest 0.12.28",
  "rest-api",

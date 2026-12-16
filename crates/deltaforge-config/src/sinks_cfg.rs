@@ -1290,6 +1290,12 @@ pub struct S3SinkCfg {
     /// are silently ignored by this sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<SinkFilter>,
+
+    /// TLS settings for an `https://` endpoint: CA file, client
+    /// certificate and key, or `insecure_skip_verify`. Refused with an
+    /// `http://` endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
 }
 
 impl std::fmt::Debug for S3SinkCfg {
@@ -1315,6 +1321,7 @@ impl std::fmt::Debug for S3SinkCfg {
             .field("required", &self.required)
             .field("durability", &self.durability)
             .field("filter", &self.filter)
+            .field("tls", &self.tls)
             .finish()
     }
 }

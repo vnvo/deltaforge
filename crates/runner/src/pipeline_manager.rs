@@ -5439,6 +5439,7 @@ spec:
 
     fn durable_s3_cfg(id: &str, bucket: &str) -> S3SinkCfg {
         S3SinkCfg {
+            tls: None,
             id: id.into(),
             bucket: bucket.into(),
             prefix: "root".into(),

@@ -36,6 +36,13 @@ pub struct ObjectStoreParams {
     pub virtual_hosted_style: bool,
     /// `true` => use `LocalFileSystem` instead of S3. For tests and local sinks.
     pub local: bool,
+    /// The `tls` block (CA file, client certificate, verification).
+    pub tls: Option<df_tls::TlsCfg>,
+    /// The name in TLS warnings and the `deltaforge_tls_verify_disabled`
+    /// gauge (`sink <id>`).
+    pub component: String,
+    /// The first TLS failure of the store: the sink stops on it.
+    pub tls_watch: super::tls::TlsWatch,
 }
 
 impl ObjectStoreParams {
@@ -54,6 +61,9 @@ impl ObjectStoreParams {
             session_token: None,
             virtual_hosted_style: false,
             local: false,
+            tls: None,
+            component: "s3".to_string(),
+            tls_watch: Default::default(),
         }
     }
 
@@ -67,6 +77,9 @@ impl ObjectStoreParams {
             session_token: None,
             virtual_hosted_style: false,
             local: true,
+            tls: None,
+            component: "s3".to_string(),
+            tls_watch: Default::default(),
         }
     }
 }
@@ -108,6 +121,9 @@ pub fn s3_object_store_params(
         session_token,
         virtual_hosted_style: cfg.virtual_hosted_style,
         local: cfg.local,
+        tls: cfg.tls.clone(),
+        component: format!("sink {}", cfg.id),
+        tls_watch: Default::default(),
     })
 }
 
@@ -125,7 +141,30 @@ pub fn build_object_store(
         return Ok(Arc::new(store));
     }
 
-    let mut builder = AmazonS3Builder::new().with_bucket_name(&params.bucket);
+    // The endpoint scheme selects TLS; AWS S3 (no endpoint) uses https.
+    let url = params
+        .endpoint
+        .clone()
+        .unwrap_or_else(|| "https://s3.amazonaws.com".to_string());
+    let tls_url = url.to_ascii_lowercase().starts_with("https://");
+    df_tls::check_transport(
+        &params.component,
+        &url,
+        tls_url,
+        params.tls.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let connector = super::tls::Connector {
+        tls: params.tls.clone().unwrap_or_default(),
+        watch: params.tls_watch.clone(),
+    };
+    connector
+        .rustls_config()
+        .map_err(|e| anyhow::anyhow!("{}: tls: {e}", params.component))?;
+
+    let mut builder = AmazonS3Builder::new()
+        .with_bucket_name(&params.bucket)
+        .with_http_connector(connector);
 
     if let Some(endpoint) = &params.endpoint {
         builder = builder.with_endpoint(endpoint);

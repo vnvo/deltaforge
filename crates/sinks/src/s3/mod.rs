@@ -34,6 +34,7 @@ mod s3_server_contract;
 mod s3_server_it;
 mod sink;
 mod store_cond;
+mod tls;
 mod writer_pool;
 
 pub use durable_sink::{
@@ -47,6 +48,7 @@ pub use parquet_writer::{ParquetFormat, ParquetSinkWriter, SimpleRow};
 pub use rolling::{RollReason, RollingConfig};
 pub use router::{PartitionKey, partition_for};
 pub use sink::{S3Sink, S3SinkArgs, build_s3_sink};
+pub use tls::TlsWatch;
 pub use writer_pool::SchemaResolver;
 pub use writer_pool::{CommittedFile, WriterPool, WriterPoolConfig};
 
@@ -64,7 +66,8 @@ pub async fn durable_state(
         return Ok(None);
     }
     let store = object_writer::build_object_store(&params)?;
-    head::head_content(store.as_ref(), &cfg.prefix, pipeline)
+    let read = head::head_content(store.as_ref(), &cfg.prefix, pipeline)
         .await
-        .map_err(|e| anyhow::anyhow!("read the durable_v2 HEAD: {e}"))
+        .map_err(|e| anyhow::anyhow!("read the durable_v2 HEAD: {e}"));
+    params.tls_watch.gate_startup(read)
 }
