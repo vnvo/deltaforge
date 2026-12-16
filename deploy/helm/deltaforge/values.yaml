@@ -1,4 +1,4 @@
-# DeltaForge Helm Chart — default values
+# DeltaForge Helm Chart: default values
 # See README.md for full documentation.
 
 replicaCount: 1
@@ -37,9 +37,14 @@ pipeline:
         - type: kafka
           config:
             id: my-kafka
-            brokers: kafka:9092
+            brokers: kafka:9093
             topic: cdc.orders
             exactly_once: true
+            # Kafka connections use TLS by default and trust the public
+            # and system roots. For a private CA, mount it with
+            # extraVolumes/extraVolumeMounts below and set:
+            # client_conf:
+            #   ssl.ca.location: /etc/deltaforge-ca/ca.crt
       batch:
         max_events: 4000
         max_bytes: 16777216
@@ -68,8 +73,9 @@ preflight:
 storage:
   backend: sqlite        # sqlite | memory | postgres
   path: /data/deltaforge.db
-  # For postgres backend, set STORAGE_DSN in secrets and use:
-  #   --storage-backend postgres --storage-dsn ${STORAGE_DSN}
+  # For the postgres backend, put the DSN in a Secret key STORAGE_DSN
+  # (secrets.existingSecrets). The chart passes it in the environment
+  # (DELTAFORGE_STORAGE_DSN), not as an argument.
 
 # Persistent volume for SQLite checkpoints + DLQ journal.
 # Disable if using postgres storage backend.
@@ -81,19 +87,19 @@ persistence:
     - ReadWriteOnce
 
 # ---------------------------------------------------------------------------
-# Secrets — only sensitive values (credentials, tokens)
+# Secrets: only sensitive values (credentials, tokens)
 # ---------------------------------------------------------------------------
 # Pipeline config uses ${VAR_NAME} for shell variable expansion.
 # Example: dsn: "mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@host/db"
 # The Secret only contains MYSQL_USER and MYSQL_PASSWORD.
 secrets:
-  # Create a K8s Secret from values (dev/testing only — not for production)
+  # Create a K8s Secret from values (dev/testing only, not for production)
   create: false
   data: {}
   #   MYSQL_USER: "cdc_user"
   #   MYSQL_PASSWORD: "s3cret"
 
-  # Reference existing Secret(s) — recommended for production.
+  # Reference existing Secret(s), recommended for production.
   # Each Secret's keys become env vars in the container.
   existingSecrets: []
   # - name: mysql-creds         # keys: MYSQL_USER, MYSQL_PASSWORD
@@ -112,6 +118,18 @@ env:
 # Additional envFrom entries (raw)
 envFrom: []
 
+# Additional volumes and their mounts, in the pipeline and preflight
+# containers: for example CA certificates or client keys for TLS
+# connections to sources and sinks.
+extraVolumes: []
+# - name: kafka-ca
+#   secret:
+#     secretName: kafka-ca        # key: ca.crt
+extraVolumeMounts: []
+# - name: kafka-ca
+#   mountPath: /etc/deltaforge-ca
+#   readOnly: true
+
 # ---------------------------------------------------------------------------
 # Service
 # ---------------------------------------------------------------------------
@@ -119,6 +137,42 @@ service:
   type: ClusterIP
   apiPort: 8080
   metricsPort: 9000
+
+# ---------------------------------------------------------------------------
+# REST API: authentication and TLS
+# ---------------------------------------------------------------------------
+# The API listens on all pod interfaces, so it needs a token Secret: an
+# existing Secret with the key `tokens`, one token per line:
+#   admin <token>
+#   read <token>
+# Every token has at least 32 bytes. Create it, for example, with:
+#   kubectl create secret generic deltaforge-api-tokens \
+#     --from-literal=tokens="admin $(openssl rand -hex 32)"
+# A change to the Secret takes effect without a restart.
+api:
+  tokenSecret: ""
+  # Serve the API without a token. Anyone who can reach the pod can then
+  # control DeltaForge. Not for production.
+  insecure: false
+  tls:
+    # A kubernetes.io/tls Secret (keys tls.crt, tls.key): the API serves
+    # HTTPS.
+    secretName: ""
+    # A Secret with the key ca.crt: the API also requires a client
+    # certificate signed by this CA (mutual TLS). The kubelet cannot send
+    # a client certificate, so the probes then only open a TCP connection.
+    clientCaSecret: ""
+
+# ---------------------------------------------------------------------------
+# Metrics listener
+# ---------------------------------------------------------------------------
+metrics:
+  # Require a token from api.tokenSecret (either role) on /metrics. Give
+  # the scraper a token: see serviceMonitor.bearerTokenSecret.
+  requireToken: false
+  tls:
+    # A kubernetes.io/tls Secret: the metrics listener serves HTTPS.
+    secretName: ""
 
 # ---------------------------------------------------------------------------
 # Resources
@@ -134,18 +188,15 @@ resources:
 # ---------------------------------------------------------------------------
 # Probes
 # ---------------------------------------------------------------------------
+# The chart sets the check itself: GET /health and /ready on the API port
+# (HTTPS when api.tls is set; a TCP connection with mutual TLS). These are
+# the timings.
 probes:
   liveness:
-    httpGet:
-      path: /health
-      port: api
     initialDelaySeconds: 30
     periodSeconds: 10
     failureThreshold: 3
   readiness:
-    httpGet:
-      path: /ready
-      port: api
     initialDelaySeconds: 10
     periodSeconds: 5
 
@@ -157,6 +208,14 @@ serviceMonitor:
   interval: 15s
   scrapeTimeout: 10s
   labels: {}             # additional labels on the ServiceMonitor resource
+  # With metrics.requireToken: a Secret key that holds one token of the
+  # token file (the token only, without the role).
+  bearerTokenSecret: {}
+  #   name: deltaforge-scrape-token
+  #   key: token
+  # With metrics.tls: how Prometheus checks the certificate (raw
+  # tlsConfig of the ServiceMonitor endpoint).
+  tlsConfig: {}
 
 # Grafana dashboards as ConfigMaps for the Grafana dashboard sidecar
 # (kube-prometheus-stack / grafana chart: sidecar.dashboards.enabled).

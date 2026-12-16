@@ -4,12 +4,23 @@ Deploy DeltaForge CDC engine on Kubernetes.
 
 ## Quick Start
 
+The REST API listens on the pod network and needs a token Secret (key
+`tokens`, one `admin <token>` or `read <token>` per line, each token at least
+32 bytes):
+
 ```bash
+kubectl create secret generic deltaforge-api-tokens \
+  --from-literal=tokens="admin $(openssl rand -hex 32)"
+
 helm install deltaforge ./deploy/helm/deltaforge \
+  --set api.tokenSecret=deltaforge-api-tokens \
   --set secrets.create=true \
   --set secrets.data.MYSQL_USER=cdc_user \
   --set secrets.data.MYSQL_PASSWORD=s3cret
 ```
+
+Without `api.tokenSecret`, the install fails. `api.insecure=true` serves the
+API without a token (not for production).
 
 ## Configuration
 
@@ -38,7 +49,7 @@ pipeline:
         - type: kafka
           config:
             id: orders-kafka
-            brokers: kafka:9092
+            brokers: kafka:9093
             topic: cdc.orders
             exactly_once: true
       batch:
@@ -67,7 +78,7 @@ Pipeline config references secrets via `${VAR_NAME}` shell expansion:
 # In pipeline config:
 dsn: "mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql-primary:3306/orders"
 
-# In values.yaml — reference existing secrets:
+# In values.yaml: reference existing secrets
 secrets:
   existingSecrets:
     - name: mysql-creds           # must contain keys: MYSQL_USER, MYSQL_PASSWORD
@@ -84,6 +95,33 @@ secrets:
     MYSQL_PASSWORD: "s3cret"
 ```
 
+### API authentication and TLS
+
+```yaml
+api:
+  tokenSecret: deltaforge-api-tokens
+  tls:
+    secretName: deltaforge-api-tls        # kubernetes.io/tls: HTTPS
+    clientCaSecret: deltaforge-client-ca  # key ca.crt: mutual TLS
+metrics:
+  requireToken: true
+  tls:
+    secretName: deltaforge-api-tls
+```
+
+Changes to these Secrets take effect without a restart. With mutual TLS,
+the probes only open a TCP connection (the kubelet has no client
+certificate). Secret files are mounted owned by root and readable by
+`securityContext.fsGroup`; keep `fsGroup` set.
+
+### TLS to sources and sinks
+
+Connections use TLS by default and trust the public and system roots. Mount
+a private CA or client certificate with `extraVolumes` and
+`extraVolumeMounts` (pipeline and preflight containers), outside
+`/etc/deltaforge`, and set the path in the pipeline config (for example
+`client_conf.ssl.ca.location` for Kafka).
+
 ### Storage
 
 **Dev/testing:** SQLite on a PersistentVolume (default):
@@ -98,7 +136,7 @@ persistence:
   size: 1Gi
 ```
 
-**Production (recommended):** PostgreSQL — survives pod rescheduling, proper backups, supports future multi-replica:
+**Production (recommended):** PostgreSQL. It survives pod rescheduling, proper backups, supports future multi-replica:
 
 ```yaml
 storage:
@@ -112,7 +150,9 @@ secrets:
     - name: deltaforge-storage    # must contain key: STORAGE_DSN
 ```
 
-`STORAGE_DSN` example: `postgresql://deltaforge:password@postgres.infra:5432/deltaforge`
+`STORAGE_DSN` example: `postgresql://deltaforge:password@postgres.infra:5432/deltaforge`.
+The chart passes it in the environment (`DELTAFORGE_STORAGE_DSN`), not as an
+argument.
 
 ### Monitoring
 
@@ -122,6 +162,10 @@ Prometheus annotations are enabled by default. For Prometheus Operator:
 serviceMonitor:
   enabled: true
   interval: 15s
+  # With metrics.requireToken: a Secret key with one token (no role).
+  bearerTokenSecret:
+    name: deltaforge-scrape-token
+    key: token
 ```
 
 The shipped Grafana dashboards can be installed as ConfigMaps for the Grafana
@@ -151,11 +195,20 @@ grafanaDashboards:
 | `service.type` | `ClusterIP` | Service type |
 | `service.apiPort` | `8080` | REST API port |
 | `service.metricsPort` | `9000` | Prometheus metrics port |
+| `api.tokenSecret` | `""` | Secret with key `tokens`; required unless `api.insecure` |
+| `api.insecure` | `false` | Serve the API without a token |
+| `api.tls.secretName` | `""` | TLS Secret: the API serves HTTPS |
+| `api.tls.clientCaSecret` | `""` | Secret with key `ca.crt`: mutual TLS on the API |
+| `metrics.requireToken` | `false` | `/metrics` requires a token |
+| `metrics.tls.secretName` | `""` | TLS Secret: the metrics listener serves HTTPS |
+| `extraVolumes` / `extraVolumeMounts` | `[]` | Extra volumes, for example CA files |
 | `resources.requests.cpu` | `250m` | CPU request |
 | `resources.requests.memory` | `256Mi` | Memory request |
 | `resources.limits.cpu` | `2` | CPU limit |
 | `resources.limits.memory` | `1Gi` | Memory limit |
 | `serviceMonitor.enabled` | `false` | Create ServiceMonitor |
+| `serviceMonitor.bearerTokenSecret` | `{}` | Scrape token Secret key (`name`, `key`) |
+| `serviceMonitor.tlsConfig` | `{}` | Raw `tlsConfig` of the endpoint |
 | `grafanaDashboards.enabled` | `false` | Create one ConfigMap per shipped Grafana dashboard for the dashboard sidecar |
 | `grafanaDashboards.label` | `grafana_dashboard` | Label the sidecar watches (value `grafanaDashboards.labelValue`, default `"1"`) |
 | `securityContext.runAsUser` | `10001` | Container user ID |

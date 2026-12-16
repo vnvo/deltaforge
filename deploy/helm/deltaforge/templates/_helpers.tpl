@@ -84,3 +84,35 @@ Secret name for credentials
 {{- define "deltaforge.secretName" -}}
 {{- include "deltaforge.fullname" . }}-secrets
 {{- end }}
+
+{{/*
+Refuse an API without a token unless api.insecure is set, and settings
+that need another setting.
+*/}}
+{{- define "deltaforge.validate" -}}
+{{- if and (not .Values.api.tokenSecret) (not .Values.api.insecure) }}
+{{- fail "api.tokenSecret is not set: the REST API listens on the pod network and needs a token Secret (key `tokens`, lines `admin <token>` / `read <token>`). Set api.tokenSecret, or accept an API without a token with api.insecure=true." }}
+{{- end }}
+{{- if and .Values.metrics.requireToken (not .Values.api.tokenSecret) }}
+{{- fail "metrics.requireToken needs api.tokenSecret." }}
+{{- end }}
+{{- if and .Values.api.tls.clientCaSecret (not .Values.api.tls.secretName) }}
+{{- fail "api.tls.clientCaSecret needs api.tls.secretName." }}
+{{- end }}
+{{- end }}
+
+{{/*
+The API probe check: GET <path> (HTTPS with api.tls), or a TCP connection
+with mutual TLS (the kubelet has no client certificate).
+*/}}
+{{- define "deltaforge.probeCheck" -}}
+{{- if .root.Values.api.tls.clientCaSecret }}
+tcpSocket:
+  port: api
+{{- else }}
+httpGet:
+  path: {{ .path }}
+  port: api
+  scheme: {{ if .root.Values.api.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
+{{- end }}
+{{- end }}

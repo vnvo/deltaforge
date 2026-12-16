@@ -521,3 +521,26 @@ fn wildcard_mappings_are_refused() {
     assert!(!out.status.success());
     assert!(text(&out).contains("wildcard"), "{}", text(&out));
 }
+
+/// The PostgreSQL store DSN may come from `DELTAFORGE_STORAGE_DSN`, so a
+/// password is not in the process arguments (the Helm chart sets it from a
+/// Secret). Nothing listens on the port: startup gets to the connection.
+#[test]
+fn the_postgres_store_dsn_may_come_from_the_environment() {
+    let out = bin()
+        .args(["--storage-backend", "postgres", "--api-addr", "127.0.0.1:0"])
+        .env("DELTAFORGE_STORAGE_DSN", "postgres://df:pw@127.0.0.1:1/df")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run deltaforge");
+    let all = text(&out);
+    assert!(!out.status.success(), "{all}");
+    assert!(
+        !all.contains("requires one of"),
+        "the DSN was not read:\n{all}"
+    );
+    assert!(
+        !all.contains(":pw@"),
+        "the password is in the output:\n{all}"
+    );
+}

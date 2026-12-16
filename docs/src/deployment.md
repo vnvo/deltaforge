@@ -19,12 +19,22 @@ See [`docker-compose.dev.yml`](https://github.com/vnvo/deltaforge/blob/main/dock
 
 ### Install
 
+The REST API listens on the pod network, so the chart needs a token Secret.
+Create it first, then install:
+
 ```bash
+kubectl create secret generic deltaforge-api-tokens \
+  --from-literal=tokens="admin $(openssl rand -hex 32)"
+
 helm install deltaforge ./deploy/helm/deltaforge \
+  --set api.tokenSecret=deltaforge-api-tokens \
   --set secrets.create=true \
   --set secrets.data.MYSQL_USER=cdc_user \
   --set secrets.data.MYSQL_PASSWORD=s3cret
 ```
+
+Without `api.tokenSecret`, the install fails with a message. To run the API
+without a token (not for production), set `api.insecure=true`.
 
 ### What it deploys
 
@@ -46,7 +56,7 @@ Secrets contain **only credentials** (username, password, tokens). Connection de
 ```yaml
 # Pipeline config (in ConfigMap)
 dsn: "mysql://${MYSQL_USER}:${MYSQL_PASSWORD}@mysql-primary:3306/orders"
-brokers: "kafka:9092"     # not secret — stays in config
+brokers: "kafka:9093"     # not secret - stays in config
 ```
 
 For production, create K8s Secrets separately and reference them:
@@ -58,12 +68,73 @@ secrets:
     - name: kafka-sasl-creds      # keys: KAFKA_SASL_USER, KAFKA_SASL_PASSWORD
 ```
 
+### API authentication and TLS
+
+The chart mounts the token Secret (key `tokens`) and passes it with
+`--api-token-file`. The file has one token per line, `admin <token>` or
+`read <token>`, and each token has at least 32 bytes. A `read` token can use
+`GET` and `HEAD`; an `admin` token can use all methods. `/health` and
+`/ready` need no token. A change to the Secret takes effect without a
+restart, after the kubelet updates the mounted file (about one minute). See
+[API authentication](apireference.md#authentication).
+
+| Value | Effect |
+|-------|--------|
+| `api.tokenSecret` | Secret with the key `tokens`. Required unless `api.insecure=true`. |
+| `api.insecure` | Serve the API without a token. Anyone who can reach the pod can control DeltaForge. |
+| `api.tls.secretName` | `kubernetes.io/tls` Secret: the API serves HTTPS. |
+| `api.tls.clientCaSecret` | Secret with the key `ca.crt`: the API also requires a client certificate signed by this CA (mutual TLS). |
+| `metrics.tls.secretName` | `kubernetes.io/tls` Secret: the metrics listener serves HTTPS. |
+| `metrics.requireToken` | `/metrics` requires a token from `api.tokenSecret` (either role). |
+
+A certificate or key change in these Secrets also takes effect without a
+restart, for new connections.
+
+Kubernetes mounts Secret files as symlinks, owned by root and readable by
+the pod's `fsGroup` (mode `0440`). DeltaForge accepts a token file owned by
+root with group read; it refuses any access by others and group write. Keep
+`securityContext.fsGroup` set (default `10001`): without it, the process
+cannot read the mounted Secret files.
+
+### TLS to sources and sinks
+
+Connections to Kafka, PostgreSQL, MySQL and the other sinks use TLS by
+default and trust the public and system roots. For a private CA or a client
+certificate, mount the files with `extraVolumes` and `extraVolumeMounts`
+(they apply to the pipeline and preflight containers), and set the paths in
+the pipeline config:
+
+```yaml
+extraVolumes:
+  - name: kafka-ca
+    secret:
+      secretName: kafka-ca          # key: ca.crt
+extraVolumeMounts:
+  - name: kafka-ca
+    mountPath: /etc/deltaforge-ca
+    readOnly: true
+```
+
+```yaml
+# Pipeline config
+client_conf:
+  ssl.ca.location: /etc/deltaforge-ca/ca.crt
+```
+
+Do not mount below `/etc/deltaforge`: the pipeline ConfigMap is mounted
+there read-only.
+
 ### Health probes
 
 The chart configures liveness and readiness probes automatically:
 
 - **Liveness** (`/health`): returns 200 while the process and its API are alive, whatever the pipelines' state (a failed or starting pipeline is a readiness concern). Kubernetes restarts the pod only when this fails.
 - **Readiness** (`/ready`): returns 200 with pipeline status JSON; 503 while a pipeline is failed, blocked by an incident, held by a recovery, or `starting` (its capture boundary not yet fixed, including for the whole of an initial snapshot). A 503 removes the pod from the Service's endpoints and never restarts it: while an initial snapshot runs, the API and metrics are not reachable through the Service (use the pod directly, for example `kubectl port-forward`). The chart defines no startup probe, so readiness staying false never leads to a restart.
+
+With `api.tls.secretName`, the probes use HTTPS. With `api.tls.clientCaSecret`
+(mutual TLS), the kubelet cannot send a client certificate, so both probes
+only open a TCP connection to the API port. Readiness then does not show the
+pipeline state: monitor `/ready` or the metrics instead.
 
 ### Monitoring
 
@@ -74,6 +145,12 @@ serviceMonitor:
   enabled: true
   interval: 15s
 ```
+
+With `metrics.requireToken`, give Prometheus a token: a Secret key that holds
+one token from the token file (the token only, without the role), in
+`serviceMonitor.bearerTokenSecret` (`name`, `key`). With `metrics.tls`, the
+ServiceMonitor uses `https`; set how Prometheus checks the certificate in
+`serviceMonitor.tlsConfig`.
 
 ### Storage
 
@@ -97,7 +174,9 @@ secrets:
     - name: deltaforge-storage    # must contain key: STORAGE_DSN
 ```
 
-The `STORAGE_DSN` Secret should contain a PostgreSQL connection string:
+The `STORAGE_DSN` Secret should contain a PostgreSQL connection string. The
+chart passes it in the environment variable `DELTAFORGE_STORAGE_DSN`, not as
+an argument, so the password is not in the process arguments:
 
 ```
 postgresql://deltaforge:password@postgres.infra:5432/deltaforge

@@ -1,3 +1,4 @@
+{{- include "deltaforge.validate" . }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -48,12 +49,16 @@ spec:
             {{- if eq .Values.storage.backend "postgres" }}
             - "--storage-backend"
             - "postgres"
-            - "--storage-dsn"
-            - "$(STORAGE_DSN)"
             {{- end }}
             - "preflight"
             - "/etc/deltaforge/pipeline.yaml"
           env:
+            {{- if eq .Values.storage.backend "postgres" }}
+            # From the STORAGE_DSN Secret key; not an argument, so the
+            # password is not in the process arguments.
+            - name: DELTAFORGE_STORAGE_DSN
+              value: "$(STORAGE_DSN)"
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -81,6 +86,9 @@ spec:
             {{- if .Values.persistence.enabled }}
             - name: data
               mountPath: /data
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
             {{- end }}
       {{- end }}
       containers:
@@ -90,18 +98,40 @@ spec:
           args:
             - "--config"
             - "/etc/deltaforge/pipeline.yaml"
-            # The API without a token on the pod network: the exposure of
-            # earlier releases. A token Secret replaces this in a later chart.
             - "--api-addr"
             - "0.0.0.0:8080"
+            {{- if .Values.api.tokenSecret }}
+            - "--api-token-file"
+            - "/var/run/secrets/deltaforge/api-tokens/tokens"
+            {{- else }}
             - "--api-insecure"
+            {{- end }}
+            {{- if .Values.api.tls.secretName }}
+            - "--api-tls-cert"
+            - "/var/run/secrets/deltaforge/api-tls/tls.crt"
+            - "--api-tls-key"
+            - "/var/run/secrets/deltaforge/api-tls/tls.key"
+            {{- end }}
+            {{- if .Values.api.tls.clientCaSecret }}
+            - "--api-tls-client-ca"
+            - "/var/run/secrets/deltaforge/api-client-ca/ca.crt"
+            {{- end }}
+            - "--metrics-addr"
+            - "0.0.0.0:9000"
+            {{- if .Values.metrics.tls.secretName }}
+            - "--metrics-tls-cert"
+            - "/var/run/secrets/deltaforge/metrics-tls/tls.crt"
+            - "--metrics-tls-key"
+            - "/var/run/secrets/deltaforge/metrics-tls/tls.key"
+            {{- end }}
+            {{- if .Values.metrics.requireToken }}
+            - "--metrics-require-token"
+            {{- end }}
             - "--storage-path"
             - {{ .Values.storage.path | quote }}
             {{- if eq .Values.storage.backend "postgres" }}
             - "--storage-backend"
             - "postgres"
-            - "--storage-dsn"
-            - "$(STORAGE_DSN)"
             {{- end }}
           ports:
             - name: api
@@ -111,6 +141,12 @@ spec:
               containerPort: 9000
               protocol: TCP
           env:
+            {{- if eq .Values.storage.backend "postgres" }}
+            # From the STORAGE_DSN Secret key; not an argument, so the
+            # password is not in the process arguments.
+            - name: DELTAFORGE_STORAGE_DSN
+              value: "$(STORAGE_DSN)"
+            {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -129,14 +165,16 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           {{- end }}
-          {{- with .Values.probes.liveness }}
           livenessProbe:
+            {{- include "deltaforge.probeCheck" (dict "root" . "path" "/health") | nindent 12 }}
+            {{- with .Values.probes.liveness }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
-          {{- with .Values.probes.readiness }}
+            {{- end }}
           readinessProbe:
+            {{- include "deltaforge.probeCheck" (dict "root" . "path" "/ready") | nindent 12 }}
+            {{- with .Values.probes.readiness }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
@@ -147,10 +185,64 @@ spec:
             - name: data
               mountPath: /data
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.api.tokenSecret }}
+            - name: api-tokens
+              mountPath: /var/run/secrets/deltaforge/api-tokens
+              readOnly: true
+            {{- end }}
+            {{- if .Values.api.tls.secretName }}
+            - name: api-tls
+              mountPath: /var/run/secrets/deltaforge/api-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.api.tls.clientCaSecret }}
+            - name: api-client-ca
+              mountPath: /var/run/secrets/deltaforge/api-client-ca
+              readOnly: true
+            {{- end }}
+            {{- if .Values.metrics.tls.secretName }}
+            - name: metrics-tls
+              mountPath: /var/run/secrets/deltaforge/metrics-tls
+              readOnly: true
+            {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "deltaforge.configMapName" . }}
+        # Secret files: owned by root, readable by the fsGroup (mode 0440).
+        {{- if .Values.api.tokenSecret }}
+        - name: api-tokens
+          secret:
+            secretName: {{ .Values.api.tokenSecret }}
+            defaultMode: 0440
+            items:
+              - key: tokens
+                path: tokens
+        {{- end }}
+        {{- if .Values.api.tls.secretName }}
+        - name: api-tls
+          secret:
+            secretName: {{ .Values.api.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.api.tls.clientCaSecret }}
+        - name: api-client-ca
+          secret:
+            secretName: {{ .Values.api.tls.clientCaSecret }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if .Values.metrics.tls.secretName }}
+        - name: metrics-tls
+          secret:
+            secretName: {{ .Values.metrics.tls.secretName }}
+            defaultMode: 0440
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
