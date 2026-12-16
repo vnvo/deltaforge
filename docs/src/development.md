@@ -124,16 +124,17 @@ Run the container by mounting your pipeline specs and exposing the API and metri
 
 ```bash
 docker run --rm \
-  -p 8080:8080 -p 9000:9000 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:9000:9000 \
   -v $(pwd)/examples/dev.yaml:/etc/deltaforge/pipeline.yaml:ro \
   -v deltaforge-checkpoints:/app/data \
   ghcr.io/vnvo/deltaforge:latest \
-  --config /etc/deltaforge/pipeline.yaml
+  --config /etc/deltaforge/pipeline.yaml \
+  --api-addr 0.0.0.0:8080 --api-insecure
 ```
 
 Notes:
 
-- The container listens on `0.0.0.0:8080` for the control plane API with metrics on `:9000`.
+- The container listens on `0.0.0.0:8080` for the control plane API with metrics on `:9000`. The ports are published only on the host's loopback address, so the example uses `--api-insecure` instead of a token file.
 - State (checkpoints, schema registry) is written to the SQLite database at `/app/data/deltaforge.db`; mount a volume to persist it across restarts.
 - Environment variables inside the YAML are expanded before parsing.
 - Pass any other runner flags as needed (e.g., `--api-addr` or `--metrics-addr`).

@@ -35,13 +35,13 @@ pub fn startup_banner() -> String {
 
 /// Print runtime info after startup (API addr, storage, pipelines).
 pub fn print_runtime_info(
-    api_addr: &str,
-    metrics_addr: &str,
+    api_url: &str,
+    metrics_url: &str,
     storage: &str,
     pipeline_count: usize,
 ) {
-    eprintln!("  API:       http://{api_addr}");
-    eprintln!("  Metrics:   http://{metrics_addr}/metrics");
+    eprintln!("  API:       {api_url}");
+    eprintln!("  Metrics:   {metrics_url}");
     eprintln!("  Storage:   {storage}");
     eprintln!("  Pipelines: {pipeline_count}");
     eprintln!();

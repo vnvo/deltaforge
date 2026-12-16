@@ -30,7 +30,7 @@ done
 
 echo "== $tag serves its API and metrics"
 docker run -d --name "$name" "${labels[@]}" -p 127.0.0.1::8080 -p 127.0.0.1::9000 "$tag" \
-  --storage-backend memory --api-addr 0.0.0.0:8080 --metrics-addr 0.0.0.0:9000 >/dev/null
+  --storage-backend memory --api-addr 0.0.0.0:8080 --api-insecure --metrics-addr 0.0.0.0:9000 >/dev/null
 api=$(docker port "$name" 8080/tcp | head -1)
 metrics=$(docker port "$name" 9000/tcp | head -1)
 for _ in $(seq 60); do

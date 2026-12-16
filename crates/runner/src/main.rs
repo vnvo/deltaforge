@@ -34,11 +34,14 @@ struct Args {
     /// (pipelines can be added via REST API).
     #[arg(short, long)]
     config: Option<String>,
-    #[arg(long, default_value = "0.0.0.0:8080")]
+    /// REST API listen address (host:port). Loopback by default. An address
+    /// that is not loopback needs `--api-token-file` (or `--api-insecure`).
+    #[arg(long, default_value = "127.0.0.1:8080")]
     api_addr: String,
     /// Prometheus metrics listen address (host:port). Defaults to all interfaces
-    /// on port 9000. The endpoint has NO authentication - restrict it to loopback
-    /// or a private interface (e.g. 127.0.0.1:9000) when the scraper is local, or
+    /// on port 9000. The endpoint needs no token unless
+    /// `--metrics-require-token` is set - restrict it to loopback or a private
+    /// interface (e.g. 127.0.0.1:9000) when the scraper is local, or
     /// firewall / network-policy it otherwise. An invalid or unavailable address
     /// fails startup.
     #[arg(long, default_value = "0.0.0.0:9000")]
@@ -97,6 +100,36 @@ struct Args {
     /// Without it the recovery admin listener does not start.
     #[arg(long)]
     admin_token_file: Option<std::path::PathBuf>,
+    /// File with the REST API bearer tokens (mode 600): one per line,
+    /// `admin <token>` or `read <token>` (at least 32 bytes). A `read` token
+    /// may use GET and HEAD; `/health` and `/ready` need no token. Read
+    /// again when it changes.
+    #[arg(long, env = "DELTAFORGE_API_TOKEN_FILE")]
+    api_token_file: Option<std::path::PathBuf>,
+    /// Serve the REST API without a token file on an address that is not
+    /// loopback. Anyone who can reach the address can control DeltaForge.
+    #[arg(long)]
+    api_insecure: bool,
+    /// PEM certificate chain of the REST API: the API serves HTTPS.
+    #[arg(long, requires = "api_tls_key")]
+    api_tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key of `--api-tls-cert`.
+    #[arg(long, requires = "api_tls_cert")]
+    api_tls_key: Option<std::path::PathBuf>,
+    /// PEM CA certificates: the REST API requires a client certificate
+    /// signed by one of them (mutual TLS), in addition to the token.
+    #[arg(long, requires = "api_tls_cert")]
+    api_tls_client_ca: Option<std::path::PathBuf>,
+    /// PEM certificate chain of the metrics listener: it serves HTTPS.
+    #[arg(long, requires = "metrics_tls_key")]
+    metrics_tls_cert: Option<std::path::PathBuf>,
+    /// PEM private key of `--metrics-tls-cert`.
+    #[arg(long, requires = "metrics_tls_cert")]
+    metrics_tls_key: Option<std::path::PathBuf>,
+    /// The metrics listener requires a bearer token from
+    /// `--api-token-file` (either role).
+    #[arg(long, requires = "api_token_file")]
+    metrics_require_token: bool,
     /// PEM file with CA certificates to trust on every TLS connection that
     /// has no CA setting of its own (sources, state store, sinks, schema
     /// registry, Vault), in addition to the public and system roots. Read
@@ -574,7 +607,8 @@ async fn main() -> Result<()> {
         },
         metrics: o11y::df_metrics::Config {
             enable: true,
-            http_listener: Some(metrics_addr),
+            // The runner serves the metrics listener (TLS, token).
+            http_listener: None,
             otlp,
         },
         traces,
@@ -588,6 +622,8 @@ async fn main() -> Result<()> {
         version::GIT_HASH,
         version::BUILD_DATE,
     );
+    let listeners = Listeners::plan(&args, metrics_addr)?;
+    listeners.serve_metrics()?;
 
     let pipeline_specs = match &args.config {
         Some(path) => {
@@ -631,6 +667,7 @@ async fn main() -> Result<()> {
     let mut manager_slot = None;
     let served = serve(
         &args,
+        &listeners,
         backend,
         pipeline_specs,
         &pipeline_specs_summary,
@@ -667,6 +704,7 @@ async fn main() -> Result<()> {
 
 async fn serve(
     args: &Args,
+    listeners: &Listeners,
     backend: storage::ArcStorageBackend,
     pipeline_specs: Vec<deltaforge_config::PipelineSpec>,
     pipeline_specs_summary: &[String],
@@ -735,8 +773,8 @@ async fn serve(
     }
 
     version::print_runtime_info(
-        &args.api_addr,
-        &args.metrics_addr,
+        &listeners.api_url(),
+        &listeners.metrics_url(),
         &args.storage_backend,
         pipeline_specs_summary.len(),
     );
@@ -745,8 +783,8 @@ async fn serve(
     }
     if pipeline_specs_summary.is_empty() {
         eprintln!(
-            "  Use REST API to add pipelines: POST http://{}/pipelines",
-            args.api_addr
+            "  Use REST API to add pipelines: POST {}/pipelines",
+            listeners.api_url()
         );
     }
     eprintln!();
@@ -763,7 +801,11 @@ async fn serve(
             controller: sensing_api,
         },
     );
-    let app = app.merge(o11y::df_metrics::router_with_metrics());
+    // `/metrics` is served only on the metrics listener.
+    let app = match &listeners.api_auth {
+        Some(auth) => rest_api::auth::protect(app, auth.clone()),
+        None => app,
+    };
 
     if let Some((listener, token)) = admin {
         let admin_app =
@@ -796,8 +838,8 @@ async fn serve(
         });
     }
 
-    let addr = parse_listen_addr("api-addr", &args.api_addr)?;
-    info!(%addr, "api listening");
+    let addr = listeners.api_addr;
+    info!(%addr, tls = listeners.api_tls.is_some(), "api listening");
 
     let listener = TcpListener::bind(addr)
         .await
@@ -807,11 +849,12 @@ async fn serve(
     }
     // Connection info lets audited operator actions (incident
     // acknowledgement) record the peer address as their origin.
-    axum::serve(
+    rest_api::listener::serve(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app,
+        listeners.api_tls.clone(),
+        shutdown.clone(),
     )
-    .with_graceful_shutdown(shutdown.clone().cancelled_owned())
     .await?;
     info!("api server stopped");
     Ok(())
@@ -866,6 +909,143 @@ fn install_shutdown_signals(shutdown: CancellationToken) -> Result<()> {
 }
 
 /// Parse a `host:port` listen address, failing with a clear message on bad input.
+/// The API and metrics listeners: addresses, tokens and TLS, checked
+/// before the store gate is acquired.
+struct Listeners {
+    api_addr: SocketAddr,
+    metrics_addr: SocketAddr,
+    api_auth: Option<rest_api::auth::ApiAuth>,
+    api_tls: Option<Arc<rest_api::listener::ServerTls>>,
+    metrics_auth: Option<rest_api::auth::ApiAuth>,
+    metrics_tls: Option<Arc<rest_api::listener::ServerTls>>,
+}
+
+impl Listeners {
+    fn plan(args: &Args, metrics_addr: SocketAddr) -> Result<Self> {
+        let api_addr = parse_listen_addr("api-addr", &args.api_addr)?;
+        let api_auth = match &args.api_token_file {
+            Some(path) => Some(
+                rest_api::auth::ApiAuth::from_file(path.clone())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            ),
+            None => None,
+        };
+        if api_auth.is_none() && !api_addr.ip().is_loopback() {
+            if !args.api_insecure {
+                anyhow::bail!(
+                    "--api-addr {api_addr} is not a loopback address and no \
+                     --api-token-file is set: anyone who can reach it could \
+                     control DeltaForge. Set --api-token-file, bind a loopback \
+                     address, or accept the risk with --api-insecure"
+                );
+            }
+            tracing::warn!(
+                %api_addr,
+                "the REST API accepts requests without a token (--api-insecure)"
+            );
+        }
+        metrics::gauge!("deltaforge_api_insecure").set(
+            if api_auth.is_none() && !api_addr.ip().is_loopback() {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        let tls =
+            |what: &'static str,
+             cert: &Option<std::path::PathBuf>,
+             key: &Option<std::path::PathBuf>,
+             ca: &Option<std::path::PathBuf>|
+             -> Result<Option<Arc<rest_api::listener::ServerTls>>> {
+                let (Some(cert), Some(key)) = (cert, key) else {
+                    return Ok(None);
+                };
+                let files = rest_api::listener::ServerTlsFiles {
+                    cert_file: cert.clone(),
+                    key_file: key.clone(),
+                    client_ca_file: ca.clone(),
+                };
+                Ok(Some(Arc::new(
+                    rest_api::listener::ServerTls::load(what, files)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?,
+                )))
+            };
+        Ok(Self {
+            api_addr,
+            metrics_addr,
+            api_tls: tls(
+                "API TLS",
+                &args.api_tls_cert,
+                &args.api_tls_key,
+                &args.api_tls_client_ca,
+            )?,
+            metrics_tls: tls(
+                "metrics TLS",
+                &args.metrics_tls_cert,
+                &args.metrics_tls_key,
+                &None,
+            )?,
+            metrics_auth: if args.metrics_require_token {
+                api_auth.clone()
+            } else {
+                None
+            },
+            api_auth,
+        })
+    }
+
+    fn api_url(&self) -> String {
+        let scheme = if self.api_tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}", self.api_addr)
+    }
+
+    fn metrics_url(&self) -> String {
+        let scheme = if self.metrics_tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}/metrics", self.metrics_addr)
+    }
+
+    /// Bind the metrics listener now (an unavailable address fails startup)
+    /// and serve it for the life of the process.
+    fn serve_metrics(&self) -> Result<()> {
+        let std_listener =
+            o11y::df_metrics::bind_metrics_listener(self.metrics_addr)
+                .with_context(|| {
+                    format!(
+                        "metrics listener cannot bind to {}; check the \
+                         configured metrics address and that the port is free",
+                        self.metrics_addr
+                    )
+                })?;
+        let listener =
+            TcpListener::from_std(std_listener).context("metrics listener")?;
+        let router = o11y::df_metrics::router_with_metrics();
+        let router = match &self.metrics_auth {
+            Some(auth) => rest_api::auth::protect(router, auth.clone()),
+            None => router,
+        };
+        let tls = self.metrics_tls.clone();
+        info!(addr = %self.metrics_addr, tls = tls.is_some(), "metrics listener bound");
+        tokio::spawn(async move {
+            // Never cancelled: metrics stay up through a shutdown.
+            let forever = CancellationToken::new();
+            if let Err(e) =
+                rest_api::listener::serve(listener, router, tls, forever).await
+            {
+                tracing::error!(error = %e, "metrics server exited");
+            }
+        });
+        Ok(())
+    }
+}
+
 fn parse_listen_addr(flag: &str, value: &str) -> Result<SocketAddr> {
     value.parse().with_context(|| {
         format!(

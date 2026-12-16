@@ -5,12 +5,65 @@ inspection, and drift detection. All endpoints return JSON.
 
 ## Base URL
 
-Default: `http://localhost:8080`
+Default: `http://127.0.0.1:8080` (loopback only).
 
-Configure with `--api-addr`:
+Configure with `--api-addr`. An address that is not loopback needs a token
+file (see [Authentication](#authentication)):
 ```bash
-deltaforge --config pipelines.yaml --api-addr 0.0.0.0:9090
+deltaforge --config pipelines.yaml --api-addr 0.0.0.0:8080 \
+  --api-token-file /etc/deltaforge/api-tokens
 ```
+
+## Authentication
+
+Set `--api-token-file` (or `DELTAFORGE_API_TOKEN_FILE`) to require a bearer
+token on every route except `/health` and `/ready`.
+
+The token file has one token per line. Blank lines and lines that start
+with `#` are ignored:
+
+```text
+# role   token (at least 32 bytes)
+admin    7c5e0c2f6b1d4e8a9f3b2a1c0d9e8f7a6b5c4d3e
+read     2f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a
+```
+
+| Role | Allowed |
+|---|---|
+| `read` | `GET` and `HEAD` on every route |
+| `admin` | every method on every route |
+
+Send the token in the `Authorization` header:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/pipelines
+```
+
+Rules:
+
+- The file must be a regular file with mode `600` (not readable by group or others).
+- A missing or unknown token gets `401` with `WWW-Authenticate: Bearer`. A `read` token on another method gets `403`.
+- DeltaForge reads the file again when it changes, so you can add or remove a token without a restart. A changed file that is not valid is ignored with an error in the log, and the last valid tokens stay in use.
+- DeltaForge keeps only hashes of the tokens.
+- Each write request is logged with the role of its token.
+
+Without a token file, DeltaForge refuses to start when `--api-addr` is not a
+loopback address. To accept that risk, set `--api-insecure`: DeltaForge then
+logs a warning at each start and sets the gauge `deltaforge_api_insecure` to
+`1`.
+
+## TLS
+
+| Flag | Description |
+|---|---|
+| `--api-tls-cert`, `--api-tls-key` | PEM certificate chain and key: the API serves HTTPS. |
+| `--api-tls-client-ca` | PEM CA certificates: the API requires a client certificate signed by one of them (mutual TLS), in addition to the token. |
+
+DeltaForge reads the certificate files at startup and again when they
+change. A new connection uses the new files.
+
+`/metrics` is not on the API port. It is on the metrics listener
+(`--metrics-addr`), see [Observability](observability.md#metrics-endpoint-address-and-exposure).
 
 ---
 
