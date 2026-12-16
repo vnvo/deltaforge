@@ -66,6 +66,10 @@ pub struct Config {
     pub timeout: Duration,
     /// Resource attributes (`service.name`, ...).
     pub resource: Vec<(String, String)>,
+    /// The TLS files of an `https://` endpoint, from
+    /// `OTEL_EXPORTER_OTLP[_<SIGNAL>]_CERTIFICATE`, `..._CLIENT_CERTIFICATE`
+    /// and `..._CLIENT_KEY`. `None` when none is set.
+    pub tls: Option<df_tls::TlsCfg>,
 }
 
 /// The default export interval (`OTEL_METRIC_EXPORT_INTERVAL`).
@@ -129,6 +133,26 @@ impl Config {
                 "OTLP endpoint {url:?} must be an http:// or https:// URL"
             ));
         }
+        // The signal variable wins over the shared one.
+        let file = |suffix: &str| {
+            get(&var(suffix))
+                .or_else(|| get(&format!("OTEL_EXPORTER_OTLP_{suffix}")))
+                .map(|v| v.trim().to_string())
+        };
+        let tls = df_tls::TlsCfg {
+            ca_file: file("CERTIFICATE"),
+            cert_file: file("CLIENT_CERTIFICATE"),
+            key_file: file("CLIENT_KEY"),
+            insecure_skip_verify: false,
+        };
+        let tls = (tls != df_tls::TlsCfg::default()).then_some(tls);
+        df_tls::check_transport(
+            &format!("otlp {}", signal.upper().to_lowercase()),
+            &url,
+            url.starts_with("https://"),
+            tls.as_ref(),
+        )
+        .map_err(|e| format!("OTLP: {e}"))?;
         let mut headers = Vec::new();
         for name in ["OTEL_EXPORTER_OTLP_HEADERS".to_string(), var("HEADERS")] {
             if let Some(v) = get(&name) {
@@ -176,6 +200,7 @@ impl Config {
             interval,
             timeout,
             resource,
+            tls,
         }))
     }
 }
@@ -271,6 +296,53 @@ mod tests {
         vars: &[(&str, &str)],
     ) -> Result<Option<Config>, String> {
         resolve_signal(Signal::Metrics, flag, vars)
+    }
+
+    #[test]
+    fn tls_files_come_from_the_standard_variables() {
+        let base = ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://c:4318");
+        assert_eq!(resolve(None, &[base]).unwrap().unwrap().tls, None);
+        let tls = resolve(
+            None,
+            &[
+                base,
+                ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/all/ca.pem"),
+                ("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "/metrics/ca.pem"),
+                ("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/c.pem"),
+                ("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/c.key"),
+            ],
+        )
+        .unwrap()
+        .unwrap()
+        .tls
+        .unwrap();
+        // The signal variable wins over the shared one.
+        assert_eq!(tls.ca_file.as_deref(), Some("/metrics/ca.pem"));
+        assert_eq!(tls.cert_file.as_deref(), Some("/c.pem"));
+        assert_eq!(tls.key_file.as_deref(), Some("/c.key"));
+        assert!(!tls.insecure_skip_verify);
+    }
+
+    #[test]
+    fn tls_files_with_a_plaintext_endpoint_or_without_a_key_are_refused() {
+        let err = resolve(
+            None,
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"),
+                ("OTEL_EXPORTER_OTLP_CERTIFICATE", "/ca.pem"),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("does not select TLS"), "{err}");
+        let err = resolve(
+            None,
+            &[
+                ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://c:4318"),
+                ("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/c.pem"),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.contains("must be set together"), "{err}");
     }
 
     #[test]

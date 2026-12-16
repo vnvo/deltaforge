@@ -527,9 +527,10 @@ sinks:
 
 ## TLS
 
-This section applies to the HTTP, ClickHouse, Elasticsearch, Redis and NATS
-sinks, the Schema Registry and Vault. For the sources, the state store and
-Kafka, see their own pages.
+This section applies to the HTTP, ClickHouse, Elasticsearch, Redis, NATS and
+S3 sinks, the Schema Registry and Vault. For the sources, the state store and
+Kafka, see their own pages. For OTLP export, see
+[Observability](observability.md).
 
 The URL scheme selects TLS:
 
@@ -538,6 +539,7 @@ The URL scheme selects TLS:
 | HTTP, ClickHouse, Elasticsearch, Schema Registry, Vault | `https://` | `http://` |
 | Redis | `rediss://` or `valkeys://` | `redis://` or `valkey://` |
 | NATS | `tls://` | `nats://` |
+| S3 | `https://` endpoint, or no endpoint (AWS) | `http://` endpoint |
 
 A `tls` block sets how TLS works. It does not turn TLS on or off.
 

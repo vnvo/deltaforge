@@ -28,13 +28,15 @@ DeltaForge can also push metrics and traces to an OpenTelemetry Collector or any
 | `OTEL_BSP_SCHEDULE_DELAY` | Longest a finished span waits before export, in milliseconds | `5000` |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | Finished spans waiting for export; more are dropped | `2048` |
 | `OTEL_EXPORTER_OTLP_TIMEOUT`, `OTEL_EXPORTER_OTLP_<SIGNAL>_TIMEOUT` | Milliseconds per export request | `10000` |
+| `OTEL_EXPORTER_OTLP_CERTIFICATE`, `OTEL_EXPORTER_OTLP_<SIGNAL>_CERTIFICATE` | PEM file with the CA certificates to trust for an `https://` endpoint. When you set it, DeltaForge trusts only these CAs. | the trusted CAs of [TLS](configuration.md#tls) |
+| `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`, `OTEL_EXPORTER_OTLP_CLIENT_KEY` (and the `<SIGNAL>` forms) | PEM files with the client certificate and its key. Set them together. | none |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | Batch trace sampling, see [Traces](#traces) | 1% of batches |
 | `DELTAFORGE_TRACE_SLOW_MS` | A long operation at least this slow is always traced, see [Long operations](#long-operations) | `1000` |
 | `OTEL_SERVICE_NAME` | `service.name` resource attribute | `deltaforge` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Extra resource attributes, `key=value,...` | none |
 | `OTEL_METRICS_EXPORTER`, `OTEL_TRACES_EXPORTER` | Any value other than `otlp` (for example `none`) turns that signal off, also with `--otlp-endpoint` | `otlp` |
 
-The flag wins over the endpoint variables. Another protocol (`http/json`) fails startup, as does a malformed value; an `https://` endpoint uses TLS with the public root certificates. Both signals share one resource, which also carries `service.version` and `service.instance.id` (host name and process id).
+The flag wins over the endpoint variables. Another protocol (`http/json`) fails startup, as does a malformed value; an `https://` endpoint uses TLS. Without a certificate setting, DeltaForge trusts the public CA list, the system CA store and the `--tls-ca-file` file. A certificate setting with an `http://` endpoint, or a client certificate without its key, fails startup. A TLS failure fails the export: DeltaForge logs it and counts it, and the pipelines continue. Both signals share one resource, which also carries `service.version` and `service.instance.id` (host name and process id).
 
 #### Metrics
 

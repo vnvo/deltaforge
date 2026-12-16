@@ -398,14 +398,67 @@ fn grpc_metadata(
     Ok(metadata)
 }
 
-/// TLS with the public roots for an `https://` gRPC endpoint.
+/// TLS for an `https://` gRPC endpoint: the CA file, or else the public
+/// CA list, the system CA store and the process CA file; and the client
+/// certificate.
 fn grpc_tls(
-    endpoint: &str,
-) -> Option<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig> {
-    endpoint.starts_with("https://").then(|| {
-        opentelemetry_otlp::tonic_types::transport::ClientTlsConfig::new()
-            .with_webpki_roots()
+    cfg: &Config,
+) -> Result<
+    Option<opentelemetry_otlp::tonic_types::transport::ClientTlsConfig>,
+    String,
+> {
+    use opentelemetry_otlp::tonic_types::transport::{
+        Certificate, ClientTlsConfig, Identity,
+    };
+    if !cfg.endpoint.starts_with("https://") {
+        return Ok(None);
+    }
+    let read = |path: &str| {
+        std::fs::read(path).map_err(|e| format!("OTLP TLS file {path}: {e}"))
+    };
+    let tls = cfg.tls.clone().unwrap_or_default();
+    let mut config = ClientTlsConfig::new();
+    config = match &tls.ca_file {
+        Some(ca) => config.ca_certificate(Certificate::from_pem(read(ca)?)),
+        None => {
+            let extra = match df_tls::default_roots_pem() {
+                Ok(Some(bundle)) => bundle,
+                Ok(None) => df_tls::system_roots_pem()
+                    .map_err(|e| format!("OTLP TLS: {e}"))?,
+                Err(e) => return Err(format!("OTLP TLS: {e}")),
+            };
+            let config = config.with_webpki_roots();
+            if extra.is_empty() {
+                config
+            } else {
+                config.ca_certificate(Certificate::from_pem(extra))
+            }
+        }
+    };
+    if let (Some(cert), Some(key)) = (&tls.cert_file, &tls.key_file) {
+        config = config.identity(Identity::from_pem(read(cert)?, read(key)?));
+    }
+    Ok(Some(config))
+}
+
+/// The blocking HTTP client of an OTLP/HTTP exporter, with the `df-tls`
+/// client config. Built on its own thread: a blocking client cannot be
+/// built inside the async runtime.
+fn http_client(cfg: &Config) -> Result<reqwest::blocking::Client, String> {
+    let tls = cfg.tls.clone().unwrap_or_default();
+    let mut config = df_tls::client_config_for(&tls.client_tls())
+        .map_err(|e| format!("OTLP TLS: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let timeout = cfg.timeout;
+    std::thread::spawn(move || {
+        reqwest::blocking::Client::builder()
+            .tls_backend_preconfigured(config)
+            .timeout(timeout)
+            .build()
     })
+    .join()
+    .map_err(|_| "OTLP HTTP client: the builder thread panicked".to_string())?
+    .map_err(|e| format!("OTLP HTTP client: {e}"))
 }
 
 fn service_version(cfg: &Config) -> String {
@@ -422,6 +475,7 @@ pub fn start(cfg: &Config) -> Result<(SdkMeterProvider, OtelRecorder), String> {
     let exporter = match cfg.protocol {
         Protocol::HttpProtobuf => MetricExporter::builder()
             .with_http()
+            .with_http_client(http_client(cfg)?)
             .with_endpoint(cfg.endpoint.clone())
             .with_timeout(cfg.timeout)
             .with_headers(cfg.headers.iter().cloned().collect())
@@ -434,7 +488,7 @@ pub fn start(cfg: &Config) -> Result<(SdkMeterProvider, OtelRecorder), String> {
                 .with_timeout(cfg.timeout)
                 .with_metadata(grpc_metadata(&cfg.headers)?)
                 .with_temporality(Temporality::Cumulative);
-            if let Some(tls) = grpc_tls(&cfg.endpoint) {
+            if let Some(tls) = grpc_tls(cfg)? {
                 b = b.with_tls_config(tls);
             }
             b.build()
@@ -461,6 +515,7 @@ pub fn start_traces(
     let exporter = match cfg.protocol {
         Protocol::HttpProtobuf => opentelemetry_otlp::SpanExporter::builder()
             .with_http()
+            .with_http_client(http_client(cfg)?)
             .with_endpoint(cfg.endpoint.clone())
             .with_timeout(cfg.timeout)
             .with_headers(cfg.headers.iter().cloned().collect())
@@ -471,7 +526,7 @@ pub fn start_traces(
                 .with_endpoint(cfg.endpoint.clone())
                 .with_timeout(cfg.timeout)
                 .with_metadata(grpc_metadata(&cfg.headers)?);
-            if let Some(tls) = grpc_tls(&cfg.endpoint) {
+            if let Some(tls) = grpc_tls(cfg)? {
                 b = b.with_tls_config(tls);
             }
             b.build()

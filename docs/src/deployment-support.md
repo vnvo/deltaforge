@@ -231,7 +231,8 @@ Plan the network on the basis that **DeltaForge's own HTTP endpoints (REST API a
   - **Kafka: TLS with verification by default.** The default `security.protocol` is `ssl`. DeltaForge uses plaintext only when you set `plaintext` or `sasl_plaintext`. SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (with OIDC) are available. Kerberos (`GSSAPI`) is not available. A TLS or SASL failure stops the sink with the cause. See [Kafka TLS and authentication](sinks/kafka.md#tls-and-authentication).
   - **Redis**: `rediss://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [Redis TLS](sinks/redis.md#tls).
   - **HTTP, ClickHouse and Elasticsearch, the Schema Registry and Vault**: `https://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [TLS](configuration.md#tls).
-  - **S3**: `https://` with the public CA list.
+  - **S3**: an `https://` endpoint (or AWS) uses TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [TLS](configuration.md#tls).
+  - **OTLP export**: an `https://` endpoint uses TLS, verified by default. The standard `OTEL_EXPORTER_OTLP_CERTIFICATE`, `..._CLIENT_CERTIFICATE` and `..._CLIENT_KEY` variables set a CA file and a client certificate. See [Observability](observability.md).
   - **NATS**: `tls://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. Credentials-file, user and password, or token authentication. See [NATS TLS](sinks/nats.md#tls).
 
 ## State and backup requirements

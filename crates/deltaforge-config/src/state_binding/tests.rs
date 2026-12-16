@@ -668,6 +668,7 @@ fn tls_settings_are_operational() {
         sink(v, "e")["tls"] = tls.clone();
         sink(v, "r")["tls"] = tls.clone();
         sink(v, "n")["tls"] = tls.clone();
+        sink(v, "s")["tls"] = tls.clone();
     });
     assert!(diff(&bind(&avro), &bind(&changed)).is_empty());
 }

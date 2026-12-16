@@ -160,6 +160,9 @@ fn it_target(
         session_token: None,
         virtual_hosted_style: false,
         local: false,
+        tls: None,
+        component: "s3 it".to_string(),
+        tls_watch: Default::default(),
     }))
 }
 

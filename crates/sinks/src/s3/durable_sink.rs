@@ -74,6 +74,8 @@ pub struct DurableS3Args {
     /// Source-aware watermark comparator (injected by the runner; carries no
     /// source dependency here).
     pub comparator: Arc<dyn CheckpointComparator>,
+    /// The store's TLS watch (`ObjectStoreParams::tls_watch`).
+    pub tls: super::tls::TlsWatch,
 }
 
 /// Shared, single-epoch state. Held behind an `Arc` so every clone of the sink
@@ -85,6 +87,8 @@ struct DurableInner {
     compression: Compression,
     schema_resolver: SchemaResolver,
     writer: DurableWriter<dyn ConditionalStore>,
+    /// The first TLS failure of the store: later errors are fatal.
+    tls: super::tls::TlsWatch,
 }
 
 /// The crash-durable S3 sink. Cheap to clone (shares one epoch/writer).
@@ -98,6 +102,8 @@ impl DurableS3Sink {
     /// with verified recovery. BOTH complete before the sink can accept a batch;
     /// any failure is fatal (fail closed, never a silent legacy fallback).
     pub async fn create(args: DurableS3Args) -> SinkResult<Self> {
+        let tls = args.tls.clone();
+        let result: SinkResult<Self> = async move {
         // Durable objects are content-addressed; Gzip's bytes are not stable
         // across build configs, so it is not permitted here (see durable_encode).
         if args.format == DurableFormat::Parquet
@@ -161,8 +167,12 @@ impl DurableS3Sink {
                 compression: args.compression,
                 schema_resolver: args.schema_resolver,
                 writer,
+                tls: args.tls,
             }),
         })
+    }
+        .await;
+        tls.gate(result)
     }
 
     /// Encode one table's events into a durable object.
@@ -306,56 +316,63 @@ impl Sink for DurableS3Sink {
         events: &[Event],
         ctx: &SinkBatchContext,
     ) -> SinkResult<BatchResult> {
-        // Prerequisites are checked BEFORE uploading any object (fail closed).
-        // The comparator + lineage are enforced inside publish (lineage lives in
-        // the watermark; an unparseable/mismatched one is Incomparable = fatal).
-        let watermark = ctx.durable_watermark.as_ref().ok_or_else(|| {
-            fatal("durable_v2 batch is missing its durable watermark")
-        })?;
-        if ctx.checkpoint.as_bytes().is_empty() {
-            return Err(fatal("durable_v2 batch is missing its checkpoint"));
+        let result: SinkResult<BatchResult> = async {
+            // Prerequisites are checked BEFORE uploading any object (fail closed).
+            // The comparator + lineage are enforced inside publish (lineage lives in
+            // the watermark; an unparseable/mismatched one is Incomparable = fatal).
+            let watermark =
+                ctx.durable_watermark.as_ref().ok_or_else(|| {
+                    fatal("durable_v2 batch is missing its durable watermark")
+                })?;
+            if ctx.checkpoint.as_bytes().is_empty() {
+                return Err(fatal(
+                    "durable_v2 batch is missing its checkpoint",
+                ));
+            }
+
+            // Group by the relation: the manifest records its readable canonical
+            // identity, the object key its bounded segment (readable, or a digest
+            // when too long), so same-named tables of other databases or schemas
+            // never share an object. And by mapping version: an object holds one
+            // version. All of a
+            // batch's objects publish under one manifest entry, so a batch of
+            // several versions is still acknowledged (or not) as one.
+            let mut groups: BTreeMap<
+                (String, deltaforge_core::TypeMapping),
+                Vec<&Event>,
+            > = BTreeMap::new();
+            for e in events {
+                groups
+                    .entry((
+                        deltaforge_core::SourceRelationIdentity::of(&e.source)
+                            .canonical(),
+                        e.type_mapping,
+                    ))
+                    .or_default()
+                    .push(e);
+            }
+
+            let mut objects = Vec::with_capacity(groups.len());
+            for ((table, _), group) in &groups {
+                let first = group[0];
+                objects.push(self.encode_table(table, first, group)?);
+            }
+
+            // Publish: objects durable, then manifest entry + HEAD CAS. Success is
+            // returned only after HEAD publication. A fatal error propagates to the
+            // coordinator, which then does NOT advance the checkpoint.
+            self.inner
+                .writer
+                .publish(watermark, objects, events.len() as u64)
+                .await
+                .map_err(|e| {
+                    publish_error(&self.inner.id, ctx.checkpoint.as_bytes(), e)
+                })?;
+
+            Ok(BatchResult::ok())
         }
-
-        // Group by the relation: the manifest records its readable canonical
-        // identity, the object key its bounded segment (readable, or a digest
-        // when too long), so same-named tables of other databases or schemas
-        // never share an object. And by mapping version: an object holds one
-        // version. All of a
-        // batch's objects publish under one manifest entry, so a batch of
-        // several versions is still acknowledged (or not) as one.
-        let mut groups: BTreeMap<
-            (String, deltaforge_core::TypeMapping),
-            Vec<&Event>,
-        > = BTreeMap::new();
-        for e in events {
-            groups
-                .entry((
-                    deltaforge_core::SourceRelationIdentity::of(&e.source)
-                        .canonical(),
-                    e.type_mapping,
-                ))
-                .or_default()
-                .push(e);
-        }
-
-        let mut objects = Vec::with_capacity(groups.len());
-        for ((table, _), group) in &groups {
-            let first = group[0];
-            objects.push(self.encode_table(table, first, group)?);
-        }
-
-        // Publish: objects durable, then manifest entry + HEAD CAS. Success is
-        // returned only after HEAD publication. A fatal error propagates to the
-        // coordinator, which then does NOT advance the checkpoint.
-        self.inner
-            .writer
-            .publish(watermark, objects, events.len() as u64)
-            .await
-            .map_err(|e| {
-                publish_error(&self.inner.id, ctx.checkpoint.as_bytes(), e)
-            })?;
-
-        Ok(BatchResult::ok())
+        .await;
+        self.inner.tls.gate(result)
     }
 
     /// A terminal barrier publishes a zero-object entry with its watermark
@@ -367,6 +384,7 @@ impl Sink for DurableS3Sink {
         kind: &deltaforge_core::BarrierKind,
         ctx: &SinkBatchContext,
     ) -> SinkResult<()> {
+        let result: SinkResult<()> = async {
         match kind {
             deltaforge_core::BarrierKind::Terminal => {
                 self.send_batch_with_context(&[], ctx).await.map(|_| ())
@@ -388,6 +406,9 @@ impl Sink for DurableS3Sink {
                     })
             }
         }
+    }
+        .await;
+        self.inner.tls.gate(result)
     }
 }
 
@@ -510,6 +531,7 @@ pub async fn build_durable_s3_sink(
         schema_resolver.unwrap_or_else(super::sink::fallback_envelope_resolver);
 
     DurableS3Sink::create(DurableS3Args {
+        tls: params.tls_watch.clone(),
         id: cfg.id.clone(),
         pipeline: pipeline.to_string(),
         source_id: source_id.to_string(),
@@ -618,6 +640,7 @@ mod tests {
         id: &str,
     ) -> SinkResult<DurableS3Sink> {
         DurableS3Sink::create(DurableS3Args {
+            tls: Default::default(),
             id: id.to_string(),
             pipeline: "pipe".into(),
             source_id: "src".into(),
@@ -640,6 +663,7 @@ mod tests {
             Arc::new(object_store::memory::InMemory::new());
         let prefix = vec!["s".repeat(200); 3].join("/");
         let err = DurableS3Sink::create(DurableS3Args {
+            tls: Default::default(),
             id: "s3".into(),
             pipeline: "pipe".into(),
             source_id: "src".into(),

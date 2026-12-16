@@ -62,6 +62,8 @@ pub struct S3Sink {
     /// rolling works even when the source is idle (no `send_batch` calls).
     /// Aborted on drop.
     sweeper: tokio::task::JoinHandle<()>,
+    /// The first TLS failure of the store: later errors are fatal.
+    tls: super::tls::TlsWatch,
 }
 
 /// Constructor inputs for `S3Sink`. Phase 1g wires these from `S3SinkCfg`.
@@ -75,6 +77,8 @@ pub struct S3SinkArgs {
     pub schema_resolver: SchemaResolver,
     pub pool_cfg: WriterPoolConfig,
     pub cancel: CancellationToken,
+    /// The store's TLS watch (`ObjectStoreParams::tls_watch`).
+    pub tls: super::tls::TlsWatch,
     /// How often the background task rolls aged/idle writers.
     pub idle_sweep_interval: std::time::Duration,
 }
@@ -92,6 +96,7 @@ impl S3Sink {
             pool_cfg,
             cancel,
             idle_sweep_interval,
+            tls,
         } = args;
         let complete_rows = format.requires_complete_rows();
         let pool = WriterPool::new(store, format, schema_resolver, pool_cfg);
@@ -119,6 +124,7 @@ impl S3Sink {
             complete_rows,
             cancel,
             sweeper,
+            tls,
         }
     }
 
@@ -267,14 +273,15 @@ impl Sink for S3Sink {
         _kind: &deltaforge_core::BarrierKind,
         _ctx: &deltaforge_core::SinkBatchContext,
     ) -> SinkResult<()> {
-        let mut pool = self.pool.lock().await;
-        let open = pool.open_writer_count();
-        let committed = pool.close_all().await;
-        self.observe_committed(&committed);
-        if committed.len() == open {
-            Ok(())
-        } else {
-            Err(SinkError::Backpressure {
+        let result: SinkResult<()> = async {
+            let mut pool = self.pool.lock().await;
+            let open = pool.open_writer_count();
+            let committed = pool.close_all().await;
+            self.observe_committed(&committed);
+            if committed.len() == open {
+                Ok(())
+            } else {
+                Err(SinkError::Backpressure {
                 details: format!(
                     "{} of {open} open files failed to close at a checkpoint \
                      barrier",
@@ -282,7 +289,10 @@ impl Sink for S3Sink {
                 )
                 .into(),
             })
+            }
         }
+        .await;
+        self.tls.gate(result)
     }
 
     fn id(&self) -> &str {
@@ -299,6 +309,7 @@ impl Sink for S3Sink {
     }
 
     async fn send_batch(&self, events: &[Event]) -> SinkResult<BatchResult> {
+        let result: SinkResult<BatchResult> = async {
         // Cancellation: bail before doing any work so the coordinator can
         // hand events off to a replay.
         if self.cancel.is_cancelled() {
@@ -372,6 +383,9 @@ impl Sink for S3Sink {
             .collect();
 
         Ok(BatchResult { dlq_failures })
+    }
+        .await;
+        self.tls.gate(result)
     }
 }
 
@@ -500,6 +514,7 @@ pub fn build_s3_sink(
         pool_cfg,
         cancel,
         idle_sweep_interval: IDLE_SWEEP_INTERVAL,
+        tls: params.tls_watch.clone(),
     }))
 }
 
@@ -641,6 +656,7 @@ mod tests {
         let schema_resolver: SchemaResolver =
             Arc::new(move |_| Ok(schema.clone()));
         S3Sink::new(S3SinkArgs {
+            tls: Default::default(),
             id: "test-s3".into(),
             pipeline: "test-pipeline".into(),
             required: true,
@@ -981,6 +997,7 @@ mod tests {
         let schema_resolver: SchemaResolver =
             Arc::new(move |_| Ok(schema.clone()));
         let sink = S3Sink::new(S3SinkArgs {
+            tls: Default::default(),
             id: "slow-s3".into(),
             pipeline: "test".into(),
             required: true,
@@ -1011,6 +1028,7 @@ mod tests {
 
     fn legacy_cfg(id: &str, local_path: &str) -> deltaforge_config::S3SinkCfg {
         deltaforge_config::S3SinkCfg {
+            tls: None,
             id: id.into(),
             bucket: local_path.into(),
             prefix: "out".into(),

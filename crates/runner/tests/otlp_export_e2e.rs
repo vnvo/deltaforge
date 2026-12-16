@@ -150,6 +150,7 @@ async fn metrics_reach_a_real_collector_as_otlp() {
     let port = collector.get_host_port_ipv4(4318).await.unwrap();
 
     let otlp = o11y::otlp::Config {
+        tls: None,
         endpoint: format!("http://127.0.0.1:{port}/v1/metrics"),
         protocol: o11y::otlp::Protocol::HttpProtobuf,
         headers: vec![("x-deltaforge-test".into(), "yes".into())],
@@ -261,6 +262,7 @@ async fn metrics_reach_a_real_collector_over_grpc() {
     let (collector, out) = collector().await;
     let port = collector.get_host_port_ipv4(4317).await.unwrap();
     let (provider, recorder) = o11y::otlp::start(&o11y::otlp::Config {
+        tls: None,
         endpoint: format!("http://127.0.0.1:{port}"),
         protocol: o11y::otlp::Protocol::Grpc,
         headers: vec![("X-DeltaForge-Test".into(), "grpc".into())],
@@ -341,6 +343,7 @@ async fn traces_reach_a_real_collector() {
     ] {
         let port = collector.get_host_port_ipv4(port).await.unwrap();
         let cfg = o11y::otlp::Config {
+            tls: None,
             endpoint: format!("http://127.0.0.1:{port}{endpoint}"),
             protocol,
             headers: vec![("X-DeltaForge-Test".into(), pipeline.into())],
@@ -405,4 +408,176 @@ fn futures_lite_block(f: impl std::future::Future<Output = String>) -> String {
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(f)
     })
+}
+
+/// A collector that accepts OTLP only over TLS with a client certificate
+/// signed by the test CA, on both protocols.
+const TLS_CONFIG: &str = r#"
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+        tls:
+          cert_file: /tls/server.pem
+          key_file: /tls/server.key
+          client_ca_file: /tls/ca.pem
+      grpc:
+        endpoint: 0.0.0.0:4317
+        tls:
+          cert_file: /tls/server.pem
+          key_file: /tls/server.key
+          client_ca_file: /tls/ca.pem
+exporters:
+  file:
+    path: /out/metrics.json
+    flush_interval: 100ms
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      exporters: [file]
+"#;
+
+/// The test CA, a server certificate for `localhost` and a client
+/// certificate, as PEM: (ca, server, server key, client, client key).
+fn otlp_pki() -> (String, String, String, String, String) {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    p.distinguished_name
+        .push(DnType::CommonName, "df otlp test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = p.self_signed(&ca_key).unwrap();
+    let leaf = |names: &[&str]| {
+        let p = CertificateParams::new(
+            names.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = p.signed_by(&key, &ca, &ca_key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (server, server_key) = leaf(&["localhost", "127.0.0.1"]);
+    let (client, client_key) = leaf(&["df-client"]);
+    (ca.pem(), server, server_key, client, client_key)
+}
+
+/// Metrics reach a collector over mutual TLS with the OTLP certificate
+/// settings, on both protocols; without the client certificate, or
+/// without the CA, the export fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker"]
+async fn metrics_reach_a_collector_over_mutual_tls() {
+    let (ca, server, server_key, client, client_key) = otlp_pki();
+    let files = tempfile::tempdir().unwrap();
+    let write = |name: &str, body: &str| {
+        let path = files.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path.display().to_string()
+    };
+    let ca_file = write("ca.pem", &ca);
+    let client_file = write("client.pem", &client);
+    let client_key_file = write("client.key", &client_key);
+
+    let out = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        out.path(),
+        std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+    let collector = GenericImage::new(COLLECTOR.0, COLLECTOR.1)
+        .with_exposed_port(4318.tcp())
+        .with_exposed_port(4317.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("Everything is ready"))
+        .with_copy_to(
+            "/etc/otelcol-contrib/config.yaml",
+            TLS_CONFIG.as_bytes().to_vec(),
+        )
+        .with_copy_to("/tls/ca.pem", ca.into_bytes())
+        .with_copy_to("/tls/server.pem", server.into_bytes())
+        .with_copy_to("/tls/server.key", server_key.into_bytes())
+        .with_mount(Mount::bind_mount(out.path().to_string_lossy(), "/out"))
+        .gate_owned()
+        .start()
+        .await
+        .expect("start the TLS collector");
+    let http = collector.get_host_port_ipv4(4318).await.unwrap();
+    let grpc = collector.get_host_port_ipv4(4317).await.unwrap();
+
+    let full = df_tls::TlsCfg {
+        ca_file: Some(ca_file.clone()),
+        cert_file: Some(client_file),
+        key_file: Some(client_key_file),
+        insecure_skip_verify: false,
+    };
+    let ca_only = df_tls::TlsCfg {
+        ca_file: Some(ca_file),
+        ..df_tls::TlsCfg::default()
+    };
+    let export = |endpoint: String,
+                  protocol: o11y::otlp::Protocol,
+                  tls: Option<df_tls::TlsCfg>,
+                  pipeline: &'static str| async move {
+        let (provider, recorder) = o11y::otlp::start(&o11y::otlp::Config {
+            tls,
+            endpoint,
+            protocol,
+            headers: Vec::new(),
+            interval: Duration::from_secs(3600),
+            timeout: Duration::from_secs(5),
+            resource: vec![("service.name".into(), "deltaforge".into())],
+        })
+        .expect("build the exporter");
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!(
+                "deltaforge_sink_events_total",
+                "pipeline" => pipeline
+            )
+            .increment(3);
+        });
+        tokio::task::spawn_blocking(move || provider.force_flush())
+            .await
+            .unwrap()
+    };
+    use o11y::otlp::Protocol::{Grpc, HttpProtobuf};
+    let http_url = format!("https://localhost:{http}/v1/metrics");
+    let grpc_url = format!("https://localhost:{grpc}");
+
+    export(
+        http_url.clone(),
+        HttpProtobuf,
+        Some(full.clone()),
+        "tls-http",
+    )
+    .await
+    .expect("export over HTTPS");
+    export(grpc_url.clone(), Grpc, Some(full), "tls-grpc")
+        .await
+        .expect("export over gRPC with TLS");
+    let path = out.path();
+    wait_for("both TLS exports", || {
+        latest_counter(path, "deltaforge_sink_events_total", "tls-http")
+            == Some(3)
+            && latest_counter(path, "deltaforge_sink_events_total", "tls-grpc")
+                == Some(3)
+    })
+    .await;
+
+    for (url, protocol) in [(http_url, HttpProtobuf), (grpc_url, Grpc)] {
+        export(url.clone(), protocol, Some(ca_only.clone()), "no-client")
+            .await
+            .expect_err("no client certificate");
+        export(url, protocol, None, "untrusted")
+            .await
+            .expect_err("the test CA is not trusted");
+    }
+    assert_eq!(
+        latest_counter(path, "deltaforge_sink_events_total", "no-client"),
+        None
+    );
+    assert_eq!(
+        latest_counter(path, "deltaforge_sink_events_total", "untrusted"),
+        None
+    );
 }

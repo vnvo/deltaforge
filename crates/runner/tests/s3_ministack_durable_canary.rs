@@ -53,6 +53,7 @@ const SOURCE_ID: &str = "src";
 /// its default.
 fn sink_cfg(prefix: &str, endpoint: &str) -> S3SinkCfg {
     let cfg = S3SinkCfg {
+        tls: None,
         id: "durable-canary".into(),
         bucket: BUCKET.into(),
         prefix: prefix.into(),
@@ -369,6 +370,7 @@ async fn a_lost_head_response_is_settled_as_committed_not_republished()
 
     let lossy = Arc::new(LostHeadResponse::new(Arc::clone(&raw)));
     let sink = DurableS3Sink::create(DurableS3Args {
+        tls: Default::default(),
         id: cfg.id.clone(),
         pipeline: PIPELINE.into(),
         source_id: SOURCE_ID.into(),

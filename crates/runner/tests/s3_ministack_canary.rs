@@ -182,6 +182,7 @@ async fn ministack_canary_parquet_roundtrip() -> Result<()> {
     let infra = ministack().await;
 
     let cfg = SinkCfg::S3(S3SinkCfg {
+        tls: None,
         id: "canary-s3".into(),
         bucket: BUCKET.into(),
         prefix: "canary".into(),
