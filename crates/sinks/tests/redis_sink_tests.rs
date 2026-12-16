@@ -176,6 +176,7 @@ fn make_sink(
 ) -> Result<RedisSink> {
     RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: id.into(),
             uri: uri.into(),
@@ -784,6 +785,7 @@ async fn redis_sink_respects_cancellation() -> Result<()> {
     let cancel = CancellationToken::new();
     let sink = Arc::new(RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-cancel".into(),
             uri: "redis://invalid-host:9999/0".into(),
@@ -834,6 +836,7 @@ async fn redis_sink_large_events() -> Result<()> {
 
     let sink = RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-large".into(),
             uri: uri.clone(),
@@ -875,6 +878,7 @@ async fn redis_sink_large_batch() -> Result<()> {
 
     let sink = RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-large-batch".into(),
             uri: uri.clone(),
@@ -921,6 +925,7 @@ async fn redis_sink_concurrent_sends() -> Result<()> {
 
     let sink = Arc::new(RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-concurrent".into(),
             uri: uri.clone(),
@@ -1157,6 +1162,7 @@ async fn redis_sink_optional() -> Result<()> {
 
     let sink = RedisSink::new(
         &RedisSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-optional".into(),
             uri: redis_uri(),

@@ -227,6 +227,7 @@ fn make_sink(
 ) -> Result<NatsSink> {
     NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: id.into(),
             url: url.into(),
@@ -669,6 +670,7 @@ async fn nats_sink_large_payload() -> Result<()> {
 
     let sink = NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-large".into(),
             url: url.clone(),
@@ -724,6 +726,7 @@ async fn nats_sink_batch_large_payload() -> Result<()> {
 
     let sink = NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-batch-large".into(),
             url: url.clone(),
@@ -777,6 +780,7 @@ async fn nats_sink_concurrent_sends() -> Result<()> {
 
     let sink = Arc::new(NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-concurrent".into(),
             url: url.clone(),
@@ -844,6 +848,7 @@ async fn nats_sink_concurrent_batches() -> Result<()> {
 
     let sink = Arc::new(NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-concurrent-batch".into(),
             url: url.clone(),
@@ -1033,6 +1038,7 @@ async fn nats_sink_handles_rapid_sends() -> Result<()> {
 
     let sink = Arc::new(NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-rapid".into(),
             url: url.clone(),
@@ -1097,6 +1103,7 @@ async fn nats_sink_batch_resilience() -> Result<()> {
 
     let sink = NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-batch-resilience".into(),
             url: url.clone(),
@@ -1158,6 +1165,7 @@ async fn nats_sink_respects_cancellation() -> Result<()> {
     let cancel = CancellationToken::new();
     let sink = Arc::new(NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-cancel".into(),
             url: "nats://invalid-host:9999".into(),
@@ -1289,6 +1297,7 @@ async fn nats_sink_optional() -> Result<()> {
 
     let sink = NatsSink::new(
         &NatsSinkCfg {
+            tls: None,
             json_wide_integers: Default::default(),
             id: "test-optional".into(),
             url: nats_url(),

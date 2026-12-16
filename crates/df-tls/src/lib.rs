@@ -403,6 +403,20 @@ pub fn http_client_config(
     Ok(config)
 }
 
+/// The rustls client config for a stream client (Redis, NATS): the
+/// checks of [`check_transport`], then the `tls` block (or the defaults
+/// when there is no block). `tls_url` is whether the URL selects TLS.
+pub fn stream_client_config(
+    component: &str,
+    url: &str,
+    tls_url: bool,
+    tls: Option<&TlsCfg>,
+) -> Result<ClientConfig, Error> {
+    check_transport(component, url, tls_url, tls)?;
+    let default = TlsCfg::default();
+    client_config_for(&tls.unwrap_or(&default).client_tls())
+}
+
 /// The checks and warnings of [`http_client_config`] for any scheme:
 /// `tls_url` is whether the URL selects TLS.
 pub fn check_transport(
@@ -422,7 +436,7 @@ pub fn check_transport(
         if !tls_url {
             return Err(format!(
                 "{component}: a tls block is set, but the URL does not select \
-                 TLS; use a TLS scheme (for example https://)"
+                 TLS; use a TLS scheme (https://, rediss:// or tls://)"
             )
             .into());
         }

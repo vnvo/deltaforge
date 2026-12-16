@@ -3945,6 +3945,7 @@ spec:
                 }),
                 processors: vec![],
                 sinks: vec![SinkCfg::Redis(RedisSinkCfg {
+                    tls: None,
                     id: "redis".to_string(),
                     uri: "redis://localhost".to_string(),
                     uri_secret: None,
@@ -5555,6 +5556,7 @@ spec:
         let spec = spec_with_sinks(vec![
             SinkCfg::S3(durable_s3_cfg("s3", "/tmp/df-none")),
             SinkCfg::Redis(RedisSinkCfg {
+                tls: None,
                 id: "redis".into(),
                 uri: "redis://x".into(),
                 uri_secret: None,
@@ -6378,6 +6380,7 @@ spec:
     #[test]
     fn sink_cfg_returns_correct_id() {
         let kafka = SinkCfg::Redis(RedisSinkCfg {
+            tls: None,
             id: "my-redis".to_string(),
             uri: "redis://localhost".to_string(),
             uri_secret: None,

@@ -42,6 +42,7 @@ use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
 use deltaforge_core::envelope::Envelope;
 use deltaforge_core::{BatchResult, Event, Sink, SinkError, SinkResult};
 use metrics::counter;
+use redis::IntoConnectionInfo;
 use redis::aio::MultiplexedConnection;
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -69,7 +70,7 @@ pub struct RedisSink {
     id: String,
     pipeline: String,
     cfg: RedisSinkCfg,
-    client: redis::Client,
+    endpoint: Endpoint,
 
     stream: String, // static fallback
     stream_template: CompiledTemplate,
@@ -135,9 +136,7 @@ impl RedisSink {
         } else {
             cfg.uri.clone()
         };
-        let client = redis::Client::open(uri.clone()).with_context(|| {
-            format!("invalid redis URI: {}", redact_url_password(&uri))
-        })?;
+        let endpoint = Endpoint::new(&cfg.id, &uri, cfg.tls.as_ref())?;
 
         // Extract timeouts from config or use defaults
         let send_timeout = cfg
@@ -227,7 +226,7 @@ impl RedisSink {
             id: cfg.id.clone(),
             pipeline: pipeline.to_string(),
             cfg: cfg.clone(),
-            client,
+            endpoint,
             stream: cfg.stream.clone(),
             stream_template,
             key_template,
@@ -394,19 +393,12 @@ impl RedisSink {
             Some(5), // Max 5 attempts for connection
         );
 
-        let client = self.client.clone();
         let uri_redacted = redact_url_password(&self.cfg.uri);
 
         let result = retry_async(
-            |attempt| {
-                let client = client.clone();
-                async move {
-                    debug!(attempt, "attempting redis connection");
-                    client
-                        .get_multiplexed_async_connection()
-                        .await
-                        .map_err(|e| RedisRetryError::Connect(e.to_string()))
-                }
+            |attempt| async move {
+                debug!(attempt, "attempting redis connection");
+                self.endpoint.connect().await
             },
             |e| e.is_retryable(),
             self.connect_timeout,
@@ -446,6 +438,11 @@ impl RedisSink {
                         details: format!("connection timeout: {}", action)
                             .into(),
                     },
+                    RetryOutcome::Failed(e @ RedisRetryError::Tls(_)) => {
+                        SinkError::Fatal {
+                            details: format!("redis {e}").into(),
+                        }
+                    }
                     RetryOutcome::Failed(e) => SinkError::Connect {
                         details: format!("permanent failure: {}", e).into(),
                     },
@@ -598,7 +595,7 @@ impl Sink for RedisSink {
                     let mut conn = self
                         .get_connection()
                         .await
-                        .map_err(|e| RedisRetryError::Connect(e.to_string()))?;
+                        .map_err(RedisRetryError::from_connect)?;
 
                     match self
                         .xadd_single(
@@ -723,7 +720,7 @@ impl Sink for RedisSink {
                     let mut conn = self
                         .get_connection()
                         .await
-                        .map_err(|e| RedisRetryError::Connect(e.to_string()))?;
+                        .map_err(RedisRetryError::from_connect)?;
 
                     match self.execute_pipeline(&mut conn, &serialized).await {
                         Ok(_) => Ok(()),
@@ -775,11 +772,17 @@ enum RedisRetryError {
     Command(String),
     /// Operation timed out.
     Timeout,
+    /// The TLS handshake failed: not retried.
+    Tls(String),
+    /// A connect step already stopped the sink: not retried.
+    Fatal(String),
 }
 
 impl std::fmt::Display for RedisRetryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Tls(msg) => write!(f, "TLS failure: {msg}"),
+            Self::Fatal(msg) => f.write_str(msg),
             Self::Connect(msg) => write!(f, "connection error: {}", msg),
             Self::Command(msg) => write!(f, "command error: {}", msg),
             Self::Timeout => write!(f, "operation timed out"),
@@ -797,6 +800,24 @@ impl RedisRetryError {
             Self::Command(msg) => !is_permanent_failure(msg),
             // Timeouts are always retryable
             Self::Timeout => true,
+            Self::Tls(_) | Self::Fatal(_) => false,
+        }
+    }
+
+    /// The error of a connect step inside a send: a fatal connect error
+    /// stays fatal.
+    fn from_connect(e: SinkError) -> Self {
+        match e {
+            SinkError::Fatal { details } => Self::Fatal(details.into_owned()),
+            e => Self::Connect(e.to_string()),
+        }
+    }
+
+    /// A TLS failure, or else a connect error.
+    fn classify(e: &(dyn std::error::Error + 'static)) -> Self {
+        match df_tls::tls_failure(e) {
+            Some(why) => Self::Tls(why),
+            None => Self::Connect(df_tls::describe(e)),
         }
     }
 }
@@ -830,9 +851,130 @@ fn outcome_to_sink_error(outcome: RetryOutcome<RedisRetryError>) -> SinkError {
             )
             .into(),
         },
+        RetryOutcome::Failed(RedisRetryError::Fatal(details)) => {
+            SinkError::Fatal {
+                details: details.into(),
+            }
+        }
+        RetryOutcome::Failed(e @ RedisRetryError::Tls(_)) => SinkError::Fatal {
+            details: format!("redis {e}").into(),
+        },
         RetryOutcome::Failed(e) => SinkError::Connect {
             details: e.to_string().into(),
         },
+    }
+}
+
+// =============================================================================
+// Endpoint
+// =============================================================================
+
+/// Where the sink connects. The URL scheme selects TLS: `rediss://` (or
+/// `valkeys://`) connects through `df-tls`, with the trusted roots and the
+/// `tls` block of every DeltaForge client.
+enum Endpoint {
+    Plain(redis::Client),
+    Tls(TlsEndpoint),
+}
+
+struct TlsEndpoint {
+    host: String,
+    port: u16,
+    redis: redis::RedisConnectionInfo,
+    tls: df_tls::TlsCfg,
+}
+
+impl Endpoint {
+    /// Parse `uri` and check the `tls` block: a contradiction or a bad
+    /// certificate file stops the sink at startup.
+    fn new(
+        id: &str,
+        uri: &str,
+        tls: Option<&df_tls::TlsCfg>,
+    ) -> anyhow::Result<Self> {
+        let component = format!("sink {id}");
+        let invalid =
+            || format!("invalid redis URI: {}", redact_url_password(uri));
+        let parsed = url::Url::parse(uri).with_context(invalid)?;
+        let plain_scheme = match parsed.scheme() {
+            "rediss" => Some("redis"),
+            "valkeys" => Some("valkey"),
+            _ => None,
+        };
+        let Some(plain_scheme) = plain_scheme else {
+            df_tls::check_transport(&component, uri, false, tls)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let client = redis::Client::open(uri).with_context(invalid)?;
+            return Ok(Self::Plain(client));
+        };
+        if parsed.fragment() == Some("insecure") {
+            anyhow::bail!(
+                "{component}: the #insecure URL fragment is not supported; \
+                 set tls.insecure_skip_verify"
+            );
+        }
+        df_tls::stream_client_config(&component, uri, true, tls)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        // The same URL with the plain scheme gives the host, the port and
+        // the Redis handshake settings (user, password, database).
+        let mut plain = parsed;
+        plain
+            .set_scheme(plain_scheme)
+            .map_err(|()| anyhow::anyhow!("{}", invalid()))?;
+        let info = plain
+            .as_str()
+            .into_connection_info()
+            .with_context(invalid)?;
+        let redis::ConnectionAddr::Tcp(host, port) = info.addr else {
+            anyhow::bail!("{}: not a TCP address", invalid());
+        };
+        Ok(Self::Tls(TlsEndpoint {
+            host,
+            port,
+            redis: info.redis,
+            tls: tls.cloned().unwrap_or_default(),
+        }))
+    }
+
+    async fn connect(&self) -> Result<MultiplexedConnection, RedisRetryError> {
+        match self {
+            Self::Plain(client) => client
+                .get_multiplexed_async_connection()
+                .await
+                .map_err(|e| RedisRetryError::Connect(e.to_string())),
+            Self::Tls(t) => t.connect().await,
+        }
+    }
+}
+
+impl TlsEndpoint {
+    /// TCP, then the TLS handshake, then the Redis handshake. The
+    /// certificate files are read again at each connect.
+    async fn connect(&self) -> Result<MultiplexedConnection, RedisRetryError> {
+        let config = df_tls::client_config_for(&self.tls.client_tls())
+            .map_err(|e| RedisRetryError::Tls(e.to_string()))?;
+        let host = self.host.trim_start_matches('[').trim_end_matches(']');
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .map_err(|e| {
+                RedisRetryError::Tls(format!("server name {host}: {e}"))
+            })?;
+        let tcp = tokio::net::TcpStream::connect((host, self.port))
+            .await
+            .map_err(|e| RedisRetryError::Connect(e.to_string()))?;
+        let _ = tcp.set_nodelay(true);
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .map_err(|e| RedisRetryError::classify(&e))?;
+        let (conn, driver) = MultiplexedConnection::new_with_config(
+            &self.redis,
+            stream,
+            redis::AsyncConnectionConfig::new(),
+        )
+        .await
+        .map_err(|e| RedisRetryError::classify(&e))?;
+        tokio::spawn(driver);
+        Ok(conn)
     }
 }
 
