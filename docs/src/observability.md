@@ -10,7 +10,12 @@ DeltaForge already ships a Prometheus exporter, structured logging, and a panic 
 
 The metrics listener honors `--metrics-addr` (`host:port`). It defaults to `0.0.0.0:9000` (all interfaces), which is what the Helm `ServiceMonitor` and typical cross-pod Prometheus scraping expect.
 
-> **Exposure.** The `/metrics` endpoint has **no authentication**. Binding to `0.0.0.0` exposes it on every interface. Where the scraper is local, restrict it to loopback (`--metrics-addr 127.0.0.1:9000`); otherwise confine it with a firewall, Kubernetes NetworkPolicy, or a private interface. (The `/metrics` path is also merged onto the REST API port, so the same network restrictions that protect the API apply there too.)
+> **Exposure.** By default the `/metrics` endpoint has **no authentication**. Binding to `0.0.0.0` exposes it on every interface. Where the scraper is local, restrict it to loopback (`--metrics-addr 127.0.0.1:9000`); otherwise confine it with a firewall, Kubernetes NetworkPolicy, or a private interface, or require a token. `/metrics` is served only on this listener, not on the REST API port.
+
+| Flag | Description |
+|---|---|
+| `--metrics-tls-cert`, `--metrics-tls-key` | PEM certificate chain and key: the metrics listener serves HTTPS. |
+| `--metrics-require-token` | Require a bearer token from `--api-token-file` (either role). Prometheus sends it with `authorization: {credentials_file: ...}` in the scrape config. |
 
 An invalid `--metrics-addr` (not `host:port`) or an unavailable one (port already in use) **fails startup** with a clear error rather than leaving the process running without a metrics endpoint.
 

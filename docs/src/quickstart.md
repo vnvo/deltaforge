@@ -53,14 +53,20 @@ spec:
 
 ```bash
 docker run --rm \
-  -p 8080:8080 -p 9000:9000 \
+  -p 127.0.0.1:8080:8080 -p 127.0.0.1:9000:9000 \
   -e MYSQL_DSN="mysql://user:pass@host:3306/db" \
   -e KAFKA_BROKERS="kafka:9092" \
   -v $(pwd)/pipeline.yaml:/etc/deltaforge/pipeline.yaml:ro \
   -v deltaforge-checkpoints:/app/data \
   ghcr.io/vnvo/deltaforge:latest \
-  --config /etc/deltaforge/pipeline.yaml
+  --config /etc/deltaforge/pipeline.yaml \
+  --api-addr 0.0.0.0:8080 --api-insecure
 ```
+
+The container must listen on `0.0.0.0` to receive the published port. This
+example publishes the ports only on the host's loopback address, so it uses
+`--api-insecure` instead of a token file. For any other setup, use a token
+file (see [API authentication](apireference.md#authentication)).
 
 **From source:**
 
@@ -73,8 +79,9 @@ cargo run -p runner -- --config ./pipeline.yaml
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--config` | (required) | Path to pipeline spec file or directory |
-| `--api-addr` | `0.0.0.0:8080` | REST API address |
-| `--metrics-addr` | `0.0.0.0:9095` | Address shown in the startup banner. Note: the Prometheus `/metrics` listener is currently bound to `:9000`. |
+| `--api-addr` | `127.0.0.1:8080` | REST API address. Another address needs `--api-token-file` or `--api-insecure`. |
+| `--api-token-file` | none | Bearer tokens of the REST API (see [Authentication](apireference.md#authentication)) |
+| `--metrics-addr` | `0.0.0.0:9000` | Prometheus `/metrics` listener |
 
 ## 3. Verify it's running
 

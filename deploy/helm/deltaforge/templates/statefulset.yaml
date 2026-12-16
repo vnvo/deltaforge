@@ -90,6 +90,11 @@ spec:
           args:
             - "--config"
             - "/etc/deltaforge/pipeline.yaml"
+            # The API without a token on the pod network: the exposure of
+            # earlier releases. A token Secret replaces this in a later chart.
+            - "--api-addr"
+            - "0.0.0.0:8080"
+            - "--api-insecure"
             - "--storage-path"
             - {{ .Values.storage.path | quote }}
             {{- if eq .Values.storage.backend "postgres" }}

@@ -16,11 +16,16 @@ chrono.workspace = true
 deltaforge-config = { path = "../deltaforge-config" }
 deltaforge-core = { path = "../deltaforge-core" }
 sha2.workspace = true
-tokio = { workspace = true, features = ["time", "rt"] }
+tokio = { workspace = true, features = ["time", "rt", "net", "macros"] }
+tokio-util.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+hyper = "1"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tower = "0.5"
 
 [lints]
 workspace = true

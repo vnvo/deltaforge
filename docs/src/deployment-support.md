@@ -34,7 +34,7 @@ Known boundaries with an operator control, detailed below and in [Known limitati
 
 - At-least-once delivery: consumers dedup on the event `id`.
 - No automatic restart: a pipeline that stops fail-closed stays stopped until an operator restarts it.
-- No transport encryption on the REST API and metrics: accepted for this beta **only on trusted, isolated networks**. The REST API and metrics are unauthenticated ([Network and TLS](#network-and-tls)).
+- The REST API needs a token on an address that is not loopback; TLS on the API and metrics is optional, and the metrics endpoint needs no token by default ([Network and TLS](#network-and-tls)).
 - Preflight does not cover every startup requirement ([Deployment preflight](#deployment-preflight)).
 - MySQL replay across an unprovable DDL stops fail-closed.
 - SQLite backup needs the WAL-safe procedure.
@@ -62,7 +62,7 @@ recorded field is refused before anything is claimed or written. See
 
 ### Unqualified deployments
 
-**Not suitable** for this release: any deployment that requires an encrypted or authenticated REST API or metrics endpoint.
+**Not suitable** for this release: any deployment that requires single sign-on (OIDC) on the REST API.
 
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
@@ -219,13 +219,13 @@ DeltaForge resolves credentials from typed secret references and never stores re
 
 ## Network and TLS
 
-Plan the network on the basis that **DeltaForge's own HTTP endpoints (REST API and metrics) are not encrypted and not authenticated in this release**. This is accepted for this beta only on **trusted, isolated networks**. Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default. The other sinks use TLS when the URL selects it.
+Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default. The other sinks use TLS when the URL selects it. The REST API listens on loopback by default and needs a bearer token on any other address; TLS on the API and metrics listeners is available.
 
 - **PostgreSQL connections are encrypted and verified by default.** Every PostgreSQL source connection, the replication stream included, and the PostgreSQL state store use TLS with `sslmode=verify-full` unless the DSN says otherwise; `prefer` and `allow` are refused. See [PostgreSQL TLS](sources/postgres.md#tls).
 - **A company CA**: set `--tls-ca-file` (or `DELTAFORGE_TLS_CA_FILE`) one time. Every connection without its own CA setting then trusts it, together with the public CAs and the system CA store. See [TLS](configuration.md#tls).
 - **MySQL connections are encrypted and verified by default.** Every MySQL source connection, the replication session included, uses TLS with `ssl-mode=VERIFY_IDENTITY` unless the DSN says otherwise; `PREFERRED` is refused and `VERIFY_CA` is not supported yet. See [MySQL TLS](sources/mysql.md#tls).
-- **REST API is unauthenticated and binds all interfaces by default.** The default `--api-addr` is `0.0.0.0:8080` (every interface), so an unrestricted deployment exposes the unauthenticated API on the network. Bind it to loopback (`--api-addr 127.0.0.1:8080`) where the client is local, or confine it with a firewall / Kubernetes NetworkPolicy; do not expose it publicly.
-- **Metrics endpoint is unauthenticated** and defaults to `0.0.0.0:9000` (all interfaces). Bind it to loopback (`--metrics-addr 127.0.0.1:9000`) where the scraper is local, or confine it with a firewall/NetworkPolicy. **`/metrics` is also served on the API listener**, so restricting `--metrics-addr` alone does not hide it. See [Observability](observability.md#metrics-endpoint-address-and-exposure).
+- **REST API: loopback by default, a token elsewhere.** The default `--api-addr` is `127.0.0.1:8080`. On any other address, set `--api-token-file` with `admin` and `read` tokens; without it, startup fails unless `--api-insecure` is set. Add `--api-tls-cert` and `--api-tls-key` for HTTPS, and `--api-tls-client-ca` for mutual TLS. See [API authentication](apireference.md#authentication).
+- **Metrics endpoint** defaults to `0.0.0.0:9000` and needs no token unless `--metrics-require-token` is set. `--metrics-tls-cert` and `--metrics-tls-key` add HTTPS. `/metrics` is served only on this listener. See [Observability](observability.md#metrics-endpoint-address-and-exposure).
 - **Recovery admin listener**: `deltaforge recover` uses a separate listener (`--admin-addr`, default `127.0.0.1:9091`, loopback only) that starts only when `--admin-token-file` is given and requires that bearer token.
 - **Sink TLS in this build:**
   - **Kafka: TLS with verification by default.** The default `security.protocol` is `ssl`. DeltaForge uses plaintext only when you set `plaintext` or `sasl_plaintext`. SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (with OIDC) are available. Kerberos (`GSSAPI`) is not available. A TLS or SASL failure stops the sink with the cause. See [Kafka TLS and authentication](sinks/kafka.md#tls-and-authentication).
@@ -275,7 +275,7 @@ Not part of the supported deployment envelope (do not rely on these):
 
 - Multi-instance HA for a single source (no cluster-wide ownership lock/lease yet).
 - Kafka Kerberos (`GSSAPI`).
-- TLS on the REST API and the metrics endpoint.
+- Single sign-on (OIDC) on the REST API.
 - Authenticated REST API or metrics endpoint (use network controls).
 - Live/dynamic credential rotation as a supported contract (treat rotation as restart-required; dynamic Vault DB credentials are not live).
 - End-to-end exactly-once delivery to sinks other than Kafka, deterministic snapshot+replay rebuild, and any feature marked planned on the [Roadmap](roadmap.md).
