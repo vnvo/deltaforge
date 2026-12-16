@@ -5,14 +5,15 @@
 //! One rustls stack: `verify-full` checks the certificate chain and the
 //! host name, `verify-ca` the chain only, `require` encrypts without
 //! verifying. Trusted roots are `sslrootcert` or, without it, the public
-//! (Mozilla) roots, the same as the replication stream. Certificate files
+//! (Mozilla) roots, the system roots and the process CA file
+//! ([`set_default_ca_file`]), the same on every TLS client. Certificate files
 //! are read at every connect, so a replaced file is used by the next
 //! connection.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use common::{PgSsl, PgSslMode};
@@ -169,7 +170,7 @@ pub enum Verify {
 }
 
 /// A TLS client's settings: verification, trusted roots (a PEM file; the
-/// public roots without it) and an optional client certificate and key
+/// public roots, the system roots and the process CA file without it) and an optional client certificate and key
 /// (PEM files, both or neither).
 #[derive(Debug, Clone, Copy)]
 pub struct ClientTls<'a> {
@@ -219,27 +220,241 @@ pub fn client_config_for(tls: &ClientTls<'_>) -> Result<ClientConfig, Error> {
 }
 
 fn root_store(path: Option<&str>) -> Result<RootCertStore, Error> {
+    root_store_with(path, default_ca_file(), system_roots())
+}
+
+/// The trusted roots: `path` alone when it is set. Without it, the public
+/// (Mozilla) roots, the `system` roots and the process CA file
+/// (`default_ca`).
+fn root_store_with(
+    path: Option<&str>,
+    default_ca: Option<&str>,
+    system: &[CertificateDer<'static>],
+) -> Result<RootCertStore, Error> {
     let mut roots = RootCertStore::empty();
     match path {
-        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
-        Some(path) => {
-            for cert in CertificateDer::pem_file_iter(path)
-                .map_err(|e| format!("sslrootcert {path}: {e}"))?
-            {
-                let cert =
-                    cert.map_err(|e| format!("sslrootcert {path}: {e}"))?;
-                roots
-                    .add(cert)
-                    .map_err(|e| format!("sslrootcert {path}: {e}"))?;
-            }
-            if roots.is_empty() {
-                return Err(
-                    format!("sslrootcert {path}: no certificate").into()
-                );
+        None => {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            // A system root that rustls cannot use is left out, as the
+            // system's other clients do.
+            roots.add_parsable_certificates(system.iter().cloned());
+            if let Some(ca) = default_ca {
+                add_pem_file(&mut roots, ca, "the process CA file")?;
             }
         }
+        Some(path) => add_pem_file(&mut roots, path, "sslrootcert")?,
     }
     Ok(roots)
+}
+
+/// Add every certificate in the PEM file `path` (`what` names the setting
+/// in errors). A file without a certificate is an error.
+fn add_pem_file(
+    roots: &mut RootCertStore,
+    path: &str,
+    what: &str,
+) -> Result<(), Error> {
+    let mut added = 0;
+    for cert in CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{what} {path}: {e}"))?
+    {
+        let cert = cert.map_err(|e| format!("{what} {path}: {e}"))?;
+        roots.add(cert).map_err(|e| format!("{what} {path}: {e}"))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(format!("{what} {path}: no certificate").into());
+    }
+    Ok(())
+}
+
+static DEFAULT_CA_FILE: OnceLock<String> = OnceLock::new();
+static SYSTEM_ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
+
+/// Trust the CA certificates in the PEM file `path` on every TLS connection
+/// that has no CA setting of its own (`--tls-ca-file`). The file is read
+/// now, to find an error at startup, and again at every connect, so a
+/// replaced file is used by the next connection. Set once per process.
+pub fn set_default_ca_file(path: &str) -> Result<(), Error> {
+    add_pem_file(&mut RootCertStore::empty(), path, "--tls-ca-file")?;
+    DEFAULT_CA_FILE
+        .set(path.to_string())
+        .map_err(|_| "the process CA file is already set".into())
+}
+
+/// The process CA file, when one is set.
+pub fn default_ca_file() -> Option<&'static str> {
+    DEFAULT_CA_FILE.get().map(String::as_str)
+}
+
+/// For a client that takes one CA bundle (librdkafka): when a process CA
+/// file is set, the system roots and that file as one PEM text, read now.
+/// `None` without a process CA file (the client uses the system roots).
+pub fn default_roots_pem() -> Result<Option<String>, Error> {
+    let Some(ca) = default_ca_file() else {
+        return Ok(None);
+    };
+    roots_pem(system_roots(), Some(ca)).map(Some)
+}
+
+/// For a client that adds PEM roots to its own public roots
+/// (`mysql_async`): the system roots and the process CA file (when one is
+/// set) as one PEM text, read now.
+pub fn system_roots_pem() -> Result<String, Error> {
+    roots_pem(system_roots(), default_ca_file())
+}
+
+fn roots_pem(
+    system: &[CertificateDer<'static>],
+    ca: Option<&str>,
+) -> Result<String, Error> {
+    use base64::Engine as _;
+    let mut out = String::new();
+    for cert in system {
+        // Leave out a root that rustls cannot use, as the root store does.
+        if RootCertStore::empty().add(cert.clone()).is_err() {
+            continue;
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(cert);
+        out.push_str("-----BEGIN CERTIFICATE-----\n");
+        for line in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            out.push('\n');
+        }
+        out.push_str("-----END CERTIFICATE-----\n");
+    }
+    if let Some(ca) = ca {
+        add_pem_file(&mut RootCertStore::empty(), ca, "--tls-ca-file")?;
+        let file = std::fs::read_to_string(ca)
+            .map_err(|e| format!("--tls-ca-file {ca}: {e}"))?;
+        out.push_str(&file);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+/// The system's trusted roots (`SSL_CERT_FILE`, `SSL_CERT_DIR` or the
+/// operating system store), read once per process.
+fn system_roots() -> &'static [CertificateDer<'static>] {
+    SYSTEM_ROOTS.get_or_init(|| rustls_native_certs::load_native_certs().certs)
+}
+
+/// The `tls` block of an HTTPS, Redis or NATS connection. The URL scheme
+/// selects TLS (`https://`, `rediss://`, `tls://`); this block only sets
+/// how TLS works. Without `ca_file`, the public roots, the system roots and
+/// the process CA file are trusted. Files are read at every connect.
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct TlsCfg {
+    /// PEM file with the CA certificates to trust (replaces the defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// PEM file with the client certificate chain (with `key_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<String>,
+    /// PEM file with the client private key (with `cert_file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+    /// Do not verify the server certificate. For tests only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub insecure_skip_verify: bool,
+}
+
+impl TlsCfg {
+    /// The client settings of this block.
+    pub fn client_tls(&self) -> ClientTls<'_> {
+        ClientTls {
+            verify: if self.insecure_skip_verify {
+                Verify::Nothing
+            } else {
+                Verify::Full
+            },
+            root_cert: self.ca_file.as_deref(),
+            cert: self.cert_file.as_deref(),
+            key: self.key_file.as_deref(),
+        }
+    }
+}
+
+/// The rustls configuration of an HTTP client of `component` (for example
+/// `sink clickhouse-main`) for `url`, its files read now. It refuses a
+/// contradiction: a `tls` block with an `http://` URL, or a client
+/// certificate without its key. It logs a warning (and sets the
+/// `deltaforge_tls_verify_disabled` gauge) when verification is off, and a
+/// warning for plaintext to a host that is not loopback.
+pub fn http_client_config(
+    component: &str,
+    url: &str,
+    tls: Option<&TlsCfg>,
+) -> Result<ClientConfig, Error> {
+    let scheme = url
+        .split_once("://")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let tls_url = scheme == "https";
+    check_transport(component, url, tls_url, tls)?;
+    let default = TlsCfg::default();
+    let mut config = client_config_for(&tls.unwrap_or(&default).client_tls())?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// The checks and warnings of [`http_client_config`] for any scheme:
+/// `tls_url` is whether the URL selects TLS.
+pub fn check_transport(
+    component: &str,
+    url: &str,
+    tls_url: bool,
+    tls: Option<&TlsCfg>,
+) -> Result<(), Error> {
+    if let Some(t) = tls {
+        if t.cert_file.is_some() != t.key_file.is_some() {
+            return Err(format!(
+                "{component}: tls.cert_file and tls.key_file must be set \
+                 together"
+            )
+            .into());
+        }
+        if !tls_url {
+            return Err(format!(
+                "{component}: a tls block is set, but the URL does not select \
+                 TLS; use a TLS scheme (for example https://)"
+            )
+            .into());
+        }
+    }
+    let skip = tls.is_some_and(|t| t.insecure_skip_verify);
+    metrics::gauge!("deltaforge_tls_verify_disabled", "component" => component.to_string())
+        .set(if skip { 1.0 } else { 0.0 });
+    if skip {
+        tracing::warn!(
+            component,
+            "TLS certificate verification is off (tls.insecure_skip_verify)"
+        );
+    }
+    if !tls_url && !is_loopback(url) {
+        tracing::warn!(
+            component,
+            "plaintext connection to a host that is not loopback"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        None => false,
+    }
 }
 
 /// `verify-ca`: the chain is verified, a name mismatch accepted.
@@ -456,6 +671,33 @@ pub fn describe(e: &(dyn std::error::Error + 'static)) -> String {
     out
 }
 
+/// When the error chain of `e` holds a TLS failure (an untrusted or
+/// expired certificate, a host name mismatch, a refused client
+/// certificate, a failed handshake), the chain described. A TLS failure is
+/// not temporary: a client stops on it at once and does not retry.
+pub fn tls_failure(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(err) = cur {
+        if let Some(tls) = err.downcast_ref::<rustls::Error>() {
+            let all = describe(e);
+            let tls = tls.to_string();
+            return Some(if all.contains(&tls) {
+                all
+            } else {
+                format!("{all}: {tls}")
+            });
+        }
+        // `io::Error::source` skips the error it wraps: follow that error.
+        cur = match err.downcast_ref::<io::Error>() {
+            Some(io) => io
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static)),
+            None => err.source(),
+        };
+    }
+    None
+}
+
 /// Install this crate's crypto provider (ring) as the process default, for
 /// TLS clients that build their configuration with the default provider
 /// (`mysql_async`). Several providers are compiled into the binary, and
@@ -567,5 +809,117 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("not an RSA key"), "{e}");
+    }
+
+    fn ca_pem() -> String {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p =
+            rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.self_signed(&key).unwrap().pem()
+    }
+
+    #[test]
+    fn without_a_ca_setting_the_public_system_and_process_roots_are_trusted() {
+        let public = webpki_roots::TLS_SERVER_ROOTS.len();
+        let system =
+            CertificateDer::from_pem_slice(ca_pem().as_bytes()).unwrap();
+        let process = write("process-ca.pem", &ca_pem());
+        let roots = root_store_with(None, Some(&process), &[system]).unwrap();
+        assert_eq!(roots.len(), public + 2);
+    }
+
+    #[test]
+    fn a_ca_setting_replaces_every_default_root() {
+        let own = write("own-ca.pem", &ca_pem());
+        let process = write("process-ca2.pem", &ca_pem());
+        let system =
+            CertificateDer::from_pem_slice(ca_pem().as_bytes()).unwrap();
+        let roots =
+            root_store_with(Some(&own), Some(&process), &[system]).unwrap();
+        assert_eq!(roots.len(), 1);
+    }
+
+    #[test]
+    fn a_process_ca_file_without_a_certificate_is_refused() {
+        let bad = write("empty-ca.pem", "not a certificate\n");
+        let e = set_default_ca_file(&bad).unwrap_err().to_string();
+        assert!(
+            e.contains("--tls-ca-file") && e.contains("no certificate"),
+            "{e}"
+        );
+        assert!(default_ca_file().is_none());
+    }
+
+    #[test]
+    fn a_tls_block_with_an_http_url_is_refused() {
+        let tls = TlsCfg {
+            insecure_skip_verify: true,
+            ..Default::default()
+        };
+        let e = http_client_config("sink s", "http://db:8123", Some(&tls))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("sink s") && e.contains("does not select TLS"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_client_certificate_without_its_key_is_refused() {
+        let tls = TlsCfg {
+            cert_file: Some("c.pem".into()),
+            ..Default::default()
+        };
+        let e = http_client_config("sink s", "https://db", Some(&tls))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("must be set together"), "{e}");
+    }
+
+    #[test]
+    fn the_tls_block_refuses_unknown_settings() {
+        let e = serde_json::from_str::<TlsCfg>(r#"{"enabled": true}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("unknown field `enabled`"), "{e}");
+    }
+
+    #[test]
+    fn loopback_hosts_are_known() {
+        assert!(is_loopback("http://localhost:9200"));
+        assert!(is_loopback("http://127.0.0.1:9200"));
+        assert!(is_loopback("http://[::1]:9200"));
+        assert!(!is_loopback("http://es.internal:9200"));
+    }
+
+    #[test]
+    fn the_bundle_holds_the_system_roots_and_the_process_ca() {
+        let system =
+            CertificateDer::from_pem_slice(ca_pem().as_bytes()).unwrap();
+        let process = write("bundle-ca.pem", &ca_pem());
+        let pem =
+            roots_pem(std::slice::from_ref(&system), Some(&process)).unwrap();
+        let certs: Vec<_> = CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0], system);
+    }
+
+    #[test]
+    fn a_rustls_error_in_the_chain_is_a_tls_failure() {
+        let tls =
+            rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
+        let io = io::Error::new(io::ErrorKind::InvalidData, tls);
+        let why = tls_failure(&io).unwrap();
+        assert!(
+            why.contains("UnknownIssuer") || why.contains("unknown issuer"),
+            "{why}"
+        );
+        let refused =
+            io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
+        assert!(tls_failure(&refused).is_none());
     }
 }

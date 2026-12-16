@@ -1462,6 +1462,7 @@ mod tests {
                     projected_volume_root: None,
                 },
                 allow_insecure_http: false,
+                tls: None,
                 connect_timeout_ms: None,
                 request_timeout_ms: None,
                 renew_safety_margin_ms: None,

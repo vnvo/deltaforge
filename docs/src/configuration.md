@@ -525,6 +525,62 @@ sinks:
 
 ---
 
+## TLS
+
+This section applies to the HTTP, ClickHouse and Elasticsearch sinks, the
+Schema Registry and Vault. For the sources, the state store and Kafka, see
+their own pages.
+
+The URL scheme selects TLS:
+
+- `https://` uses TLS.
+- `http://` uses plaintext.
+
+A `tls` block sets how TLS works. It does not turn TLS on or off.
+
+```yaml
+tls:
+  ca_file: /etc/deltaforge/tls/ca.pem        # trust only these CAs
+  cert_file: /etc/deltaforge/tls/client.pem  # client certificate (with key_file)
+  key_file: /etc/deltaforge/tls/client.key
+  insecure_skip_verify: false                # for tests only
+```
+
+| Field | Default | Description |
+|---|---|---|
+| `ca_file` | none | PEM file with the CA certificates to trust. When you set it, DeltaForge trusts only these CAs. |
+| `cert_file` | none | PEM file with the client certificate chain. Set it together with `key_file`. |
+| `key_file` | none | PEM file with the client private key. Set it together with `cert_file`. |
+| `insecure_skip_verify` | `false` | Do not verify the server certificate. Use it for tests only. |
+
+Trusted CAs without `ca_file`:
+
+1. The public CA list that is built into DeltaForge.
+2. The system CA store. DeltaForge reads `SSL_CERT_FILE` and `SSL_CERT_DIR` when they are set.
+3. The process CA file, when you set `--tls-ca-file` (or `DELTAFORGE_TLS_CA_FILE`).
+
+Use `--tls-ca-file` for a company CA. Then you set the CA one time, and every
+connection without its own CA setting trusts it. This includes the sources and
+the state store. Kafka gets one PEM bundle with the system CAs and the process
+CA file.
+
+DeltaForge reads the certificate files at startup and again at each new
+connection. Thus a replaced file applies to the next connection, without a
+restart.
+
+Rules:
+
+- A `tls` block with an `http://` URL stops the pipeline at startup.
+- `cert_file` without `key_file`, or `key_file` without `cert_file`, stops the pipeline at startup.
+- A missing or bad certificate file stops the pipeline at startup.
+- An unknown field in the `tls` block stops the pipeline at startup. The old `tls.enabled` field is removed.
+- A TLS failure (untrusted certificate, wrong host name, refused client certificate) stops the sink at once with the cause. DeltaForge does not retry it.
+
+Warnings:
+
+- When `insecure_skip_verify` is `true`, DeltaForge logs a warning at each start. The gauge `deltaforge_tls_verify_disabled{component}` is `1`.
+- For an `http://` URL to a host that is not loopback, DeltaForge logs a warning.
+
 ## Batching
 
 <table>

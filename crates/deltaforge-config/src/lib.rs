@@ -363,6 +363,10 @@ pub struct VaultRotationCfg {
     /// Permit `http://` for a dev/test Vault. Off by default.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// TLS settings of the Vault connection (CA, client certificate).
+    /// Boxed: it is rarely set, and the rotation trigger enum stays small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<Box<df_tls::TlsCfg>>,
     /// Connection timeout (ms). Defaults applied by the provider when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u64>,

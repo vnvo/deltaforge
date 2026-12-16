@@ -649,6 +649,28 @@ fn kafka_security_settings_are_classified() {
 }
 
 #[test]
+fn tls_settings_are_operational() {
+    let avro = edited(MYSQL, |v| {
+        sink(v, "h")["encoding"] = serde_json::json!({
+            "type": "avro",
+            "schema_registry_url": "https://sr.example",
+        });
+    });
+    let tls = serde_json::json!({
+        "ca_file": "/tls/ca.pem",
+        "cert_file": "/tls/c.pem",
+        "key_file": "/tls/c.key",
+    });
+    let changed = edited(&avro, |v| {
+        sink(v, "h")["tls"] = tls.clone();
+        sink(v, "h")["encoding"]["schema_registry_tls"] = tls.clone();
+        sink(v, "c")["tls"] = tls.clone();
+        sink(v, "e")["tls"] = tls.clone();
+    });
+    assert!(diff(&bind(&avro), &bind(&changed)).is_empty());
+}
+
+#[test]
 fn unclassified_names_and_ambiguous_secrets_are_rejected() {
     let cases: Vec<(&str, Edit)> = vec![
         (

@@ -2353,6 +2353,7 @@ fn ddl_encoder(url: &str) -> AvroEncoder {
         None,
         None,
         Some(Arc::new(VersionedOrders::new())),
+        None,
     )
     .unwrap()
 }
@@ -3032,6 +3033,7 @@ async fn a_changed_type_mapping_never_reuses_the_cached_schema() {
         None,
         None,
         Some(provider.clone()),
+        None,
     )
     .unwrap();
     // `b` is a BIGINT UNSIGNED value.

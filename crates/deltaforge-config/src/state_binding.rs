@@ -176,6 +176,7 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.*.encoding.password", Credential),
     ("sinks.*.encoding.username_ref", Credential),
     ("sinks.*.encoding.password_ref", Credential),
+    ("sinks.*.encoding.schema_registry_tls", Operational),
     ("sinks.*.json_wide_integers", Recorded),
     ("sinks.*.send_timeout_secs", Operational),
     ("sinks.*.batch_timeout_secs", Operational),

@@ -20,9 +20,10 @@ async fn subjects(strategy: SubjectStrategy, ddl_schema: bool) -> Vec<String> {
     let (url, seen) = registry();
     let provider: Option<Arc<dyn SourceSchemaProvider>> =
         ddl_schema.then(|| Arc::new(Provider { extra: 0 }) as _);
-    let encoder =
-        AvroEncoder::with_source_schemas(&url, strategy, None, None, provider)
-            .unwrap();
+    let encoder = AvroEncoder::with_source_schemas(
+        &url, strategy, None, None, provider, None,
+    )
+    .unwrap();
     let envelope = EnvelopeType::Native.build();
     for table in ["orders", "users"] {
         let e = event(table, ddl_schema);

@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+df-tls = { path = "../df-tls" }
 anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true

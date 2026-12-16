@@ -421,6 +421,7 @@ fn main() {
             None,
             None,
             Some(Arc::new(provider)),
+            None,
         )
         .unwrap();
         for shape in avro {

@@ -105,6 +105,7 @@ fn make_http_cfg(id: &str, url: &str) -> HttpSinkCfg {
         method: "POST".into(),
         headers: HashMap::new(),
         secret_refs: Default::default(),
+        tls: None,
         batch_mode: false,
         envelope: EnvelopeCfg::Native,
         encoding: EncodingCfg::Json,

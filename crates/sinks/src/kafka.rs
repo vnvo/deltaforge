@@ -212,13 +212,16 @@ const MAX_ENCODE_WORKERS: usize = 64;
 const DEFAULT_AVRO_LINGER_MS: &str = "1";
 
 /// The security settings that apply unless `client_conf` (or a secret
-/// reference) sets them: TLS (`ssl`), and the system's trusted CA
-/// certificates (`probe`: the built-in OpenSSL does not know the system's
-/// CA paths). Plaintext is only the operator's explicit choice.
+/// reference) sets them: TLS (`ssl`), and the trusted CA certificates. The
+/// CAs are the system's (`probe`: the built-in OpenSSL does not know the
+/// system's CA paths), or `roots_pem` (the system roots and the process CA
+/// file, [`df_tls::default_roots_pem`]) when it is set. Plaintext is only
+/// the operator's explicit choice.
 fn security_defaults(
     conf: &std::collections::HashMap<String, String>,
     creds: &crate::ResolvedSinkCreds,
-) -> Vec<(&'static str, &'static str)> {
+    roots_pem: Option<&str>,
+) -> Vec<(&'static str, String)> {
     let set =
         |k: &str| conf.contains_key(k) || creds.iter().any(|(c, _)| c == k);
     let mut out = Vec::new();
@@ -234,7 +237,7 @@ fn security_defaults(
     let protocol = match explicit {
         Some(p) => p.to_ascii_lowercase(),
         None => {
-            out.push(("security.protocol", "ssl"));
+            out.push(("security.protocol", "ssl".to_string()));
             "ssl".to_string()
         }
     };
@@ -244,7 +247,10 @@ fn security_defaults(
         && !set("ssl.ca.pem")
         && !set("ssl.ca.certificate.stores")
     {
-        out.push(("ssl.ca.location", "probe"));
+        out.push(match roots_pem {
+            Some(pem) => ("ssl.ca.pem", pem.to_string()),
+            None => ("ssl.ca.location", "probe".to_string()),
+        });
     }
     out
 }
@@ -405,7 +411,11 @@ impl KafkaSink {
             .set("bootstrap.servers", &cfg.brokers)
             .set("client.id", format!("deltaforge-{}", cfg.id))
             .set("socket.keepalive.enable", "true");
-        for (k, v) in security_defaults(&cfg.client_conf, creds) {
+        let roots_pem = df_tls::default_roots_pem()
+            .map_err(|e| anyhow::anyhow!("kafka sink {}: {e}", cfg.id))?;
+        for (k, v) in
+            security_defaults(&cfg.client_conf, creds, roots_pem.as_deref())
+        {
             client_cfg.set(k, v);
         }
         let mut client_base = client_cfg.clone();
@@ -507,6 +517,7 @@ impl KafkaSink {
             ref username,
             ref password,
             schema_cache_bytes,
+            ref schema_registry_tls,
             ..
         } = cfg.encoding
         {
@@ -526,6 +537,7 @@ impl KafkaSink {
                     creds.schema_registry_username().or(username.as_deref()),
                     creds.schema_registry_password().or(password.as_deref()),
                     source_schemas,
+                    schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
                 .with_schema_cache(
@@ -2133,32 +2145,58 @@ mod tests {
             .collect()
     }
 
+    fn defaults(
+        c: &std::collections::HashMap<String, String>,
+        creds: &crate::ResolvedSinkCreds,
+        roots_pem: Option<&str>,
+    ) -> Vec<(String, String)> {
+        security_defaults(c, creds, roots_pem)
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    }
+
+    fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
     #[test]
     fn tls_with_system_roots_is_the_default() {
         let none = crate::ResolvedSinkCreds::default();
         assert_eq!(
-            security_defaults(&conf(&[]), &none),
-            [("security.protocol", "ssl"), ("ssl.ca.location", "probe")]
+            defaults(&conf(&[]), &none, None),
+            pairs(&[
+                ("security.protocol", "ssl"),
+                ("ssl.ca.location", "probe")
+            ])
         );
         assert_eq!(
-            security_defaults(
-                &conf(&[("security.protocol", "SASL_SSL")]),
-                &none
-            ),
-            [("ssl.ca.location", "probe")]
+            defaults(&conf(&[("security.protocol", "SASL_SSL")]), &none, None),
+            pairs(&[("ssl.ca.location", "probe")])
         );
         for ca in ["ssl.ca.location", "ssl.ca.pem", "ssl.ca.certificate.stores"]
         {
             assert_eq!(
-                security_defaults(&conf(&[(ca, "x")]), &none),
-                [("security.protocol", "ssl")]
+                defaults(&conf(&[(ca, "x")]), &none, Some("bundle")),
+                pairs(&[("security.protocol", "ssl")])
             );
         }
         let mut creds = crate::ResolvedSinkCreds::default();
         creds.insert("ssl.ca.pem", "pem".to_string().into());
         assert_eq!(
-            security_defaults(&conf(&[]), &creds),
-            [("security.protocol", "ssl")]
+            defaults(&conf(&[]), &creds, None),
+            pairs(&[("security.protocol", "ssl")])
+        );
+    }
+
+    #[test]
+    fn the_process_ca_bundle_replaces_the_probe() {
+        let none = crate::ResolvedSinkCreds::default();
+        assert_eq!(
+            defaults(&conf(&[]), &none, Some("bundle")),
+            pairs(&[("security.protocol", "ssl"), ("ssl.ca.pem", "bundle")])
         );
     }
 
@@ -2167,7 +2205,7 @@ mod tests {
         let none = crate::ResolvedSinkCreds::default();
         for p in ["plaintext", "SASL_PLAINTEXT"] {
             assert!(
-                security_defaults(&conf(&[("security.protocol", p)]), &none)
+                defaults(&conf(&[("security.protocol", p)]), &none, Some("b"))
                     .is_empty()
             );
         }

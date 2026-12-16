@@ -13,10 +13,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 webpki-roots = "1"
+rustls-native-certs = "0.8"
+serde = { workspace = true }
+base64 = { workspace = true }
+tracing = { workspace = true }
+metrics = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 rcgen = "0.13"
+serde_json = "1"
 testcontainers = "0.25"
 gate-ownership = { path = "../gate-ownership" }
 # The state store pool over TLS (a dev-only cycle: storage depends on this).

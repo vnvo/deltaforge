@@ -97,6 +97,12 @@ struct Args {
     /// Without it the recovery admin listener does not start.
     #[arg(long)]
     admin_token_file: Option<std::path::PathBuf>,
+    /// PEM file with CA certificates to trust on every TLS connection that
+    /// has no CA setting of its own (sources, state store, sinks, schema
+    /// registry, Vault), in addition to the public and system roots. Read
+    /// at startup and at every connect.
+    #[arg(long, global = true, env = "DELTAFORGE_TLS_CA_FILE")]
+    tls_ca_file: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -302,6 +308,10 @@ enum GateAction {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    // The process CA file, before any TLS connection.
+    if let Some(ca) = &args.tls_ca_file {
+        df_tls::set_default_ca_file(ca).map_err(|e| anyhow::anyhow!(e))?;
+    }
     // The process-wide snapshot connection cap, before any pipeline starts.
     sources::snapshot_permits::configure(args.max_snapshot_connections)
         .map_err(|e| anyhow::anyhow!(e))?;

@@ -77,7 +77,7 @@ DeltaForge connects to Kafka with TLS and verifies the broker certificate and ho
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `security.protocol` | `ssl` | `ssl`, `sasl_ssl`, `plaintext` or `sasl_plaintext`. DeltaForge uses plaintext only when you set it. |
-| `ssl.ca.location` / `ssl.ca.pem` | system CAs | The CA certificates that DeltaForge trusts. If you do not set one, DeltaForge uses the trusted CAs of the system (`probe`). |
+| `ssl.ca.location` / `ssl.ca.pem` | system CAs | The CA certificates that DeltaForge trusts. If you do not set one, DeltaForge uses the trusted CAs of the system (`probe`). With `--tls-ca-file`, DeltaForge sets `ssl.ca.pem` to one bundle of the system CAs and that file ([TLS](../configuration.md#tls)). |
 | `ssl.certificate.location` / `ssl.certificate.pem` | none | The client certificate, for brokers that require one. |
 | `ssl.key.location` / `ssl.key.pem` | none | The client private key. Put `ssl.key.pem` and `ssl.key.password` in `secret_refs`. |
 | `ssl.endpoint.identification.algorithm` | `https` | The host name check. `none` turns it off: the connection is encrypted, but DeltaForge does not verify the broker name. |
