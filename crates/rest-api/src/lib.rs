@@ -226,6 +226,7 @@ mod tests {
                     }),
                     processors: vec![],
                     sinks: vec![SinkCfg::Redis(RedisSinkCfg {
+                        tls: None,
                         id: "redis".to_string(),
                         uri: "redis://localhost".to_string(),
                         uri_secret: None,

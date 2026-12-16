@@ -66,6 +66,7 @@ sinks:
 | `send_timeout_secs` | int | `5` | Publish timeout |
 | `batch_timeout_secs` | int | `30` | Batch timeout |
 | `connect_timeout_secs` | int | `10` | Connection timeout |
+| `tls` | object | none | CA file, client certificate and key for a `tls://` URL. See [TLS](../configuration.md#tls). |
 
 </td>
 </tr>
@@ -84,6 +85,22 @@ password: ${NATS_PASSWORD}
 # Token
 token: ${NATS_TOKEN}
 ```
+
+### TLS
+
+Use `tls://` URLs. In a URL list, every URL must use `tls://`, or none. Add a
+`tls` block for a private CA or a client certificate:
+
+```yaml
+url: tls://nats-1.internal:4222,tls://nats-2.internal:4222
+tls:
+  ca_file: /etc/deltaforge/tls/nats-ca.pem
+  cert_file: /etc/deltaforge/tls/client.pem   # when NATS verifies clients
+  key_file: /etc/deltaforge/tls/client.key
+```
+
+Without `ca_file`, DeltaForge trusts the public CA list, the system CA store
+and the `--tls-ca-file` file.
 
 ## Deduplication
 
@@ -241,7 +258,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 | **Message too large** | `message size exceeds maximum` | Fails message permanently | Increase `max_payload` or filter large events |
 | **Cluster partition** | Intermittent failures | Retries with backoff | Restore network; wait for quorum |
 | **Slow consumer** | Publish backpressure | Slows down; may timeout | Scale consumers; increase buffer |
-| **TLS errors** | Handshake failures | Fails fast | Fix certificates |
+| **TLS failure** | Untrusted certificate, wrong host name, refused client certificate | Stops the sink at once with the cause, no retry | Fix the certificates or the `tls` block |
 
 ### Failure scenarios and data guarantees
 

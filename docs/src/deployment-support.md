@@ -34,7 +34,7 @@ Known boundaries with an operator control, detailed below and in [Known limitati
 
 - At-least-once delivery: consumers dedup on the event `id`.
 - No automatic restart: a pipeline that stops fail-closed stays stopped until an operator restarts it.
-- No transport encryption to Redis sinks or on the REST API and metrics: accepted for this beta **only on trusted, isolated networks**. The REST API and metrics are unauthenticated ([Network and TLS](#network-and-tls)).
+- No transport encryption on the REST API and metrics: accepted for this beta **only on trusted, isolated networks**. The REST API and metrics are unauthenticated ([Network and TLS](#network-and-tls)).
 - Preflight does not cover every startup requirement ([Deployment preflight](#deployment-preflight)).
 - MySQL replay across an unprovable DDL stops fail-closed.
 - SQLite backup needs the WAL-safe procedure.
@@ -62,7 +62,7 @@ recorded field is refused before anything is claimed or written. See
 
 ### Unqualified deployments
 
-**Not suitable** for this release: any deployment that requires transport encryption to Redis, or an authenticated REST API.
+**Not suitable** for this release: any deployment that requires an encrypted or authenticated REST API or metrics endpoint.
 
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
@@ -219,7 +219,7 @@ DeltaForge resolves credentials from typed secret references and never stores re
 
 ## Network and TLS
 
-Plan the network on the basis that **DeltaForge's Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**. Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default.
+Plan the network on the basis that **DeltaForge's own HTTP endpoints (REST API and metrics) are not encrypted and not authenticated in this release**. This is accepted for this beta only on **trusted, isolated networks**. Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default. The other sinks use TLS when the URL selects it.
 
 - **PostgreSQL connections are encrypted and verified by default.** Every PostgreSQL source connection, the replication stream included, and the PostgreSQL state store use TLS with `sslmode=verify-full` unless the DSN says otherwise; `prefer` and `allow` are refused. See [PostgreSQL TLS](sources/postgres.md#tls).
 - **A company CA**: set `--tls-ca-file` (or `DELTAFORGE_TLS_CA_FILE`) one time. Every connection without its own CA setting then trusts it, together with the public CAs and the system CA store. See [TLS](configuration.md#tls).
@@ -229,10 +229,10 @@ Plan the network on the basis that **DeltaForge's Redis sink connections and its
 - **Recovery admin listener**: `deltaforge recover` uses a separate listener (`--admin-addr`, default `127.0.0.1:9091`, loopback only) that starts only when `--admin-token-file` is given and requires that bearer token.
 - **Sink TLS in this build:**
   - **Kafka: TLS with verification by default.** The default `security.protocol` is `ssl`. DeltaForge uses plaintext only when you set `plaintext` or `sasl_plaintext`. SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (with OIDC) are available. Kerberos (`GSSAPI`) is not available. A TLS or SASL failure stops the sink with the cause. See [Kafka TLS and authentication](sinks/kafka.md#tls-and-authentication).
-  - **Redis: no TLS.** `rediss://` URLs fail.
+  - **Redis**: `rediss://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [Redis TLS](sinks/redis.md#tls).
   - **HTTP, ClickHouse and Elasticsearch, the Schema Registry and Vault**: `https://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [TLS](configuration.md#tls).
   - **S3**: `https://` with the public CA list.
-  - **NATS**: credentials-file, user and password, or token authentication; no CA or client-certificate option is exposed, and TLS to NATS is not validated in this release.
+  - **NATS**: `tls://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. Credentials-file, user and password, or token authentication. See [NATS TLS](sinks/nats.md#tls).
 
 ## State and backup requirements
 
@@ -273,8 +273,8 @@ These are documented in full on [Guarantees & Correctness](guarantees.md); the s
 Not part of the supported deployment envelope (do not rely on these):
 
 - Multi-instance HA for a single source (no cluster-wide ownership lock/lease yet).
-- TLS to Redis sinks, and Kafka Kerberos (`GSSAPI`).
-- Any deployment that requires transport encryption.
+- Kafka Kerberos (`GSSAPI`).
+- TLS on the REST API and the metrics endpoint.
 - Authenticated REST API or metrics endpoint (use network controls).
 - Live/dynamic credential rotation as a supported contract (treat rotation as restart-required; dynamic Vault DB credentials are not live).
 - End-to-end exactly-once delivery to sinks other than Kafka, deterministic snapshot+replay rebuild, and any feature marked planned on the [Roadmap](roadmap.md).

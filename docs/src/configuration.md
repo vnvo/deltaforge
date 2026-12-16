@@ -527,14 +527,17 @@ sinks:
 
 ## TLS
 
-This section applies to the HTTP, ClickHouse and Elasticsearch sinks, the
-Schema Registry and Vault. For the sources, the state store and Kafka, see
-their own pages.
+This section applies to the HTTP, ClickHouse, Elasticsearch, Redis and NATS
+sinks, the Schema Registry and Vault. For the sources, the state store and
+Kafka, see their own pages.
 
 The URL scheme selects TLS:
 
-- `https://` uses TLS.
-- `http://` uses plaintext.
+| Client | TLS | Plaintext |
+|---|---|---|
+| HTTP, ClickHouse, Elasticsearch, Schema Registry, Vault | `https://` | `http://` |
+| Redis | `rediss://` or `valkeys://` | `redis://` or `valkey://` |
+| NATS | `tls://` | `nats://` |
 
 A `tls` block sets how TLS works. It does not turn TLS on or off.
 
@@ -570,7 +573,9 @@ restart.
 
 Rules:
 
-- A `tls` block with an `http://` URL stops the pipeline at startup.
+- A `tls` block with a plaintext URL stops the pipeline at startup.
+- A NATS URL list with `tls://` and `nats://` URLs together stops the pipeline at startup.
+- The Redis URL fragment `#insecure` stops the pipeline at startup. Use `tls.insecure_skip_verify`.
 - `cert_file` without `key_file`, or `key_file` without `cert_file`, stops the pipeline at startup.
 - A missing or bad certificate file stops the pipeline at startup.
 - An unknown field in the `tls` block stops the pipeline at startup. The old `tls.enabled` field is removed.
@@ -579,7 +584,10 @@ Rules:
 Warnings:
 
 - When `insecure_skip_verify` is `true`, DeltaForge logs a warning at each start. The gauge `deltaforge_tls_verify_disabled{component}` is `1`.
-- For an `http://` URL to a host that is not loopback, DeltaForge logs a warning.
+- For a plaintext URL to a host that is not loopback, DeltaForge logs a warning.
+
+A NATS server can ask for TLS on a `nats://` URL. Then DeltaForge uses TLS with
+the trusted CAs above. Use `tls://` to make TLS necessary.
 
 ## Batching
 

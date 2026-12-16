@@ -147,6 +147,7 @@ impl NatsSink {
             password: effective("password", &cfg.password),
             token: effective("token", &cfg.token),
         };
+        check_tls(cfg)?;
         // Extract timeouts from config or use defaults
         let send_timeout = cfg
             .send_timeout_secs
@@ -465,7 +466,7 @@ impl NatsSink {
                     debug!(attempt, "attempting nats connection");
                     connect_nats(&cfg, &auth)
                         .await
-                        .map_err(|e| NatsRetryError::Connect(e.to_string()))
+                        .map_err(|e| NatsRetryError::classify(&e))
                 }
             },
             |e| e.is_retryable(),
@@ -506,6 +507,11 @@ impl NatsSink {
                         details: format!("connection timeout: {}", action)
                             .into(),
                     },
+                    RetryOutcome::Failed(e @ NatsRetryError::Tls(_)) => {
+                        SinkError::Fatal {
+                            details: format!("nats {e}").into(),
+                        }
+                    }
                     RetryOutcome::Failed(e) => SinkError::Connect {
                         details: format!("permanent failure: {}", e).into(),
                     },
@@ -558,7 +564,14 @@ async fn connect_nats(
     cfg: &NatsSinkCfg,
     auth: &NatsAuth,
 ) -> anyhow::Result<ClientState> {
-    let mut options = async_nats::ConnectOptions::new();
+    // The certificate files are read again at each connect. The config
+    // also serves a server that asks for TLS on a `nats://` URL.
+    let tls = cfg.tls.clone().unwrap_or_default();
+    let config = df_tls::client_config_for(&tls.client_tls())
+        .map_err(|e| anyhow::anyhow!("tls: {e}"))?;
+    let mut options = async_nats::ConnectOptions::new()
+        .tls_client_config(config)
+        .require_tls(nats_urls_select_tls(&cfg.url)?);
 
     // Apply credentials if provided
     if let Some(ref creds_file) = cfg.credentials_file {
@@ -645,7 +658,7 @@ impl Sink for NatsSink {
                     let jetstream = self
                         .get_client()
                         .await
-                        .map_err(|e| NatsRetryError::Connect(e.to_string()))?;
+                        .map_err(NatsRetryError::from_connect)?;
 
                     match self
                         .publish_single(&jetstream, subject, payload, headers)
@@ -763,7 +776,7 @@ impl Sink for NatsSink {
                     let jetstream = self
                         .get_client()
                         .await
-                        .map_err(|e| NatsRetryError::Connect(e.to_string()))?;
+                        .map_err(NatsRetryError::from_connect)?;
 
                     // Publish all messages concurrently (always with headers
                     // since Nats-Msg-Id is always set for dedup).
@@ -855,11 +868,17 @@ enum NatsRetryError {
     Publish(String),
     /// Operation timed out.
     Timeout,
+    /// The TLS handshake failed: not retried.
+    Tls(String),
+    /// A connect step already stopped the sink: not retried.
+    Fatal(String),
 }
 
 impl std::fmt::Display for NatsRetryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Tls(msg) => write!(f, "TLS failure: {msg}"),
+            Self::Fatal(msg) => f.write_str(msg),
             Self::Connect(msg) => write!(f, "connection error: {}", msg),
             Self::Publish(msg) => write!(f, "publish error: {}", msg),
             Self::Timeout => write!(f, "operation timed out"),
@@ -877,8 +896,63 @@ impl NatsRetryError {
             Self::Publish(msg) => !is_permanent_failure(msg),
             // Timeouts are always retryable
             Self::Timeout => true,
+            Self::Tls(_) | Self::Fatal(_) => false,
         }
     }
+
+    /// The error of a connect step inside a send: a fatal connect error
+    /// stays fatal.
+    fn from_connect(e: SinkError) -> Self {
+        match e {
+            SinkError::Fatal { details } => Self::Fatal(details.into_owned()),
+            e => Self::Connect(e.to_string()),
+        }
+    }
+
+    /// A TLS failure, or else a connect error.
+    fn classify(e: &anyhow::Error) -> Self {
+        match df_tls::tls_failure(e.as_ref()) {
+            Some(why) => Self::Tls(why),
+            None => Self::Connect(format!("{e:#}")),
+        }
+    }
+}
+
+/// Whether the NATS URL list selects TLS: every URL uses `tls://` (or
+/// `wss://`), or none does. A mixed list is refused.
+fn nats_urls_select_tls(urls: &str) -> anyhow::Result<bool> {
+    let mut tls = None;
+    for url in urls.split(',').map(str::trim).filter(|u| !u.is_empty()) {
+        let scheme = url
+            .split_once("://")
+            .map(|(s, _)| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let this = scheme == "tls" || scheme == "wss";
+        if *tls.get_or_insert(this) != this {
+            anyhow::bail!(
+                "every URL in the NATS list must select TLS (tls://) or \
+                 none must"
+            );
+        }
+    }
+    Ok(tls.unwrap_or(false))
+}
+
+/// The startup checks of the URL list and the `tls` block: a
+/// contradiction or a bad certificate file stops the sink.
+fn check_tls(cfg: &NatsSinkCfg) -> anyhow::Result<()> {
+    let component = format!("sink {}", cfg.id);
+    let tls_url = nats_urls_select_tls(&cfg.url)
+        .map_err(|e| anyhow::anyhow!("{component}: {e}"))?;
+    for url in cfg.url.split(',').map(str::trim).filter(|u| !u.is_empty()) {
+        df_tls::check_transport(&component, url, tls_url, cfg.tls.as_ref())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    df_tls::client_config_for(
+        &cfg.tls.clone().unwrap_or_default().client_tls(),
+    )
+    .map_err(|e| anyhow::anyhow!("{component}: tls: {e}"))?;
+    Ok(())
 }
 
 /// Check if an error message indicates a permanent (non-retryable) failure.
@@ -931,6 +1005,14 @@ fn outcome_to_sink_error(outcome: RetryOutcome<NatsRetryError>) -> SinkError {
                 attempts, last_error
             )
             .into(),
+        },
+        RetryOutcome::Failed(NatsRetryError::Fatal(details)) => {
+            SinkError::Fatal {
+                details: details.into(),
+            }
+        }
+        RetryOutcome::Failed(e @ NatsRetryError::Tls(_)) => SinkError::Fatal {
+            details: format!("nats {e}").into(),
         },
         RetryOutcome::Failed(e) => SinkError::Connect {
             details: e.to_string().into(),

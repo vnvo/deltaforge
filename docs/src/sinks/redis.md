@@ -58,10 +58,27 @@ sinks:
 | `uri` | string | — | Redis connection URI |
 | `stream` | string | — | Redis stream key |
 | `required` | bool | `true` | Gates checkpoints |
+| `tls` | object | none | CA file, client certificate and key for a `rediss://` URL. See [TLS](../configuration.md#tls). |
 
 </td>
 </tr>
 </table>
+
+### TLS
+
+Use a `rediss://` URL. Add a `tls` block for a private CA or a client
+certificate:
+
+```yaml
+uri: rediss://redis.internal:6380/0
+tls:
+  ca_file: /etc/deltaforge/tls/redis-ca.pem
+  cert_file: /etc/deltaforge/tls/client.pem   # when Redis requires a client certificate
+  key_file: /etc/deltaforge/tls/client.key
+```
+
+Without `ca_file`, DeltaForge trusts the public CA list, the system CA store
+and the `--tls-ca-file` file. The `#insecure` URL fragment is not supported.
 
 ## Idempotency
 
@@ -208,6 +225,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 |---------|----------|---------------------|------------|
 | **Server unavailable** | Connection refused | Retries with backoff; blocks checkpoint | Restore Redis; check network |
 | **Authentication failure** | `NOAUTH` / `WRONGPASS` | Fails fast, no retry | Fix auth details in URI |
+| **TLS failure** | Untrusted certificate, wrong host name, refused client certificate | Stops the sink at once with the cause, no retry | Fix the certificates or the `tls` block |
 | **OOM (Out of Memory)** | `OOM command not allowed` | Fails batch; retries | Increase `maxmemory`; enable eviction or trim streams |
 | **Stream doesn't exist** | Auto-created by XADD | No failure | N/A (XADD creates stream) |
 | **Connection timeout** | Command hangs | Timeout after configured duration | Check network; increase timeout |

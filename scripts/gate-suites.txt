@@ -48,6 +48,7 @@ parallel   sinks/lib-s3-server              -p sinks --lib -- --include-ignored 
 parallel   sinks/kafka_exactly_once         -p sinks --test kafka_exactly_once
 parallel   sinks/kafka_tls_e2e              -p sinks --test kafka_tls_e2e
 parallel   sinks/http_tls_e2e               -p sinks --test http_tls_e2e
+parallel   sinks/redis_nats_tls_e2e         -p sinks --test redis_nats_tls_e2e
 # The durable_v2 sink's live matrix (publish/recover, fencing, rollup fallback,
 # GC, orphan reconciliation) against the same pinned server.
 parallel   sinks/lib-s3-server-it           -p sinks --lib -- --include-ignored --test-threads=1 s3_server_it

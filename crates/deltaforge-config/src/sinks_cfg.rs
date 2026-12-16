@@ -891,6 +891,11 @@ pub struct RedisSinkCfg {
     /// are silently ignored by this sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<SinkFilter>,
+
+    /// TLS settings for a `rediss://` URL: CA file, client certificate
+    /// and key, or `insecure_skip_verify`. Refused with a plaintext URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
 }
 
 impl std::fmt::Debug for RedisSinkCfg {
@@ -909,6 +914,7 @@ impl std::fmt::Debug for RedisSinkCfg {
             .field("batch_timeout_secs", &self.batch_timeout_secs)
             .field("connect_timeout_secs", &self.connect_timeout_secs)
             .field("filter", &self.filter)
+            .field("tls", &self.tls)
             .finish()
     }
 }
@@ -1018,6 +1024,11 @@ pub struct NatsSinkCfg {
     /// are silently ignored by this sink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<SinkFilter>,
+
+    /// TLS settings for a `tls://` URL: CA file, client certificate
+    /// and key, or `insecure_skip_verify`. Refused with a plaintext URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
 }
 
 impl std::fmt::Debug for NatsSinkCfg {
@@ -1042,6 +1053,7 @@ impl std::fmt::Debug for NatsSinkCfg {
             .field("password_ref", &self.password_ref)
             .field("token_ref", &self.token_ref)
             .field("filter", &self.filter)
+            .field("tls", &self.tls)
             .finish()
     }
 }
