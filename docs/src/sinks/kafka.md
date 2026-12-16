@@ -64,11 +64,60 @@ sinks:
 | `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (see below) |
 | `progress_topic` | string | `deltaforge.progress` | Compacted topic holding each exactly-once sink's committed position |
 | `encode_workers` | int | `1` | Threads that encode an Avro batch, 1 to 64 (see [Avro encoding threads](#avro-encoding-threads)) |
-| `client_conf` | map | `{}` | librdkafka overrides. This build has no TLS and SASL `PLAIN` only: `security.protocol` `SSL` and `SASL_SSL`, and the mechanisms `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER` and `GSSAPI`, are unavailable; `SASL_PLAINTEXT` with `PLAIN` sends credentials in clear (see [Network and TLS](../deployment-support.md#network-and-tls)) |
+| `client_conf` | map | `{}` | librdkafka settings. The default is TLS with verification (see [TLS and authentication](#tls-and-authentication)) |
 
 </td>
 </tr>
 </table>
+
+## TLS and authentication
+
+DeltaForge connects to Kafka with TLS and verifies the broker certificate and host name by default. The settings are the standard librdkafka keys in `client_conf`. Put passwords and private keys in `secret_refs`, not in `client_conf`.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `security.protocol` | `ssl` | `ssl`, `sasl_ssl`, `plaintext` or `sasl_plaintext`. DeltaForge uses plaintext only when you set it. |
+| `ssl.ca.location` / `ssl.ca.pem` | system CAs | The CA certificates that DeltaForge trusts. If you do not set one, DeltaForge uses the trusted CAs of the system (`probe`). |
+| `ssl.certificate.location` / `ssl.certificate.pem` | none | The client certificate, for brokers that require one. |
+| `ssl.key.location` / `ssl.key.pem` | none | The client private key. Put `ssl.key.pem` and `ssl.key.password` in `secret_refs`. |
+| `ssl.endpoint.identification.algorithm` | `https` | The host name check. `none` turns it off: the connection is encrypted, but DeltaForge does not verify the broker name. |
+| `sasl.mechanism` | none | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` or `OAUTHBEARER`. Kerberos (`GSSAPI`) is not available. |
+| `sasl.username` / `sasl.password` | none | `PLAIN` and SCRAM credentials. Put `sasl.password` in `secret_refs`. |
+| `sasl.oauthbearer.method` | `default` | `oidc` gets tokens from `sasl.oauthbearer.token.endpoint.url` with `sasl.oauthbearer.client.id` and `sasl.oauthbearer.client.secret` (client credentials). |
+
+SCRAM over TLS:
+
+```yaml
+client_conf:
+  security.protocol: sasl_ssl
+  sasl.mechanism: SCRAM-SHA-512
+  sasl.username: deltaforge
+  ssl.ca.location: /etc/deltaforge/kafka-ca.pem
+secret_refs:
+  sasl.password: {provider: file, location: /run/secrets/kafka-password}
+```
+
+OAUTHBEARER with an OIDC token endpoint:
+
+```yaml
+client_conf:
+  security.protocol: sasl_ssl
+  sasl.mechanism: OAUTHBEARER
+  sasl.oauthbearer.method: oidc
+  sasl.oauthbearer.token.endpoint.url: https://idp.example.com/oauth2/token
+  sasl.oauthbearer.client.id: deltaforge
+secret_refs:
+  sasl.oauthbearer.client.secret: {provider: env, location: KAFKA_CLIENT_SECRET}
+```
+
+A local broker without TLS:
+
+```yaml
+client_conf:
+  security.protocol: plaintext
+```
+
+If the TLS handshake or the SASL authentication fails, the sink stops with the cause, for example `certificate verify failed` or `invalid credentials`. DeltaForge does not try the connection again. Correct the configuration, then resume the pipeline.
 
 ## Exactly-once delivery (`exactly_once: true`)
 
@@ -281,7 +330,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 |---------|----------|---------------------|------------|
 | **Broker unavailable** | Connection refused, timeout | Retries with backoff; blocks checkpoint | Restore broker; check network |
 | **Topic not found** | `UnknownTopicOrPartition` | Fails batch; retries | Create topic or enable auto-create |
-| **Authentication failure** | `SaslAuthenticationFailed` | Fails fast, no retry | Fix credentials in config |
+| **Authentication failure** | `SaslAuthenticationFailed`, invalid credentials | **Fatal**: the sink stops with the cause, no retry | Correct the credentials |
 | **Authorization failure** | `TopicAuthorizationFailed` | Fails fast, no retry | Grant ACLs for producer |
 | **Message too large** | `MessageSizeTooLarge` | Fails message permanently | Increase `message.max.bytes` or filter large events |
 | **Leader election** | `NotLeaderForPartition` | Automatic retry after metadata refresh | Wait for election; usually transient |
@@ -289,7 +338,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 | **Network partition** | Timeouts, partial failures | Retries; may produce duplicates | Restore network; idempotence prevents dups |
 | **Producer fenced** | `ProducerFenced` error | **Fatal** — pipeline stops immediately | Ensure only one instance per pipeline; restart after resolving |
 | **Transaction timeout** | `transaction.timeout.ms` exceeded | Transaction aborted; batch retried | Increase timeout or reduce batch size |
-| **SSL/TLS errors** | Handshake failures | Fails fast | Fix certificates, verify truststore |
+| **TLS errors** | `certificate verify failed`, handshake failure | **Fatal**: the sink stops with the cause, no retry | Correct the CA, the certificate or the host name |
 
 ### Failure scenarios and data guarantees
 

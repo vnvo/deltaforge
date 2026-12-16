@@ -48,6 +48,7 @@ pub fn render_spec(
     let mut sink = json!({
         "id": "kafka",
         "brokers": d.kafka_brokers,
+        "client_conf": {"security.protocol": "plaintext"},
         "topic": topic(cfg, server),
         "envelope": {"type": "native"},
         "required": true,

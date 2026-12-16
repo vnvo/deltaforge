@@ -254,7 +254,10 @@ async fn run_pipeline(
             progress_topic: None,
             // Short timeout so an outage surfaces as a failed delivery quickly.
             send_timeout_secs: Some(4),
-            client_conf: HashMap::new(),
+            client_conf: HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
             json_wide_integers: Default::default(),

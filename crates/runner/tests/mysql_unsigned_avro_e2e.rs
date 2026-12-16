@@ -266,6 +266,7 @@ async fn pipeline_with(
     let mirror = if mirror {
         format!(
             "\n    - type: kafka\n      config: {{id: json, brokers: \"{}\", \
+             client_conf: {{security.protocol: plaintext}}, \
              topic: {db}_json, envelope: {{type: native}}, required: true}}",
             brokers()
         )
@@ -292,6 +293,7 @@ spec:
       config:
         id: kafka
         brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
         topic: {db}
         envelope: {{type: native}}
         required: true

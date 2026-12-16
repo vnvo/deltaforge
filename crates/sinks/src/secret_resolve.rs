@@ -47,7 +47,11 @@ impl ResolvedSinkCreds {
     pub fn schema_registry_password(&self) -> Option<&str> {
         self.sr_password.as_ref().map(|z| z.as_str())
     }
-    fn insert(&mut self, field: impl Into<String>, value: Zeroizing<String>) {
+    pub(crate) fn insert(
+        &mut self,
+        field: impl Into<String>,
+        value: Zeroizing<String>,
+    ) {
         self.fields.insert(field.into(), value);
     }
 }

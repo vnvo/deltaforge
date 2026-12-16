@@ -796,7 +796,8 @@ pub async fn run(
                         "tables": ["scale_*.*"], "snapshot": {"mode": "never"}}},
                     "processors": [],
                     "sinks": [{"type": "kafka", "config": {
-                        "id": "kafka", "brokers": brokers(), "topic": topic,
+                        "id": "kafka", "brokers": brokers(),
+            "client_conf": {"security.protocol": "plaintext"}, "topic": topic,
                         "envelope": {"type": "native"}, "encoding": "json",
                         "required": true}}],
                 },

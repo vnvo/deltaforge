@@ -2128,10 +2128,12 @@ fn pipeline_spec(
     };
     let sink = match cell.sink {
         Sink::Json => json!({"type": "kafka", "config": {
-            "id": "kafka", "brokers": brokers(), "topic": topic,
+            "id": "kafka", "brokers": brokers(),
+            "client_conf": {"security.protocol": "plaintext"}, "topic": topic,
             "envelope": {"type": "native"}, "encoding": "json", "required": true}}),
         Sink::Avro => json!({"type": "kafka", "config": {
-            "id": "kafka", "brokers": brokers(), "topic": topic,
+            "id": "kafka", "brokers": brokers(),
+            "client_conf": {"security.protocol": "plaintext"}, "topic": topic,
             "envelope": {"type": "native"}, "required": true,
             "encoding": {"type": "avro", "schema_registry_url": sr}}}),
         Sink::Parquet => json!({"type": "s3", "config": {

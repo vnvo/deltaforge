@@ -24,7 +24,7 @@ zmij = "1"
 serde_yaml = "0.9"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 shellexpand = "3"
-rdkafka = { version = "0.38", features = ["tokio"] }
+rdkafka = { version = "0.38", features = ["tokio", "cmake-build", "ssl-vendored", "curl-static"] }
 redis = { version = "0.32", features = ["tokio-comp"] }
 deno_core = "0.357"
 serde_v8 = "0.266"

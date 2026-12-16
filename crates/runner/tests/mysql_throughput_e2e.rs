@@ -343,6 +343,7 @@ async fn spawn_pipeline(
             progress_topic: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([
+                ("security.protocol".to_string(), "plaintext".to_string()),
                 ("linger.ms".to_string(), "0".to_string()),
                 (
                     "queue.buffering.max.messages".to_string(),

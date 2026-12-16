@@ -24,6 +24,8 @@ spec:
       config:
         id: kafka-native
         brokers: "127.0.0.1:9092"
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: orders.native
         envelope:
           type: native
@@ -36,6 +38,8 @@ spec:
       config:
         id: kafka-debezium
         brokers: "127.0.0.1:9092"
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: orders.debezium
         envelope:
           type: debezium
@@ -48,6 +52,8 @@ spec:
       config:
         id: kafka-cloudevents
         brokers: "127.0.0.1:9092"
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: orders.cloudevents
         envelope:
           type: cloudevents

@@ -617,6 +617,37 @@ fn maps_and_defaults_compare_equal_and_lists_keep_order() {
     }
 }
 
+/// The TLS, SASL and OIDC settings that the Kafka sink documentation names
+/// are accepted, and none of them changes the pipeline's state binding.
+#[test]
+fn kafka_security_settings_are_classified() {
+    let base = bind(MYSQL);
+    let keys = [
+        ("security.protocol", "SASL_SSL"),
+        ("ssl.ca.location", "/tls/ca.pem"),
+        ("ssl.ca.pem", "-----BEGIN CERTIFICATE-----"),
+        ("ssl.certificate.location", "/tls/client.pem"),
+        ("ssl.certificate.pem", "-----BEGIN CERTIFICATE-----"),
+        ("ssl.key.location", "/tls/client.key"),
+        ("ssl.crl.location", "/tls/crl.pem"),
+        ("ssl.endpoint.identification.algorithm", "https"),
+        ("sasl.mechanism", "OAUTHBEARER"),
+        ("sasl.oauthbearer.method", "oidc"),
+        (
+            "sasl.oauthbearer.token.endpoint.url",
+            "https://idp.example/token",
+        ),
+        ("sasl.oauthbearer.scope", "kafka"),
+        ("sasl.oauthbearer.extensions", "logicalCluster=lkc-1"),
+    ];
+    let yaml = edited(MYSQL, |v| {
+        for (k, val) in keys {
+            sink(v, "k")["client_conf"][k] = val.into();
+        }
+    });
+    assert!(diff(&base, &bind(&yaml)).is_empty());
+}
+
 #[test]
 fn unclassified_names_and_ambiguous_secrets_are_rejected() {
     let cases: Vec<(&str, Edit)> = vec![

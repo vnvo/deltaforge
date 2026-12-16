@@ -1296,6 +1296,7 @@ async fn sink_yaml(i: &Infra, sink: Sink, topic: &str, prefix: &str) -> String {
       config:
         id: kafka
         brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
         topic: "{topic}"
         envelope: {{type: native}}
         encoding: json
@@ -1308,6 +1309,7 @@ async fn sink_yaml(i: &Infra, sink: Sink, topic: &str, prefix: &str) -> String {
       config:
         id: kafka
         brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
         topic: "{topic}"
         envelope: {{type: native}}
         required: true
