@@ -1802,12 +1802,28 @@ mod tests {
         SqliteStorageBackend::in_memory().unwrap()
     }
 
-    /// A store file in a fresh temporary directory.
-    fn store_path() -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("sqlite_ckpt_{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("store.db")
+    /// A store file in a fresh temporary directory. The directory, with
+    /// the WAL and shared-memory files, is removed when the guard is
+    /// dropped, also when the test panics.
+    struct TempStore {
+        dir: std::path::PathBuf,
+        path: std::path::PathBuf,
+    }
+
+    impl TempStore {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("{prefix}_{}", uuid::Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("store.db");
+            Self { dir, path }
+        }
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 
     /// A commit reaches the database file within about a second without a
@@ -1815,7 +1831,8 @@ mod tests {
     /// below the inline threshold does not wait for one.
     #[tokio::test]
     async fn a_commit_reaches_the_database_file_without_another_commit() {
-        let path = store_path();
+        let store = TempStore::new("sqlite_ckpt");
+        let path = store.path.clone();
         let be = SqliteStorageBackend::open(&path).unwrap();
         let before = std::fs::metadata(&path).unwrap().len();
         // About 64 pages, far below SQLite's 1,000-page inline threshold.
@@ -1847,7 +1864,8 @@ mod tests {
     /// bound is asserted.
     #[tokio::test]
     async fn the_wal_starts_over_under_continuous_commits() {
-        let path = store_path();
+        let store = TempStore::new("sqlite_ckpt");
+        let path = store.path.clone();
         let be = SqliteStorageBackend::open(&path).unwrap();
         let wal_path = path.with_extension("db-wal");
         let bound = (WAL_HARD_PAGES * 4096) as u64;
@@ -1871,7 +1889,8 @@ mod tests {
     /// inline past the WAL bound: the WAL stays bounded.
     #[tokio::test]
     async fn the_wal_stays_bounded_without_the_checkpointer() {
-        let path = store_path();
+        let store = TempStore::new("sqlite_ckpt");
+        let path = store.path.clone();
         let be = SqliteStorageBackend::open(&path).unwrap();
         be.checkpointer_stop.store(true, Ordering::Relaxed);
         tokio::time::sleep(CHECKPOINT_EVERY * 2).await;
@@ -2134,11 +2153,8 @@ mod tests {
     /// already read.
     #[tokio::test]
     async fn a_read_then_write_waits_for_another_connections_write_lock() {
-        let path = std::env::temp_dir().join(format!(
-            "df_busy_{}_{}.db",
-            now_ms(),
-            std::process::id()
-        ));
+        let store = TempStore::new("df_busy");
+        let path = store.path.clone();
         let be = SqliteStorageBackend::open(&path).unwrap();
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2150,9 +2166,6 @@ mod tests {
         let meta = be.log_stream_meta("journal", "fresh").await;
         release.join().unwrap();
         drop(be);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
         let meta = meta.unwrap();
         assert_eq!((meta.head_seq, meta.len), (0, 0));
     }
@@ -2162,11 +2175,8 @@ mod tests {
     /// preserved, and the new APIs work.
     #[tokio::test]
     async fn migrates_old_schema_and_preserves_data() {
-        let path = std::env::temp_dir().join(format!(
-            "df_migrate_{}_{}.db",
-            now_ms(),
-            std::process::id()
-        ));
+        let store = TempStore::new("df_migrate");
+        let path = store.path.clone();
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(
@@ -2217,7 +2227,6 @@ mod tests {
         assert_eq!(ins.seq, again.seq);
 
         drop(be);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Cached statements carry nothing from one batch to the next: on the
@@ -2438,11 +2447,8 @@ mod tests {
     /// their capture identities still found.
     #[tokio::test]
     async fn an_earlier_store_moves_to_the_stream_index() {
-        let path = std::env::temp_dir().join(format!(
-            "df_stream_index_{}_{}.db",
-            now_ms(),
-            std::process::id()
-        ));
+        let store = TempStore::new("df_stream_index");
+        let path = store.path.clone();
         {
             let conn = Connection::open(&path).unwrap();
             conn.execute_batch(SCHEMA).unwrap();
@@ -2481,8 +2487,5 @@ mod tests {
             Some((2, vec![2]))
         );
         drop(b);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
-        }
     }
 }
