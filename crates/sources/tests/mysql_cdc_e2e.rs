@@ -657,6 +657,31 @@ async fn mysql_cdc_basic_events() -> Result<()> {
     }
     info!("✓ event metadata correct");
 
+    // The source's sessions, its replication session among them, are
+    // encrypted (the helper DSN verifies the server against the test CA).
+    let ssl = |encrypted: bool, dump_only: bool| {
+        format!(
+            "SELECT COUNT(*) FROM performance_schema.threads t \
+             JOIN performance_schema.status_by_thread s \
+             ON s.THREAD_ID = t.THREAD_ID AND s.VARIABLE_NAME = 'Ssl_cipher' \
+             WHERE t.PROCESSLIST_USER = '{MYSQL_CDC_USER}' \
+             AND s.VARIABLE_VALUE {} '' {}",
+            if encrypted { "<>" } else { "=" },
+            if dump_only {
+                "AND t.PROCESSLIST_COMMAND LIKE 'Binlog Dump%'"
+            } else {
+                ""
+            }
+        )
+    };
+    let plain: Option<u64> = conn.query_first(ssl(false, false)).await?;
+    assert_eq!(plain, Some(0), "a plaintext source session");
+    let dumps: Option<u64> = conn.query_first(ssl(true, true)).await?;
+    assert!(
+        dumps.unwrap_or(0) > 0,
+        "the replication session is not encrypted"
+    );
+
     handle.stop();
     let _ = handle.join().await;
 
@@ -2084,10 +2109,16 @@ async fn mysql_loader_reloads_on_the_replaced_dsn() -> Result<()> {
             + db_name.bytes().map(u64::from).sum::<u64>() as usize % 100_000
     );
     let port = test_common::mysql_port().await;
-    let user_dsn =
-        |pw: &str| format!("mysql://{user}:{pw}@127.0.0.1:{port}/{db_name}");
+    let user_dsn = |pw: &str| {
+        format!(
+            "mysql://{user}:{pw}@127.0.0.1:{port}/{db_name}?ssl-mode=DISABLED"
+        )
+    };
     let root_dsn = test_common::mysql_root_dsn().await;
-    let mut root = mysql_async::Conn::from_url(&root_dsn).await?;
+    let mut root = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&root_dsn).unwrap(),
+    )
+    .await?;
     root.query_drop(format!("CREATE TABLE {db_name}.t (id INT PRIMARY KEY)"))
         .await?;
     root.query_drop(format!("DROP USER IF EXISTS '{user}'@'%'"))
@@ -2143,6 +2174,52 @@ async fn mysql_loader_reloads_on_the_replaced_dsn() -> Result<()> {
 
     root.query_drop(format!("DROP USER '{user}'@'%'")).await?;
     root.disconnect().await.ok();
+    mysql_drop_db(&pool, &db_name).await;
+    Ok(())
+}
+
+/// A server certificate the source does not trust stops it at once with a
+/// TLS error: a configuration or identity problem, never retried.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn mysql_untrusted_server_certificate_stops_the_source() -> Result<()> {
+    let (db_name, pool, dsn) = mysql_setup("tls_untrusted").await?;
+    let mut conn = pool.get_conn().await?;
+    conn.query_drop(format!("USE {db_name}")).await?;
+    conn.query_drop("CREATE TABLE t (id INT PRIMARY KEY)")
+        .await?;
+
+    // Another CA than the one that signed the server's certificate.
+    let other = {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+        let mut p = CertificateParams::new(Vec::<String>::new())?;
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = p.self_signed(&KeyPair::generate()?)?;
+        let path = std::env::temp_dir()
+            .join(format!("df-mysql-other-ca-{}.pem", std::process::id()));
+        std::fs::write(&path, ca.pem())?;
+        path.display().to_string()
+    };
+    let bad = dsn.replace(&test_common::test_tls().ca_file, &other);
+    let src = make_source(
+        "tls-untrusted",
+        &bad,
+        vec![format!("{db_name}.t")],
+        AllowList::default(),
+    )
+    .await;
+    let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
+    let (tx, _rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
+    let handle = src.run(tx, ckpt).await;
+    let result = tokio::time::timeout(Duration::from_secs(60), handle.join)
+        .await
+        .expect("a TLS failure stops the source, it is not retried")
+        .expect("the source task ends");
+    let err = result.expect_err("the source fails");
+    let text = format!("{err}");
+    assert!(text.contains("TLS") || text.contains("tls"), "{text}");
+    assert!(text.contains("UnknownIssuer"), "names the reason: {text}");
+
     mysql_drop_db(&pool, &db_name).await;
     Ok(())
 }

@@ -2105,9 +2105,11 @@ impl Drop for KillOnDrop {
                     &source,
                     super::mysql_connections::Kind::Cancellation,
                 );
-                let mut c = mysql_async::Conn::from_url(now.expose())
-                    .await
-                    .map_err(|e| format!("connect: {e}"))?;
+                let mut c = mysql_async::Conn::new(super::mysql_tls::opts(
+                    now.expose(),
+                )?)
+                .await
+                .map_err(|e| format!("connect: {e}"))?;
                 let killed = match c.query_drop(format!("KILL {id}")).await {
                     // Already gone (ER_NO_SUCH_THREAD): nothing left to kill.
                     Err(mysql_async::Error::Server(e)) if e.code == 1094 => {
@@ -2221,6 +2223,7 @@ fn statement_error(e: &mysql_async::Error, what: &str) -> ProofError {
         Failure::Contention(code) => ProofError::Contention { code, why },
         class @ (Failure::Transport
         | Failure::Authentication
+        | Failure::Tls
         | Failure::Authorization
         | Failure::Protocol
         | Failure::Retention) => ProofError::Open(class, why),
@@ -2269,7 +2272,11 @@ pub(crate) static BETWEEN_NEXT: std::sync::Mutex<
 async fn between_next() {
     let next = BETWEEN_NEXT.lock().unwrap().take();
     if let Some((dsn, stmts)) = next {
-        let mut c = mysql_async::Conn::from_url(dsn.as_str()).await.unwrap();
+        let mut c = mysql_async::Conn::new(
+            crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+        )
+        .await
+        .unwrap();
         for s in &stmts {
             c.query_drop(s).await.unwrap();
         }
@@ -3784,7 +3791,12 @@ pub(crate) mod tests {
             let port = c.get_host_port_ipv4(3306).await.unwrap();
             // Wait until it accepts SQL.
             for _ in 0..60 {
-                if mysql_async::Conn::from_url(dsn_of(port)).await.is_ok() {
+                if mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn_of(port)).unwrap(),
+                )
+                .await
+                .is_ok()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -3793,7 +3805,7 @@ pub(crate) mod tests {
         }
 
         fn dsn_of(port: u16) -> String {
-            format!("mysql://root:pw@127.0.0.1:{port}/")
+            format!("mysql://root:pw@127.0.0.1:{port}/?ssl-mode=DISABLED")
         }
 
         async fn port(gtid: bool) -> u16 {
@@ -3835,7 +3847,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn sql(dsn: &str, stmts: &[&str]) {
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             for s in stmts {
                 c.query_drop(*s)
                     .await
@@ -3844,7 +3860,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn uuid(dsn: &str) -> String {
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             c.query_first("SELECT @@GLOBAL.server_uuid")
                 .await
                 .unwrap()
@@ -3852,7 +3872,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn position(dsn: &str) -> MySqlCheckpoint {
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             let mode: Option<String> =
                 c.query_first("SELECT @@GLOBAL.gtid_mode").await.unwrap();
             read_position(&mut c, mode.as_deref() == Some("ON"), LINEAGE)
@@ -4219,7 +4243,12 @@ pub(crate) mod tests {
                 let port = c.get_host_port_ipv4(3306).await.unwrap();
                 let dsn = dsn_of(port);
                 for _ in 0..120 {
-                    if mysql_async::Conn::from_url(&dsn).await.is_ok() {
+                    if mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                    )
+                    .await
+                    .is_ok()
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4239,7 +4268,11 @@ pub(crate) mod tests {
             /// The sessions of captures waiting, at their end, for an owned
             /// GTID to be executed ([`read_capture_end`]).
             pub(super) async fn waiting_capture(dsn: &str) -> Vec<u64> {
-                let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 c.query(
                     "SELECT ID FROM information_schema.PROCESSLIST \
                      WHERE STATE = 'Waiting for GTID to be committed' \
@@ -4277,7 +4310,11 @@ pub(crate) mod tests {
                         .unwrap()
                         .as_micros() as u64;
                     let gno = base * 100 + n;
-                    let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(dsn).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     for q in [
                         format!(
                             "SET GTID_NEXT = 'aaaaaaaa-0000-4000-8000-00000000dead:{gno}'"
@@ -4420,7 +4457,11 @@ pub(crate) mod tests {
 
             /// Whether any session holds a metadata lock on `db.t`.
             async fn locked(dsn: &str, db: &str) -> bool {
-                let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 let held: Vec<String> = c
                     .exec(
                         "SELECT LOCK_STATUS FROM performance_schema.metadata_locks \
@@ -4644,8 +4685,11 @@ pub(crate) mod tests {
                         !locked(&dsn, db).await,
                         "{db}: the capture holds a metadata lock"
                     );
-                    let mut c =
-                        mysql_async::Conn::from_url(&dsn).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     c.query_drop("SET SESSION lock_wait_timeout = 2")
                         .await
                         .unwrap();
@@ -4929,7 +4973,11 @@ pub(crate) mod tests {
                 }
                 // A slot is back only once its session is gone: no metadata
                 // lock of these captures remains at that moment.
-                let mut c = mysql_async::Conn::from_url(&dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 let held: Vec<String> = c
                     .exec(
                         "SELECT OBJECT_NAME FROM performance_schema.metadata_locks WHERE OBJECT_SCHEMA = ?",
@@ -5097,8 +5145,11 @@ pub(crate) mod tests {
                 )
                 .await;
                 let port = port(true).await;
-                let as_user =
-                    |pw: &str| format!("mysql://{user}:{pw}@127.0.0.1:{port}/");
+                let as_user = |pw: &str| {
+                    format!(
+                        "mysql://{user}:{pw}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+                    )
+                };
                 let shared =
                     crate::credentials::SharedDsn::from(as_user("pw-before"));
                 let holder = OwnedGtid::hold(&dsn, db).await;
@@ -5118,8 +5169,11 @@ pub(crate) mod tests {
                     })
                 };
                 let waiting = |dsn: String| async move {
-                    let mut c =
-                        mysql_async::Conn::from_url(&dsn).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     let ids: Vec<u64> = c
                         .exec(
                             "SELECT ID FROM information_schema.PROCESSLIST WHERE USER = ? \
@@ -5418,7 +5472,11 @@ pub(crate) mod tests {
                         ),
                     ),
                 ];
-                let mut c = mysql_async::Conn::from_url(&dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 // Rows (values) and result metadata of a read.
                 type Read = (Vec<String>, Vec<Vec<mysql_async::Value>>);
                 async fn run(
@@ -5535,7 +5593,11 @@ pub(crate) mod tests {
                     ],
                 )
                 .await;
-                let mut c = mysql_async::Conn::from_url(&dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 let read = crate::mysql::mysql_schema_loader::fetch_table_schemas_within(
                     &mut c,
                     &[(db, "widest")],
@@ -5581,8 +5643,11 @@ pub(crate) mod tests {
                 let read = |tables: Vec<(&'static str, &'static str)>| {
                     let dsn = dsn.clone();
                     async move {
-                        let mut c =
-                            mysql_async::Conn::from_url(&dsn).await.unwrap();
+                        let mut c = mysql_async::Conn::new(
+                            crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                        )
+                        .await
+                        .unwrap();
                         crate::mysql::mysql_schema_loader::fetch_table_schemas_within(
                             &mut c, &tables, u64::MAX, 2_000,
                         )
@@ -5626,7 +5691,7 @@ pub(crate) mod tests {
                 let hook = move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
                     let d = d.clone();
                     Box::pin(async move {
-                        let mut c = mysql_async::Conn::from_url(&d).await.unwrap();
+                        let mut c = mysql_async::Conn::new(crate::mysql::mysql_tls::opts(&d).unwrap()).await.unwrap();
                         c.query_drop("SET SESSION lock_wait_timeout = 2").await.unwrap();
                         tokio::time::timeout(
                             Duration::from_secs(2),
@@ -5687,8 +5752,11 @@ pub(crate) mod tests {
                     ],
                 )
                 .await;
-                let mut locker =
-                    mysql_async::Conn::from_url(&dsn).await.unwrap();
+                let mut locker = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 locker
                     .query_drop(format!("LOCK TABLES {db}.b WRITE"))
                     .await
@@ -5767,7 +5835,11 @@ pub(crate) mod tests {
                     t.elapsed()
                 );
                 assert!(waiting_capture(&dsn).await.is_empty());
-                let mut ddl = mysql_async::Conn::from_url(&dsn).await.unwrap();
+                let mut ddl = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 ddl.query_drop("SET SESSION lock_wait_timeout = 2")
                     .await
                     .unwrap();
@@ -6121,8 +6193,11 @@ pub(crate) mod tests {
             let to = position(&dsn).await;
             // The interval really holds a compressed transaction.
             assert_eq!(from.file, to.file);
-            let mut c =
-                mysql_async::Conn::from_url(dsn.as_str()).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+            )
+            .await
+            .unwrap();
             let kinds: Vec<String> = c
                 .query_map(
                     format!(
@@ -6239,8 +6314,11 @@ pub(crate) mod tests {
             sql(&dsn, &["INSERT INTO s.t VALUES (1)"]).await;
             let to = position(&dsn).await;
             let dumps = || async {
-                let mut c =
-                    mysql_async::Conn::from_url(dsn.as_str()).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+                )
+                .await
+                .unwrap();
                 let n: Vec<u64> = c
                     .query(
                         "SELECT ID FROM information_schema.PROCESSLIST \
@@ -6336,8 +6414,11 @@ pub(crate) mod tests {
             let dsn = dsn_of(port);
             let uuid = uuid(&dsn).await;
             let dumps = |dsn: String| async move {
-                let mut c =
-                    mysql_async::Conn::from_url(dsn.as_str()).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn.as_str()).unwrap(),
+                )
+                .await
+                .unwrap();
                 let n: Vec<u64> = c
                     .query(
                         "SELECT ID FROM information_schema.PROCESSLIST \
@@ -7024,8 +7105,11 @@ pub(crate) mod tests {
                     .map(|q| {
                         let (dsn, stop) = (dsn.to_string(), stop.clone());
                         tokio::spawn(async move {
-                            let mut c =
-                                mysql_async::Conn::from_url(dsn).await.unwrap();
+                            let mut c = mysql_async::Conn::new(
+                                crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                            )
+                            .await
+                            .unwrap();
                             let mut n = 0;
                             while !stop.load(Ordering::SeqCst) {
                                 c.query_drop(&q)
@@ -7601,7 +7685,11 @@ pub(crate) mod tests {
         }
 
         async fn live_columns(dsn: &str, db: &str) -> u64 {
-            let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut c = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             let n: u64 = c
                 .query_first(format!(
                     "SELECT COUNT(*) FROM information_schema.COLUMNS \
@@ -7639,7 +7727,11 @@ pub(crate) mod tests {
             let storm = {
                 let (d, stop) = (dsn.clone(), stop.clone());
                 tokio::spawn(async move {
-                    let mut c = mysql_async::Conn::from_url(&d).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&d).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     let mut k = 0u64;
                     while !stop.load(Ordering::SeqCst) && k < 400 {
                         k += 1;
@@ -7664,7 +7756,11 @@ pub(crate) mod tests {
             let writes = {
                 let (d, stop) = (dsn.clone(), stop.clone());
                 tokio::spawn(async move {
-                    let mut c = mysql_async::Conn::from_url(&d).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&d).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     while !stop.load(Ordering::SeqCst) {
                         c.query_drop(format!(
                             "INSERT INTO {db}.t (id) VALUES (NULL)"
@@ -7754,8 +7850,11 @@ pub(crate) mod tests {
             let hook = move || {
                 let dsn = d.clone();
                 Box::pin(async move {
-                    let mut c =
-                        mysql_async::Conn::from_url(&dsn).await.unwrap();
+                    let mut c = mysql_async::Conn::new(
+                        crate::mysql::mysql_tls::opts(&dsn).unwrap(),
+                    )
+                    .await
+                    .unwrap();
                     let held: Vec<String> = c
                         .query(format!(
                             "SELECT CONCAT(LOCK_TYPE, '/', LOCK_DURATION, '/', LOCK_STATUS) \
@@ -7933,7 +8032,11 @@ pub(crate) mod tests {
 
             /// `user`'s open sessions.
             async fn sessions(dsn: &str, user: &str) -> usize {
-                let mut c = mysql_async::Conn::from_url(dsn).await.unwrap();
+                let mut c = mysql_async::Conn::new(
+                    crate::mysql::mysql_tls::opts(dsn).unwrap(),
+                )
+                .await
+                .unwrap();
                 let n: Option<u64> = c
                     .exec_first(
                         "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE USER = ?",

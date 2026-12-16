@@ -119,7 +119,7 @@ async fn prove(major: &str) -> Result<()> {
         "host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres sslmode=disable"
     );
     let (c, conn) = loop {
-        match pg_tls::connect(&dsn).await {
+        match df_tls::connect(&dsn).await {
             Ok(x) => break x,
             Err(_) => {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await

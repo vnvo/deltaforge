@@ -284,7 +284,7 @@ processAnalyticsEvents().catch(console.error);
 ### 1. Set Environment Variables
 
 ```bash
-export MYSQL_DSN="mysql://user:password@localhost:3306/shop"
+export MYSQL_DSN="mysql://user:password@localhost:3306/shop?ssl-mode=DISABLED"
 export KAFKA_BROKERS="localhost:9092"
 export REDIS_URI="redis://localhost:6379"
 ```

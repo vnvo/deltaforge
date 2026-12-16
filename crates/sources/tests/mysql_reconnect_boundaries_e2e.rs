@@ -77,7 +77,12 @@ async fn start(gtid: bool) -> Server {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mysql_async::Conn::from_url(dsn(port, "")).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
@@ -90,11 +95,15 @@ async fn server(gtid: bool) -> u16 {
 }
 
 fn dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn sql(port: u16, db: &str, stmts: &[&str]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port, db)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, db)).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(*s)
             .await
@@ -290,9 +299,11 @@ impl Case {
         })
         .await;
         let versions = self.delivered.versions();
-        let mut c = mysql_async::Conn::from_url(dsn(self.port, &self.db))
-            .await
-            .unwrap();
+        let mut c = mysql_async::Conn::new(
+            sources::mysql::connect_opts(&dsn(self.port, &self.db)).unwrap(),
+        )
+        .await
+        .unwrap();
         for table in ["a", "b"] {
             let rows: Vec<(i64, i64)> = c
                 .query(format!("SELECT id, v FROM {table} ORDER BY id"))
@@ -351,9 +362,11 @@ async fn cut_at(
     if gtid {
         // The last commit's checkpoint covers both transactions.
         let last = case.delivered.commit_checkpoints.last().unwrap();
-        let mut c = mysql_async::Conn::from_url(dsn(case.port, ""))
-            .await
-            .unwrap();
+        let mut c = mysql_async::Conn::new(
+            sources::mysql::connect_opts(&dsn(case.port, "")).unwrap(),
+        )
+        .await
+        .unwrap();
         let executed: String = c
             .query_first("SELECT @@GLOBAL.gtid_executed")
             .await
@@ -361,9 +374,11 @@ async fn cut_at(
             .unwrap();
         c.disconnect().await.ok();
         let set = last["gtid_set"].as_str().unwrap().to_string();
-        let mut c = mysql_async::Conn::from_url(dsn(case.port, ""))
-            .await
-            .unwrap();
+        let mut c = mysql_async::Conn::new(
+            sources::mysql::connect_opts(&dsn(case.port, "")).unwrap(),
+        )
+        .await
+        .unwrap();
         let covered: i64 = c
             .exec_first(
                 "SELECT GTID_SUBSET(?, ?)",
@@ -416,9 +431,11 @@ async fn killed_during_backpressure(gtid: bool, name: &str) {
         case.delivered.rows.is_empty() && !case.handle.join.is_finished(),
         "nothing drained yet"
     );
-    let mut c = mysql_async::Conn::from_url(dsn(case.port, ""))
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(case.port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let ids: Vec<u64> = c
         .query("SELECT ID FROM information_schema.PROCESSLIST WHERE COMMAND LIKE 'Binlog Dump%'")
         .await
@@ -490,7 +507,11 @@ fn table_maps(
 
 /// The table ids the binary logs map `db.table` under.
 async fn table_ids(port: u16, db: &str, table: &str) -> BTreeSet<u64> {
-    let mut c = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     let logs: Vec<mysql_async::Row> =
         c.query("SHOW BINARY LOGS").await.unwrap();
     let needle = format!("({db}.{table})");

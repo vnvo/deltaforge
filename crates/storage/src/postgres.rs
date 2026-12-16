@@ -282,7 +282,7 @@ impl PostgresStorageBackend {
     /// `dsn` is a libpq connection string, e.g.
     /// `"host=localhost dbname=deltaforge user=df password=secret"`
     pub async fn connect(dsn: &str) -> Result<Arc<Self>> {
-        let (dsn, tls) = pg_tls::MakePgTls::from_dsn(dsn);
+        let (dsn, tls) = df_tls::MakePgTls::from_dsn(dsn);
         let mut cfg = Config::new();
         cfg.url = Some(dsn);
         let fence = Arc::new(GateFence::default());
@@ -320,7 +320,7 @@ impl PostgresStorageBackend {
         let client = pool
             .get()
             .await
-            .map_err(|e| anyhow!("pool get: {}", pg_tls::describe(&e)))?;
+            .map_err(|e| anyhow!("pool get: {}", df_tls::describe(&e)))?;
         client
             .execute("SELECT pg_advisory_lock($1)", &[&MIGRATION_LOCK])
             .await
@@ -660,7 +660,7 @@ macro_rules! client {
             .pool
             .get()
             .await
-            .map_err(|e| anyhow!("pool get: {}", pg_tls::describe(&e)))?
+            .map_err(|e| anyhow!("pool get: {}", df_tls::describe(&e)))?
     }};
 }
 
@@ -1991,7 +1991,7 @@ mod tests {
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let be = PostgresStorageBackend::connect(&dsn).await.unwrap();
         let ns = format!("schemas.v1.it{}_stale", now_ms());
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2049,7 +2049,7 @@ mod tests {
         let key = format!("it{}_guarded", now_ms());
         let ns = "schemas.v1.index";
         be.kv_put(ns, &key, b"v1").await.unwrap();
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2130,7 +2130,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin.batch_execute("BEGIN").await.unwrap();
         admin
@@ -2228,7 +2228,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .execute(
@@ -2478,7 +2478,7 @@ mod tests {
         let dsn = std::env::var("DELTAFORGE_IT_PG_DSN")
             .expect("DELTAFORGE_IT_PG_DSN must be set to run this test");
         let be = PostgresStorageBackend::connect(&dsn).await.unwrap();
-        let (admin, conn) = pg_tls::connect(&dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(&dsn).await.unwrap();
         tokio::spawn(conn);
         let run = now_ms();
         for sources in [1usize, 8, 32] {
@@ -2637,7 +2637,7 @@ mod tests {
         dsn: &str,
     ) -> (String, deadpool_postgres::tokio_postgres::Client, String) {
         let db = format!("collate_it_{}", now_ms());
-        let (admin, conn) = pg_tls::connect(dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(dsn).await.unwrap();
         tokio::spawn(conn);
         admin
             .batch_execute(&format!(
@@ -2647,7 +2647,7 @@ mod tests {
             .await
             .unwrap();
         let db_dsn = format!("{dsn} dbname={db}");
-        let (c, conn) = pg_tls::connect(&db_dsn).await.unwrap();
+        let (c, conn) = df_tls::connect(&db_dsn).await.unwrap();
         tokio::spawn(conn);
         let collation: String = c
             .query_one(
@@ -2665,7 +2665,7 @@ mod tests {
     }
 
     async fn drop_database(dsn: &str, db: &str) {
-        let (admin, conn) = pg_tls::connect(dsn).await.unwrap();
+        let (admin, conn) = df_tls::connect(dsn).await.unwrap();
         tokio::spawn(conn);
         let _ = admin
             .batch_execute(&format!("DROP DATABASE {db} WITH (FORCE)"))

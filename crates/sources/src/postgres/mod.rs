@@ -275,8 +275,8 @@ pub(crate) enum PgResumePosition {
 /// Whether an `anyhow` chain holds a TLS failure of a connect.
 pub(crate) fn is_tls_in(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
-        c.downcast_ref::<pg_tls::ConnectError>()
-            .is_some_and(pg_tls::ConnectError::is_tls)
+        c.downcast_ref::<df_tls::ConnectError>()
+            .is_some_and(df_tls::ConnectError::is_tls)
     })
 }
 
@@ -300,7 +300,7 @@ pub(crate) fn connect_error_in(what: &str, e: anyhow::Error) -> SourceError {
 /// other one a connection error.
 pub(crate) fn connect_error(
     what: &str,
-    e: pg_tls::ConnectError,
+    e: df_tls::ConnectError,
 ) -> SourceError {
     if e.is_tls() {
         SourceError::Incompatible {
@@ -722,7 +722,7 @@ impl PostgresSource {
     /// The source lineage snapshot ids are minted from.
     async fn snapshot_lineage(&self) -> SourceResult<PersistedLineage> {
         let (client, conn) =
-            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+            df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                 crate::postgres::connect_error("read the snapshot lineage", e)
             })?;
         let conn_task = tokio::spawn(async move {
@@ -924,7 +924,7 @@ impl PostgresSource {
             Some(client) => (client, None),
             None => {
                 let (client, conn) =
-                    pg_tls::connect(self.dsn.expose())
+                    df_tls::connect(self.dsn.expose())
                         .await
                         .map_err(|e| SourceError::Other(e.into()))?;
                 let conn_task = tokio::spawn(async move {
@@ -1088,7 +1088,7 @@ impl PostgresSource {
         generation: u64,
     ) -> SourceResult<i64> {
         let (client, conn) =
-            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+            df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                 crate::postgres::connect_error("size the snapshot plan", e)
             })?;
         let task = tokio::spawn(async move {
@@ -1292,7 +1292,7 @@ impl PostgresSource {
         crate::snapshot_probe::before_anchor().await;
         let anchor_started = std::time::Instant::now();
         let (coord, coord_conn) =
-            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+            df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                 crate::postgres::connect_error("snapshot coordinator", e)
             })?;
         let coord_task = tokio::spawn(async move {
@@ -1652,7 +1652,7 @@ impl PostgresSource {
     ) -> SourceResult<(Lsn, PgAnchor)> {
         let other = |e: anyhow::Error| SourceError::Other(e);
         let facts = |what: &'static str| async move {
-            let (client, conn) = pg_tls::connect(self.dsn.expose())
+            let (client, conn) = df_tls::connect(self.dsn.expose())
                 .await
                 .map_err(|e| crate::postgres::connect_error(what, e))?;
             let task = tokio::spawn(async move {
@@ -1935,7 +1935,7 @@ impl PostgresSource {
         progress: &postgres_snapshot::SnapshotProgress,
     ) -> SourceResult<bool> {
         let (client, conn) =
-            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+            df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                 crate::postgres::connect_error(
                     "discover tables to check snapshot progress",
                     e,
@@ -4566,7 +4566,7 @@ async fn fetch_slot_confirmed_lsn(
     dsn: &str,
     slot: &str,
 ) -> anyhow::Result<Lsn> {
-    let (client, conn) = pg_tls::connect(dsn).await?;
+    let (client, conn) = df_tls::connect(dsn).await?;
     tokio::spawn(async move {
         conn.await.ok();
     });

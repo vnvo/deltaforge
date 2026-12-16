@@ -517,7 +517,7 @@ async fn check_slot(
     dsn: &crate::credentials::ProtectedDsn,
     slot: &str,
 ) -> Result<GuardFinding> {
-    let (client, conn) = pg_tls::connect(dsn.expose()).await?;
+    let (client, conn) = df_tls::connect(dsn.expose()).await?;
     let task = tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -733,7 +733,7 @@ impl ViewConns {
     }
 
     async fn connect(&self, what: &str) -> Result<tokio_postgres::Client> {
-        let (client, conn) = pg_tls::connect(self.dsn.expose())
+        let (client, conn) = df_tls::connect(self.dsn.expose())
             .await
             .with_context(|| format!("connect for {what}"))?;
         tokio::spawn(async move {

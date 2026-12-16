@@ -3,11 +3,9 @@
 //! where the error arises, from its type and server code. Everything after
 //! that carries the class, never the error's text.
 //!
-//! Neither client negotiates TLS in this build (`mysql_async` has no TLS
-//! feature; the vendored binlog connector has none), so no TLS error can
-//! arise: a handshake's transport failure is an I/O error, classified by its
-//! kind. Enabling a TLS feature adds an error variant the matches below do
-//! not cover, so it cannot compile until TLS errors are classified.
+//! A TLS failure (the server offers no TLS, a certificate is not trusted or
+//! not valid for the host, a certificate file cannot be read) is its own
+//! class: a configuration or identity problem that a retry meets again.
 //!
 //! The vendored binlog connector keeps no server error code (its server
 //! errors are [`BinlogError::ConnectError`] text): those are classified with
@@ -26,6 +24,8 @@ pub(crate) enum Failure {
     Transport,
     /// The server refused the credentials.
     Authentication,
+    /// TLS could not be set up or its handshake failed.
+    Tls,
     /// The account lacks a privilege.
     Authorization,
     /// The server's answer could not be understood.
@@ -46,6 +46,7 @@ impl Failure {
             Self::Contention(_) => "lock_wait_timeout",
             Self::Transport => "transport",
             Self::Authentication => "authentication",
+            Self::Tls => "tls",
             Self::Authorization => "authorization",
             Self::Protocol => "protocol",
             Self::Retention => "retention",
@@ -112,13 +113,26 @@ pub(crate) fn of_io(kind: std::io::ErrorKind) -> Failure {
 /// A `mysql_async` error's class.
 pub(crate) fn of_mysql(e: &mysql_async::Error) -> Failure {
     match e {
+        // A failed handshake reaches here as an I/O error carrying the
+        // TLS library's error.
+        mysql_async::Error::Io(IoError::Io(io)) if is_tls_io(io) => {
+            Failure::Tls
+        }
         mysql_async::Error::Io(IoError::Io(io)) => of_io(io.kind()),
+        mysql_async::Error::Io(IoError::Tls(_)) => Failure::Tls,
         mysql_async::Error::Server(s) => of_code(s.code),
         mysql_async::Error::Driver(d) => of_driver(d),
         mysql_async::Error::Url(_) | mysql_async::Error::Other(_) => {
             Failure::Other
         }
     }
+}
+
+/// Whether an I/O error carries a TLS failure (a handshake or certificate
+/// error from rustls).
+fn is_tls_io(io: &std::io::Error) -> bool {
+    io.get_ref()
+        .is_some_and(|e| e.downcast_ref::<rustls::Error>().is_some())
 }
 
 fn of_driver(d: &DriverError) -> Failure {
@@ -128,8 +142,9 @@ fn of_driver(d: &DriverError) -> Failure {
         D::UnknownAuthPlugin { .. }
         | D::MysqlOldPasswordDisabled
         | D::CleartextPluginDisabled
-        | D::NoKeyFound
-        | D::NoClientSslFlagFromServer => Failure::Authentication,
+        | D::NoKeyFound => Failure::Authentication,
+        // TLS was asked for and the server does not offer it.
+        D::NoClientSslFlagFromServer => Failure::Tls,
         D::PacketOutOfOrder
         | D::UnexpectedPacket { .. }
         | D::PacketTooLarge
@@ -155,6 +170,7 @@ pub(crate) fn of_binlog(e: &BinlogError) -> Failure {
     use super::mysql_errors::{is_auth_error, is_purged_error};
     match e {
         BinlogError::IoError(io) => of_io(io.kind()),
+        BinlogError::TlsError(_) => Failure::Tls,
         BinlogError::ConnectError(m) if is_auth_error(m) => {
             Failure::Authentication
         }
@@ -264,10 +280,29 @@ mod tests {
             DriverError::MysqlOldPasswordDisabled,
             DriverError::CleartextPluginDisabled,
             DriverError::NoKeyFound,
-            DriverError::NoClientSslFlagFromServer,
         ] {
             assert_eq!(of_mysql(&Driver(d)), Failure::Authentication);
         }
+        // TLS asked for and not offered: a TLS failure, not a credential one.
+        assert_eq!(
+            of_mysql(&Driver(DriverError::NoClientSslFlagFromServer)),
+            Failure::Tls
+        );
+        assert_eq!(
+            of_binlog(&BinlogError::TlsError("unknown issuer".into())),
+            Failure::Tls
+        );
+        // A handshake failure as the TLS stream reports it.
+        let handshake = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            ),
+        );
+        assert_eq!(
+            of_mysql(&mysql_async::Error::Io(IoError::Io(handshake))),
+            Failure::Tls
+        );
         for d in [
             DriverError::PacketOutOfOrder,
             DriverError::UnexpectedPacket { payload: vec![] },

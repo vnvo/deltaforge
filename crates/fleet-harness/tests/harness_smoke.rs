@@ -127,8 +127,8 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.expect("mysql port");
     // Accepts connections a moment after the banner.
-    let opts = mysql_async::Opts::from_url(&format!(
-        "mysql://root:rootpw@127.0.0.1:{port}/"
+    let opts = sources::mysql::connect_opts(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
     ))
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -748,8 +748,8 @@ async fn the_harness_runs_scenarios_end_to_end() {
         })
         .collect();
     let mut conn = mysql_async::Conn::new(
-        mysql_async::Opts::from_url(&format!(
-            "mysql://root:rootpw@127.0.0.1:{port}/"
+        sources::mysql::connect_opts(&format!(
+            "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
         ))
         .unwrap(),
     )
@@ -791,8 +791,8 @@ async fn the_harness_runs_scenarios_end_to_end() {
     }
     .database(0);
     let mut admin = mysql_async::Conn::new(
-        mysql_async::Opts::from_url(&format!(
-            "mysql://root:rootpw@127.0.0.1:{port}/{db}"
+        sources::mysql::connect_opts(&format!(
+            "mysql://root:rootpw@127.0.0.1:{port}/{db}?ssl-mode=DISABLED"
         ))
         .unwrap(),
     )
@@ -888,8 +888,8 @@ async fn a_fixture_grows_in_general_tablespaces() {
         .unwrap();
     assert!(again.reused, "the grown fixture is the configured one");
 
-    let opts = mysql_async::Opts::from_url(&format!(
-        "mysql://root:rootpw@127.0.0.1:{port}/"
+    let opts = sources::mysql::connect_opts(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
     ))
     .unwrap();
     let mut conn = mysql_async::Conn::new(opts).await.unwrap();

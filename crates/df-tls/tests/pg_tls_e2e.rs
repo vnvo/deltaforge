@@ -137,8 +137,8 @@ async fn server() -> Server {
 }
 
 /// Connect and return whether the session is encrypted.
-async fn encrypted(dsn: &str) -> Result<bool, pg_tls::ConnectError> {
-    let (client, conn) = pg_tls::connect(dsn).await?;
+async fn encrypted(dsn: &str) -> Result<bool, df_tls::ConnectError> {
+    let (client, conn) = df_tls::connect(dsn).await?;
     tokio::spawn(conn);
     let row = client
         .query_one(
@@ -150,7 +150,7 @@ async fn encrypted(dsn: &str) -> Result<bool, pg_tls::ConnectError> {
     Ok(row.get(0))
 }
 
-fn tls_err(r: Result<bool, pg_tls::ConnectError>) -> String {
+fn tls_err(r: Result<bool, df_tls::ConnectError>) -> String {
     let e = r.expect_err("refused");
     assert!(e.is_tls(), "not a TLS error: {e}");
     e.to_string()

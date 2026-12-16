@@ -134,7 +134,7 @@ fn file_resolver(root: &Path) -> Arc<dyn SecretResolver> {
 
 /// Ids of the binlog dump threads currently connected (via root, which sees all).
 async fn dump_thread_ids(root_dsn: &str) -> Result<Vec<u64>> {
-    let pool = Pool::new(root_dsn);
+    let pool = Pool::new(sources::mysql::connect_opts(root_dsn).unwrap());
     let mut conn = pool.get_conn().await?;
     let rows: Vec<(u64,)> = conn
         .query(
@@ -243,7 +243,7 @@ async fn wait_for_event(
 }
 
 async fn gtid_executed(root_dsn: &str) -> Result<String> {
-    let pool = Pool::new(root_dsn);
+    let pool = Pool::new(sources::mysql::connect_opts(root_dsn).unwrap());
     let mut conn = pool.get_conn().await?;
     let row: Option<(Option<String>,)> =
         conn.query_first("SELECT @@GLOBAL.gtid_executed").await?;
@@ -254,7 +254,7 @@ async fn gtid_executed(root_dsn: &str) -> Result<String> {
 /// The GTID(s) in the server's executed set that are not in `minus` - used to
 /// isolate the single GTID a statement just produced.
 async fn gtid_subtract(root_dsn: &str, minus: &str) -> Result<String> {
-    let pool = Pool::new(root_dsn);
+    let pool = Pool::new(sources::mysql::connect_opts(root_dsn).unwrap());
     let mut conn = pool.get_conn().await?;
     let row: Option<(Option<String>,)> = conn
         .exec_first("SELECT GTID_SUBTRACT(@@GLOBAL.gtid_executed, ?)", (minus,))
@@ -268,7 +268,7 @@ async fn gtid_subset(
     subset: &str,
     superset: &str,
 ) -> Result<bool> {
-    let pool = Pool::new(root_dsn);
+    let pool = Pool::new(sources::mysql::connect_opts(root_dsn).unwrap());
     let mut conn = pool.get_conn().await?;
     let row: Option<(Option<i64>,)> = conn
         .exec_first("SELECT GTID_SUBSET(?, ?)", (subset, superset))
@@ -358,7 +358,7 @@ fn mysql_rotation_cfg(
 ) -> MysqlSrcCfg {
     MysqlSrcCfg {
         id: "my-rot".to_string(),
-        dsn: Some(format!("mysql://127.0.0.1:{port}/{db}")),
+        dsn: Some(format!("mysql://127.0.0.1:{port}/{db}?ssl-mode=DISABLED")),
         dsn_secret: None,
         credentials: Some(SourceCredentialsCfg {
             username: Some(proj.key_ref("username")),
@@ -1029,7 +1029,7 @@ fn mysql_pipeline_spec_with_rotation(proj: &Projected) -> PipelineSpec {
                 "type": "mysql",
                 "config": {
                     "id": "my",
-                    "dsn": "mysql://127.0.0.1:3306/d",
+                    "dsn": "mysql://127.0.0.1:3306/d?ssl-mode=DISABLED",
                     "credentials": {
                         "username": { "provider": "file", "location": proj.root.join("username").to_str().unwrap() },
                         "password": { "provider": "file", "location": proj.root.join("password").to_str().unwrap() }
@@ -1115,7 +1115,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
 /// End every session of the CDC user (a revocation that also terminates
 /// what was authenticated with the old credentials).
 async fn end_cdc_sessions(root_dsn: &str) -> Result<usize> {
-    let mut c = mysql_async::Conn::from_url(root_dsn).await?;
+    let mut c =
+        mysql_async::Conn::new(sources::mysql::connect_opts(root_dsn).unwrap())
+            .await?;
     let ids: Vec<u64> = c
         .exec(
             "SELECT ID FROM information_schema.PROCESSLIST WHERE USER = ?",
@@ -1249,7 +1251,10 @@ async fn mysql_rotation_reaches_every_new_connection_and_never_logs_credentials(
     );
 
     // Reconnect on the new credentials: the stream is killed server-side.
-    let mut root = mysql_async::Conn::from_url(&h.root_dsn).await?;
+    let mut root = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&h.root_dsn).unwrap(),
+    )
+    .await?;
     root.query_drop(format!("KILL {dump_after}")).await?;
     let _ = wait_for_dump_thread_change(
         &h.root_dsn,
@@ -1327,7 +1332,10 @@ async fn mysql_a_rotation_failing_after_preflight_keeps_the_previous_dsn()
 
     // A replacement that preflight accepts and the stream refuses.
     let user = "rot_noslave";
-    let mut root = mysql_async::Conn::from_url(&h.root_dsn).await?;
+    let mut root = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&h.root_dsn).unwrap(),
+    )
+    .await?;
     root.query_drop(format!("DROP USER IF EXISTS '{user}'@'%'"))
         .await?;
     root.query_drop(format!(

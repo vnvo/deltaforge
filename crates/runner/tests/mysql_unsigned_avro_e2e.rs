@@ -160,8 +160,11 @@ async fn start() -> Infra {
             .send()
             .await
             .is_ok_and(|r| r.status().is_success());
-        let mysql_ok =
-            mysql_async::Conn::from_url(dsn(&infra).await).await.is_ok();
+        let mysql_ok = mysql_async::Conn::new(
+            sources::mysql::connect_opts(&dsn(&infra).await).unwrap(),
+        )
+        .await
+        .is_ok();
         if sr_ok && mysql_ok {
             break;
         }
@@ -180,11 +183,15 @@ async fn sr_url(i: &Infra) -> String {
 
 async fn dsn(i: &Infra) -> String {
     let port = i.mysql.get_host_port_ipv4(3306).await.unwrap();
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 async fn sql(i: &Infra, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(i).await).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(i).await).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s.as_str())
             .await

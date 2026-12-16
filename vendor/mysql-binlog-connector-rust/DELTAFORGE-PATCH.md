@@ -177,3 +177,32 @@ transaction end. Files: `src/binlog_parser.rs`, `src/event/event_data.rs`,
 `src/event/write_rows_event.rs`, `src/event/update_rows_event.rs`,
 `src/event/delete_rows_event.rs`, `Cargo.toml`. Tested by
 DeltaForge (`mysql_event::tests::table_map_retention`).
+
+## TLS (DeltaForge patch)
+
+The upstream connector has no TLS. Added, for DeltaForge's MySQL TLS
+(`ssl-mode`, `VERIFY_IDENTITY` by default):
+
+- `network/packet_channel.rs`: the connection is `Plain` or `Tls`
+  (futures-rustls over the async-std `TcpStream`); `upgrade_tls(config, name)`
+  runs the handshake (bounded by the read timeout) and refuses buffered
+  bytes; socket options (keepalive, abortive close, shutdown) act on the
+  inner `TcpStream`; `is_tls()`.
+- `command/authenticator.rs`: `with_tls(Some((ClientConfig, ServerName)))`.
+  After the greeting, the server must offer `CLIENT_SSL`; the client sends
+  the 32-byte SSL request (sequence 1), upgrades, then sends its handshake
+  response on the encrypted channel with `CLIENT_SSL` set. Full
+  `caching_sha2_password` authentication over TLS sends the password itself
+  (NUL-terminated), as the MySQL client does, instead of the RSA exchange.
+- `binlog_error.rs`: `BinlogError::TlsError(String)` (setup refused,
+  handshake or certificate failure, with its causes).
+- Fix (also without TLS): after `caching_sha2_password` fast authentication
+  (`0x01 0x03`) the server sends an OK or error packet, which the upstream
+  code left unread, so a refusal (for example `require_secure_transport`)
+  surfaced at the next command; it is now read and checked.
+
+Verified by DeltaForge's `sources/tests/mysql_tls_e2e.rs` against MySQL 8.4
+with `require_secure_transport=ON` (full and fast authentication over TLS,
+untrusted CA, name mismatch, client certificate, plaintext refused at
+authentication) and by every MySQL source suite running its replication
+sessions over TLS against the shared test server.

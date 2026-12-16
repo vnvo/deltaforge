@@ -295,14 +295,16 @@ async fn mysql_user(port: u16, user: &str, log_status: bool) {
     mysql_sql(port, &sql).await;
     // Prime the user's caching_sha2_password cache (the binlog client does
     // not do the first, uncached authentication over plaintext).
-    let mut c = mysql_conn(&format!("mysql://{user}:pw@127.0.0.1:{port}/shop"))
-        .await
-        .unwrap();
+    let mut c = mysql_conn(&format!(
+        "mysql://{user}:pw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
     c.query_drop("SELECT 1").await.unwrap();
 }
 
 async fn mysql_conn(dsn: &str) -> Result<mysql_async::Conn> {
-    let opts = mysql_async::Opts::from_url(dsn)?;
+    let opts = sources::mysql::connect_opts(dsn).map_err(anyhow::Error::msg)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match mysql_async::Conn::new(opts.clone()).await {
@@ -316,10 +318,11 @@ async fn mysql_conn(dsn: &str) -> Result<mysql_async::Conn> {
 }
 
 async fn mysql_sql(port: u16, sql: &[String]) {
-    let mut root =
-        mysql_conn(&format!("mysql://root:rootpw@127.0.0.1:{port}/"))
-            .await
-            .unwrap();
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
     for s in sql {
         root.query_drop(s).await.unwrap();
     }
@@ -352,7 +355,7 @@ spec:
     type: mysql
     config:
       id: my-src
-      dsn: "mysql://{user}:pw@127.0.0.1:{port}/shop"
+      dsn: "mysql://{user}:pw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
       tables: [shop.orders]
       snapshot:
         mode: {snapshot}

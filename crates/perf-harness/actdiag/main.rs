@@ -340,8 +340,11 @@ impl Fresh {
         // The images restart once after initializing: wait for a session.
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
-            if let Ok(mut c) =
-                mysql_async::Conn::from_url(fresh.mysql_dsn().await?).await
+            if let Ok(mut c) = mysql_async::Conn::new(
+                sources::mysql::connect_opts(&fresh.mysql_dsn().await?)
+                    .unwrap(),
+            )
+            .await
                 && c.query_drop("SELECT 1").await.is_ok()
             {
                 c.disconnect().await.ok();
@@ -375,12 +378,16 @@ impl Fresh {
 
     async fn mysql_dsn(&self) -> Result<String> {
         let port = self.mysql.get_host_port_ipv4(3306).await?;
-        Ok(format!("mysql://root:{PW}@127.0.0.1:{port}/"))
+        Ok(format!(
+            "mysql://root:{PW}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+        ))
     }
 
     async fn loadgen_dsn(&self) -> Result<String> {
         let port = self.mysql.get_host_port_ipv4(3306).await?;
-        Ok(format!("mysql://{LOADGEN}:{PW}@127.0.0.1:{port}/"))
+        Ok(format!(
+            "mysql://{LOADGEN}:{PW}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+        ))
     }
 
     async fn state_dsn(&self) -> Result<Option<String>> {
@@ -853,7 +860,10 @@ impl Rng {
 }
 
 async fn fixture(fresh: &Fresh, tables: usize) -> Result<()> {
-    let mut c = mysql_async::Conn::from_url(fresh.mysql_dsn().await?).await?;
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&fresh.mysql_dsn().await?).unwrap(),
+    )
+    .await?;
     c.query_drop(format!("CREATE USER '{LOADGEN}'@'%' IDENTIFIED BY '{PW}'"))
         .await?;
     c.query_drop(format!("GRANT INSERT ON *.* TO '{LOADGEN}'@'%'"))
@@ -871,7 +881,7 @@ async fn fixture(fresh: &Fresh, tables: usize) -> Result<()> {
     for w in 0..8 {
         let dsn = fresh.mysql_dsn().await?;
         tasks.push(tokio::spawn(async move {
-            let mut c = mysql_async::Conn::from_url(dsn).await?;
+            let mut c = mysql_async::Conn::new(sources::mysql::connect_opts(&dsn).unwrap()).await?;
             for i in (w..tables).step_by(8) {
                 c.query_drop(format!(
                     "CREATE TABLE {} (id BIGINT PRIMARY KEY, a INT, b VARCHAR(32), c DOUBLE)",
@@ -933,7 +943,10 @@ async fn marker(
     live: &Live,
     timeout: Duration,
 ) -> Result<f64> {
-    let mut c = mysql_async::Conn::from_url(fresh.loadgen_dsn().await?).await?;
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&fresh.loadgen_dsn().await?).unwrap(),
+    )
+    .await?;
     let t0 = Instant::now();
     loop {
         let id = live.base + MARKER + live.next.fetch_add(1, Ordering::SeqCst);
@@ -976,8 +989,11 @@ impl Writers {
         let mut queues = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..n.max(1) {
-            let mut c =
-                mysql_async::Conn::from_url(fresh.loadgen_dsn().await?).await?;
+            let mut c = mysql_async::Conn::new(
+                sources::mysql::connect_opts(&fresh.loadgen_dsn().await?)
+                    .unwrap(),
+            )
+            .await?;
             let (tx, mut rx) =
                 tokio::sync::mpsc::unbounded_channel::<(i64, u32, bool)>();
             queues.push(tx);
@@ -1059,7 +1075,10 @@ async fn drain(
     live: &Live,
     timeout: Duration,
 ) -> Result<(f64, Value)> {
-    let mut c = mysql_async::Conn::from_url(fresh.mysql_dsn().await?).await?;
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&fresh.mysql_dsn().await?).unwrap(),
+    )
+    .await?;
     let final_gtid: String = c
         .query_first("SELECT @@GLOBAL.gtid_executed")
         .await?
@@ -1335,8 +1354,10 @@ async fn run_on(
         let before = metrics_text().await;
         // The DDLs, on one connection, as fast as the server takes them;
         // each followed by a row in the table it changed.
-        let mut ddl_conn =
-            mysql_async::Conn::from_url(fresh.mysql_dsn().await?).await?;
+        let mut ddl_conn = mysql_async::Conn::new(
+            sources::mysql::connect_opts(&fresh.mysql_dsn().await?).unwrap(),
+        )
+        .await?;
         let mut ddl_rows = Vec::with_capacity(cmp.ddls);
         let mut alters = 0usize;
         let t_ddl = Instant::now();

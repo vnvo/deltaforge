@@ -151,6 +151,14 @@ impl LoopControl {
                 Self::Reconnect
             }
 
+            // --- TLS: configuration or identity, a retry meets it again ---
+            TlsError(msg) => {
+                error!(error = %msg, "TLS error");
+                Self::Fail(SourceError::Incompatible {
+                    details: format!("TLS: {msg}").into(),
+                })
+            }
+
             // --- Connection errors ---
             ConnectError(ref msg) if is_auth_error(msg) => {
                 error!(error = %msg, "authentication failed");

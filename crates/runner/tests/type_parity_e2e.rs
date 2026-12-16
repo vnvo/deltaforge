@@ -245,9 +245,16 @@ async fn mysql() -> &'static ContainerAsync<GenericImage> {
                 .await
                 .expect("start mysql");
             let port = c.get_host_port_ipv4(3306).await.unwrap();
-            let dsn = format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/");
+            let dsn = format!(
+                "mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+            );
             let deadline = Instant::now() + Duration::from_secs(180);
-            while mysql_async::Conn::from_url(dsn.as_str()).await.is_err() {
+            while mysql_async::Conn::new(
+                sources::mysql::connect_opts(dsn.as_str()).unwrap(),
+            )
+            .await
+            .is_err()
+            {
                 assert!(Instant::now() < deadline, "mysql never ready");
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
@@ -258,7 +265,7 @@ async fn mysql() -> &'static ContainerAsync<GenericImage> {
 
 async fn mysql_dsn() -> String {
     let port = mysql().await.get_host_port_ipv4(3306).await.unwrap();
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 async fn postgres() -> &'static ContainerAsync<GenericImage> {
@@ -1100,9 +1107,11 @@ impl Sql {
     async fn new(engine: Engine) -> Self {
         let conn = match engine {
             Engine::Mysql => Conn::Mysql(
-                mysql_async::Conn::from_url(mysql_dsn().await)
-                    .await
-                    .unwrap(),
+                mysql_async::Conn::new(
+                    sources::mysql::connect_opts(&mysql_dsn().await).unwrap(),
+                )
+                .await
+                .unwrap(),
             ),
             Engine::Postgres => Conn::Postgres(pg_client().await),
         };
@@ -1716,9 +1725,11 @@ async fn records(i: &Infra, meta: &str, sink: Sink, table: &str) -> Vec<Value> {
 // ---------------------------------------------------------------------------
 
 async fn mysql_env(out: &Path) {
-    let mut c = mysql_async::Conn::from_url(mysql_dsn().await)
-        .await
-        .unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&mysql_dsn().await).unwrap(),
+    )
+    .await
+    .unwrap();
     let vars = [
         "version",
         "version_comment",

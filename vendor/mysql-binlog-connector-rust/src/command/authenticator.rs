@@ -1,10 +1,14 @@
+use std::sync::Arc;
+
 use async_recursion::async_recursion;
+use byteorder::{LittleEndian, WriteBytesExt};
+use futures_rustls::rustls::{pki_types::ServerName, ClientConfig};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::{
     binlog_error::BinlogError,
-    constants::MysqlRespCode,
+    constants::{ClientCapabilities, MysqlRespCode},
     network::{
         auth_plugin_switch_packet::AuthPluginSwitchPacket,
         greeting_packet::GreetingPacket,
@@ -28,6 +32,8 @@ pub struct Authenticator {
     collation: u8,
     timeout_secs: u64,
     keepalive_config: Option<KeepAliveConfig>,
+    /// DeltaForge patch: TLS to set up before authenticating.
+    tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
 }
 
 impl Authenticator {
@@ -60,7 +66,37 @@ impl Authenticator {
             collation: 0,
             timeout_secs,
             keepalive_config,
+            tls: None,
         })
+    }
+
+    /// DeltaForge patch: encrypt the connection before authenticating,
+    /// verifying the server as `config` says for `name`. The server must
+    /// offer TLS; the credentials are sent only over the encrypted channel.
+    pub fn with_tls(mut self, tls: Option<(Arc<ClientConfig>, ServerName<'static>)>) -> Self {
+        self.tls = tls;
+        self
+    }
+
+    /// DeltaForge patch: the client's SSL request (the handshake response's
+    /// first 32 bytes: capabilities with SSL, maximum packet size,
+    /// collation, reserved).
+    fn ssl_request(&self) -> Result<Vec<u8>, BinlogError> {
+        let mut caps = ClientCapabilities::LONG_FLAG
+            | ClientCapabilities::PROTOCOL_41
+            | ClientCapabilities::SECURE_CONNECTION
+            | ClientCapabilities::PLUGIN_AUTH
+            | ClientCapabilities::PLUGIN_AUTH_LENENC_CLIENT_DATA
+            | ClientCapabilities::SSL;
+        if !self.schema.is_empty() {
+            caps |= ClientCapabilities::CONNECT_WITH_DB;
+        }
+        let mut buf = Vec::with_capacity(32);
+        buf.write_u32::<LittleEndian>(caps)?;
+        buf.write_u32::<LittleEndian>(0)?;
+        buf.write_u8(self.collation)?;
+        buf.extend_from_slice(&[0u8; 23]);
+        Ok(buf)
     }
 
     pub async fn connect(&mut self) -> Result<PacketChannel, BinlogError> {
@@ -79,6 +115,20 @@ impl Authenticator {
 
         self.collation = greeting_packet.server_collation;
         self.scramble = greeting_packet.scramble;
+
+        // DeltaForge patch: TLS first, when asked; the handshake response
+        // then follows on the encrypted channel with the next sequence.
+        let mut sequence = sequence;
+        if let Some((config, name)) = self.tls.clone() {
+            if u32::from(greeting_packet.server_capabilities) & ClientCapabilities::SSL == 0 {
+                return Err(BinlogError::TlsError(
+                    "the server does not offer TLS".into(),
+                ));
+            }
+            channel.write(&self.ssl_request()?, sequence + 1).await?;
+            channel.upgrade_tls(config, name).await?;
+            sequence += 1;
+        }
 
         // authenticate
         self.authenticate(
@@ -121,6 +171,11 @@ impl Authenticator {
             }
         };
 
+        // DeltaForge patch: on an encrypted channel the response says so.
+        let mut command_buf = command_buf;
+        if channel.is_tls() {
+            command_buf[1] |= (ClientCapabilities::SSL >> 8) as u8;
+        }
         channel.write(&command_buf, sequence + 1).await?;
         let (auth_res, sequence) = channel.read_with_sequece().await?;
         self.handle_auth_result(channel, auth_plugin_name, sequence, &auth_res)
@@ -220,7 +275,14 @@ impl Authenticator {
     ) -> Result<(), BinlogError> {
         // buf[0] is the length of buf, always 1
         match auth_res[1] {
-            0x03 => Ok(()),
+            // DeltaForge patch: fast authentication success is followed by
+            // the server's OK or error packet (for example a refused
+            // insecure transport); read it, so a refusal fails here and is
+            // not left for the next command to misread.
+            0x03 => {
+                let (res, _) = channel.read_with_sequece().await?;
+                CommandUtil::parse_result(&res)
+            }
 
             0x04 => self.sha2_rsa_authenticate(channel, sequence).await,
 
@@ -236,6 +298,16 @@ impl Authenticator {
         channel: &mut PacketChannel,
         sequence: u8,
     ) -> Result<(), BinlogError> {
+        // DeltaForge patch: over TLS the full authentication sends the
+        // password itself (NUL-terminated), as the MySQL client does; the
+        // channel is encrypted, so no RSA key exchange.
+        if channel.is_tls() {
+            let mut password = self.password.as_bytes().to_vec();
+            password.push(0);
+            channel.write(&password, sequence + 1).await?;
+            let (auth_res, _) = channel.read_with_sequece().await?;
+            return CommandUtil::parse_result(&auth_res);
+        }
         // refer: https://mariadb.com/kb/en/caching_sha2_password-authentication-plugin/
         // try to get RSA key from server
         channel.write(&[0x02], sequence + 1).await?;

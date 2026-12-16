@@ -260,8 +260,8 @@ impl LoopControl {
     pub fn from_tokio_postgres_error(err: &tokio_postgres::Error) -> Self {
         // A TLS failure (refused setting, certificate, verification) is a
         // configuration or identity problem: a retry meets it again.
-        if pg_tls::is_tls_error(err) {
-            let msg = pg_tls::describe(err);
+        if df_tls::is_tls_error(err) {
+            let msg = df_tls::describe(err);
             error!(error = %msg, "TLS error");
             return Self::Fail(SourceError::Incompatible {
                 details: format!("TLS: {msg}").into(),

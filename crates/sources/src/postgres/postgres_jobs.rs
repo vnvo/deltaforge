@@ -230,7 +230,7 @@ impl PostgresSource {
         ctx: &RunCtx,
         tables: Vec<(String, String)>,
     ) -> SourceResult<Vec<PlanItem>> {
-        let (client, conn) = pg_tls::connect(self.dsn.expose())
+        let (client, conn) = df_tls::connect(self.dsn.expose())
             .await
             .map_err(|e| SourceError::Other(e.into()))?;
         let conn_task = tokio::spawn(async move {

@@ -274,7 +274,7 @@ impl PostgresSchemaLoader {
     /// Get a database connection.
     async fn connect(&self) -> SourceResult<tokio_postgres::Client> {
         let (client, conn) =
-            pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+            df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                 crate::postgres::connect_error("postgres connect", e)
             })?;
 

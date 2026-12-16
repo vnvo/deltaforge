@@ -335,8 +335,8 @@ pub(crate) struct CatalogSession {
 
 impl CatalogSession {
     /// The TLS connector of its DSN (a cancel request needs it too).
-    fn tls(&self) -> pg_tls::MakePgTls {
-        pg_tls::MakePgTls::from_dsn(self.dsn.expose()).1
+    fn tls(&self) -> df_tls::MakePgTls {
+        df_tls::MakePgTls::from_dsn(self.dsn.expose()).1
     }
 
     pub(crate) fn new(dsn: crate::credentials::ProtectedDsn) -> Self {
@@ -388,7 +388,7 @@ impl CatalogSession {
     async fn client(&mut self) -> SourceResult<&tokio_postgres::Client> {
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
             let (client, conn) =
-                pg_tls::connect(self.dsn.expose()).await.map_err(|e| {
+                df_tls::connect(self.dsn.expose()).await.map_err(|e| {
                     crate::postgres::connect_error("catalog session", e)
                 })?;
             tokio::spawn(async move {
@@ -758,7 +758,7 @@ async fn capture_once(
 }
 
 /// Sends a cancel request when dropped armed.
-struct CancelOnDrop(Option<(tokio_postgres::CancelToken, pg_tls::MakePgTls)>);
+struct CancelOnDrop(Option<(tokio_postgres::CancelToken, df_tls::MakePgTls)>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
@@ -1313,7 +1313,7 @@ mod live {
                 .expect("start postgres");
             let port = c.get_host_port_ipv4(5432).await.unwrap();
             for _ in 0..60 {
-                if pg_tls::connect(&dsn(port, "postgres")).await.is_ok() {
+                if df_tls::connect(&dsn(port, "postgres")).await.is_ok() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1332,7 +1332,7 @@ mod live {
     }
 
     async fn connect(port: u16, db: &str) -> tokio_postgres::Client {
-        let (c, conn) = pg_tls::connect(&dsn(port, db)).await.unwrap();
+        let (c, conn) = df_tls::connect(&dsn(port, db)).await.unwrap();
         tokio::spawn(async move {
             let _ = conn.await;
         });

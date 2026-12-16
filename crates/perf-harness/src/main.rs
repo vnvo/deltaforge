@@ -1014,9 +1014,11 @@ impl Infra {
                 reqwest::get(format!("{}/subjects", infra.sr_url().await))
                     .await
                     .is_ok_and(|r| r.status().is_success());
-            let my_ok = mysql_async::Conn::from_url(infra.mysql_dsn().await)
-                .await
-                .is_ok();
+            let my_ok = mysql_async::Conn::new(
+                sources::mysql::connect_opts(&infra.mysql_dsn().await).unwrap(),
+            )
+            .await
+            .is_ok();
             let pg_ok = tokio_postgres::connect(
                 &infra.pg_dsn().await,
                 tokio_postgres::NoTls,
@@ -1043,7 +1045,7 @@ impl Infra {
 
     async fn mysql_dsn(&self) -> String {
         let port = self.mysql.get_host_port_ipv4(3306).await.unwrap();
-        format!("mysql://root:{PW}@127.0.0.1:{port}/")
+        format!("mysql://root:{PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
     }
 
     async fn pg_dsn(&self) -> String {
@@ -1172,8 +1174,11 @@ impl Infra {
     async fn exec(&self, engine: Engine, stmts: &[String]) -> Result<()> {
         match engine {
             Engine::Mysql => {
-                let mut c =
-                    mysql_async::Conn::from_url(self.mysql_dsn().await).await?;
+                let mut c = mysql_async::Conn::new(
+                    sources::mysql::connect_opts(&self.mysql_dsn().await)
+                        .unwrap(),
+                )
+                .await?;
                 c.query_drop("SET SESSION time_zone = '+00:00'").await?;
                 for s in stmts {
                     c.query_drop(s).await.with_context(|| truncate(s))?;
@@ -1206,9 +1211,11 @@ impl Sql {
     async fn open(infra: &Infra, engine: Engine) -> Result<Sql> {
         Ok(match engine {
             Engine::Mysql => {
-                let mut c =
-                    mysql_async::Conn::from_url(infra.mysql_dsn().await)
-                        .await?;
+                let mut c = mysql_async::Conn::new(
+                    sources::mysql::connect_opts(&infra.mysql_dsn().await)
+                        .unwrap(),
+                )
+                .await?;
                 c.query_drop("SET SESSION time_zone = '+00:00'").await?;
                 Sql::Mysql(c)
             }

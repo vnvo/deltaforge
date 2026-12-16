@@ -2123,7 +2123,8 @@ pub(crate) mod tests {
         drop(l);
         let (tx, _rx) = mpsc::channel(1);
         let mut ctx = make_runctx(tx);
-        ctx.dsn = format!("mysql://u:p@127.0.0.1:{port}/d").into();
+        ctx.dsn =
+            format!("mysql://u:p@127.0.0.1:{port}/d?ssl-mode=DISABLED").into();
         let incidents = ctx.incidents.clone();
         let task = tokio::spawn(async move {
             crate::mysql::verify_gtid_position(
@@ -2166,7 +2167,8 @@ pub(crate) mod tests {
         drop(l);
         let (tx, _rx) = mpsc::channel(1);
         let mut ctx = make_runctx(tx);
-        ctx.dsn = format!("mysql://u:p@127.0.0.1:{port}/d").into();
+        ctx.dsn =
+            format!("mysql://u:p@127.0.0.1:{port}/d?ssl-mode=DISABLED").into();
         let (incidents, cancel) = (ctx.incidents.clone(), ctx.cancel.clone());
         let task = tokio::spawn(async move {
             crate::mysql::verify_gtid_position(

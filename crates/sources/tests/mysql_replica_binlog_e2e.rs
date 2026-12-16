@@ -87,18 +87,27 @@ async fn start(server_id: u32, gtid: bool, updates: Option<bool>) -> Server {
 
 async fn ready(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mysql_async::Conn::from_url(dsn(port)).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
 }
 
 fn dsn(port: u16) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 async fn sql(port: u16, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s.as_str())
             .await
@@ -111,7 +120,11 @@ async fn one<T: mysql_async::prelude::FromValue + Send + 'static>(
     port: u16,
     q: &str,
 ) -> T {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let v: T = c.query_first(q).await.unwrap().unwrap();
     c.disconnect().await.ok();
     v
@@ -130,7 +143,11 @@ async fn create_table(port: u16) {
 
 /// (file, position, executed GTID set) of `port`'s own binlog.
 async fn status(port: u16) -> (String, u64, String) {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let r: mysql_async::Row = c
         .query_first("SHOW BINARY LOG STATUS")
         .await
@@ -146,7 +163,11 @@ async fn status(port: u16) -> (String, u64, String) {
 
 /// Statements in `port`'s own binlog.
 async fn logged(port: u16) -> Vec<String> {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let logs: Vec<mysql_async::Row> =
         c.query("SHOW BINARY LOGS").await.unwrap();
     let mut out = Vec::new();
@@ -279,9 +300,11 @@ impl State {
     fn source(&self, id: &str, port: u16, mode: SnapshotMode) -> MySqlSource {
         MySqlSource {
             id: id.into(),
-            dsn: format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{DB}")
-                .as_str()
-                .into(),
+            dsn: format!(
+                "mysql://root:{ROOT_PW}@127.0.0.1:{port}/{DB}?ssl-mode=DISABLED"
+            )
+            .as_str()
+            .into(),
             tables: vec![format!("{DB}.t")],
             tenant: "acme".into(),
             pipeline: "test".into(),
@@ -554,7 +577,11 @@ async fn an_initial_snapshot_on_an_off_server_persists_and_reads_nothing() {
     assert!(refused(h, &mut rx).await.is_empty(), "no snapshot rows");
     assert!(st.ckpt.get_raw("snap").await.unwrap().is_none());
 
-    let mut c = mysql_async::Conn::from_url(dsn(off)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(off)).unwrap(),
+    )
+    .await
+    .unwrap();
     let seen: Vec<String> = c
         .query(
             "SELECT SQL_TEXT FROM performance_schema.events_statements_history_long \

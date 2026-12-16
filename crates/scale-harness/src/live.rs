@@ -327,7 +327,7 @@ async fn pg(port: u16) -> Result<tokio_postgres::Client> {
 }
 
 async fn my(dsn: &str) -> Result<mysql_async::Conn> {
-    let opts = mysql_async::Opts::from_url(dsn)?;
+    let opts = sources::mysql::connect_opts(dsn).map_err(anyhow::Error::msg)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match mysql_async::Conn::new(opts.clone()).await {
@@ -342,11 +342,11 @@ async fn my(dsn: &str) -> Result<mysql_async::Conn> {
 }
 
 fn my_root(port: u16) -> String {
-    format!("mysql://root:rootpw@127.0.0.1:{port}/")
+    format!("mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 fn my_cdc(port: u16) -> String {
-    format!("mysql://df:dfpw@127.0.0.1:{port}/app")
+    format!("mysql://df:dfpw@127.0.0.1:{port}/app?ssl-mode=DISABLED")
 }
 
 /// Create the captured table and `catalog` others, `matched` of them matched

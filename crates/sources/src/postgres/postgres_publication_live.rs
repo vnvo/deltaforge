@@ -30,7 +30,7 @@ async fn start(version: &str) -> (ContainerAsync<GenericImage>, u16) {
         .expect("start postgres");
     let port = c.get_host_port_ipv4(5432).await.unwrap();
     for _ in 0..60 {
-        if pg_tls::connect(&dsn(port, "postgres", "postgres"))
+        if df_tls::connect(&dsn(port, "postgres", "postgres"))
             .await
             .is_ok()
         {
@@ -49,7 +49,7 @@ fn dsn(port: u16, db: &str, user: &str) -> String {
 }
 
 async fn connect(port: u16, db: &str, user: &str) -> Client {
-    let (c, conn) = pg_tls::connect(&dsn(port, db, user)).await.unwrap();
+    let (c, conn) = df_tls::connect(&dsn(port, db, user)).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });

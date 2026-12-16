@@ -1727,6 +1727,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "df-tls"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "gate-ownership",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "storage",
+ "testcontainers",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "webpki-roots 1.0.7",
+]
+
+[[package]]
 name = "diff"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2264,6 +2281,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "futures-rustls"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8f2f12607f92c69b12ed746fabf9ca4f5c482cba46679c1a75b874ed7c26adb"
+dependencies = [
+ "futures-io",
+ "rustls",
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -3359,6 +3387,7 @@ dependencies = [
  "base64 0.22.1",
  "byteorder",
  "dotenv",
+ "futures-rustls",
  "lazy_static",
  "log",
  "mysql_common 0.32.4",
@@ -3429,14 +3458,18 @@ dependencies = [
  "pem",
  "percent-encoding",
  "rand 0.9.4",
+ "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "socket2 0.5.10",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "twox-hash",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -4056,23 +4089,6 @@ dependencies = [
  "testcontainers",
  "tokio",
  "tokio-postgres",
-]
-
-[[package]]
-name = "pg-tls"
-version = "0.1.0"
-dependencies = [
- "common",
- "gate-ownership",
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "storage",
- "testcontainers",
- "tokio",
- "tokio-postgres",
- "tokio-rustls",
- "webpki-roots 1.0.7",
 ]
 
 [[package]]
@@ -5971,6 +5987,7 @@ dependencies = [
  "ctor",
  "deltaforge-config",
  "deltaforge-core",
+ "df-tls",
  "gate-ownership",
  "hex",
  "lru 0.12.5",
@@ -5979,13 +5996,13 @@ dependencies = [
  "mysql-binlog-connector-rust",
  "mysql_async",
  "mysql_common 0.35.5",
- "pg-tls",
  "pgwire-replication",
  "processors",
  "rand 0.9.4",
  "rcgen",
  "reqwest 0.12.28",
  "runner",
+ "rustls",
  "scale-harness",
  "schema-registry",
  "scopeguard",
@@ -6054,13 +6071,13 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "deltaforge-core",
+ "df-tls",
  "futures",
  "gate-ownership",
  "hex",
  "lru 0.12.5",
  "metrics",
  "percent-encoding",
- "pg-tls",
  "rusqlite",
  "rustix 1.1.4",
  "schema-registry",

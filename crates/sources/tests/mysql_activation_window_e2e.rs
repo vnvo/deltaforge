@@ -144,11 +144,20 @@ async fn start_with_args(
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
-    while mysql_async::Conn::from_url(dsn(port, "")).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
-    let mut c0 = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c0 = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     c0.query_drop(format!("CREATE DATABASE {DB}"))
         .await
         .unwrap();
@@ -156,11 +165,15 @@ async fn start_with_args(
 }
 
 fn dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn conn(port: u16) -> mysql_async::Conn {
-    mysql_async::Conn::from_url(dsn(port, DB)).await.unwrap()
+    mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, DB)).unwrap(),
+    )
+    .await
+    .unwrap()
 }
 
 /// A source's state store (registry and activations in one) and

@@ -110,7 +110,11 @@ pub async fn run_preflight<S: AsRef<str>>(
     tables: &[(S, S)], // (db, table)
     max_parallel_tables: usize,
 ) -> Result<PreflightReport> {
-    let pool = Pool::new(dsn);
+    let pool = Pool::new(
+        super::mysql_tls::opts(dsn)
+            .map_err(anyhow::Error::msg)
+            .context("the source DSN")?,
+    );
     let mut conn = pool
         .get_conn()
         .await
@@ -454,7 +458,11 @@ pub struct MySqlServerIdentity {
 pub async fn fetch_server_identity(
     dsn: &str,
 ) -> Result<Option<MySqlServerIdentity>> {
-    let pool = Pool::new(dsn);
+    let pool = Pool::new(
+        super::mysql_tls::opts(dsn)
+            .map_err(anyhow::Error::msg)
+            .context("the source DSN")?,
+    );
     let mut conn = pool
         .get_conn()
         .await
@@ -517,7 +525,11 @@ pub async fn check_position_reachability(
     file: &str,
     gtid_set: Option<&str>,
 ) -> Result<PositionReachability> {
-    let pool = Pool::new(dsn);
+    let pool = Pool::new(
+        super::mysql_tls::opts(dsn)
+            .map_err(anyhow::Error::msg)
+            .context("the source DSN")?,
+    );
     let mut conn = match pool.get_conn().await {
         Ok(c) => c,
         Err(e) => {
@@ -698,7 +710,11 @@ pub async fn fetch_live_columns(
     db: &str,
     table: &str,
 ) -> Result<Option<Vec<LiveColumn>>> {
-    let pool = Pool::new(dsn);
+    let pool = Pool::new(
+        super::mysql_tls::opts(dsn)
+            .map_err(anyhow::Error::msg)
+            .context("the source DSN")?,
+    );
     let mut conn = pool
         .get_conn()
         .await

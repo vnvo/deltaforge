@@ -116,11 +116,15 @@ async fn mysql() -> ContainerAsync<GenericImage> {
 
 async fn dsn(m: &ContainerAsync<GenericImage>) -> String {
     let port = m.get_host_port_ipv4(3306).await.unwrap();
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 async fn sql(m: &ContainerAsync<GenericImage>, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(m).await).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(m).await).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s.as_str())
             .await

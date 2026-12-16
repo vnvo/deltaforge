@@ -8,8 +8,15 @@ use std::{
     time::Duration,
 };
 
+use std::sync::Arc;
+
 use async_std::{future::timeout, net::TcpStream, prelude::*};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use futures_rustls::{
+    client::TlsStream,
+    rustls::{pki_types::ServerName, ClientConfig},
+    TlsConnector,
+};
 use log::{trace, warn};
 
 use crate::binlog_error::BinlogError;
@@ -19,8 +26,45 @@ const MAX_PACKET_LENGTH: usize = 16777215;
 /// DeltaForge patch: the size of one read from the socket.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// DeltaForge patch: the connection, plain or upgraded to TLS.
+enum Stream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+    /// Only while an upgrade's handshake runs.
+    Upgrading,
+}
+
+impl Stream {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => s.get_ref().0,
+            Self::Upgrading => unreachable!("no I/O during a TLS upgrade"),
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+            Self::Upgrading => unreachable!("no I/O during a TLS upgrade"),
+        }
+    }
+
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => {
+                s.write_all(buf).await?;
+                s.flush().await
+            }
+            Self::Upgrading => unreachable!("no I/O during a TLS upgrade"),
+        }
+    }
+}
+
 pub struct PacketChannel {
-    stream: TcpStream,
+    stream: Stream,
     timeout_secs: u64,
     /// DeltaForge patch: bytes read from the socket and not yet returned as
     /// a packet. They live here, not in a read's future, so a read that is
@@ -64,7 +108,7 @@ impl PacketChannel {
         }
 
         Ok(Self {
-            stream,
+            stream: Stream::Plain(stream),
             timeout_secs,
             pending: Vec::new(),
             head: 0,
@@ -134,7 +178,7 @@ impl PacketChannel {
             use socket2::SockRef;
             use std::os::unix::io::BorrowedFd;
 
-            let raw_fd = self.stream.as_raw_fd();
+            let raw_fd = self.stream.tcp().as_raw_fd();
             let borrowed_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
             SockRef::from(&borrowed_fd)
                 .set_linger(Some(Duration::ZERO))
@@ -145,7 +189,7 @@ impl PacketChannel {
             use socket2::SockRef;
             use std::os::windows::io::BorrowedSocket;
 
-            let raw_socket = self.stream.as_raw_socket();
+            let raw_socket = self.stream.tcp().as_raw_socket();
             let borrowed_socket = unsafe { BorrowedSocket::borrow_raw(raw_socket) };
             SockRef::from(&borrowed_socket)
                 .set_linger(Some(Duration::ZERO))
@@ -162,7 +206,7 @@ impl PacketChannel {
             use socket2::SockRef;
             use std::os::unix::io::BorrowedFd;
 
-            let raw_fd = self.stream.as_raw_fd();
+            let raw_fd = self.stream.tcp().as_raw_fd();
             let borrowed_fd = unsafe { BorrowedFd::borrow_raw(raw_fd) };
             SockRef::from(&borrowed_fd)
                 .linger()
@@ -173,7 +217,7 @@ impl PacketChannel {
             use socket2::SockRef;
             use std::os::windows::io::BorrowedSocket;
 
-            let raw_socket = self.stream.as_raw_socket();
+            let raw_socket = self.stream.tcp().as_raw_socket();
             let borrowed_socket = unsafe { BorrowedSocket::borrow_raw(raw_socket) };
             SockRef::from(&borrowed_socket)
                 .linger()
@@ -182,8 +226,48 @@ impl PacketChannel {
     }
 
     pub async fn close(&self) -> Result<(), BinlogError> {
-        self.stream.shutdown(std::net::Shutdown::Both)?;
+        self.stream.tcp().shutdown(std::net::Shutdown::Both)?;
         Ok(())
+    }
+
+    /// DeltaForge patch: whether the connection is encrypted.
+    pub fn is_tls(&self) -> bool {
+        matches!(self.stream, Stream::Tls(_))
+    }
+
+    /// DeltaForge patch: upgrade the connection to TLS (after the client
+    /// sent its SSL request), verifying the server as `config` says, for
+    /// `name`. Nothing may be buffered: the server sends nothing between the
+    /// request and the handshake.
+    pub async fn upgrade_tls(
+        &mut self,
+        config: Arc<ClientConfig>,
+        name: ServerName<'static>,
+    ) -> Result<(), BinlogError> {
+        if self.pending.len() != self.head {
+            return Err(BinlogError::TlsError(
+                "unexpected data before the TLS handshake".into(),
+            ));
+        }
+        let Stream::Plain(tcp) = std::mem::replace(&mut self.stream, Stream::Upgrading) else {
+            return Err(BinlogError::TlsError("already upgraded".into()));
+        };
+        match timeout(
+            Duration::from_secs(self.timeout_secs),
+            TlsConnector::from(config).connect(name, tcp),
+        )
+        .await
+        {
+            Ok(Ok(tls)) => {
+                self.stream = Stream::Tls(Box::new(tls));
+                Ok(())
+            }
+            Ok(Err(e)) => Err(BinlogError::TlsError(describe(&e))),
+            Err(_) => Err(BinlogError::TlsError(format!(
+                "handshake timed out after {} seconds",
+                self.timeout_secs
+            ))),
+        }
     }
 
     pub async fn write(&mut self, buf: &[u8], sequence: u8) -> Result<(), BinlogError> {
@@ -304,6 +388,22 @@ impl PacketChannel {
         let (buf, _sequence) = Self::read_with_sequece(self).await?;
         Ok(buf)
     }
+}
+
+/// DeltaForge patch: an error with its causes (a handshake error's cause is
+/// the certificate's reason).
+fn describe(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut cause = e.source();
+    while let Some(c) = cause {
+        let s = c.to_string();
+        if !out.ends_with(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cause = c.source();
+    }
+    out
 }
 
 /// DeltaForge patch: reads are cancel-safe.

@@ -755,7 +755,9 @@ pub(crate) async fn acquire_anchor<'a>(
     use super::mysql_binlog_scan::{
         ProofKind, ScanLimits, ScanTag, read_position, scan_interval,
     };
-    let opts = Opts::from_url(dsn).context("parse mysql dsn")?;
+    let opts = super::mysql_tls::opts(dsn)
+        .map_err(anyhow::Error::msg)
+        .context("parse mysql dsn")?;
     let verify = |e: super::mysql_session::SessionError| {
         anyhow::Error::new(e.into_source_error(expected_uuid))
     };
@@ -1728,7 +1730,7 @@ mod live_anchor_tests {
                 let port = c.get_host_port_ipv4(3306).await.unwrap();
                 let mut admin = None;
                 for _ in 0..60 {
-                    if let Ok(a) = Conn::from_url(root(port)).await {
+                    if let Ok(a) = Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap()).await {
                         admin = Some(a);
                         break;
                     }
@@ -1749,15 +1751,18 @@ mod live_anchor_tests {
     }
 
     fn root(port: u16) -> String {
-        format!("mysql://root:pw@127.0.0.1:{port}/")
+        format!("mysql://root:pw@127.0.0.1:{port}/?ssl-mode=DISABLED")
     }
 
     fn user(port: u16) -> String {
-        format!("mysql://anc:pw@127.0.0.1:{port}/")
+        format!("mysql://anc:pw@127.0.0.1:{port}/?ssl-mode=DISABLED")
     }
 
     async fn sql(port: u16, stmts: &[&str]) {
-        let mut c = Conn::from_url(root(port)).await.unwrap();
+        let mut c =
+            Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                .await
+                .unwrap();
         for s in stmts {
             c.query_drop(*s)
                 .await
@@ -1767,7 +1772,10 @@ mod live_anchor_tests {
     }
 
     async fn uuid(port: u16) -> String {
-        let mut c = Conn::from_url(root(port)).await.unwrap();
+        let mut c =
+            Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                .await
+                .unwrap();
         c.query_first("SELECT @@GLOBAL.server_uuid")
             .await
             .unwrap()
@@ -1815,7 +1823,10 @@ mod live_anchor_tests {
         let port = port().await;
         let db = "anc_nolock";
         prepare(port, db).await;
-        let mut long = Conn::from_url(root(port)).await.unwrap();
+        let mut long =
+            Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                .await
+                .unwrap();
         let read = format!("SELECT SLEEP(10) FROM {db}.t");
         let long = tokio::spawn(async move { long.query_drop(read).await });
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1852,7 +1863,10 @@ mod live_anchor_tests {
             1,
         );
         let (mut workers, e0) = anchor(port, db, 3).await.expect("anchor");
-        let mut c = Conn::from_url(root(port)).await.unwrap();
+        let mut c =
+            Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                .await
+                .unwrap();
         let after: String = c
             .query_first("SELECT @@GLOBAL.gtid_executed")
             .await
@@ -1939,7 +1953,10 @@ mod live_anchor_tests {
         let mut writers = Vec::new();
         for _ in 0..4 {
             let (next, stop) = (Arc::clone(&next), Arc::clone(&stop));
-            let mut c = Conn::from_url(root(port)).await.unwrap();
+            let mut c =
+                Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                    .await
+                    .unwrap();
             writers.push(tokio::spawn(async move {
                 let mut worst = Duration::ZERO;
                 while !stop.load(Ordering::Relaxed) {
@@ -1959,7 +1976,10 @@ mod live_anchor_tests {
         }
         let mover = {
             let stop = Arc::clone(&stop);
-            let mut c = Conn::from_url(root(port)).await.unwrap();
+            let mut c =
+                Conn::new(crate::mysql::mysql_tls::opts(&root(port)).unwrap())
+                    .await
+                    .unwrap();
             tokio::spawn(async move {
                 let mut k = 0u64;
                 while !stop.load(Ordering::Relaxed) {

@@ -1785,7 +1785,11 @@ mod tests {
                 ],
             )
             .await;
-            let mut conn = mysql_async::Conn::from_url(dsn).await.unwrap();
+            let mut conn = mysql_async::Conn::new(
+                crate::mysql::mysql_tls::opts(dsn).unwrap(),
+            )
+            .await
+            .unwrap();
             let shapes =
                 crate::mysql::mysql_schema_loader::fetch_table_schemas_on(
                     &mut conn,

@@ -389,9 +389,11 @@ async fn run_armed(slot: &Mutex<AnchorStatements>) {
     };
     if let Some((dsn, statements)) = armed {
         use mysql_async::prelude::Queryable;
-        let mut c = mysql_async::Conn::from_url(dsn.as_str())
-            .await
-            .expect("anchor statements connection");
+        let mut c = mysql_async::Conn::new(
+            crate::mysql::mysql_tls::opts(&dsn).expect("anchor statements DSN"),
+        )
+        .await
+        .expect("anchor statements connection");
         for st in &statements {
             c.query_drop(st).await.expect("anchor statement");
         }

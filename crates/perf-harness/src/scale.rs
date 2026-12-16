@@ -198,14 +198,20 @@ fn table_name(i: usize) -> String {
 }
 
 async fn root(infra: &Infra) -> Result<mysql_async::Conn> {
-    Ok(mysql_async::Conn::from_url(infra.mysql_dsn().await).await?)
+    Ok(mysql_async::Conn::new(
+        sources::mysql::connect_opts(&infra.mysql_dsn().await).unwrap(),
+    )
+    .await?)
 }
 
 async fn loadgen(infra: &Infra) -> Result<mysql_async::Conn> {
     let port = infra.mysql.get_host_port_ipv4(3306).await?;
-    Ok(mysql_async::Conn::from_url(format!(
-        "mysql://{LOADGEN}:{PW}@127.0.0.1:{port}/"
-    ))
+    Ok(mysql_async::Conn::new(
+        sources::mysql::connect_opts(&format!(
+            "mysql://{LOADGEN}:{PW}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+        ))
+        .unwrap(),
+    )
     .await?)
 }
 

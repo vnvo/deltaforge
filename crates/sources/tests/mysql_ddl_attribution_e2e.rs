@@ -153,7 +153,12 @@ async fn start() -> Server {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while mysql_async::Conn::from_url(dsn(port)).await.is_err() {
+    while mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .is_err()
+    {
         assert!(Instant::now() < deadline, "mysql on {port} not ready");
         sleep(Duration::from_millis(500)).await;
     }
@@ -166,13 +171,17 @@ async fn server() -> u16 {
 
 /// A DSN with NO default database (as the fleet harness uses).
 fn dsn(port: u16) -> String {
-    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/")
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
 /// Run `stmts` in order on ONE session opened with no default database (a
 /// `USE` among them changes the active database for the rest).
 async fn sql(port: u16, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s.as_str())
             .await
@@ -182,7 +191,11 @@ async fn sql(port: u16, stmts: &[String]) {
 }
 
 async fn lineage_hash(port: u16) -> String {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let u: String = c
         .query_first("SELECT @@GLOBAL.server_uuid")
         .await
@@ -371,7 +384,11 @@ fn obj(kind: &str, db: &str, name: &str) -> Value {
 
 /// The server's clock, to bound general-log searches.
 async fn now(port: u16) -> String {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let t: String = c
         .query_first("SELECT CAST(NOW(6) AS CHAR)")
         .await
@@ -384,7 +401,11 @@ async fn now(port: u16) -> String {
 /// Catalog (`information_schema`) statements any connection sent since
 /// `since` that mention `needle`.
 async fn catalog_queries(port: u16, since: &str, needle: &str) -> Vec<String> {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let rows: Vec<String> = c
         .exec_map(
             "SELECT CAST(argument AS CHAR) FROM mysql.general_log \
@@ -448,7 +469,11 @@ fn own_gno(gtid_set: &str, uuid: &str) -> u64 {
 }
 
 async fn executed(port: u16) -> (String, String) {
-    let mut c = mysql_async::Conn::from_url(dsn(port)).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port)).unwrap(),
+    )
+    .await
+    .unwrap();
     let (u, g): (String, String) = c
         .query_first("SELECT @@GLOBAL.server_uuid, @@GLOBAL.gtid_executed")
         .await

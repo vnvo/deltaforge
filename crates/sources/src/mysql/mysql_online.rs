@@ -391,7 +391,8 @@ impl Reader {
     }
 
     async fn connect(&self) -> anyhow::Result<CopyConn> {
-        let opts = mysql_async::Opts::from_url(self.dsn.current().expose())
+        let opts = super::mysql_tls::opts(self.dsn.current().expose())
+            .map_err(anyhow::Error::msg)
             .context("the source DSN")?;
         let mut c = CopyConn::new(
             mysql_async::Conn::new(opts)

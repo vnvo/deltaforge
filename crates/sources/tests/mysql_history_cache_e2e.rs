@@ -54,7 +54,12 @@ async fn start() -> (ContainerAsync<GenericImage>, u16) {
         .expect("start mysql");
     let port = c.get_host_port_ipv4(3306).await.unwrap();
     for _ in 0..60 {
-        if mysql_async::Conn::from_url(dsn(port, "")).await.is_ok() {
+        if mysql_async::Conn::new(
+            sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+        )
+        .await
+        .is_ok()
+        {
             break;
         }
         sleep(Duration::from_millis(500)).await;
@@ -63,11 +68,15 @@ async fn start() -> (ContainerAsync<GenericImage>, u16) {
 }
 
 fn dsn(port: u16, db: &str) -> String {
-    format!("mysql://root:pw@127.0.0.1:{port}/{db}")
+    format!("mysql://root:pw@127.0.0.1:{port}/{db}?ssl-mode=DISABLED")
 }
 
 async fn sql(port: u16, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     for s in stmts {
         c.query_drop(s).await.unwrap_or_else(|e| panic!("{s}: {e}"));
     }
@@ -77,7 +86,11 @@ async fn sql(port: u16, stmts: &[String]) {
 /// `stmts` in one round trip (each still its own transaction): a burst
 /// written at once, received within the activation window's time bound.
 async fn sql_at_once(port: u16, stmts: &[String]) {
-    let mut c = mysql_async::Conn::from_url(dsn(port, "")).await.unwrap();
+    let mut c = mysql_async::Conn::new(
+        sources::mysql::connect_opts(&dsn(port, "")).unwrap(),
+    )
+    .await
+    .unwrap();
     c.query_drop(stmts.join(";\n"))
         .await
         .unwrap_or_else(|e| panic!("burst: {e}"));

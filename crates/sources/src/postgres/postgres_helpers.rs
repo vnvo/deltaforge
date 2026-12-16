@@ -788,11 +788,11 @@ impl StreamProof {
                     "read replication slot '{}' before streaming",
                     self.slot
                 );
-                if pg_tls::is_tls_error(&e) {
+                if df_tls::is_tls_error(&e) {
                     SourceError::Incompatible {
                         details: format!(
                             "{what}: TLS: {}",
-                            pg_tls::describe(&e)
+                            df_tls::describe(&e)
                         )
                         .into(),
                     }
@@ -934,7 +934,7 @@ async fn read_slot_bounds(
     dsn: &str,
     slot: &str,
 ) -> Result<SlotBounds, tokio_postgres::Error> {
-    let (client, conn) = pg_tls::connect(dsn).await?;
+    let (client, conn) = df_tls::connect(dsn).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
@@ -1162,7 +1162,7 @@ pub(super) async fn ensure_slot_and_publication(
 ) -> Result<Lsn, super::postgres_errors::LoopControl> {
     use super::postgres_errors::LoopControl;
 
-    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+    let (client, conn) = df_tls::connect(dsn).await.map_err(|e| {
         error!(error = %e, "control plane connect failed");
         LoopControl::from_tokio_postgres_error(&e)
     })?;
@@ -1285,7 +1285,7 @@ pub(super) async fn ensure_publication_exists(
 ) -> Result<(), super::postgres_errors::LoopControl> {
     use super::postgres_errors::LoopControl;
 
-    let (client, conn) = pg_tls::connect(dsn).await.map_err(|e| {
+    let (client, conn) = df_tls::connect(dsn).await.map_err(|e| {
         error!(error = %e, "control plane connect failed");
         LoopControl::from_tokio_postgres_error(&e)
     })?;

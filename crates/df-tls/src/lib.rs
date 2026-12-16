@@ -143,17 +143,57 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn client_config(ssl: &PgSsl) -> Result<ClientConfig, Error> {
+    client_config_for(&ClientTls {
+        verify: match ssl.mode {
+            PgSslMode::Require => Verify::Nothing,
+            PgSslMode::VerifyCa => Verify::Chain,
+            PgSslMode::VerifyFull | PgSslMode::Disable => Verify::Full,
+        },
+        root_cert: ssl.root_cert.as_deref(),
+        cert: ssl.cert.as_deref(),
+        key: ssl.key.as_deref(),
+    })
+}
+
+/// How a TLS client verifies the server's certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verify {
+    /// Not at all (the connection is encrypted; the handshake signatures
+    /// are still checked).
+    Nothing,
+    /// The chain, not the host name.
+    Chain,
+    /// The chain and the host name (an IP host against the certificate's
+    /// IP addresses).
+    Full,
+}
+
+/// A TLS client's settings: verification, trusted roots (a PEM file; the
+/// public roots without it) and an optional client certificate and key
+/// (PEM files, both or neither).
+#[derive(Debug, Clone, Copy)]
+pub struct ClientTls<'a> {
+    pub verify: Verify,
+    pub root_cert: Option<&'a str>,
+    pub cert: Option<&'a str>,
+    pub key: Option<&'a str>,
+}
+
+/// The rustls client configuration for `tls` (ring provider), its files read
+/// now. Every DeltaForge TLS client builds its configuration here, so the
+/// same settings verify the same way on every connection.
+pub fn client_config_for(tls: &ClientTls<'_>) -> Result<ClientConfig, Error> {
     let provider = provider();
-    let roots = Arc::new(root_store(ssl.root_cert.as_deref())?);
+    let roots = Arc::new(root_store(tls.root_cert)?);
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?;
-    let verifier: Arc<dyn ServerCertVerifier> = match ssl.mode {
-        PgSslMode::Require => Arc::new(NoVerify(provider)),
-        PgSslMode::VerifyCa => Arc::new(ChainOnly(
+    let verifier: Arc<dyn ServerCertVerifier> = match tls.verify {
+        Verify::Nothing => Arc::new(NoVerify(provider)),
+        Verify::Chain => Arc::new(ChainOnly(
             WebPkiServerVerifier::builder_with_provider(roots, provider)
                 .build()?,
         )),
-        PgSslMode::VerifyFull | PgSslMode::Disable => {
+        Verify::Full => {
             WebPkiServerVerifier::builder_with_provider(roots, provider)
                 .build()?
         }
@@ -161,7 +201,7 @@ fn client_config(ssl: &PgSsl) -> Result<ClientConfig, Error> {
     let builder = builder
         .dangerous()
         .with_custom_certificate_verifier(verifier);
-    Ok(match (&ssl.cert, &ssl.key) {
+    Ok(match (tls.cert, tls.key) {
         (Some(cert), Some(key)) => {
             let chain = CertificateDer::pem_file_iter(cert)
                 .map_err(|e| format!("sslcert {cert}: {e}"))?
@@ -414,4 +454,118 @@ pub fn describe(e: &(dyn std::error::Error + 'static)) -> String {
         cause = c.source();
     }
     out
+}
+
+/// Install this crate's crypto provider (ring) as the process default, for
+/// TLS clients that build their configuration with the default provider
+/// (`mysql_async`). Several providers are compiled into the binary, and
+/// rustls has no default then. Idempotent.
+pub fn install_default_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// The RSA private key in `path` (PEM, PKCS#1 or PKCS#8) as PKCS#1 DER,
+/// for clients that accept only that form (`mysql_async` with rustls).
+pub fn rsa_pkcs1_key(path: &str) -> Result<Vec<u8>, Error> {
+    match PrivateKeyDer::from_pem_file(path)
+        .map_err(|e| format!("key {path}: {e}"))?
+    {
+        PrivateKeyDer::Pkcs1(k) => Ok(k.secret_pkcs1_der().to_vec()),
+        PrivateKeyDer::Pkcs8(k) => {
+            pkcs8_rsa(k.secret_pkcs8_der()).ok_or_else(|| {
+                format!(
+                    "key {path}: not an RSA key (MySQL client certificates \
+                     need an RSA key)"
+                )
+                .into()
+            })
+        }
+        _ => Err(format!(
+            "key {path}: not an RSA key (MySQL client certificates need an \
+             RSA key)"
+        )
+        .into()),
+    }
+}
+
+/// The PKCS#1 key inside a PKCS#8 `PrivateKeyInfo` whose algorithm is
+/// rsaEncryption: `SEQUENCE { INTEGER, SEQUENCE { OID, .. }, OCTET STRING }`.
+fn pkcs8_rsa(der: &[u8]) -> Option<Vec<u8>> {
+    const RSA_ENCRYPTION: &[u8] =
+        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+    let (tag, info, _) = der_tlv(der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, _, rest) = der_tlv(info)?; // version
+    if tag != 0x02 {
+        return None;
+    }
+    let (tag, alg, rest) = der_tlv(rest)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, oid, _) = der_tlv(alg)?;
+    if tag != 0x06 || oid != RSA_ENCRYPTION {
+        return None;
+    }
+    let (tag, key, _) = der_tlv(rest)?;
+    (tag == 0x04).then(|| key.to_vec())
+}
+
+/// One DER element: `(tag, contents, rest)`.
+fn der_tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let first = *b.get(1)?;
+    let (len, at) = if first < 0x80 {
+        (first as usize, 2)
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *b.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let end = at.checked_add(len)?;
+    Some((tag, b.get(at..end)?, b.get(end..)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(name: &str, body: &str) -> String {
+        let dir = std::env::temp_dir()
+            .join(format!("df-tls-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p.display().to_string()
+    }
+
+    /// A throwaway 2048-bit RSA key (test fixture only), in both PEM forms.
+    const FIXTURES: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rsa-test-key");
+
+    #[test]
+    fn an_rsa_key_is_given_as_pkcs1_from_either_form() {
+        let from8 = rsa_pkcs1_key(&format!("{FIXTURES}.pkcs8.pem")).unwrap();
+        let from1 = rsa_pkcs1_key(&format!("{FIXTURES}.pkcs1.pem")).unwrap();
+        assert_eq!(from8, from1);
+        // A PKCS#1 RSAPrivateKey is a SEQUENCE starting with version 0.
+        assert_eq!(from1[0], 0x30);
+    }
+
+    #[test]
+    fn an_ec_key_is_refused_with_the_reason() {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let e = rsa_pkcs1_key(&write("ec.pem", &key.serialize_pem()))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not an RSA key"), "{e}");
+    }
 }
