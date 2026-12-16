@@ -55,6 +55,7 @@ sinks:
 | `send_timeout_secs` | int | `10` | Per-request timeout |
 | `batch_timeout_secs` | int | `30` | Batch timeout |
 | `connect_timeout_secs` | int | `5` | TCP connection timeout |
+| `tls` | map | none | TLS settings: `ca_file`, `cert_file`, `key_file`, `insecure_skip_verify`. The URL scheme selects TLS. See [TLS](../configuration.md#tls). |
 
 </td>
 </tr>
@@ -135,6 +136,7 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 |---------|----------|---------------------|------------|
 | **Endpoint unavailable** | Connection refused | Retries with backoff; blocks checkpoint | Restore endpoint |
 | **Authentication failure** | 401/403 response | Fails fast, no retry | Fix credentials in headers |
+| **TLS failure** | Untrusted certificate, wrong host name, refused client certificate | Stops the sink at once, no retry | Fix `tls.ca_file`, the URL host or the client certificate |
 | **Rate limited** | 429 response | Retries with backoff | Reduce throughput or increase rate limit |
 | **Timeout** | Request exceeds `send_timeout_secs` | Retries | Increase timeout or fix slow endpoint |
 | **URL template error** | Template resolves to empty | Event → DLQ (if enabled) | Fix template or event data |

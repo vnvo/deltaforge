@@ -316,6 +316,7 @@ pub fn vault_connection(
         timeouts,
         vcfg.allow_insecure_http,
     )
+    .and_then(|c| c.with_tls(vcfg.tls.as_deref().cloned()))
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
@@ -482,6 +483,7 @@ mod vault_wiring_tests {
                 projected_volume_root: None,
             },
             allow_insecure_http,
+            tls: None,
             connect_timeout_ms: Some(500),
             request_timeout_ms: Some(500),
             renew_safety_margin_ms: None,

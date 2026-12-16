@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 default = []
 
 [dependencies]
+df-tls = { path = "../df-tls" }
 walkdir = { version = "2.5" }
 thiserror.workspace = true
 serde.workspace = true

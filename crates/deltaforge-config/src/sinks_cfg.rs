@@ -117,6 +117,10 @@ pub enum EncodingCfg {
         /// Absent: a sixth of the process's memory limit, 64 MiB to 4 GiB
         /// (1 GiB without a limit). Within [`AVRO_SCHEMA_CACHE_BYTES`].
         schema_cache_bytes: Option<u64>,
+
+        /// TLS settings of the Schema Registry connection. The URL scheme
+        /// selects TLS (`https://`).
+        schema_registry_tls: Option<df_tls::TlsCfg>,
     },
 }
 
@@ -156,6 +160,7 @@ impl std::fmt::Debug for EncodingCfg {
                 enum_mode,
                 naive_timestamp_mode,
                 schema_cache_bytes,
+                schema_registry_tls,
             } => f
                 .debug_struct("Avro")
                 .field("schema_registry_url", schema_registry_url)
@@ -168,6 +173,7 @@ impl std::fmt::Debug for EncodingCfg {
                 .field("enum_mode", enum_mode)
                 .field("naive_timestamp_mode", naive_timestamp_mode)
                 .field("schema_cache_bytes", schema_cache_bytes)
+                .field("schema_registry_tls", schema_registry_tls)
                 .finish(),
         }
     }
@@ -191,6 +197,7 @@ impl Serialize for EncodingCfg {
                 enum_mode,
                 naive_timestamp_mode,
                 schema_cache_bytes,
+                schema_registry_tls,
             } => {
                 use serde::ser::SerializeMap;
                 let mut map = serializer.serialize_map(None)?;
@@ -223,6 +230,9 @@ impl Serialize for EncodingCfg {
                 }
                 if let Some(v) = schema_cache_bytes {
                     map.serialize_entry("schema_cache_bytes", v)?;
+                }
+                if let Some(v) = schema_registry_tls {
+                    map.serialize_entry("schema_registry_tls", v)?;
                 }
                 map.end()
             }
@@ -300,6 +310,8 @@ impl<'de> Deserialize<'de> for EncodingCfg {
                             deserialize_with = "bounded_schema_cache_bytes"
                         )]
                         schema_cache_bytes: Option<u64>,
+                        #[serde(default)]
+                        schema_registry_tls: Option<df_tls::TlsCfg>,
                     },
                 }
                 let tagged = Tagged::deserialize(
@@ -318,6 +330,7 @@ impl<'de> Deserialize<'de> for EncodingCfg {
                         enum_mode,
                         naive_timestamp_mode,
                         schema_cache_bytes,
+                        schema_registry_tls,
                     } => EncodingCfg::Avro {
                         schema_registry_url,
                         subject_strategy,
@@ -329,6 +342,7 @@ impl<'de> Deserialize<'de> for EncodingCfg {
                         enum_mode,
                         naive_timestamp_mode,
                         schema_cache_bytes,
+                        schema_registry_tls,
                     },
                 })
             }
@@ -436,17 +450,6 @@ pub enum ChVersionSource {
     TsMs,
 }
 
-/// TLS options for the ClickHouse HTTPS endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ChTls {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub ca_file: Option<String>,
-    #[serde(default)]
-    pub insecure_skip_verify: bool,
-}
-
 /// ClickHouse sink configuration (`type: clickhouse`).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClickHouseSinkCfg {
@@ -474,9 +477,9 @@ pub struct ClickHouseSinkCfg {
     /// Reference resolving the ClickHouse password (mutually exclusive with `password`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_ref: Option<secrets::SecretReference>,
-    /// TLS options (for `https://` endpoints).
-    #[serde(default)]
-    pub tls: Option<ChTls>,
+    /// TLS settings. The URL scheme selects TLS (`https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
     /// Where `_version` comes from. Defaults to the source position.
     #[serde(default)]
     pub version_source: ChVersionSource,
@@ -598,17 +601,6 @@ impl std::fmt::Debug for EsAuth {
     }
 }
 
-/// TLS options for the Elasticsearch HTTPS endpoint.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct EsTls {
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub ca_file: Option<String>,
-    #[serde(default)]
-    pub insecure_skip_verify: bool,
-}
-
 /// Elasticsearch sink configuration (`type: elasticsearch`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ElasticsearchSinkCfg {
@@ -634,9 +626,9 @@ pub struct ElasticsearchSinkCfg {
     /// Authentication. Values support `${ENV_VAR}` expansion.
     #[serde(default)]
     pub auth: Option<EsAuth>,
-    /// TLS options (for `https://` endpoints).
-    #[serde(default)]
-    pub tls: Option<EsTls>,
+    /// TLS settings. The URL scheme selects TLS (`https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
     /// Per-batch `_bulk` timeout. Timeouts surface as `Backpressure`.
     #[serde(default = "default_send_timeout_secs")]
     pub send_timeout_secs: u64,
@@ -1086,6 +1078,10 @@ pub struct HttpSinkCfg {
     pub secret_refs:
         std::collections::HashMap<String, secrets::SecretReference>,
 
+    /// TLS settings. The URL scheme selects TLS (`https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<df_tls::TlsCfg>,
+
     /// Batch mode: if true, send a JSON array of events in one request.
     /// If false (default), send one request per event.
     #[serde(default)]
@@ -1137,6 +1133,7 @@ impl std::fmt::Debug for HttpSinkCfg {
             // Header values may carry tokens - redact all values in Debug.
             .field("headers", &redact_map_values(&self.headers))
             .field("secret_refs", &self.secret_refs.keys().collect::<Vec<_>>())
+            .field("tls", &self.tls)
             .field("batch_mode", &self.batch_mode)
             .field("envelope", &self.envelope)
             .field("encoding", &self.encoding)

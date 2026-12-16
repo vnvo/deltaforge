@@ -87,6 +87,8 @@ pub enum VaultConfigError {
     InvalidAuthMount,
     #[error("kubernetes auth role must not be empty")]
     EmptyAuthRole,
+    #[error("vault tls: {0}")]
+    Tls(String),
 }
 
 /// A file holding auth material (a Vault token or a Kubernetes SA JWT), with the
@@ -228,9 +230,23 @@ pub struct VaultConnection {
     max_secret_bytes: usize,
     renew: RenewPolicy,
     timeouts: VaultTimeouts,
+    tls: Option<df_tls::TlsCfg>,
 }
 
 impl VaultConnection {
+    /// Set the TLS settings of the connection. The files are read now, so
+    /// a missing or bad file is a startup error; they are read again when
+    /// the client is built.
+    pub fn with_tls(
+        mut self,
+        tls: Option<df_tls::TlsCfg>,
+    ) -> Result<Self, VaultConfigError> {
+        df_tls::http_client_config("vault", &self.address, tls.as_ref())
+            .map_err(|e| VaultConfigError::Tls(e.to_string()))?;
+        self.tls = tls;
+        Ok(self)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         address: impl Into<String>,
@@ -297,6 +313,7 @@ impl VaultConnection {
             max_secret_bytes,
             renew,
             timeouts,
+            tls: None,
         })
     }
 }
@@ -596,7 +613,17 @@ impl VaultShared {
     fn build(conn: VaultConnection) -> Result<Self, SecretError> {
         let base = Url::parse(&conn.address)
             .map_err(|_| unavailable(&conn_reference(&conn.address)))?;
+        let tls = df_tls::http_client_config(
+            "vault",
+            &conn.address,
+            conn.tls.as_ref(),
+        )
+        .map_err(|e| {
+            tracing::error!(error = %e, "vault tls");
+            unavailable(&conn_reference(&conn.address))
+        })?;
         let http = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .connect_timeout(conn.timeouts.connect)
             .timeout(conn.timeouts.request)
             .build()
@@ -1763,6 +1790,35 @@ mod tests {
         VaultAuth::TokenFile(VaultAuthFile::Strict {
             path: PathBuf::from("/run/secrets/vault-token"),
         })
+    }
+
+    #[test]
+    fn a_tls_setting_with_a_missing_file_is_a_startup_error() {
+        let tls = df_tls::TlsCfg {
+            ca_file: Some("/nonexistent/vault-ca.pem".into()),
+            ..Default::default()
+        };
+        let e = conn("https://vault:8200", false, 1024, RenewPolicy::default())
+            .unwrap()
+            .with_tls(Some(tls))
+            .unwrap_err();
+        assert!(
+            matches!(&e, VaultConfigError::Tls(m) if m.contains("/nonexistent/vault-ca.pem")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn a_tls_block_with_an_http_vault_is_refused() {
+        let tls = df_tls::TlsCfg::default();
+        let e = conn("http://vault:8200", true, 1024, RenewPolicy::default())
+            .unwrap()
+            .with_tls(Some(tls))
+            .unwrap_err();
+        assert!(
+            matches!(&e, VaultConfigError::Tls(m) if m.contains("does not select TLS")),
+            "{e:?}"
+        );
     }
 
     fn conn(

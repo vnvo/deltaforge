@@ -103,20 +103,15 @@ impl ElasticsearchClient {
         cfg: &ElasticsearchSinkCfg,
         auth: EsAuthResolved,
     ) -> anyhow::Result<Self> {
-        let mut b = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.send_timeout_secs));
-        if let Some(tls) = &cfg.tls {
-            if tls.insecure_skip_verify {
-                b = b.danger_accept_invalid_certs(true);
-            }
-            if let Some(ca) = &tls.ca_file {
-                let pem = std::fs::read(ca).map_err(|e| {
-                    anyhow::anyhow!("reading tls.ca_file '{ca}': {e}")
-                })?;
-                let cert = reqwest::Certificate::from_pem(&pem)?;
-                b = b.add_root_certificate(cert);
-            }
-        }
+        let tls = df_tls::http_client_config(
+            &format!("sink {}", cfg.id),
+            &cfg.url,
+            cfg.tls.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let b = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.send_timeout_secs))
+            .use_preconfigured_tls(tls);
         Ok(Self {
             http: b.build()?,
             base: cfg.url.trim_end_matches('/').to_string(),
@@ -155,7 +150,11 @@ impl ElasticsearchClient {
 
     /// Map a transport-level send error to a `SinkError`.
     fn send_err(&self, e: reqwest::Error) -> SinkError {
-        if e.is_timeout() {
+        if let Some(why) = df_tls::tls_failure(&e) {
+            SinkError::Fatal {
+                details: format!("elasticsearch TLS failure: {why}").into(),
+            }
+        } else if e.is_timeout() {
             SinkError::Backpressure {
                 details: format!(
                     "elasticsearch request timeout after {:?}",

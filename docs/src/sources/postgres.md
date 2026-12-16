@@ -274,7 +274,7 @@ host.
 | `require` | yes | not verified |
 | `disable` | no | none |
 
-- `sslrootcert`: a PEM file of the CAs to trust instead of the public roots
+- `sslrootcert`: a PEM file of the CAs to trust. Without it, DeltaForge trusts the public CAs, the system CA store and the `--tls-ca-file` file ([TLS](../configuration.md#tls)).
   (for a private CA or a managed service's CA bundle).
 - `sslcert` and `sslkey`: a client certificate and its key (PEM), for
   `cert` authentication in `pg_hba.conf`. Both or neither.

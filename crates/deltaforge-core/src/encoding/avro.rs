@@ -295,9 +295,14 @@ impl SchemaRegistryClient {
         base_url: &str,
         _username: Option<&str>,
         _password: Option<&str>,
+        tls: Option<&df_tls::TlsCfg>,
     ) -> Result<Self, EncodingError> {
+        let tls_config =
+            df_tls::http_client_config("schema registry", base_url, tls)
+                .map_err(|e| EncodingError::SchemaRegistry(e.to_string()))?;
         // Credentials are sent per request (see `AvroEncoder::auth`).
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls_config)
             .timeout(std::time::Duration::from_secs(10))
             .connect_timeout(std::time::Duration::from_secs(5))
             .build()
@@ -378,6 +383,12 @@ impl SchemaRegistryClient {
 
         let _permit = self.permit().await;
         let resp = req.send().await.map_err(|e| {
+            // A TLS failure is not temporary: the sink stops.
+            if let Some(why) = df_tls::tls_failure(&e) {
+                return EncodingError::SchemaRegistry(format!(
+                    "TLS failure: {why}"
+                ));
+            }
             EncodingError::SchemaRegistryUnavailable(format!(
                 "failed to register schema for subject {subject}: {e}"
             ))
@@ -433,6 +444,12 @@ impl SchemaRegistryClient {
         }
         let _permit = self.permit().await;
         let resp = req.send().await.map_err(|e| {
+            // A TLS failure is not temporary: the sink stops.
+            if let Some(why) = df_tls::tls_failure(&e) {
+                return EncodingError::SchemaRegistry(format!(
+                    "TLS failure: {why}"
+                ));
+            }
             EncodingError::SchemaRegistryUnavailable(format!(
                 "latest schema lookup failed for {subject}: {e}"
             ))
@@ -811,6 +828,7 @@ impl AvroEncoder {
             username,
             password,
             None,
+            None,
         )
     }
 
@@ -825,9 +843,14 @@ impl AvroEncoder {
         username: Option<&str>,
         password: Option<&str>,
         source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+        registry_tls: Option<&df_tls::TlsCfg>,
     ) -> Result<Self, EncodingError> {
-        let registry =
-            SchemaRegistryClient::new(schema_registry_url, username, password)?;
+        let registry = SchemaRegistryClient::new(
+            schema_registry_url,
+            username,
+            password,
+            registry_tls,
+        )?;
 
         let auth = match (username, password) {
             (Some(u), Some(p)) => Some((u.to_string(), p.to_string())),
@@ -2503,6 +2526,7 @@ mod tests {
             None,
             None,
             Some(Arc::new(UnavailableSchemas)),
+            None,
         )
         .unwrap();
         let mut event = crate::Event::new_row(

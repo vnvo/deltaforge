@@ -533,6 +533,7 @@ mod tests {
             enum_mode: None,
             naive_timestamp_mode: None,
             schema_cache_bytes: None,
+            schema_registry_tls: None,
         }
     }
 

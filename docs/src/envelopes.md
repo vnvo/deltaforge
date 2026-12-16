@@ -216,6 +216,7 @@ sinks:
 | `subject_strategy` | string | `topic_name` | Subject naming strategy (see below) |
 | `username` | string | — | Basic auth username for Schema Registry |
 | `password` | string | — | Basic auth password for Schema Registry |
+| `schema_registry_tls` | map | none | TLS settings of the Schema Registry connection: `ca_file`, `cert_file`, `key_file`, `insecure_skip_verify`. The URL scheme selects TLS. A TLS failure stops the sink. See [TLS](configuration.md#tls). |
 | `unsigned_bigint_mode` | string | `string` | How to map MySQL `BIGINT UNSIGNED` (`string` or `long`) |
 | `enum_mode` | string | `string` | How to map ENUM types (`string` or `enum`) |
 | `naive_timestamp_mode` | string | `string` | How to map naive timestamps (`string` or `timestamp`) |

@@ -32,6 +32,12 @@ fn ssl_opts(ssl: &MySqlSsl) -> Result<Option<SslOpts>, String> {
         o = o
             .with_root_certs(vec![std::path::PathBuf::from(ca).into()])
             .with_disable_built_in_roots(true);
+    } else {
+        // The system roots and the process CA file, with the public roots.
+        let pem = df_tls::system_roots_pem().map_err(|e| e.to_string())?;
+        if !pem.is_empty() {
+            o = o.with_root_certs(vec![pem.into_bytes().into()]);
+        }
     }
     if let (Some(cert), Some(key)) = (&ssl.cert, &ssl.key) {
         let key = df_tls::rsa_pkcs1_key(key).map_err(|e| e.to_string())?;

@@ -59,13 +59,15 @@ impl ClickHouseClient {
         user: Option<String>,
         password: Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut b = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.send_timeout_secs));
-        if let Some(tls) = &cfg.tls {
-            if tls.insecure_skip_verify {
-                b = b.danger_accept_invalid_certs(true);
-            }
-        }
+        let tls = df_tls::http_client_config(
+            &format!("sink {}", cfg.id),
+            &cfg.url,
+            cfg.tls.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let b = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.send_timeout_secs))
+            .use_preconfigured_tls(tls);
         Ok(Self {
             http: b.build()?,
             base: cfg.url.trim_end_matches('/').to_string(),
@@ -115,7 +117,11 @@ impl ClickHouseClient {
         }
 
         let resp = req.send().await.map_err(|e| {
-            if e.is_timeout() {
+            if let Some(why) = df_tls::tls_failure(&e) {
+                SinkError::Fatal {
+                    details: format!("clickhouse TLS failure: {why}").into(),
+                }
+            } else if e.is_timeout() {
                 SinkError::Backpressure {
                     details: format!(
                         "clickhouse request timeout after {:?}",

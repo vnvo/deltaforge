@@ -72,7 +72,14 @@ impl HttpSink {
             .unwrap_or(DEFAULT_BATCH_TIMEOUT);
 
         // Build reqwest client with connection pooling and timeouts.
+        let tls = df_tls::http_client_config(
+            &format!("sink {}", cfg.id),
+            &cfg.url,
+            cfg.tls.as_ref(),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .connect_timeout(connect_timeout)
             .timeout(send_timeout)
             .pool_max_idle_per_host(10)
@@ -140,6 +147,7 @@ impl HttpSink {
             ref username,
             ref password,
             schema_cache_bytes,
+            ref schema_registry_tls,
             ..
         } = cfg.encoding
         {
@@ -159,6 +167,7 @@ impl HttpSink {
                     creds.schema_registry_username().or(username.as_deref()),
                     creds.schema_registry_password().or(password.as_deref()),
                     source_schemas,
+                    schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
                 .with_schema_cache(
@@ -312,7 +321,9 @@ impl HttpSink {
             .send()
             .await
             .map_err(|e| {
-                if e.is_connect() {
+                if let Some(why) = df_tls::tls_failure(&e) {
+                    HttpRetryError::Tls(why)
+                } else if e.is_connect() {
                     HttpRetryError::Connect(e.to_string())
                 } else if e.is_timeout() {
                     HttpRetryError::Timeout
@@ -587,6 +598,8 @@ impl Sink for HttpSink {
 
 #[derive(Debug, Clone)]
 enum HttpRetryError {
+    /// A TLS failure: not retried, the sink stops.
+    Tls(String),
     Connect(String),
     Timeout,
     Network(String),
@@ -610,6 +623,7 @@ impl HttpRetryError {
 impl std::fmt::Display for HttpRetryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Tls(msg) => write!(f, "TLS failure: {msg}"),
             Self::Connect(msg) => write!(f, "connection error: {msg}"),
             Self::Timeout => write!(f, "request timed out"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
@@ -643,6 +657,9 @@ fn outcome_to_sink_error(outcome: RetryOutcome<HttpRetryError>) -> SinkError {
             },
         },
         RetryOutcome::Failed(e) => match &e {
+            HttpRetryError::Tls(msg) => SinkError::Fatal {
+                details: format!("http sink TLS failure: {msg}").into(),
+            },
             HttpRetryError::Auth(msg) => SinkError::Auth {
                 details: msg.clone().into(),
             },

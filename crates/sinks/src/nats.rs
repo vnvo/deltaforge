@@ -173,6 +173,7 @@ impl NatsSink {
             ref username,
             ref password,
             schema_cache_bytes,
+            ref schema_registry_tls,
             ..
         } = cfg.encoding
         {
@@ -192,6 +193,7 @@ impl NatsSink {
                     creds.schema_registry_username().or(username.as_deref()),
                     creds.schema_registry_password().or(password.as_deref()),
                     source_schemas,
+                    schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
                 .with_schema_cache(

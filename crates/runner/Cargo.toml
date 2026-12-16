@@ -16,6 +16,7 @@ jemalloc = ["tikv-jemallocator"]
 vault = ["sources/vault"]
 
 [dependencies]
+df-tls = { path = "../df-tls" }
 metrics.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -31,7 +32,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 axum.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 deltaforge-core = { path = "../deltaforge-core" }
 apache-avro.workspace = true
 storage = { path = "../storage" }

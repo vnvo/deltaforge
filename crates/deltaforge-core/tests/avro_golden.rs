@@ -335,6 +335,7 @@ async fn golden() -> String {
         None,
         None,
         Some(Arc::new(Provider(schema()))),
+        None,
     )
     .unwrap();
     let mut out = String::new();

@@ -129,8 +129,15 @@ fn read_request(s: &mut std::net::TcpStream) -> Option<(String, String)> {
 fn encoder(url: &str, strategy: SubjectStrategy) -> AvroEncoder {
     let provider: Arc<dyn SourceSchemaProvider> =
         Arc::new(Provider { extra: 3 });
-    AvroEncoder::with_source_schemas(url, strategy, None, None, Some(provider))
-        .unwrap()
+    AvroEncoder::with_source_schemas(
+        url,
+        strategy,
+        None,
+        None,
+        Some(provider),
+        None,
+    )
+    .unwrap()
 }
 
 /// Each event encoded in order, as a sink's batch loop does.

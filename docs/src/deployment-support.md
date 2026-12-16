@@ -221,12 +221,8 @@ DeltaForge resolves credentials from typed secret references and never stores re
 
 Plan the network on the basis that **DeltaForge's Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**. Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default.
 
-> **Warning: security settings that are accepted but not applied.** These settings pass configuration validation but change nothing, so do not rely on them:
->
-> - **ClickHouse `tls.ca_file`** is ignored: a custom CA is never loaded, so a server signed by a private CA fails verification.
-> - **ClickHouse and Elasticsearch `tls.enabled`** are ignored: the URL scheme alone decides. `tls.enabled: true` with an `http://` URL connects **in plaintext without an error**; `tls.enabled: false` with `https://` still uses TLS.
-
 - **PostgreSQL connections are encrypted and verified by default.** Every PostgreSQL source connection, the replication stream included, and the PostgreSQL state store use TLS with `sslmode=verify-full` unless the DSN says otherwise; `prefer` and `allow` are refused. See [PostgreSQL TLS](sources/postgres.md#tls).
+- **A company CA**: set `--tls-ca-file` (or `DELTAFORGE_TLS_CA_FILE`) one time. Every connection without its own CA setting then trusts it, together with the public CAs and the system CA store. See [TLS](configuration.md#tls).
 - **MySQL connections are encrypted and verified by default.** Every MySQL source connection, the replication session included, uses TLS with `ssl-mode=VERIFY_IDENTITY` unless the DSN says otherwise; `PREFERRED` is refused and `VERIFY_CA` is not supported yet. See [MySQL TLS](sources/mysql.md#tls).
 - **REST API is unauthenticated and binds all interfaces by default.** The default `--api-addr` is `0.0.0.0:8080` (every interface), so an unrestricted deployment exposes the unauthenticated API on the network. Bind it to loopback (`--api-addr 127.0.0.1:8080`) where the client is local, or confine it with a firewall / Kubernetes NetworkPolicy; do not expose it publicly.
 - **Metrics endpoint is unauthenticated** and defaults to `0.0.0.0:9000` (all interfaces). Bind it to loopback (`--metrics-addr 127.0.0.1:9000`) where the scraper is local, or confine it with a firewall/NetworkPolicy. **`/metrics` is also served on the API listener**, so restricting `--metrics-addr` alone does not hide it. See [Observability](observability.md#metrics-endpoint-address-and-exposure).
@@ -234,9 +230,8 @@ Plan the network on the basis that **DeltaForge's Redis sink connections and its
 - **Sink TLS in this build:**
   - **Kafka: TLS with verification by default.** The default `security.protocol` is `ssl`. DeltaForge uses plaintext only when you set `plaintext` or `sasl_plaintext`. SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (with OIDC) are available. Kerberos (`GSSAPI`) is not available. A TLS or SASL failure stops the sink with the cause. See [Kafka TLS and authentication](sinks/kafka.md#tls-and-authentication).
   - **Redis: no TLS.** `rediss://` URLs fail.
-  - **Elasticsearch**: `https://`, with `tls.ca_file` and basic or API-key authentication. `tls.enabled` is ignored (see the warning above).
-  - **ClickHouse**: `https://` with the system's trusted roots; `tls.insecure_skip_verify` applies. `tls.ca_file` and `tls.enabled` are ignored (see the warning above).
-  - **HTTP and S3**: `https://` with the system's trusted roots.
+  - **HTTP, ClickHouse and Elasticsearch, the Schema Registry and Vault**: `https://` selects TLS, verified by default. The `tls` block sets a CA file and a client certificate. A TLS failure stops the sink with the cause. See [TLS](configuration.md#tls).
+  - **S3**: `https://` with the public CA list.
   - **NATS**: credentials-file, user and password, or token authentication; no CA or client-certificate option is exposed, and TLS to NATS is not validated in this release.
 
 ## State and backup requirements

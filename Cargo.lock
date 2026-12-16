@@ -1565,6 +1565,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "deltaforge-core",
+ "df-tls",
  "pretty_assertions",
  "secrets",
  "serde",
@@ -1592,6 +1593,7 @@ dependencies = [
  "bytes",
  "checkpoints",
  "chrono",
+ "df-tls",
  "futures",
  "hex",
  "itoa",
@@ -1745,16 +1747,23 @@ dependencies = [
 name = "df-tls"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "common",
  "gate-ownership",
+ "metrics",
  "rcgen",
  "rustls",
+ "rustls-native-certs 0.8.3",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "storage",
  "testcontainers",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
+ "tracing",
+ "url",
  "webpki-roots 1.0.7",
 ]
 
@@ -5073,6 +5082,7 @@ dependencies = [
  "ctor",
  "deltaforge-config",
  "deltaforge-core",
+ "df-tls",
  "flate2",
  "futures",
  "gate-ownership",
@@ -5525,6 +5535,7 @@ name = "secrets"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "df-tls",
  "gate-ownership",
  "reqwest 0.12.28",
  "serde",
@@ -5913,6 +5924,7 @@ dependencies = [
  "ctor",
  "deltaforge-config",
  "deltaforge-core",
+ "df-tls",
  "flate2",
  "futures",
  "gate-ownership",
@@ -5925,6 +5937,7 @@ dependencies = [
  "rdkafka",
  "redis",
  "reqwest 0.12.28",
+ "rustls",
  "s3-test-server",
  "secrets",
  "serde",
@@ -5937,6 +5950,7 @@ dependencies = [
  "testcontainers",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",

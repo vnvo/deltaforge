@@ -97,6 +97,10 @@ storage:
 The runner must be built with the `vault` feature; otherwise a Vault-referenced
 credential fails closed at startup with a clear error.
 
+The Vault connection accepts a `tls` block (`ca_file`, `cert_file`, `key_file`,
+`insecure_skip_verify`). See [TLS](configuration.md#tls). A missing or bad
+certificate file stops startup.
+
 ### Pipeline-level secret providers
 
 `spec.secrets` assembles the single resolver shared by **both** source and sink

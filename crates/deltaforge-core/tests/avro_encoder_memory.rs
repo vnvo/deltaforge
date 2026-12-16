@@ -132,6 +132,7 @@ fn encoder(url: &str, extra: usize, limit: Option<u64>) -> AvroEncoder {
         None,
         None,
         Some(provider),
+        None,
     )
     .unwrap()
     .with_schema_cache(limit, None)

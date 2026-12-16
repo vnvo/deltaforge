@@ -87,7 +87,7 @@ valid for the DSN's host.
 | `REQUIRED` | yes | not verified |
 | `DISABLED` | no | none |
 
-- `ssl-ca`: a PEM file of the CAs to trust instead of the public roots.
+- `ssl-ca`: a PEM file of the CAs to trust. Without it, DeltaForge trusts the public CAs, the system CA store and the `--tls-ca-file` file ([TLS](../configuration.md#tls)).
 - `ssl-cert` and `ssl-key`: a client certificate and its key (PEM), for
   accounts created `REQUIRE X509` (or `SUBJECT`/`ISSUER`). The key must be an
   RSA key (PKCS#1 or PKCS#8). Both or neither.
