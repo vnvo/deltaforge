@@ -370,6 +370,7 @@ async fn pg_to_kafka_backlog_drain_throughput() -> Result<()> {
             // Drain/catch-up tuning: linger.ms=0 for maximum throughput, larger
             // producer queue so batches never stall on a full librdkafka queue.
             client_conf: HashMap::from([
+                ("security.protocol".to_string(), "plaintext".to_string()),
                 ("linger.ms".to_string(), "0".to_string()),
                 (
                     "queue.buffering.max.messages".to_string(),

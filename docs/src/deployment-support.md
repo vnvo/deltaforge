@@ -15,7 +15,7 @@ Shown by the release's tests and gates (see the Release Checklist for the eviden
 - At-least-once delivery with checkpoints persisted only after the commit policy is satisfied; required sinks hold the checkpoint on failure.
 - One server per state store, enforced by the store gate; serialized pipeline lifecycle.
 - The SQLite state store, including survival of `SIGKILL`.
-- The Kafka sink against Confluent Platform 7.5 and 7.7 without TLS, and the other sinks as covered by their suites in the release-tier gate.
+- The Kafka sink against Confluent Platform 7.5 and 7.7 without TLS, and against Apache Kafka 3.9 with TLS, a client certificate, SCRAM and OAUTHBEARER. The other sinks as covered by their suites in the release-tier gate.
 
 ### Known defect in v0.1.0-rc.1: MySQL table-ID churn
 
@@ -34,7 +34,7 @@ Known boundaries with an operator control, detailed below and in [Known limitati
 
 - At-least-once delivery: consumers dedup on the event `id`.
 - No automatic restart: a pipeline that stops fail-closed stays stopped until an operator restarts it.
-- No transport encryption to source databases, a PostgreSQL state store, or Kafka and Redis sinks, and Kafka authentication limited to SASL `PLAIN` sent in clear: accepted for this beta **only on trusted, isolated networks**. The REST API and metrics are unauthenticated ([Network and TLS](#network-and-tls)).
+- No transport encryption to Redis sinks or on the REST API and metrics: accepted for this beta **only on trusted, isolated networks**. The REST API and metrics are unauthenticated ([Network and TLS](#network-and-tls)).
 - Preflight does not cover every startup requirement ([Deployment preflight](#deployment-preflight)).
 - MySQL replay across an unprovable DDL stops fail-closed.
 - SQLite backup needs the WAL-safe procedure.
@@ -62,7 +62,7 @@ recorded field is refused before anything is claimed or written. See
 
 ### Unqualified deployments
 
-**Not suitable** for this release: any deployment that requires transport encryption between DeltaForge and its source databases, its state store, Kafka or Redis.
+**Not suitable** for this release: any deployment that requires transport encryption to Redis, or an authenticated REST API.
 
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
@@ -219,7 +219,7 @@ DeltaForge resolves credentials from typed secret references and never stores re
 
 ## Network and TLS
 
-Plan the network on the basis that **DeltaForge's Kafka and Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**: do not deploy DeltaForge where transport encryption is required. Source connections (PostgreSQL and MySQL) and the PostgreSQL state store use TLS, verified by default.
+Plan the network on the basis that **DeltaForge's Redis sink connections and its own HTTP endpoints are not encrypted, and its HTTP endpoints are not authenticated, in this release**. This is accepted for this beta only on **trusted, isolated networks**. Source connections (PostgreSQL and MySQL), the PostgreSQL state store and Kafka use TLS, verified by default.
 
 > **Warning: security settings that are accepted but not applied.** These settings pass configuration validation but change nothing, so do not rely on them:
 >
@@ -232,7 +232,7 @@ Plan the network on the basis that **DeltaForge's Kafka and Redis sink connectio
 - **Metrics endpoint is unauthenticated** and defaults to `0.0.0.0:9000` (all interfaces). Bind it to loopback (`--metrics-addr 127.0.0.1:9000`) where the scraper is local, or confine it with a firewall/NetworkPolicy. **`/metrics` is also served on the API listener**, so restricting `--metrics-addr` alone does not hide it. See [Observability](observability.md#metrics-endpoint-address-and-exposure).
 - **Recovery admin listener**: `deltaforge recover` uses a separate listener (`--admin-addr`, default `127.0.0.1:9091`, loopback only) that starts only when `--admin-token-file` is given and requires that bearer token.
 - **Sink TLS in this build:**
-  - **Kafka: no TLS, and SASL `PLAIN` only.** The Kafka client is built without OpenSSL and without Kerberos, so `security.protocol` `SSL` and `SASL_SSL` are unavailable, and so are the SASL mechanisms `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER` (including OIDC) and `GSSAPI` (Kerberos). The only options are `PLAINTEXT` and `SASL_PLAINTEXT` with `PLAIN`, which sends the username and password in clear. Use them only on a trusted, isolated network.
+  - **Kafka: TLS with verification by default.** The default `security.protocol` is `ssl`. DeltaForge uses plaintext only when you set `plaintext` or `sasl_plaintext`. SASL `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` and `OAUTHBEARER` (with OIDC) are available. Kerberos (`GSSAPI`) is not available. A TLS or SASL failure stops the sink with the cause. See [Kafka TLS and authentication](sinks/kafka.md#tls-and-authentication).
   - **Redis: no TLS.** `rediss://` URLs fail.
   - **Elasticsearch**: `https://`, with `tls.ca_file` and basic or API-key authentication. `tls.enabled` is ignored (see the warning above).
   - **ClickHouse**: `https://` with the system's trusted roots; `tls.insecure_skip_verify` applies. `tls.ca_file` and `tls.enabled` are ignored (see the warning above).
@@ -278,8 +278,7 @@ These are documented in full on [Guarantees & Correctness](guarantees.md); the s
 Not part of the supported deployment envelope (do not rely on these):
 
 - Multi-instance HA for a single source (no cluster-wide ownership lock/lease yet).
-- TLS directly to the source database or a PostgreSQL state store (use a trusted network or an external tunnel).
-- TLS to Kafka or Redis sinks, and Kafka SASL mechanisms other than `PLAIN`.
+- TLS to Redis sinks, and Kafka Kerberos (`GSSAPI`).
 - Any deployment that requires transport encryption.
 - Authenticated REST API or metrics endpoint (use network controls).
 - Live/dynamic credential rotation as a supported contract (treat rotation as restart-required; dynamic Vault DB credentials are not live).

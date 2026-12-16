@@ -73,6 +73,8 @@ spec:
       config:
         id: kafka-routed
         brokers: ${KAFKA_BROKERS}
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: "cdc.${source.table}"
         envelope:
           type: debezium

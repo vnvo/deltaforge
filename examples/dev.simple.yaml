@@ -28,6 +28,8 @@ spec:
       config:
         id: kafka
         brokers: "127.0.0.1:9092"
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: orders
         # envelope: native (default)
         # encoding: json (default)

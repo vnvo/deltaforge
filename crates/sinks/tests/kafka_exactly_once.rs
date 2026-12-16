@@ -193,7 +193,10 @@ fn cfg(topic: &str, progress: &str) -> KafkaSinkCfg {
         exactly_once: Some(true),
         progress_topic: Some(progress.into()),
         send_timeout_secs: Some(30),
-        client_conf: HashMap::new(),
+        client_conf: HashMap::from([(
+            "security.protocol".to_string(),
+            "plaintext".to_string(),
+        )]),
         secret_refs: Default::default(),
         filter: None,
     }

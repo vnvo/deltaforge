@@ -291,7 +291,10 @@ fn make_sink(
         exactly_once: None,
         progress_topic: None,
         send_timeout_secs: Some(30),
-        client_conf: HashMap::new(),
+        client_conf: HashMap::from([(
+            "security.protocol".to_string(),
+            "plaintext".to_string(),
+        )]),
         secret_refs: Default::default(),
         filter: None,
     };
@@ -925,7 +928,10 @@ async fn kafka_sink_idempotent_mode() -> Result<()> {
             exactly_once: Some(false),
             progress_topic: None,
             send_timeout_secs: Some(30),
-            client_conf: HashMap::new(),
+            client_conf: HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
         },
@@ -972,7 +978,10 @@ async fn kafka_sink_exactly_once_mode() -> Result<()> {
             exactly_once: Some(true),
             progress_topic: None,
             send_timeout_secs: Some(30),
-            client_conf: HashMap::new(),
+            client_conf: HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
         },
@@ -1113,6 +1122,8 @@ async fn kafka_sink_custom_config() -> Result<()> {
 
     let mut client_conf = HashMap::new();
     client_conf.insert("linger.ms".to_string(), "10".to_string());
+    client_conf
+        .insert("security.protocol".to_string(), "plaintext".to_string());
     client_conf.insert("compression.type".to_string(), "gzip".to_string());
 
     let cfg = KafkaSinkCfg {
@@ -1205,7 +1216,10 @@ async fn kafka_sink_optional() -> Result<()> {
         exactly_once: None,
         progress_topic: None,
         send_timeout_secs: None,
-        client_conf: HashMap::new(),
+        client_conf: HashMap::from([(
+            "security.protocol".to_string(),
+            "plaintext".to_string(),
+        )]),
         secret_refs: Default::default(),
         filter: None,
     };
@@ -1284,7 +1298,10 @@ async fn kafka_sink_recovers_after_restart() -> Result<()> {
             exactly_once: None,
             progress_topic: None,
             send_timeout_secs: Some(30),
-            client_conf: HashMap::new(),
+            client_conf: HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
         },
@@ -1439,7 +1456,10 @@ async fn kafka_sink_respects_cancellation() -> Result<()> {
             exactly_once: None,
             progress_topic: None,
             send_timeout_secs: Some(2),
-            client_conf: HashMap::new(),
+            client_conf: HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
         },
@@ -1691,7 +1711,10 @@ async fn kafka_sink_routing_key_and_headers() -> Result<()> {
         exactly_once: None,
         progress_topic: None,
         send_timeout_secs: Some(30),
-        client_conf: HashMap::new(),
+        client_conf: HashMap::from([(
+            "security.protocol".to_string(),
+            "plaintext".to_string(),
+        )]),
         secret_refs: Default::default(),
         filter: None,
     };
@@ -1867,7 +1890,10 @@ fn make_txn_sink(
         exactly_once: Some(true),
         progress_topic: None,
         send_timeout_secs: Some(30),
-        client_conf: HashMap::new(),
+        client_conf: HashMap::from([(
+            "security.protocol".to_string(),
+            "plaintext".to_string(),
+        )]),
         secret_refs: Default::default(),
         filter: None,
     };

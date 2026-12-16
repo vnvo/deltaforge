@@ -89,9 +89,64 @@ const STATS_INTERVAL_MS: &str = "5000";
 struct KafkaMetricsContext {
     pipeline: String,
     sink_id: String,
+    security: SecurityFailure,
+}
+
+/// The first TLS or SASL failure that librdkafka reported. librdkafka does
+/// not fail a produce call on such a failure: it tries the connection again
+/// until each message times out. The sink stops with this cause instead.
+#[derive(Clone, Default)]
+struct SecurityFailure(Arc<SecurityFailureState>);
+
+#[derive(Default)]
+struct SecurityFailureState {
+    cause: std::sync::Mutex<Option<String>>,
+    recorded: tokio::sync::Notify,
+}
+
+impl SecurityFailure {
+    fn record(&self, kind: &str, reason: &str) {
+        let mut slot = self.0.cause.lock().expect("security failure");
+        if slot.is_none() {
+            *slot = Some(format!("{kind}: {reason}"));
+            self.0.recorded.notify_waiters();
+        }
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0.cause.lock().expect("security failure").clone()
+    }
+
+    /// Completes when a failure is recorded (at once if one is).
+    async fn recorded(&self) {
+        let notified = self.0.recorded.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.get().is_some() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// The kind of a TLS or SASL failure, or `None` for other errors.
+fn security_kind(code: Option<RDKafkaErrorCode>) -> Option<&'static str> {
+    match code? {
+        RDKafkaErrorCode::SSL => Some("TLS"),
+        RDKafkaErrorCode::Authentication
+        | RDKafkaErrorCode::SaslAuthenticationFailed => Some("authentication"),
+        _ => None,
+    }
 }
 
 impl ClientContext for KafkaMetricsContext {
+    fn error(&self, error: KafkaError, reason: &str) {
+        if let Some(kind) = security_kind(error.rdkafka_error_code()) {
+            self.security.record(kind, reason);
+        }
+        tracing::error!("librdkafka: {}: {}", error, reason);
+    }
+
     fn stats(&self, statistics: Statistics) {
         let (total_retries, total_connects, total_requests) = statistics
             .brokers
@@ -156,6 +211,44 @@ const MAX_ENCODE_WORKERS: usize = 64;
 /// request, which the batch's acknowledgement waits for.
 const DEFAULT_AVRO_LINGER_MS: &str = "1";
 
+/// The security settings that apply unless `client_conf` (or a secret
+/// reference) sets them: TLS (`ssl`), and the system's trusted CA
+/// certificates (`probe`: the built-in OpenSSL does not know the system's
+/// CA paths). Plaintext is only the operator's explicit choice.
+fn security_defaults(
+    conf: &std::collections::HashMap<String, String>,
+    creds: &crate::ResolvedSinkCreds,
+) -> Vec<(&'static str, &'static str)> {
+    let set =
+        |k: &str| conf.contains_key(k) || creds.iter().any(|(c, _)| c == k);
+    let mut out = Vec::new();
+    let explicit =
+        conf.get("security.protocol")
+            .map(String::as_str)
+            .or_else(|| {
+                creds
+                    .iter()
+                    .find(|(k, _)| *k == "security.protocol")
+                    .map(|(_, v)| v)
+            });
+    let protocol = match explicit {
+        Some(p) => p.to_ascii_lowercase(),
+        None => {
+            out.push(("security.protocol", "ssl"));
+            "ssl".to_string()
+        }
+    };
+    let tls = matches!(protocol.as_str(), "ssl" | "sasl_ssl");
+    if tls
+        && !set("ssl.ca.location")
+        && !set("ssl.ca.pem")
+        && !set("ssl.ca.certificate.stores")
+    {
+        out.push(("ssl.ca.location", "probe"));
+    }
+    out
+}
+
 /// The producer's `linger.ms` unless `client_conf` sets it.
 fn default_linger_ms(encoding: &EncodingCfg) -> &'static str {
     match encoding {
@@ -209,6 +302,9 @@ pub struct KafkaSink {
     /// Exactly-once delivery state, set by [`KafkaSink::start_exactly_once`]
     /// before the first batch.
     eos: Option<ExactlyOnce>,
+
+    /// The first TLS or SASL failure of the producer.
+    security: SecurityFailure,
 }
 
 /// The exactly-once state of a transactional sink (`docs/src/guarantees.md`).
@@ -309,6 +405,9 @@ impl KafkaSink {
             .set("bootstrap.servers", &cfg.brokers)
             .set("client.id", format!("deltaforge-{}", cfg.id))
             .set("socket.keepalive.enable", "true");
+        for (k, v) in security_defaults(&cfg.client_conf, creds) {
+            client_cfg.set(k, v);
+        }
         let mut client_base = client_cfg.clone();
         for (k, v) in &cfg.client_conf {
             client_base.set(k, v);
@@ -378,9 +477,11 @@ impl KafkaSink {
             client_cfg.set(k, v);
         }
 
+        let security = SecurityFailure::default();
         let context = KafkaMetricsContext {
             pipeline: pipeline.to_string(),
             sink_id: cfg.id.clone(),
+            security: security.clone(),
         };
         let producer: FutureProducer<KafkaMetricsContext> =
             client_cfg.create_with_context(context).with_context(|| {
@@ -476,6 +577,9 @@ impl KafkaSink {
                         break;
                     }
                     Err(e) => {
+                        if let Some(why) = security.get() {
+                            anyhow::bail!("kafka sink {}: {why}", cfg.id);
+                        }
                         if !retry_policy.should_retry(attempt) {
                             anyhow::bail!(
                                 "init_transactions failed after retries for sink {} — \
@@ -528,6 +632,7 @@ impl KafkaSink {
             transactional_id,
             client_base,
             eos: None,
+            security,
         })
     }
 
@@ -1161,7 +1266,7 @@ impl Sink for KafkaSink {
 
         let headers = self.build_headers(event);
 
-        let result = retry_async(
+        let result = self.guarded(async { Ok(retry_async(
             |attempt| {
                 let payload = payload.clone();
                 let key = key.clone();
@@ -1191,14 +1296,17 @@ impl Sink for KafkaSink {
             &self.cancel,
             "kafka_send",
         )
-        .await;
+        .await) })
+        .await?;
 
         match result {
             Ok(_) => {
                 debug!(topic = %topic, "event sent to kafka");
                 Ok(())
             }
-            Err(outcome) => Err(outcome_to_sink_error(outcome)),
+            Err(outcome) => {
+                Err(self.or_security(outcome_to_sink_error(outcome)))
+            }
         }
     }
 
@@ -1298,6 +1406,45 @@ impl KafkaSink {
     /// The `linger.ms` setting controls how long rdkafka waits to batch
     /// messages before sending.
     async fn deliver(
+        &self,
+        events: &[Event],
+        progress: Option<&ProgressWrite<'_>>,
+    ) -> SinkResult<(BatchResult, bool)> {
+        self.guarded(self.deliver_unchecked(events, progress)).await
+    }
+
+    /// Runs `work` until it completes or librdkafka reports a TLS or SASL
+    /// failure. A record waiting for its delivery report does not wait for
+    /// its message timeout: the failure stops the work at once.
+    async fn guarded<T>(
+        &self,
+        work: impl std::future::Future<Output = SinkResult<T>>,
+    ) -> SinkResult<T> {
+        if let Some(e) = self.security_error() {
+            return Err(e);
+        }
+        tokio::select! {
+            r = work => r.map_err(|e| self.or_security(e)),
+            () = self.security.recorded() => Err(self
+                .security_error()
+                .expect("a recorded security failure")),
+        }
+    }
+
+    /// A TLS or SASL failure that librdkafka reported is fatal: the sink
+    /// stops with its cause, and DeltaForge does not try again.
+    fn security_error(&self) -> Option<SinkError> {
+        self.security.get().map(|why| SinkError::Fatal {
+            details: format!("kafka sink {}: {why}", self.id).into(),
+        })
+    }
+
+    /// `e`, or the TLS or SASL failure that caused it.
+    fn or_security(&self, e: SinkError) -> SinkError {
+        self.security_error().unwrap_or(e)
+    }
+
+    async fn deliver_unchecked(
         &self,
         events: &[Event],
         progress: Option<&ProgressWrite<'_>>,
@@ -1956,6 +2103,119 @@ fn uncertain_commit(attempts: u32, reason: &str) -> SinkError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TLS and SASL settings that a Kafka client needs (the build links
+    /// OpenSSL and curl into librdkafka).
+    #[test]
+    fn librdkafka_has_the_security_features() {
+        let native = ClientConfig::new().create_native_config().unwrap();
+        let features = native.get("builtin.features").unwrap();
+        for f in [
+            "ssl",
+            "sasl_plain",
+            "sasl_scram",
+            "sasl_oauthbearer",
+            "oidc",
+        ] {
+            assert!(
+                features.split(',').any(|x| x == f),
+                "{f} is not in {features}"
+            );
+        }
+    }
+
+    fn conf(
+        pairs: &[(&str, &str)],
+    ) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn tls_with_system_roots_is_the_default() {
+        let none = crate::ResolvedSinkCreds::default();
+        assert_eq!(
+            security_defaults(&conf(&[]), &none),
+            [("security.protocol", "ssl"), ("ssl.ca.location", "probe")]
+        );
+        assert_eq!(
+            security_defaults(
+                &conf(&[("security.protocol", "SASL_SSL")]),
+                &none
+            ),
+            [("ssl.ca.location", "probe")]
+        );
+        for ca in ["ssl.ca.location", "ssl.ca.pem", "ssl.ca.certificate.stores"]
+        {
+            assert_eq!(
+                security_defaults(&conf(&[(ca, "x")]), &none),
+                [("security.protocol", "ssl")]
+            );
+        }
+        let mut creds = crate::ResolvedSinkCreds::default();
+        creds.insert("ssl.ca.pem", "pem".to_string().into());
+        assert_eq!(
+            security_defaults(&conf(&[]), &creds),
+            [("security.protocol", "ssl")]
+        );
+    }
+
+    #[test]
+    fn plaintext_is_only_explicit() {
+        let none = crate::ResolvedSinkCreds::default();
+        for p in ["plaintext", "SASL_PLAINTEXT"] {
+            assert!(
+                security_defaults(&conf(&[("security.protocol", p)]), &none)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn tls_and_sasl_failures_are_security_failures() {
+        use RDKafkaErrorCode as C;
+        assert_eq!(security_kind(Some(C::SSL)), Some("TLS"));
+        assert_eq!(
+            security_kind(Some(C::Authentication)),
+            Some("authentication")
+        );
+        assert_eq!(
+            security_kind(Some(C::SaslAuthenticationFailed)),
+            Some("authentication")
+        );
+        for other in [
+            C::AllBrokersDown,
+            C::BrokerTransportFailure,
+            C::MessageTimedOut,
+        ] {
+            assert_eq!(security_kind(Some(other)), None);
+        }
+        assert_eq!(security_kind(None), None);
+    }
+
+    /// The first failure is kept, and a waiter wakes at once.
+    #[tokio::test]
+    async fn a_recorded_failure_wakes_the_waiter() {
+        let failure = SecurityFailure::default();
+        let waiter = {
+            let f = failure.clone();
+            tokio::spawn(async move { f.recorded().await })
+        };
+        tokio::task::yield_now().await;
+        failure.record("TLS", "certificate verify failed");
+        failure.record("authentication", "later");
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the waiter woke")
+            .unwrap();
+        assert_eq!(failure.get().unwrap(), "TLS: certificate verify failed");
+        // A failure that is already recorded completes at once.
+        tokio::time::timeout(Duration::from_secs(1), failure.recorded())
+            .await
+            .unwrap();
+    }
 
     /// An Avro sink's records prepared on several threads, against a mock
     /// Schema Registry and the DDL schema of one table (no broker: nothing

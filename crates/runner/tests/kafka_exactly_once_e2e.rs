@@ -253,6 +253,7 @@ spec:
       config:
         id: once
         brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
         topic: eos_once
         envelope: {{type: native}}
         exactly_once: true
@@ -261,6 +262,7 @@ spec:
       config:
         id: plain
         brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
         topic: eos_plain
         envelope: {{type: native}}
 "#,

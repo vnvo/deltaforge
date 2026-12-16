@@ -48,6 +48,8 @@ spec:
       config:
         id: kafka-per-table
         brokers: ${KAFKA_BROKERS}
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: "cdc.${source.db}.${source.table}"
         key: "${after.customer_id}"
         envelope:

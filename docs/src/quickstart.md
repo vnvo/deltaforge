@@ -38,6 +38,8 @@ spec:
         brokers: ${KAFKA_BROKERS}
         topic: orders
         required: true
+        # DeltaForge uses TLS by default. For a broker without TLS, add:
+        # client_conf: {security.protocol: plaintext}
 
   batch:
     max_events: 500

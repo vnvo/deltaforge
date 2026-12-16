@@ -368,6 +368,13 @@ fn kafka_key(key: &str) -> Option<NameClass> {
         | "ssl.key.location"
         | "ssl.endpoint.identification.algorithm"
         | "enable.ssl.certificate.verification"
+        | "ssl.ca.pem"
+        | "ssl.certificate.pem"
+        | "ssl.crl.location"
+        | "sasl.oauthbearer.method"
+        | "sasl.oauthbearer.token.endpoint.url"
+        | "sasl.oauthbearer.scope"
+        | "sasl.oauthbearer.extensions"
         | "debug"
         | "log_level" => Operational,
         _ => return None,

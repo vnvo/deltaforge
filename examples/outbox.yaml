@@ -53,6 +53,8 @@ spec:
       config:
         id: events-kafka
         brokers: ${KAFKA_BROKERS}
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: "cdc.${source.db}.${source.table}"
         envelope:
           type: debezium

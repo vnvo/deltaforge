@@ -360,7 +360,10 @@ async fn start_pipe(
             exactly_once: None,
             progress_topic: None,
             send_timeout_secs: Some(4),
-            client_conf: Default::default(),
+            client_conf: std::collections::HashMap::from([(
+                "security.protocol".to_string(),
+                "plaintext".to_string(),
+            )]),
             secret_refs: Default::default(),
             filter: None,
             json_wide_integers: Default::default(),

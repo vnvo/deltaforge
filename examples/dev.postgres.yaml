@@ -45,6 +45,8 @@ spec:
       config:
         id: kafka
         brokers: ${KAFKA_BROKERS}
+        client_conf:
+          security.protocol: plaintext   # local broker without TLS
         topic: orders.cdc
         envelope:
           type: cloudevents
