@@ -235,3 +235,285 @@ async fn pg_gate_ttl_sets_the_lease_and_the_takeover_time() {
     drop(b);
     db.drop_db().await;
 }
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A `--standby` server on the PostgreSQL store `dsn`, with known API and
+/// metrics addresses.
+struct Ha {
+    child: Child,
+    api: String,
+    metrics: String,
+    log: std::path::PathBuf,
+}
+
+impl Ha {
+    fn start(dsn: &str, dir: &Path, name: &str, extra: &[&str]) -> Self {
+        let (api, metrics) = (free_port(), free_port());
+        let log = dir.join(format!("{name}.log"));
+        let child = bin()
+            .args(extra)
+            .args([
+                "--standby",
+                "--api-addr",
+                &format!("127.0.0.1:{api}"),
+                "--metrics-addr",
+                &format!("127.0.0.1:{metrics}"),
+                "--storage-backend",
+                "postgres",
+                "--storage-dsn",
+                dsn,
+            ])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .expect("spawn server");
+        Self {
+            child,
+            api: format!("http://127.0.0.1:{api}"),
+            metrics: format!("http://127.0.0.1:{metrics}/metrics"),
+            log,
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    /// `GET path` on the API: status and JSON body.
+    async fn get(&self, path: &str) -> (u16, serde_json::Value) {
+        let r = http()
+            .get(format!("{}{path}", self.api))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or_default())
+    }
+
+    /// Wait until the API answers `/health`.
+    async fn wait_for_api(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(r) =
+                http().get(format!("{}/health", self.api)).send().await
+                && r.status() == 200
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the API never answered:\n{}",
+                self.log()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The value of the `deltaforge_standby` gauge.
+    async fn standby_gauge(&self) -> Option<f64> {
+        let text = http()
+            .get(&self.metrics)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        text.lines()
+            .find_map(|l| l.strip_prefix("deltaforge_standby "))
+            .map(|v| v.trim().parse().unwrap())
+    }
+}
+
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+/// PostgreSQL: a standby serves the API while another server runs (alive,
+/// not ready, naming the holder, no pipeline routes), and takes over after
+/// the active server crashes, within its lease time plus a poll. In HA mode
+/// the API refuses pipeline changes.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_standby_serves_and_takes_over_after_a_crash() {
+    let (dsn, db) = pg_store("standby").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = ["--gate-ttl", "5"];
+
+    let mut active = Ha::start(&dsn, dir.path(), "active", &ttl);
+    wait_for_server_gate(&b, active.child.id()).await;
+    active.wait_for_api().await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &ttl);
+    standby.wait_for_api().await;
+
+    // The holder shows from the standby's first read of the gate, which
+    // can come just after its API starts.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let body = loop {
+        let (status, body) = standby.get("/ready").await;
+        assert_eq!(status, 503, "{body}");
+        assert_eq!(body["status"], "standby");
+        if !body["holder"].is_null() {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "no holder:\n{}", standby.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(body["holder"]["pid"], active.child.id());
+    let (status, body) = standby.get("/pipelines").await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["code"], "standby");
+    assert_eq!(standby.standby_gauge().await, Some(1.0));
+
+    // The active server is ready, and refuses pipeline changes.
+    assert_eq!(active.get("/ready").await.0, 200);
+    let r = http()
+        .post(format!("{}/pipelines", active.api))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["code"], "config_managed");
+
+    signal(&active.child, "-KILL");
+    wait_exit(&mut active.child);
+    let started = Instant::now();
+    wait_for_server_gate(&b, standby.child.id()).await;
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(5 + 5),
+        "took over after {took:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while standby.get("/ready").await.0 != 200 {
+        assert!(Instant::now() < deadline, "never ready:\n{}", standby.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(standby.standby_gauge().await, Some(0.0));
+
+    signal(&standby.child, "-TERM");
+    assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
+    assert_eq!(store_gate::status(&b).await.unwrap(), GateState::Unlocked);
+    drop(b);
+    db.drop_db().await;
+}
+
+/// PostgreSQL: a clean shutdown of the active server releases the gate,
+/// and the standby takes over at once, without waiting out the lease.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_standby_takes_over_at_once_on_a_clean_shutdown() {
+    let (dsn, db) = pg_store("standby_term").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut active = start_pg_server(&dsn, &dir.path().join("active.log"));
+    wait_for_server_gate(&b, active.id()).await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &[]);
+    standby.wait_for_api().await;
+    assert_eq!(standby.get("/ready").await.0, 503);
+
+    signal(&active, "-TERM");
+    assert!(wait_exit(&mut active).success());
+    let started = Instant::now();
+    wait_for_server_gate(&b, standby.child.id()).await;
+    let took = started.elapsed();
+    assert!(
+        took < store_gate::DEFAULT_TTL / 3,
+        "took over after {took:?}: a released gate needs no lease wait"
+    );
+
+    signal(&standby.child, "-TERM");
+    assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
+    drop(b);
+    db.drop_db().await;
+}
+
+/// PostgreSQL: an active server paused past its lease is taken over by the
+/// standby; when it resumes it exits with the gate-lost status, and the
+/// standby keeps the gate.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_paused_active_is_taken_over_by_a_standby() {
+    let (dsn, db) = pg_store("standby_pause").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = ["--gate-ttl", "5"];
+
+    let mut paused = Ha::start(&dsn, dir.path(), "paused", &ttl);
+    wait_for_server_gate(&b, paused.child.id()).await;
+    wait_for_epoch_published(&b).await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &ttl);
+    standby.wait_for_api().await;
+    signal(&paused.child, "-STOP");
+    wait_for_server_gate(&b, standby.child.id()).await;
+
+    signal(&paused.child, "-CONT");
+    let status = wait_exit(&mut paused.child);
+    assert_eq!(
+        status.code(),
+        Some(runner::EXIT_STORE_GATE_LOST),
+        "{}",
+        paused.log()
+    );
+    let GateState::Held(h) = store_gate::status(&b).await.unwrap() else {
+        panic!("the standby holds the gate");
+    };
+    assert_eq!(h.pid, standby.child.id());
+
+    signal(&standby.child, "-TERM");
+    assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
+    drop(b);
+    db.drop_db().await;
+}
+
+/// PostgreSQL: a shutdown ends a standby's wait at once; it exits cleanly
+/// and leaves the active server's gate alone.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_waiting_standby_stops_on_a_shutdown() {
+    let (dsn, db) = pg_store("standby_stop").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut active = start_pg_server(&dsn, &dir.path().join("active.log"));
+    wait_for_server_gate(&b, active.id()).await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &[]);
+    standby.wait_for_api().await;
+
+    let started = Instant::now();
+    signal(&standby.child, "-TERM");
+    assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let GateState::Held(h) = store_gate::status(&b).await.unwrap() else {
+        panic!("the active server keeps the gate");
+    };
+    assert_eq!(h.pid, active.id());
+
+    signal(&active, "-TERM");
+    assert!(wait_exit(&mut active).success());
+    drop(b);
+    db.drop_db().await;
+}

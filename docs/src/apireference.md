@@ -92,6 +92,14 @@ Use for Kubernetes readiness probes. Returns `503` while any pipeline has failed
 
 The API serves before the configured pipelines (`--config`) are created, so `/health` answers while a pipeline start waits, for example on a sink that cannot reach its broker. Until every configured pipeline is created, `/ready` returns `503` with `starting_up: true` and lists the pipelines still to create in `pipelines_to_create`.
 
+A [standby server](deployment-support.md#standby-servers-ha) (`--standby`) that waits for the store gate returns `503` with the gate holder, and every route other than `/health` and `/ready` returns `503` with the code `standby`:
+
+```json
+{"status": "standby", "holder": {"host": "deltaforge-0", "pid": 1, "epoch": 4, "since_ms": 1797536624371}}
+```
+
+With `--standby`, the routes that create, change, delete, pause, resume or stop a pipeline return `409` with the code `config_managed`: pipelines come only from the config file.
+
 **Response:** `503 Service Unavailable`
 ```json
 {

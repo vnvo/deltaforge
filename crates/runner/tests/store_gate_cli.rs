@@ -555,3 +555,29 @@ fn a_gate_lease_below_five_seconds_is_refused() {
     assert!(all.contains("--gate-ttl"), "{all}");
     assert!(!dir.path().join("df.db").exists(), "the store was opened");
 }
+
+/// `--standby` needs a store that several servers share: a SQLite store on
+/// a local disk (a lock file keeps it to one host) is refused at startup.
+#[tokio::test]
+async fn standby_on_a_local_sqlite_store_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("df.db");
+    let out = run(
+        &db,
+        &[
+            "--standby",
+            "--api-addr",
+            "127.0.0.1:0",
+            "--metrics-addr",
+            "127.0.0.1:0",
+        ],
+    );
+    let all = text(&out);
+    assert!(!out.status.success(), "{all}");
+    assert!(all.contains("--standby needs a state store"), "{all}");
+    assert_eq!(
+        store_gate::status(&backend(&db)).await.unwrap(),
+        GateState::Unlocked,
+        "the refused start took the gate"
+    );
+}

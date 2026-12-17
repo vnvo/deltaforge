@@ -8,6 +8,7 @@ pub mod recovery;
 mod reload;
 mod schemas;
 mod sensing;
+pub mod standby;
 pub mod startup;
 
 pub use errors::{PipelineAPIError, pipeline_error};
