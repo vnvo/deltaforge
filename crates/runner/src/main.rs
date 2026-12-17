@@ -73,6 +73,20 @@ struct Args {
         hide_env_values = true
     )]
     storage_dsn: Option<String>,
+    /// Lease time of the store gate, in seconds (minimum 5), for a store
+    /// that uses a lease (PostgreSQL, or SQLite on a network filesystem).
+    /// The server renews its lease every fifth of it and stops itself when
+    /// it cannot confirm a renewal in time; after a crash, another server
+    /// takes over once it has seen no renewal for this time. A shorter
+    /// lease gives a faster takeover; a slow store then stops the server
+    /// sooner.
+    #[arg(
+        long,
+        env = "DELTAFORGE_GATE_TTL",
+        default_value_t = storage::adapters::store_gate::DEFAULT_TTL.as_secs(),
+        value_parser = clap::value_parser!(u64).range(5..)
+    )]
+    gate_ttl: u64,
     /// Byte budget for cached latest schema versions, shared by all pipelines
     /// (primary bound; a conservative estimate of resident memory). A schema
     /// larger than the whole budget is served without being cached.
@@ -662,9 +676,12 @@ async fn main() -> Result<()> {
         info!("shutdown requested before startup; exiting");
         return Ok(());
     }
-    let mut gate = storage::adapters::store_gate::acquire(
+    let mut gate = storage::adapters::store_gate::acquire_with(
         &backend,
         storage::adapters::store_gate::GateRole::Server,
+        &storage::adapters::store_gate::GateOptions::with_ttl(
+            std::time::Duration::from_secs(args.gate_ttl),
+        ),
     )
     .await
     .context("acquire the store gate")?;

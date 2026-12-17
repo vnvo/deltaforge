@@ -544,3 +544,14 @@ fn the_postgres_store_dsn_may_come_from_the_environment() {
         "the password is in the output:\n{all}"
     );
 }
+
+/// A store gate lease shorter than 5 s is refused before anything starts.
+#[test]
+fn a_gate_lease_below_five_seconds_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&dir.path().join("df.db"), &["--gate-ttl", "4"]);
+    let all = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{all}");
+    assert!(all.contains("--gate-ttl"), "{all}");
+    assert!(!dir.path().join("df.db").exists(), "the store was opened");
+}
