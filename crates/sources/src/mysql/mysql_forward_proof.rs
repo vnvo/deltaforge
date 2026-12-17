@@ -4683,6 +4683,7 @@ mod tests {
                         &storage::adapters::store_gate::GateOptions {
                             ttl: std::time::Duration::from_secs(30),
                             wait: std::time::Duration::ZERO,
+                            wait_out_holder_lease: false,
                         },
                     )
                     .await

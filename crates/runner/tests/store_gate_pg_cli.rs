@@ -81,7 +81,13 @@ impl PgDb {
 
 /// A server on the PostgreSQL store `dsn`, logging to `log`.
 fn start_pg_server(dsn: &str, log: &Path) -> Child {
+    start_pg_server_with(dsn, log, &[])
+}
+
+/// [`start_pg_server`] with extra arguments.
+fn start_pg_server_with(dsn: &str, log: &Path, extra: &[&str]) -> Child {
     bin()
+        .args(extra)
         .args([
             "--api-addr",
             "127.0.0.1:0",
@@ -184,6 +190,46 @@ async fn pg_a_paused_server_taken_over_stops_when_it_resumes() {
     };
     assert_eq!(h.pid, next.id());
 
+    signal(&next, "-TERM");
+    assert!(wait_exit(&mut next).success());
+    drop(b);
+    db.drop_db().await;
+}
+
+/// PostgreSQL: `--gate-ttl` sets the lease the server records, and a
+/// crashed holder is taken over after that lease, also by a start that
+/// uses the default lease.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_gate_ttl_sets_the_lease_and_the_takeover_time() {
+    let (dsn, db) = pg_store("ttl").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = start_pg_server_with(
+        &dsn,
+        &dir.path().join("first.log"),
+        &["--gate-ttl", "5"],
+    );
+    wait_for_server_gate(&b, first.id()).await;
+    let GateState::Held(h) = store_gate::status(&b).await.unwrap() else {
+        panic!("the server holds the gate");
+    };
+    assert_eq!(h.ttl_ms, Some(5_000));
+    signal(&first, "-KILL");
+    wait_exit(&mut first);
+
+    let started = Instant::now();
+    let mut next = start_pg_server(&dsn, &dir.path().join("next.log"));
+    wait_for_server_gate(&b, next.id()).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(5), "took over after {took:?}");
+    assert!(
+        took < store_gate::DEFAULT_TTL,
+        "took over after {took:?}: the default lease, not the holder's"
+    );
     signal(&next, "-TERM");
     assert!(wait_exit(&mut next).success());
     drop(b);

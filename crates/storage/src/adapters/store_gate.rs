@@ -238,6 +238,11 @@ pub struct GateOptions {
     pub ttl: Duration,
     /// How long to wait for a running holder to stop or to be proven dead.
     pub wait: Duration,
+    /// Wait at least twice the holder's lease time, when it is longer than
+    /// `wait` allows: a holder that runs with a longer lease than this one
+    /// is still taken over after a crash, instead of this start giving up
+    /// before the lease can run out.
+    pub wait_out_holder_lease: bool,
 }
 
 impl Default for GateOptions {
@@ -248,7 +253,11 @@ impl Default for GateOptions {
 
 impl GateOptions {
     pub fn with_ttl(ttl: Duration) -> Self {
-        Self { ttl, wait: ttl * 2 }
+        Self {
+            ttl,
+            wait: ttl * 2,
+            wait_out_holder_lease: true,
+        }
     }
 }
 
@@ -611,6 +620,7 @@ async fn acquire_as(
 
     let started = Instant::now();
     let poll = (options.ttl / 10).max(Duration::from_millis(5));
+    let mut wait = options.wait;
     // The record version last seen, and since when, while waiting out a lease.
     let mut seen: Option<(u64, Instant)> = None;
     let mut lost_races = 0;
@@ -628,6 +638,9 @@ async fn acquire_as(
                     true
                 }
                 Verdict::Lease(ttl) => {
+                    if options.wait_out_holder_lease {
+                        wait = wait.max(ttl * 2);
+                    }
                     let version = found.as_ref().map(|(v, _)| *v);
                     match seen {
                         Some((v, since)) if Some(v) == version => {
@@ -681,11 +694,11 @@ async fn acquire_as(
             continue;
         }
         let waited = started.elapsed();
-        if waited >= options.wait {
+        if waited >= wait {
             let h = current.expect("waiting only on a holder");
             return Err(GateError::Live(h));
         }
-        tokio::time::sleep(poll.min(options.wait - waited)).await;
+        tokio::time::sleep(poll.min(wait - waited)).await;
     }
 }
 
@@ -954,6 +967,7 @@ mod tests {
         GateOptions {
             ttl: Duration::from_secs(30),
             wait: Duration::from_millis(50),
+            wait_out_holder_lease: false,
         }
     }
 
@@ -1064,6 +1078,7 @@ mod tests {
         let waiter = GateOptions {
             ttl: TTL,
             wait: TTL * 5,
+            wait_out_holder_lease: true,
         };
         let err = acquire_with(&b, GateRole::Server, &waiter)
             .await
@@ -1092,6 +1107,29 @@ mod tests {
         assert!(server_holds(&b));
         // The dead holder's id no longer releases anything.
         assert!(release_owned(&b, &dead.owner_id).await.is_err());
+        next.release().await.unwrap();
+    }
+
+    /// A start with a shorter lease than the dead holder's still waits the
+    /// holder's lease out and takes over, instead of giving up after twice
+    /// its own lease time.
+    #[tokio::test]
+    async fn a_shorter_lease_start_waits_out_a_longer_lease() {
+        let b = backend();
+        let long = TTL * 4;
+        let dead = {
+            let opts = GateOptions::with_ttl(long);
+            let g = acquire_with(&b, GateRole::Server, &opts).await.unwrap();
+            g.holder().clone()
+        };
+        let started = Instant::now();
+        let next =
+            acquire_with(&b, GateRole::Server, &GateOptions::with_ttl(TTL))
+                .await
+                .unwrap();
+        assert!(started.elapsed() >= long, "{:?}", started.elapsed());
+        assert_eq!(next.holder().epoch, dead.epoch + 1);
+        assert_eq!(next.holder().ttl_ms, Some(TTL.as_millis() as u64));
         next.release().await.unwrap();
     }
 

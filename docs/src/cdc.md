@@ -278,15 +278,11 @@ Network failures, process crashes, and consumer restarts can cause duplicates. D
 
 ### High availability
 
-Production CDC pipelines need to handle failures without data loss or extended downtime.
+One DeltaForge server runs the pipelines of a state store at a time. The [store gate](deployment-support.md#store-gate) enforces it: a second server on the same store does not start while the first one runs. Do not run several instances on one store, and do not add external leader election.
 
-**Best practices**:
-- Run multiple pipeline instances with leader election.
-- Store checkpoints in durable storage (DeltaForge persists to local files, mountable volumes in containers).
-- Monitor lag between source position and checkpoint position.
-- Set up alerts for pipeline failures and excessive lag.
-
-**Expectations**: DeltaForge checkpoints ensure no data loss on restart, but does not currently include built-in leader election. For HA deployments, use external coordination (Kubernetes leader election, etcd locks) or run active-passive with health-check-based failover.
+- **After a crash** (OOM kill, `SIGKILL`, host loss), the next start takes over without an operator and resumes from the durable checkpoints: at once with SQLite on a local disk, after the lease time with a PostgreSQL store (`--gate-ttl`, 15 seconds by default). In Kubernetes, the restarted pod does this.
+- **Events are not lost.** Events after the last checkpoint are delivered again; an exactly-once Kafka sink does not deliver them twice. See [Guarantees](guarantees.md).
+- **Monitor** lag between the source position and the checkpoint position, and alert on failed pipelines (see [Observability](observability.md)).
 
 ### Backpressure
 
