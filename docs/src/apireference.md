@@ -90,6 +90,8 @@ GET /ready
 
 Use for Kubernetes readiness probes. Returns `503` while any pipeline has failed, carries a blocking incident that is open or only acknowledged (acknowledging an incident does not clear it), has a pending recovery operation, or is `starting`, and names them (`starting_pipelines` lists the starting ones). Paused and stopped pipelines are operator intent and do not hold readiness back. A pipeline whose initial snapshot runs is `starting` until its snapshot generation completes, so `/ready` stays `503` for that whole time: in Kubernetes the pod is out of the Service's endpoints while it snapshots. Liveness (`/health`) stays `200`, so the pod is not restarted.
 
+The API serves before the configured pipelines (`--config`) are created, so `/health` answers while a pipeline start waits, for example on a sink that cannot reach its broker. Until every configured pipeline is created, `/ready` returns `503` with `starting_up: true` and lists the pipelines still to create in `pipelines_to_create`.
+
 **Response:** `503 Service Unavailable`
 ```json
 {

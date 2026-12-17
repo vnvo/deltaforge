@@ -767,35 +767,6 @@ async fn serve(
     let schema_api = Arc::new(SchemaApi::new(manager.clone()));
     let sensing_api = Arc::new(SensingApi::new(manager.clone()));
 
-    hold_startup_for_test("after-gate", shutdown).await;
-    if stop_requested() {
-        return Ok(());
-    }
-
-    for ps in pipeline_specs {
-        manager.create(ps).await?;
-        if stop_requested() {
-            return Ok(());
-        }
-    }
-
-    version::print_runtime_info(
-        &listeners.api_url(),
-        &listeners.metrics_url(),
-        &args.storage_backend,
-        pipeline_specs_summary.len(),
-    );
-    for summary in pipeline_specs_summary {
-        eprintln!("{summary}");
-    }
-    if pipeline_specs_summary.is_empty() {
-        eprintln!(
-            "  Use REST API to add pipelines: POST {}/pipelines",
-            listeners.api_url()
-        );
-    }
-    eprintln!();
-
     // ── HTTP server ───────────────────────────────────────────────────────────
     let app: Router = router_full(
         AppState {
@@ -845,32 +816,88 @@ async fn serve(
         });
     }
 
+    // ── API listener, before the configured pipelines are created ────────────
+    // A pipeline start can wait a long time (a sink that cannot reach its
+    // broker retries); the API must answer meanwhile, so a liveness probe on
+    // `/health` passes. `/ready` stays 503 until every configured pipeline
+    // is created.
+    let startup = rest_api::startup::Startup::new(
+        pipeline_specs
+            .iter()
+            .map(|ps| ps.metadata.name.clone())
+            .collect(),
+    );
+    let app = rest_api::startup::hold_ready_until_started(app, startup.clone());
     let addr = listeners.api_addr;
-    info!(%addr, tls = listeners.api_tls.is_some(), "api listening");
-
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind --api-addr {addr}"))?;
-    if stop_requested() {
-        return Ok(());
-    }
+    info!(%addr, tls = listeners.api_tls.is_some(), "api listening");
+    // Stopped on a shutdown and when startup fails.
+    let api_stop = shutdown.child_token();
+    let _stop_api_on_return = api_stop.clone().drop_guard();
     // Connection info lets audited operator actions (incident
     // acknowledgement) record the peer address as their origin.
-    rest_api::listener::serve(
+    let api = tokio::spawn(rest_api::listener::serve(
         listener,
         app,
         listeners.api_tls.clone(),
-        shutdown.clone(),
-    )
-    .await?;
+        api_stop,
+    ));
+
+    // A shutdown stops the API too (a child token); wait for it to drain.
+    hold_startup_for_test("after-gate", shutdown).await;
+    if stop_requested() {
+        return api_ended(api.await);
+    }
+
+    for ps in pipeline_specs {
+        let name = ps.metadata.name.clone();
+        // Never abandoned half-way (see above), so not raced against the
+        // API task; an API failure is reported when the task is awaited.
+        manager.create(ps).await?;
+        startup.created(&name);
+        if stop_requested() {
+            return api_ended(api.await);
+        }
+    }
+
+    version::print_runtime_info(
+        &listeners.api_url(),
+        &listeners.metrics_url(),
+        &args.storage_backend,
+        pipeline_specs_summary.len(),
+    );
+    for summary in pipeline_specs_summary {
+        eprintln!("{summary}");
+    }
+    if pipeline_specs_summary.is_empty() {
+        eprintln!(
+            "  Use REST API to add pipelines: POST {}/pipelines",
+            listeners.api_url()
+        );
+    }
+    eprintln!();
+
+    api_ended(api.await)
+}
+
+/// The result of the API server task.
+fn api_ended(
+    served: Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    served
+        .context("the API server task")?
+        .context("serve the API")?;
     info!("api server stopped");
     Ok(())
 }
 
 /// Test hook: with `DELTAFORGE_TEST_HOLD_STARTUP=<point>`, startup waits at
 /// `point` (`before-gate`: signal handling installed, gate not yet acquired;
-/// `after-gate`: gate held, pipeline manager built) until a shutdown is
-/// requested, so a test can signal the process at that exact point.
+/// `after-gate`: gate held, pipeline manager built, API serving, no pipeline
+/// created) until a shutdown is requested, so a test can signal the process
+/// at that exact point.
 async fn hold_startup_for_test(point: &str, shutdown: &CancellationToken) {
     if std::env::var("DELTAFORGE_TEST_HOLD_STARTUP")
         .ok()

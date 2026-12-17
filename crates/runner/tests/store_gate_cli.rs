@@ -211,7 +211,7 @@ fn wait_for_hold(
 
 /// A signal that arrives during startup must end in a clean exit with the
 /// gate released - both before the gate is acquired and while it is held
-/// (manager built, API not yet serving). Startup is held at each point until
+/// (manager built, API serving, no pipeline created). Startup is held at each point until
 /// the signal arrives, so the timing is deterministic.
 #[tokio::test]
 async fn a_signal_during_startup_releases_the_gate() {
