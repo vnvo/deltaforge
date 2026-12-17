@@ -41,7 +41,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/pipelines
 
 Rules:
 
-- The file must be a regular file with mode `600` (not readable by group or others).
+- The file must give no access to others. When you own it, use mode `600`. When root owns it, group read is also allowed (mode `640` or less), as for a Kubernetes Secret mounted with `fsGroup`. A symlink is followed and the checks apply to the target file.
 - A missing or unknown token gets `401` with `WWW-Authenticate: Bearer`. A `read` token on another method gets `403`.
 - DeltaForge reads the file again when it changes, so you can add or remove a token without a restart. A changed file that is not valid is ignored with an error in the log, and the last valid tokens stay in use.
 - DeltaForge keeps only hashes of the tokens.

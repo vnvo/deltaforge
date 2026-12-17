@@ -1,21 +1,29 @@
 DeltaForge has been deployed!
+{{- if .Values.api.insecure }}
+
+WARNING: api.insecure=true. The REST API accepts requests without a token.
+Anyone who can reach the pod can control DeltaForge.
+{{- end }}
 
 1. Check pipeline status:
 
   kubectl port-forward svc/{{ include "deltaforge.fullname" . }} {{ .Values.service.apiPort }}:{{ .Values.service.apiPort }}
-  curl http://localhost:{{ .Values.service.apiPort }}/pipelines
+{{- if .Values.api.tokenSecret }}
+  TOKEN=<a token from the Secret {{ .Values.api.tokenSecret }}>
+{{- end }}
+  curl{{ if .Values.api.tokenSecret }} -H "Authorization: Bearer $TOKEN"{{ end }} {{ if .Values.api.tls.secretName }}https{{ else }}http{{ end }}://localhost:{{ .Values.service.apiPort }}/pipelines
 
-2. Health check:
+2. Health check (no token):
 
-  curl http://localhost:{{ .Values.service.apiPort }}/health
+  curl {{ if .Values.api.tls.secretName }}https{{ else }}http{{ end }}://localhost:{{ .Values.service.apiPort }}/health
 
 3. View Prometheus metrics:
 
-  curl http://localhost:{{ .Values.service.metricsPort }}/metrics
+  curl{{ if .Values.metrics.requireToken }} -H "Authorization: Bearer $TOKEN"{{ end }} {{ if .Values.metrics.tls.secretName }}https{{ else }}http{{ end }}://localhost:{{ .Values.service.metricsPort }}/metrics
 
 4. Inspect DLQ (if journal is enabled):
 
-  curl http://localhost:{{ .Values.service.apiPort }}/pipelines/<pipeline-name>/journal/dlq
+  curl{{ if .Values.api.tokenSecret }} -H "Authorization: Bearer $TOKEN"{{ end }} {{ if .Values.api.tls.secretName }}https{{ else }}http{{ end }}://localhost:{{ .Values.service.apiPort }}/pipelines/<pipeline-name>/journal/dlq
 
 5. View logs:
 
@@ -23,8 +31,8 @@ DeltaForge has been deployed!
 
 {{- if .Values.serviceMonitor.enabled }}
 
-6. ServiceMonitor is enabled — Prometheus Operator will auto-discover metrics.
+6. ServiceMonitor is enabled. Prometheus Operator discovers the metrics.
 {{- else }}
 
-6. To enable Prometheus Operator auto-discovery, set serviceMonitor.enabled=true
+6. To enable Prometheus Operator discovery, set serviceMonitor.enabled=true
 {{- end }}

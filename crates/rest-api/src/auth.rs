@@ -94,19 +94,14 @@ impl ApiTokens {
     }
 }
 
-/// The text of a private file: a regular file (not a symlink), not
-/// readable by group or others, UTF-8, at most 64 KiB. `what` names the
-/// file in errors (for example `API token file`).
+/// The text of a private file: a regular file, UTF-8, at most 64 KiB, that
+/// gives no access to others and group read at most (see `check_mode`).
+/// Symlinks are followed (a Kubernetes Secret mount is a chain of them);
+/// the checks apply to the file that was opened. `what` names the file in
+/// errors (for example `API token file`).
 pub fn read_private_file(path: &Path, what: &str) -> Result<String, String> {
     use std::io::Read;
     let shown = path.display();
-    let link = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("{what} {shown}: {e}"))?;
-    if link.file_type().is_symlink() {
-        return Err(format!(
-            "{what} {shown} is a symlink; point to the file itself"
-        ));
-    }
     let file = std::fs::File::open(path)
         .map_err(|e| format!("{what} {shown}: {e}"))?;
     let meta = file
@@ -117,23 +112,35 @@ pub fn read_private_file(path: &Path, what: &str) -> Result<String, String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if (meta.dev(), meta.ino()) != (link.dev(), link.ino()) {
-            return Err(format!("{what} {shown} changed while it was opened"));
-        }
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(format!(
-                "{what} {shown} is accessible by group or others \
-                 (mode {mode:o}); restrict it with `chmod 600`"
-            ));
-        }
+        use std::os::unix::fs::MetadataExt;
+        // The metadata of the open file, so a swap of the path after the
+        // open cannot change what is checked.
+        check_mode(meta.mode(), meta.uid())
+            .map_err(|e| format!("{what} {shown} {e}"))?;
     }
     let mut raw = Vec::new();
     file.take(64 * 1024)
         .read_to_end(&mut raw)
         .map_err(|e| format!("{what} {shown}: {e}"))?;
     String::from_utf8(raw).map_err(|_| format!("{what} {shown} is not UTF-8"))
+}
+
+/// The access a private file may give, from its permission bits and its
+/// owner's uid: no access by others ever; group read only when root owns
+/// the file (a Kubernetes Secret mount with `fsGroup` is `root:<group>`,
+/// mode `0440` or `0640`); else no group access.
+#[cfg(unix)]
+fn check_mode(mode: u32, owner: u32) -> Result<(), String> {
+    let mode = mode & 0o777;
+    let allowed_group = if owner == 0 { 0o040 } else { 0 };
+    if mode & 0o077 & !allowed_group != 0 {
+        return Err(format!(
+            "is accessible by group or others (mode {mode:o}, owner uid \
+             {owner}); restrict it with `chmod 600`, or own it by root \
+             with mode 0640 or less"
+        ));
+    }
+    Ok(())
 }
 
 /// The tokens of the API, loaded again when the token file changes.
@@ -332,6 +339,55 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), 401);
         assert_eq!(resp.headers()["www-authenticate"], "Bearer");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_owned_file_may_be_group_readable_and_nothing_more() {
+        // A Kubernetes Secret mount with fsGroup: root:<group>, 0440 or
+        // 0640.
+        assert!(check_mode(0o440, 0).is_ok());
+        assert!(check_mode(0o640, 0).is_ok());
+        assert!(check_mode(0o400, 0).is_ok());
+        assert!(check_mode(0o600, 0).is_ok());
+        // Group write or execute, or any access by others: refused.
+        assert!(check_mode(0o660, 0).is_err());
+        assert!(check_mode(0o650, 0).is_err());
+        assert!(check_mode(0o644, 0).is_err());
+        assert!(check_mode(0o604, 0).is_err());
+        // Another owner: no group or other access at all.
+        assert!(check_mode(0o600, 10001).is_ok());
+        assert!(check_mode(0o400, 10001).is_ok());
+        assert!(check_mode(0o640, 10001).is_err());
+        assert!(check_mode(0o440, 10001).is_err());
+        assert!(check_mode(0o604, 10001).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_private_file_is_read() {
+        // The layout of a Kubernetes Secret mount:
+        // tokens -> ..data/tokens, ..data -> ..<timestamp>/.
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir()
+            .join(format!("df-api-auth-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("..2026_12_17_00_00_00.1");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = real.join("tokens");
+        std::fs::write(&file, format!("admin {ADMIN}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        symlink("..2026_12_17_00_00_00.1", dir.join("..data")).unwrap();
+        symlink("..data/tokens", dir.join("tokens")).unwrap();
+        let auth = ApiAuth::from_file(dir.join("tokens"));
+        // The target's mode still counts.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let open = read_private_file(&dir.join("tokens"), "API token file");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(auth.is_ok(), "{:?}", auth.err());
+        assert!(open.unwrap_err().contains("mode 644"));
     }
 
     #[cfg(unix)]

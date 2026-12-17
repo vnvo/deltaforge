@@ -63,8 +63,15 @@ struct Args {
     /// SQLite database path (sqlite backend only)
     #[arg(long, global = true, default_value = "./data/deltaforge.db")]
     storage_path: String,
-    /// PostgreSQL DSN (postgres backend only)
-    #[arg(long, global = true)]
+    /// PostgreSQL DSN (postgres backend only). Prefer the environment
+    /// variable for a DSN with a password: process arguments are visible to
+    /// other users of the host.
+    #[arg(
+        long,
+        global = true,
+        env = "DELTAFORGE_STORAGE_DSN",
+        hide_env_values = true
+    )]
     storage_dsn: Option<String>,
     /// Byte budget for cached latest schema versions, shared by all pipelines
     /// (primary bound; a conservative estimate of resident memory). A schema
