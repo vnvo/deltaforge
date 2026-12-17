@@ -1826,6 +1826,54 @@ mod tests {
         }
     }
 
+    /// Connections to one store file open and close at the same time
+    /// without a deadlock. The backend and its WAL checkpointer each hold a
+    /// connection to the file, and both close when the store is dropped
+    /// (at every shutdown). SQLite 3.51.1 could deadlock there: a close took
+    /// the unix VFS global mutex then the file's lock mutex, while a lock
+    /// call on another connection took them in the other order. The process
+    /// then hung at exit with no CPU use.
+    #[test]
+    fn connections_to_one_store_close_at_once_without_a_deadlock() {
+        let store = TempStore::new("close_race");
+        let path = store.path.clone();
+        {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let _enter = rt.enter();
+            let be = SqliteStorageBackend::open(&path).unwrap();
+            rt.block_on(be.kv_put("ns", "k", b"v")).unwrap();
+        }
+        let run_for = Duration::from_secs(3);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let path = path.clone();
+            let done_tx = done_tx.clone();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let mut rounds = 0u64;
+                while started.elapsed() < run_for {
+                    let conn = Connection::open(&path).unwrap();
+                    let _: i64 = conn
+                        .query_row("SELECT count(*) FROM df_kv", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap();
+                    drop(conn);
+                    rounds += 1;
+                }
+                let _ = done_tx.send(rounds);
+            });
+        }
+        drop(done_tx);
+        let mut rounds = 0;
+        for _ in 0..4 {
+            rounds += done_rx
+                .recv_timeout(run_for + Duration::from_secs(30))
+                .expect("a connection close deadlocked");
+        }
+        assert!(rounds > 100, "only {rounds} open/close rounds ran");
+    }
+
     /// A commit reaches the database file within about a second without a
     /// later commit: the background checkpointer copies the WAL, so a WAL
     /// below the inline threshold does not wait for one.
