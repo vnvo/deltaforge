@@ -100,6 +100,7 @@ parallel   runner/preflight_e2e             -p runner --test preflight_e2e
 parallel   runner/s3_e2e_tests              -p runner --test s3_e2e_tests
 parallel   runner/store_gate_cli            -p runner --test store_gate_cli
 parallel   runner/api_auth_e2e              -p runner --test api_auth_e2e
+parallel   runner/startup_api_e2e           -p runner --test startup_api_e2e
 # Vault suites compile only with the `vault` feature.
 parallel   sources/vault_source_e2e         -p sources --features vault --test vault_source_e2e
 parallel   runner/vault_sink_pipeline_secrets_e2e -p runner --features vault --test vault_sink_pipeline_secrets_e2e
