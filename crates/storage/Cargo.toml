@@ -32,7 +32,7 @@ metrics.workspace = true
 chrono.workspace = true
 rustix = { version = "1", features = ["fs"] }
 
-rusqlite = { version = "0.38", features = ["bundled"], optional = true }
+rusqlite = { version = "0.39", features = ["bundled"], optional = true }
 deadpool-postgres = { version = "0.14", optional = true }
 df-tls = { path = "../df-tls", optional = true }
 
