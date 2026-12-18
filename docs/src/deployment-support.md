@@ -92,7 +92,7 @@ Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasti
 
 Run **one DeltaForge instance per source (per replication slot / binlog reader)**. The store gate stops a second server on the same state store, but nothing stops two instances with *different* state stores from reading the same source; single ownership of a source is enforced at the slot and producer level, not globally.
 
-**Single-instance requirement.** For the supported single-instance deployment, run exactly **one** DeltaForge process against a given checkpoint/state store. Within one process, lifecycle operations (start, stop, delete, patch, resume) are serialized and a durable per-source-id claim rejects a second pipeline that reuses an active source id, so two pipelines can never share a source id and corrupt each other's checkpoints (checkpoints are keyed by source id). Across processes, the [store gate](#store-gate) makes a second server against the same state store refuse to start. Deploy DeltaForge as a single instance (the Helm chart's StatefulSet with `replicaCount: 1`), and do not point a second process at the same state store.
+**Single-instance requirement.** For the supported single-instance deployment, run exactly **one** DeltaForge process against a given checkpoint/state store. Within one process, lifecycle operations (start, stop, delete, patch, resume) are serialized and a durable per-source-id claim rejects a second pipeline that reuses an active source id, so two pipelines can never share a source id and corrupt each other's checkpoints (checkpoints are keyed by source id). Across processes, the [store gate](#store-gate) makes a second server against the same state store refuse to start. Deploy DeltaForge as a single instance (the Helm chart's StatefulSet with `replicaCount: 1`), and do not point a second process at the same state store, except a [standby server](#standby-servers-ha) (`--standby`).
 
 - **PostgreSQL**: the replication slot has durable, DeltaForge-recorded ownership. DeltaForge only drops or recreates a slot it can prove it owns, whose lineage matches, and that is inactive; a foreign, ambiguously owned, or active slot **fails closed** with remediation rather than being taken over. A slot created outside DeltaForge (no ownership record) fails closed on re-snapshot - drop it and let DeltaForge recreate it, or run `snapshot.mode = never`.
 - **Kafka**: with `exactly_once: true`, a second producer using the same `transactional.id` fences the first. Fencing is a fatal error that stops the pipeline. This is a safety net, not a substitute for running a single instance.
@@ -132,7 +132,7 @@ The state store carries one durable **store gate**. A DeltaForge server acquires
 - **A crash needs no operator.** After an OOM kill, a `SIGKILL` (including one sent after the grace period), a panic or a host loss, the next start proves the previous server gone and takes the gate over by itself, then resumes from the durable checkpoints. How it proves that depends on the store:
   - **SQLite on a local disk** (the default): the server holds an exclusive lock on a file next to the database (`<path>.gate`) for its whole life. The operating system releases it when the process dies, however it dies, so the next start takes over at once. A paused or hung server keeps the lock, so nothing takes over from a server that is only slow.
   - **PostgreSQL**, and **SQLite on a network filesystem** (NFS, SMB/CIFS, FUSE, 9p, CephFS and similar, where a file lock cannot be trusted; the server logs a warning at start): the server holds a lease on the gate. The lease time is `--gate-ttl` (or `DELTAFORGE_GATE_TTL`), in seconds: 15 by default, 5 at least. The server renews the lease every fifth of it (3 seconds by default). A new start that sees no renewal for the holder's lease time takes over, so a restart after a crash waits up to that time (15 seconds by default). A server that cannot confirm a renewal within four fifths of its lease time (12 seconds by default) stops itself (exit status 75), before anyone can take over. A shorter lease gives a faster takeover, but a store that answers slowly then stops the server sooner. Every state write also checks, inside the store and atomically with it, that its server still holds the gate, so a server that was paused or cut off cannot write state after another one has taken over: those writes fail, and the server exits with status 75 when it notices.
-- **A second server is refused**, whichever store: while the first runs, or is paused, the second exits with an error naming the holder. During a rolling restart the new process waits for the old one to stop, up to twice the longer of the two lease times (30 seconds by default).
+- **A second server is refused**, whichever store: while the first runs, or is paused, the second exits with an error naming the holder. A [standby server](#standby-servers-ha) (`--standby`) waits instead. During a rolling restart the new process waits for the old one to stop, up to twice the longer of the two lease times (30 seconds by default).
 - **Manual override.** `deltaforge store-gate break` stays for a holder the product cannot judge: a gate recorded by an earlier release, or one held by a server on the local disk of a store that this server reaches through a network filesystem. The start error says when that is the case.
 
   ```
@@ -142,6 +142,25 @@ The state store carries one durable **store gate**. A DeltaForge server acquires
 
   Before breaking, confirm that the recorded process (host and pid) is no longer running. `break` releases the gate only if that owner still holds it, so a stale or mistyped owner id changes nothing. Pass the same `--storage-backend`/`--storage-path`/`--storage-dsn` flags the server uses.
 - **A migration's gate cannot be broken.** A schema migration that failed or crashed may have written part of its plan, and a server must never read partially migrated history, so `store-gate break` refuses it. Finish the migration instead (see below); the error message prints the exact command.
+
+## Standby servers (HA)
+
+A standby server takes over the pipelines when the active server stops, without an operator and without a restart of the standby. Start two or more servers with `--standby` (or `DELTAFORGE_STANDBY=true`) on the same PostgreSQL state store and with the same `--config`. The first one to acquire the [store gate](#store-gate) is the active server and runs every pipeline. The others are standby servers: they wait for the gate with no time limit.
+
+- **While it waits**, a standby server serves its API and metrics:
+  - `/health` returns `200`, so a liveness probe passes and the standby is not restarted.
+  - `/ready` returns `503` with `"status": "standby"` and the gate holder (host, pid, epoch, since), so a Service sends no traffic to it.
+  - Every other API route returns `503` with the code `standby`. The standby has no pipeline.
+  - The gauge `deltaforge_standby` is `1`. It changes to `0` when the server takes over.
+- **Takeover**: a standby acquires the gate, then creates the configured pipelines, which resume from the durable checkpoints.
+  - After a clean shutdown of the active server (`SIGTERM`, a rolling update), the gate is released and a standby takes over at its next look (every tenth of the lease time: 1.5 seconds by default).
+  - After a crash or a host loss, a standby takes over when it has seen no lease renewal for the lease time (`--gate-ttl`, 15 seconds by default).
+  - An active server that was paused or cut off from the store stops itself before a takeover can happen, and the store refuses its late state writes (see [store gate](#store-gate)). The [guarantees](guarantees.md) for a takeover apply: at-least-once sinks can get duplicates; an exactly-once Kafka sink is fenced.
+  - A PostgreSQL source can resume only when the old server's replication connection has closed. After a host loss, PostgreSQL closes it after `wal_sender_timeout` (60 seconds by default) or by TCP keepalive.
+- **Pipelines come only from the config file.** With `--standby`, the API refuses to create, change or delete a pipeline (`POST /pipelines`, `PATCH` and `DELETE /pipelines/{name}`), and to pause, resume or stop one. It returns `409` with the code `config_managed`. Such a change would be lost on a takeover. Change the config file of every server and restart the servers instead. The other pipeline routes (incidents, DLQ, replay, table snapshots, checkpoints) stay available on the active server.
+- **A store that cannot be shared is refused.** `--standby` with SQLite on a local disk stops at startup: the lock file keeps that store to one host.
+- **A standby waits for a schema migration.** A standby that finds the gate held by a schema migration keeps waiting until the migration releases it. An ordinary start exits with an error.
+- The Helm chart does not set up standby servers yet.
 
 ## Migrating pre-upgrade schema history
 
@@ -273,7 +292,7 @@ These are documented in full on [Guarantees & Correctness](guarantees.md); the s
 
 Not part of the supported deployment envelope (do not rely on these):
 
-- More than one server on one state store at a time, and a built-in standby: the [store gate](#store-gate) allows one server per store. After a crash the next start takes over by itself (see the store gate).
+- More than one active server on one state store at a time: the [store gate](#store-gate) allows one server per store to run pipelines. Use [standby servers](#standby-servers-ha) for a fast takeover.
 - Kafka Kerberos (`GSSAPI`).
 - Single sign-on (OIDC) on the REST API.
 - Live/dynamic credential rotation as a supported contract (treat rotation as restart-required; dynamic Vault DB credentials are not live).

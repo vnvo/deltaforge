@@ -278,9 +278,10 @@ Network failures, process crashes, and consumer restarts can cause duplicates. D
 
 ### High availability
 
-One DeltaForge server runs the pipelines of a state store at a time. The [store gate](deployment-support.md#store-gate) enforces it: a second server on the same store does not start while the first one runs. Do not run several instances on one store, and do not add external leader election.
+One DeltaForge server runs the pipelines of a state store at a time. The [store gate](deployment-support.md#store-gate) enforces it: a second server on the same store does not start while the first one runs, unless it is a standby. Do not add external leader election.
 
 - **After a crash** (OOM kill, `SIGKILL`, host loss), the next start takes over without an operator and resumes from the durable checkpoints: at once with SQLite on a local disk, after the lease time with a PostgreSQL store (`--gate-ttl`, 15 seconds by default). In Kubernetes, the restarted pod does this.
+- **Standby servers** (`--standby`, PostgreSQL store) wait with their API up and take over when the active server stops: at once after a clean shutdown, after the lease time after a crash. They do not wait for a restart or a new pod. See [Standby servers](deployment-support.md#standby-servers-ha).
 - **Events are not lost.** Events after the last checkpoint are delivered again; an exactly-once Kafka sink does not deliver them twice. See [Guarantees](guarantees.md).
 - **Monitor** lag between the source position and the checkpoint position, and alert on failed pipelines (see [Observability](observability.md)).
 

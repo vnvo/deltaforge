@@ -87,6 +87,13 @@ struct Args {
         value_parser = clap::value_parser!(u64).range(5..)
     )]
     gate_ttl: u64,
+    /// Standby mode (HA): serve the API at once and wait for the store gate
+    /// with no time limit while another server holds it, then take over and
+    /// create the configured pipelines. Needs a store that several servers
+    /// share (PostgreSQL). Pipelines come only from `--config`: the API
+    /// refuses to make, change, delete, pause, resume or stop a pipeline.
+    #[arg(long, env = "DELTAFORGE_STANDBY")]
+    standby: bool,
     /// Byte budget for cached latest schema versions, shared by all pipelines
     /// (primary bound; a conservative estimate of resident memory). A schema
     /// larger than the whole budget is served without being cached.
@@ -653,10 +660,6 @@ async fn main() -> Result<()> {
         None => vec![],
     };
 
-    // Build summary lines before specs are consumed by manager.create()
-    let pipeline_specs_summary: Vec<String> =
-        pipeline_specs.iter().map(format_pipeline_summary).collect();
-
     // ── Build storage backend ─────────────────────────────────────────────────
     let storage_cfg = storage_config_from(&args);
 
@@ -671,20 +674,79 @@ async fn main() -> Result<()> {
     // the schema migration can never write while this server runs. After a
     // crash the next start takes it over without an operator: at once on a
     // local SQLite store, after the lease time otherwise.
+    // A standby serves the API while it waits (a liveness probe passes);
+    // a store it cannot share is refused before anything else.
+    let early_api = match args.standby {
+        true => {
+            if let storage::GateLiveness::Lock(path) = backend.gate_liveness() {
+                anyhow::bail!(
+                    "--standby needs a state store that several servers \
+                     share (PostgreSQL): this SQLite store is on a local \
+                     disk, and its lock file {} keeps it to one host",
+                    path.display()
+                );
+            }
+            Some(EarlyApi::start(&listeners, &shutdown).await?)
+        }
+        false => None,
+    };
     hold_startup_for_test("before-gate", &shutdown).await;
     if shutdown.is_cancelled() {
         info!("shutdown requested before startup; exiting");
-        return Ok(());
+        return match early_api {
+            Some(early) => api_ended(early.task.await),
+            None => Ok(()),
+        };
     }
-    let mut gate = storage::adapters::store_gate::acquire_with(
-        &backend,
-        storage::adapters::store_gate::GateRole::Server,
-        &storage::adapters::store_gate::GateOptions::with_ttl(
-            std::time::Duration::from_secs(args.gate_ttl),
-        ),
-    )
-    .await
-    .context("acquire the store gate")?;
+    let gate_options = storage::adapters::store_gate::GateOptions::with_ttl(
+        std::time::Duration::from_secs(args.gate_ttl),
+    );
+    let mut gate = match &early_api {
+        None => storage::adapters::store_gate::acquire_with(
+            &backend,
+            storage::adapters::store_gate::GateRole::Server,
+            &gate_options,
+        )
+        .await
+        .context("acquire the store gate")?,
+        Some(early) => {
+            metrics::gauge!("deltaforge_standby").set(1.0);
+            info!("standby: waiting for the store gate");
+            let on_holder =
+                |h: Option<&storage::adapters::store_gate::GateHolder>| {
+                    early.standby.set_holder(h.map(|h| {
+                        rest_api::standby::Holder {
+                            host: h.hostname.clone(),
+                            pid: h.pid,
+                            epoch: h.epoch,
+                            since_ms: h.acquired_at_ms,
+                        }
+                    }))
+                };
+            let acquired = storage::adapters::store_gate::acquire_standby(
+                &backend,
+                storage::adapters::store_gate::GateRole::Server,
+                &gate_options,
+                storage::adapters::store_gate::StandbyWait {
+                    on_holder: &on_holder,
+                    stop: std::pin::pin!(shutdown.cancelled()),
+                },
+            )
+            .await
+            .context("acquire the store gate")?;
+            match acquired {
+                Some(gate) => {
+                    metrics::gauge!("deltaforge_standby").set(0.0);
+                    gate
+                }
+                None => {
+                    info!("shutdown requested while standby; exiting");
+                    let early = early_api.expect("standby");
+                    return api_ended(early.task.await);
+                }
+            }
+        }
+    };
     gate.keep_alive(runner::store_gate_lost);
     info!(holder = %gate.holder(), "store gate acquired");
 
@@ -692,9 +754,9 @@ async fn main() -> Result<()> {
     let served = serve(
         &args,
         &listeners,
+        early_api,
         backend,
         pipeline_specs,
-        &pipeline_specs_summary,
         &mut manager_slot,
         &shutdown,
     )
@@ -729,15 +791,18 @@ async fn main() -> Result<()> {
 async fn serve(
     args: &Args,
     listeners: &Listeners,
+    early_api: Option<EarlyApi>,
     backend: storage::ArcStorageBackend,
     pipeline_specs: Vec<deltaforge_config::PipelineSpec>,
-    pipeline_specs_summary: &[String],
     manager_slot: &mut Option<Arc<PipelineManager>>,
     shutdown: &CancellationToken,
 ) -> Result<()> {
     // Startup steps are never abandoned half-way (a dropped pipeline start
     // could leave tasks the manager does not track); a shutdown requested
     // meanwhile is honoured between steps.
+    // Summary lines, before manager.create() consumes the specs.
+    let pipeline_specs_summary: Vec<String> =
+        pipeline_specs.iter().map(format_pipeline_summary).collect();
     let stop_requested = || {
         let requested = shutdown.is_cancelled();
         if requested {
@@ -796,11 +861,6 @@ async fn serve(
             controller: sensing_api,
         },
     );
-    // `/metrics` is served only on the metrics listener.
-    let app = match &listeners.api_auth {
-        Some(auth) => rest_api::auth::protect(app, auth.clone()),
-        None => app,
-    };
 
     if let Some((listener, token)) = admin {
         let admin_app =
@@ -845,22 +905,21 @@ async fn serve(
             .collect(),
     );
     let app = rest_api::startup::hold_ready_until_started(app, startup.clone());
-    let addr = listeners.api_addr;
-    let listener = TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("bind --api-addr {addr}"))?;
-    info!(%addr, tls = listeners.api_tls.is_some(), "api listening");
-    // Stopped on a shutdown and when startup fails.
-    let api_stop = shutdown.child_token();
-    let _stop_api_on_return = api_stop.clone().drop_guard();
-    // Connection info lets audited operator actions (incident
-    // acknowledgement) record the peer address as their origin.
-    let api = tokio::spawn(rest_api::listener::serve(
-        listener,
-        app,
-        listeners.api_tls.clone(),
-        api_stop,
-    ));
+    // A standby's API already serves; it switches to the full router.
+    let early = match early_api {
+        Some(early) => {
+            early
+                .standby
+                .activate(rest_api::standby::refuse_pipeline_changes(app));
+            early
+        }
+        None => EarlyApi::bind(listeners, shutdown, Some(app)).await?,
+    };
+    let EarlyApi {
+        task: api,
+        _stop_on_drop: _stop_api_on_return,
+        ..
+    } = early;
 
     // A shutdown stops the API too (a child token); wait for it to drain.
     hold_startup_for_test("after-gate", shutdown).await;
@@ -885,7 +944,7 @@ async fn serve(
         &args.storage_backend,
         pipeline_specs_summary.len(),
     );
-    for summary in pipeline_specs_summary {
+    for summary in &pipeline_specs_summary {
         eprintln!("{summary}");
     }
     if pipeline_specs_summary.is_empty() {
@@ -897,6 +956,67 @@ async fn serve(
     eprintln!();
 
     api_ended(api.await)
+}
+
+/// The API listener, serving a [`rest_api::standby::Standby`] router: standby
+/// answers until the full router is activated. Dropping it stops the API
+/// (for a startup that fails).
+struct EarlyApi {
+    standby: rest_api::standby::Standby,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+    _stop_on_drop: tokio_util::sync::DropGuard,
+}
+
+impl EarlyApi {
+    /// Bind the API address and serve standby answers (`--standby`).
+    async fn start(
+        listeners: &Listeners,
+        shutdown: &CancellationToken,
+    ) -> Result<Self> {
+        let api = Self::bind(listeners, shutdown, None).await?;
+        info!("standby: the API serves standby answers until a takeover");
+        Ok(api)
+    }
+
+    /// Bind the API address and serve `app` (standby answers until one is
+    /// activated, when `None`); a shutdown stops the API too.
+    async fn bind(
+        listeners: &Listeners,
+        shutdown: &CancellationToken,
+        app: Option<Router>,
+    ) -> Result<Self> {
+        let standby = rest_api::standby::Standby::new();
+        if let Some(app) = app {
+            standby.activate(app);
+        }
+        // `/metrics` is served only on the metrics listener.
+        let app = match &listeners.api_auth {
+            Some(auth) => {
+                rest_api::auth::protect(standby.router(), auth.clone())
+            }
+            None => standby.router(),
+        };
+        let addr = listeners.api_addr;
+        let listener = TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind --api-addr {addr}"))?;
+        info!(%addr, tls = listeners.api_tls.is_some(), "api listening");
+        let api_stop = shutdown.child_token();
+        let stop_on_drop = api_stop.clone().drop_guard();
+        // Connection info lets audited operator actions (incident
+        // acknowledgement) record the peer address as their origin.
+        let task = tokio::spawn(rest_api::listener::serve(
+            listener,
+            app,
+            listeners.api_tls.clone(),
+            api_stop,
+        ));
+        Ok(Self {
+            standby,
+            task,
+            _stop_on_drop: stop_on_drop,
+        })
+    }
 }
 
 /// The result of the API server task.

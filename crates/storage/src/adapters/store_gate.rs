@@ -32,6 +32,8 @@
 //! stays as the manual override for a holder the product cannot judge (a
 //! record from an older version, or a lock holder seen from a lease).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -229,6 +231,9 @@ pub enum GateError {
 
     #[error("store gate storage failure: {0:#}")]
     Storage(anyhow::Error),
+
+    #[error("the wait for the store gate was stopped")]
+    Stopped,
 }
 
 /// Timing of an acquisition.
@@ -512,7 +517,36 @@ pub async fn acquire_with(
     role: GateRole,
     options: &GateOptions,
 ) -> Result<GateGuard, GateError> {
-    acquire_as(backend, new_holder(role, None), options).await
+    acquire_as(backend, new_holder(role, None), options, None).await
+}
+
+/// How a standby acquisition reports what it waits for, and how it stops.
+pub struct StandbyWait<'a> {
+    /// Called after each read of the gate with its holder (`None`: free).
+    pub on_holder: &'a (dyn Fn(Option<&GateHolder>) + Send + Sync),
+    /// Ends the wait when it completes; [`acquire_standby`] then returns
+    /// `Ok(None)`. It is checked only between reads, never during a write,
+    /// so a stop never leaves a half-made acquisition.
+    pub stop: Pin<&'a mut (dyn Future<Output = ()> + Send)>,
+}
+
+/// Acquire the gate for `role` as a standby: wait with no time limit while
+/// a live holder runs (also an unfinished schema migration, which an
+/// ordinary start refuses), take the gate when the holder releases it or
+/// stops renewing its lease, and return `Ok(None)` when `wait.stop` ends
+/// the wait first.
+pub async fn acquire_standby(
+    backend: &ArcStorageBackend,
+    role: GateRole,
+    options: &GateOptions,
+    wait: StandbyWait<'_>,
+) -> Result<Option<GateGuard>, GateError> {
+    match acquire_as(backend, new_holder(role, None), options, Some(wait)).await
+    {
+        Ok(guard) => Ok(Some(guard)),
+        Err(GateError::Stopped) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Acquire the gate for a migration applying `proof`.
@@ -524,6 +558,7 @@ pub async fn acquire_for_migration(
         backend,
         new_holder(GateRole::Migration, Some(proof.into())),
         &GateOptions::default(),
+        None,
     )
     .await
 }
@@ -595,6 +630,7 @@ async fn acquire_as(
     backend: &ArcStorageBackend,
     mut holder: GateHolder,
     options: &GateOptions,
+    mut standby: Option<StandbyWait<'_>>,
 ) -> Result<GateGuard, GateError> {
     let liveness = backend.gate_liveness();
     let lock = take_lock_of(backend, &liveness).await?;
@@ -624,12 +660,25 @@ async fn acquire_as(
     // The record version last seen, and since when, while waiting out a lease.
     let mut seen: Option<(u64, Instant)> = None;
     let mut lost_races = 0;
+    // A standby logs a holder it cannot judge once, then keeps waiting.
+    let mut unjudged_logged = false;
     loop {
         let found = read(backend).await?;
         let current = found.as_ref().and_then(|(_, r)| r.holder.clone());
+        if let Some(w) = &standby {
+            (w.on_holder)(current.as_ref());
+        }
         let take = match &current {
             None => true,
             Some(h) => match judge(h, mine) {
+                Verdict::Unjudged if standby.is_some() => {
+                    if !unjudged_logged {
+                        tracing::warn!(holder = %h, "the store gate is held by a holder this server cannot prove gone; waiting until it releases the gate");
+                        unjudged_logged = true;
+                    }
+                    seen = None;
+                    false
+                }
                 Verdict::Unjudged => {
                     return Err(GateError::Held(h.clone()));
                 }
@@ -691,6 +740,15 @@ async fn acquire_as(
                 return Err(GateError::Contended);
             }
             seen = None;
+            continue;
+        }
+        if let Some(w) = &mut standby {
+            // Races lost to another standby count per takeover, not per life.
+            lost_races = 0;
+            tokio::select! {
+                _ = tokio::time::sleep(poll) => {}
+                _ = w.stop.as_mut() => return Err(GateError::Stopped),
+            }
             continue;
         }
         let waited = started.elapsed();
@@ -1130,6 +1188,138 @@ mod tests {
         assert!(started.elapsed() >= long, "{:?}", started.elapsed());
         assert_eq!(next.holder().epoch, dead.epoch + 1);
         assert_eq!(next.holder().ttl_ms, Some(TTL.as_millis() as u64));
+        next.release().await.unwrap();
+    }
+
+    /// Holders a standby wait saw, and a stop it can be given.
+    struct Watched {
+        seen: Arc<Mutex<Vec<Option<u64>>>>,
+        stop: Arc<tokio::sync::Notify>,
+    }
+
+    impl Watched {
+        fn new() -> Self {
+            Self {
+                seen: Arc::default(),
+                stop: Arc::default(),
+            }
+        }
+
+        /// A standby acquisition on `b` in a task.
+        fn spawn(
+            &self,
+            b: &ArcStorageBackend,
+        ) -> tokio::task::JoinHandle<Result<Option<GateGuard>, GateError>>
+        {
+            let (b, seen, stop) =
+                (b.clone(), self.seen.clone(), self.stop.clone());
+            tokio::spawn(async move {
+                let on_holder = move |h: Option<&GateHolder>| {
+                    seen.lock().unwrap().push(h.map(|h| h.epoch));
+                };
+                let stopped = stop.notified();
+                let opts = GateOptions::with_ttl(TTL);
+                acquire_standby(
+                    &b,
+                    GateRole::Server,
+                    &opts,
+                    StandbyWait {
+                        on_holder: &on_holder,
+                        stop: std::pin::pin!(stopped),
+                    },
+                )
+                .await
+            })
+        }
+    }
+
+    /// A standby waits for a live holder with no time limit, reports it,
+    /// and takes the gate when the holder releases it.
+    #[tokio::test]
+    async fn a_standby_waits_without_limit_and_takes_a_released_gate() {
+        let b = backend();
+        let mut held =
+            acquire_with(&b, GateRole::Server, &GateOptions::with_ttl(TTL))
+                .await
+                .unwrap();
+        held.keep_alive(|_| {});
+        let epoch = held.holder().epoch;
+        let w = Watched::new();
+        let standby = w.spawn(&b);
+        tokio::time::sleep(TTL * 5).await;
+        assert!(!standby.is_finished(), "the standby gave up or took over");
+        assert!(w.seen.lock().unwrap().contains(&Some(epoch)));
+        held.release().await.unwrap();
+        let next = tokio::time::timeout(TTL * 2, standby)
+            .await
+            .expect("the standby takes a released gate at once")
+            .unwrap()
+            .unwrap()
+            .expect("acquired");
+        assert_eq!(next.holder().epoch, epoch + 1);
+        next.release().await.unwrap();
+    }
+
+    /// A standby takes over from a holder that stopped renewing.
+    #[tokio::test]
+    async fn a_standby_takes_over_a_holder_that_stopped_renewing() {
+        let b = backend();
+        let dead =
+            acquire_with(&b, GateRole::Server, &GateOptions::with_ttl(TTL))
+                .await
+                .unwrap()
+                .holder()
+                .clone();
+        let started = Instant::now();
+        let next = Watched::new().spawn(&b).await.unwrap().unwrap().unwrap();
+        assert!(started.elapsed() >= TTL, "{:?}", started.elapsed());
+        assert_eq!(next.holder().epoch, dead.epoch + 1);
+        next.release().await.unwrap();
+    }
+
+    /// A stop ends a standby wait without touching the holder's gate.
+    #[tokio::test]
+    async fn a_stopped_standby_leaves_the_gate_alone() {
+        let b = backend();
+        let mut held =
+            acquire_with(&b, GateRole::Server, &GateOptions::with_ttl(TTL))
+                .await
+                .unwrap();
+        held.keep_alive(|_| {});
+        let w = Watched::new();
+        let standby = w.spawn(&b);
+        tokio::time::sleep(TTL).await;
+        w.stop.notify_one();
+        let out = tokio::time::timeout(TTL * 2, standby)
+            .await
+            .expect("the stop ends the wait")
+            .unwrap()
+            .unwrap();
+        assert!(out.is_none());
+        assert!(matches!(
+            status(&b).await.unwrap(),
+            GateState::Held(h) if h.owner_id == held.holder().owner_id
+        ));
+        held.release().await.unwrap();
+    }
+
+    /// A standby waits for an unfinished schema migration instead of
+    /// exiting, and takes the gate when the migration releases it.
+    #[tokio::test]
+    async fn a_standby_waits_for_a_migration() {
+        let b = backend();
+        let migration = acquire_for_migration(&b, "proof").await.unwrap();
+        let standby = Watched::new().spawn(&b);
+        tokio::time::sleep(TTL * 3).await;
+        assert!(!standby.is_finished(), "the standby left the wait");
+        migration.release().await.unwrap();
+        let next = tokio::time::timeout(TTL * 2, standby)
+            .await
+            .expect("the standby takes the released gate")
+            .unwrap()
+            .unwrap()
+            .expect("acquired");
+        assert_eq!(next.holder().role, GateRole::Server);
         next.release().await.unwrap();
     }
 
