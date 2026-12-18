@@ -99,11 +99,24 @@ that need another setting.
 {{- if and .Values.api.tls.clientCaSecret (not .Values.api.tls.secretName) }}
 {{- fail "api.tls.clientCaSecret needs api.tls.secretName." }}
 {{- end }}
+{{- if .Values.ha.enabled }}
+{{- if ne .Values.storage.backend "postgres" }}
+{{- fail "ha.enabled needs storage.backend=postgres: the servers share one state store." }}
+{{- end }}
+{{- if lt (int .Values.replicaCount) 2 }}
+{{- fail "ha.enabled needs replicaCount >= 2 (one active server and at least one standby)." }}
+{{- end }}
+{{- if not (has .Values.ha.antiAffinity (list "soft" "hard")) }}
+{{- fail "ha.antiAffinity must be soft or hard." }}
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{/*
 The API probe check: GET <path> (HTTPS with api.tls), or a TCP connection
-with mutual TLS (the kubelet has no client certificate).
+with mutual TLS (the kubelet has no client certificate). With standbyOk, a
+waiting standby passes (`?standby=ok`); the active server gets the normal
+check.
 */}}
 {{- define "deltaforge.probeCheck" -}}
 {{- if .root.Values.api.tls.clientCaSecret }}
@@ -111,8 +124,16 @@ tcpSocket:
   port: api
 {{- else }}
 httpGet:
-  path: {{ .path }}
+  path: {{ .path }}{{ if .standbyOk }}?standby=ok{{ end }}
   port: api
   scheme: {{ if .root.Values.api.tls.secretName }}HTTPS{{ else }}HTTP{{ end }}
 {{- end }}
+{{- end }}
+
+{{/*
+Label selector of the pods of this release (HA: the active server removes
+its role label from the others).
+*/}}
+{{- define "deltaforge.peerSelector" -}}
+app.kubernetes.io/name={{ include "deltaforge.name" . }},app.kubernetes.io/instance={{ .Release.Name }}
 {{- end }}

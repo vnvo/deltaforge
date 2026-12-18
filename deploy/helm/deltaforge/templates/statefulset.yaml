@@ -8,6 +8,11 @@ metadata:
 spec:
   replicas: {{ .Values.replicaCount }}
   serviceName: {{ include "deltaforge.fullname" . }}
+  {{- if .Values.ha.enabled }}
+  # Start and stop the pods at once: a standby does not wait for the pod
+  # before it.
+  podManagementPolicy: Parallel
+  {{- end }}
   selector:
     matchLabels:
       {{- include "deltaforge.selectorLabels" . | nindent 6 }}
@@ -51,6 +56,10 @@ spec:
             - "postgres"
             {{- end }}
             - "preflight"
+            {{- if .Values.ha.enabled }}
+            # The active server can read the replication slots.
+            - "--standby"
+            {{- end }}
             - "/etc/deltaforge/pipeline.yaml"
           env:
             {{- if eq .Values.storage.backend "postgres" }}
@@ -133,6 +142,11 @@ spec:
             - "--storage-backend"
             - "postgres"
             {{- end }}
+            {{- if .Values.ha.enabled }}
+            - "--standby"
+            - "--k8s-label-active-pod"
+            - {{ include "deltaforge.peerSelector" . | quote }}
+            {{- end }}
           ports:
             - name: api
               containerPort: 8080
@@ -146,6 +160,12 @@ spec:
             # password is not in the process arguments.
             - name: DELTAFORGE_STORAGE_DSN
               value: "$(STORAGE_DSN)"
+            {{- end }}
+            {{- if .Values.ha.enabled }}
+            - name: DELTAFORGE_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             {{- end }}
             {{- range $key, $value := .Values.env }}
             - name: {{ $key }}
@@ -171,7 +191,7 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
           readinessProbe:
-            {{- include "deltaforge.probeCheck" (dict "root" . "path" "/ready") | nindent 12 }}
+            {{- include "deltaforge.probeCheck" (dict "root" . "path" "/ready" "standbyOk" .Values.ha.enabled) | nindent 12 }}
             {{- with .Values.probes.readiness }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -247,9 +267,27 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.ha.enabled }}
+      affinity:
+        podAntiAffinity:
+          {{- if eq .Values.ha.antiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "deltaforge.selectorLabels" . | nindent 18 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "deltaforge.selectorLabels" . | nindent 20 }}
+          {{- end }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

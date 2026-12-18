@@ -17,6 +17,20 @@ use tracing::{debug, error, info, warn};
 
 use checkpoints::{CheckpointStore, CheckpointStoreExt};
 use common::{AllowList, RetryPolicy, pause_until_resumed};
+
+/// Retries of the first replication connect of a stream. After a takeover
+/// (standby servers) the old server's connection can hold the slot until
+/// PostgreSQL closes it (`wal_sender_timeout`, 60 s by default, after a
+/// host loss). A short cap starts the stream within 5 seconds after the
+/// slot is free, at the cost of one connection attempt every 5 seconds.
+fn first_connect_retry() -> RetryPolicy {
+    RetryPolicy::new(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(5),
+        0.2,
+        None,
+    )
+}
 use deltaforge_core::incident::{
     ActionCode, CauseCode, Component, EvidenceKey as K, IncidentDraft,
     ReasonCode, Retryability, SafetyState,
@@ -2369,7 +2383,7 @@ impl PostgresSource {
             &stream_proof,
             true,
             &cancel,
-            RetryPolicy::default(),
+            first_connect_retry(),
         )
         .await?;
 

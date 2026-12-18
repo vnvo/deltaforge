@@ -4,6 +4,8 @@
 //!   the slot, so an absent slot is informational, not a hard error.
 //! - An existing FOREIGN slot (no matching ownership record) must FAIL closed.
 //! - An existing OWNED slot (matching ownership record) must PASS.
+//! - An owned slot that another consumer reads must FAIL, except in the
+//!   preflight of a standby server (HA), where the active server reads it.
 //! - A missing sink credential must FAIL closed (no container needed).
 //!
 //! Sink endpoint reachability is intentionally not probed.
@@ -17,12 +19,14 @@ use checkpoints::{
 };
 use deltaforge_config::load_cfg;
 use gate_ownership::GateOwned;
-use runner::preflight::check_all;
+use runner::preflight::{Options, check_all, check_all_with};
 use sources::postgres::postgres_slot_owner::{
     SLOT_OWNER_RECORD_VERSION, SlotLifecycle, SlotOwnership,
 };
 use testcontainers::{
-    ContainerAsync, GenericImage, ImageExt, core::WaitFor, runners::AsyncRunner,
+    ContainerAsync, GenericImage, ImageExt,
+    core::{ExecCommand, WaitFor},
+    runners::AsyncRunner,
 };
 use tokio_postgres::NoTls;
 
@@ -132,7 +136,7 @@ fn write_config(yaml: &str) -> tempfile::NamedTempFile {
 #[tokio::test]
 #[ignore = "requires docker"]
 async fn preflight_slot_ownership_lifecycle() {
-    let (_c, port) = start_pg().await;
+    let (c, port) = start_pg().await;
     let client = pg_client(port).await;
 
     // Table + publication, but NO slot (fresh deployment).
@@ -246,6 +250,72 @@ async fn preflight_slot_ownership_lifecycle() {
         report.ok,
         "an owned existing slot must pass preflight; got: {:?}",
         report.pipelines
+    );
+
+    // 4. Owned slot that another consumer reads (the active server of an HA
+    //    deployment): FAIL, except in the preflight of a standby.
+    let _reader = c
+        .exec(ExecCommand::new([
+            "pg_recvlogical",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "--slot",
+            SLOT,
+            "--start",
+            "-o",
+            "proto_version=1",
+            "-o",
+            "publication_names=df_pf_pub",
+            "-f",
+            "/dev/null",
+        ]))
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let active: bool = client
+            .query_one(
+                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                &[&SLOT],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if active {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the slot never became active"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let report = check_all(&specs, &chkpt).await;
+    assert!(!report.ok, "an active owned slot must fail preflight");
+    assert!(
+        report.pipelines[0]
+            .hard_errors
+            .iter()
+            .any(|e| e.contains("currently active")),
+        "{:?}",
+        report.pipelines[0].hard_errors
+    );
+    let report =
+        check_all_with(&specs, &chkpt, Options { standby: true }).await;
+    assert!(
+        report.ok,
+        "a standby accepts an active owned slot; got: {:?}",
+        report.pipelines
+    );
+    assert!(
+        report.pipelines[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("standby preflight accepts it")),
+        "{:?}",
+        report.pipelines[0].warnings
     );
 }
 

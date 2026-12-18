@@ -122,10 +122,28 @@ pub async fn check_all(
     specs: &[PipelineSpec],
     chkpt: &Arc<dyn CheckpointStore>,
 ) -> PreflightReport {
+    check_all_with(specs, chkpt, Options::default()).await
+}
+
+/// How preflight judges what it finds.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Preflight of a standby server (HA): another server of the same
+    /// deployment can be active and read the replication slots of this
+    /// config, so an owned slot that is active is a warning, not an error.
+    pub standby: bool,
+}
+
+/// [`check_all`] with `options`.
+pub async fn check_all_with(
+    specs: &[PipelineSpec],
+    chkpt: &Arc<dyn CheckpointStore>,
+    options: Options,
+) -> PreflightReport {
     let dups = duplicate_source_ids(specs);
     let mut checks = Vec::with_capacity(specs.len());
     for spec in specs {
-        let mut check = check_pipeline(spec, chkpt).await;
+        let mut check = check_pipeline(spec, chkpt, options).await;
         // A duplicated source id fails every pipeline that shares it.
         if dups.iter().any(|d| {
             d.starts_with(&format!("{} ", spec.spec.source.source_id()))
@@ -144,6 +162,7 @@ pub async fn check_all(
 async fn check_pipeline(
     spec: &PipelineSpec,
     chkpt: &Arc<dyn CheckpointStore>,
+    options: Options,
 ) -> PipelineCheck {
     let mut hard = Vec::new();
     let mut warn = Vec::new();
@@ -177,6 +196,7 @@ async fn check_pipeline(
                         spec,
                         dsn.expose(),
                         chkpt,
+                        options,
                         &mut hard,
                         &mut warn,
                     )
@@ -207,6 +227,7 @@ async fn check_source_live(
     spec: &PipelineSpec,
     dsn: &str,
     chkpt: &Arc<dyn CheckpointStore>,
+    options: Options,
     hard: &mut Vec<String>,
     warn: &mut Vec<String>,
 ) {
@@ -262,6 +283,14 @@ async fn check_source_live(
             {
                 Ok(SlotPreflight::AbsentWillCreate)
                 | Ok(SlotPreflight::OwnedInactive) => {}
+                Ok(SlotPreflight::OwnedActive) if options.standby => {
+                    warn.push(format!(
+                        "replication slot '{}' is active: standby preflight \
+                         accepts it, because the active server of this \
+                         deployment reads it",
+                        c.slot
+                    ))
+                }
                 Ok(SlotPreflight::OwnedActive) => hard.push(format!(
                     "replication slot '{}' is currently active (another consumer \
                      is connected); DeltaForge requires exclusive use",
@@ -316,13 +345,14 @@ pub async fn run(
     config_path: &str,
     json: bool,
     chkpt: Arc<dyn CheckpointStore>,
+    options: Options,
 ) -> Result<()> {
     let specs = load_cfg(config_path)?;
     if specs.is_empty() {
         anyhow::bail!("no pipeline specs found at '{config_path}'");
     }
 
-    let report = check_all(&specs, &chkpt).await;
+    let report = check_all_with(&specs, &chkpt, options).await;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
