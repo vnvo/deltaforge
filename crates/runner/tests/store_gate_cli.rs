@@ -278,7 +278,14 @@ async fn migration_apply_is_gated_and_dry_run_takes_no_gate() {
     let b = backend(&db);
 
     // Dry run with the server's gate held: allowed, read-only, prints a proof.
-    let held = store_gate::acquire(&b, GateRole::Server).await.unwrap();
+    // A server process holds the gate, not this test process: a child that
+    // a parallel test forks keeps a copy of every fd of this process until
+    // its exec, so a lock file held here could outlive its release.
+    let mut server = start_server(&db);
+    wait_for_server_gate(&b, server.id()).await;
+    let GateState::Held(held) = store_gate::status(&b).await.unwrap() else {
+        panic!("the server holds the gate");
+    };
     let dry = run(&db, &["schema-migrate", "--mapping", mapping, "--json"]);
     assert!(dry.status.success(), "{}", text(&dry));
     let plan: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
@@ -295,8 +302,9 @@ async fn migration_apply_is_gated_and_dry_run_takes_no_gate() {
     ];
     let refused = run(&db, &apply_args);
     assert!(!refused.status.success());
-    assert!(text(&refused).contains(&held.holder().owner_id));
-    held.release().await.unwrap();
+    assert!(text(&refused).contains(&held.owner_id));
+    signal(&server, "-TERM");
+    assert!(wait_exit(&mut server).success(), "clean shutdown exits 0");
 
     // Without the server it runs (nothing to migrate: the lineage is not
     // established) and releases the gate afterwards.
