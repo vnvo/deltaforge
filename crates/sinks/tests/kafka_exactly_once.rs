@@ -2,8 +2,8 @@
 //! docker): every batch commits with its progress record, a restarted sink
 //! resumes from that record and never commits a source position twice, the
 //! progress topic is created compacted (an unsafe one is refused), an
-//! uncertain commit is settled by the record, and a snapshot generation
-//! start moves the record.
+//! uncertain commit is settled by the record, a snapshot generation start
+//! moves the record, and a takeover by another server fences the old sink.
 //!
 //! Positions are `generation:sequence` text, ordered by a test comparator
 //! (the real one orders source watermarks).
@@ -293,6 +293,38 @@ async fn a_restart_never_commits_a_position_twice() {
 
     let (_, record) = started(&c, "p").await;
     assert_eq!(record.unwrap().watermark, b"1:3");
+}
+
+/// A takeover: another server starts the same pipeline's sink while the old
+/// one is still alive (frozen, then awake). The new sink fences the old
+/// producer: the old sink's next batch fails as fatal (the pipeline stops;
+/// it never starts a new producer that would fence the new one back) and
+/// nothing of it is committed; the new sink delivers.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_takeover_fences_the_old_sink() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let c = cfg(&topic, &progress);
+    let pipeline = unique("takeover");
+
+    let (old, _) = started(&c, &pipeline).await;
+    old.send_batch_with_context(&[make_test_event(1)], &ctx("1:1"))
+        .await
+        .unwrap();
+
+    let (new, record) = started(&c, &pipeline).await;
+    assert_eq!(record.expect("the old sink's commit").watermark, b"1:1");
+    let err = old
+        .send_batch_with_context(&[make_test_event(2)], &ctx("1:2"))
+        .await
+        .expect_err("the old producer is fenced");
+    assert!(matches!(err, SinkError::Fatal { .. }), "{err:?}");
+
+    new.send_batch_with_context(&[make_test_event(3)], &ctx("1:2"))
+        .await
+        .unwrap();
+    assert_eq!(committed_records(&topic).await, 2);
 }
 
 /// Batches without a source position cannot be committed exactly once.
