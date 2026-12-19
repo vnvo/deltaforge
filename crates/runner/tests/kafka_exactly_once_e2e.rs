@@ -270,7 +270,7 @@ spec:
         brokers = brokers(),
     );
     let spec: PipelineSpec = serde_yaml::from_str(&yaml).expect("spec");
-    mgr.create(spec).await.expect("create pipeline");
+    mgr.start_pipeline(spec).await.expect("create pipeline");
     until_status(&mgr, "eos", "running").await;
 
     insert(&m, 1..=5).await;

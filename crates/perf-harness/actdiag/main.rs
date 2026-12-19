@@ -1195,7 +1195,12 @@ async fn run_on(
         dir.join("pipeline.json"),
         serde_json::to_vec_pretty(&spec)?,
     )?;
-    api(reqwest::Method::POST, "/pipelines", Some(&spec)).await?;
+    api(
+        reqwest::Method::POST,
+        "/pipelines?unsafe_store_secrets=true",
+        Some(&spec),
+    )
+    .await?;
     wait_running(&name).await?;
     let first_marker_s =
         marker(fresh, &name, &live, Duration::from_secs(120)).await?;
@@ -1234,7 +1239,12 @@ async fn run_on(
             runner = launch(build, dir, state_dsn.as_deref(), restarts).await?;
             // API-created pipelines are not kept across a restart: the same
             // spec (same source id) resumes from its durable state.
-            api(reqwest::Method::POST, "/pipelines", Some(&spec)).await?;
+            api(
+                reqwest::Method::POST,
+                "/pipelines?unsafe_store_secrets=true",
+                Some(&spec),
+            )
+            .await?;
             wait_running(&name).await?;
             marker(fresh, &name, &live, Duration::from_secs(120)).await?;
         }

@@ -98,6 +98,7 @@ mod tests {
         async fn create(
             &self,
             _spec: deltaforge_config::PipelineSpec,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Ok(self.info.clone())
         }
@@ -106,6 +107,7 @@ mod tests {
             &self,
             _name: &str,
             _patch: serde_json::Value,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Ok(self.info.clone())
         }
@@ -156,6 +158,7 @@ mod tests {
         async fn create(
             &self,
             _spec: deltaforge_config::PipelineSpec,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Err(PipelineAPIError::AlreadyExists("demo".to_string()))
         }
@@ -164,6 +167,7 @@ mod tests {
             &self,
             _name: &str,
             _patch: serde_json::Value,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Err(PipelineAPIError::NotFound("missing".to_string()))
         }
@@ -259,6 +263,7 @@ mod tests {
             ops: None,
             incidents: None,
             recovery: None,
+            restore_error: None,
         }
     }
 
@@ -488,6 +493,7 @@ mod tests {
         async fn create(
             &self,
             _spec: deltaforge_config::PipelineSpec,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             unimplemented!()
         }
@@ -495,6 +501,7 @@ mod tests {
             &self,
             _name: &str,
             _patch: serde_json::Value,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             unimplemented!()
         }

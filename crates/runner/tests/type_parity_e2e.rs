@@ -2329,7 +2329,7 @@ async fn run(run: &Run, out: &Path, failures: &mut Vec<String>) -> RunImages {
     let mut names = Vec::new();
     for t in &tables {
         for s in SINKS {
-            mgr.create(spec(i, run, s, t.name).await)
+            mgr.start_pipeline(spec(i, run, s, t.name).await)
                 .await
                 .expect("create");
             names.push((s, t, pipeline_name(meta, s, t.name)));
@@ -2798,7 +2798,7 @@ spec:
             dsn = pg_dsn().await,
             slot = name.replace('-', "_"),
         );
-        mgr.create(serde_yaml::from_str(&yaml).unwrap())
+        mgr.start_pipeline(serde_yaml::from_str(&yaml).unwrap())
             .await
             .expect("create");
     }
@@ -3013,7 +3013,7 @@ spec:
 "#,
         dsn = pg_dsn().await,
     );
-    mgr.create(serde_yaml::from_str(&yaml).unwrap())
+    mgr.start_pipeline(serde_yaml::from_str(&yaml).unwrap())
         .await
         .expect("create");
     let deadline = Instant::now() + Duration::from_secs(180);

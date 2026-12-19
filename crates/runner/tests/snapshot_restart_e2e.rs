@@ -1509,6 +1509,7 @@ async fn blocked_after_a_completed_snapshot(
         mgr.as_ref(),
         name,
         snapshot(serde_json::json!({ "mode": "always", "max_plan_items": 0 })),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -1519,6 +1520,7 @@ async fn blocked_after_a_completed_snapshot(
         mgr.as_ref(),
         name,
         snapshot(serde_json::json!({ "mode": "initial", "max_plan_items": 1_000_000 })),
+        Default::default(),
     )
     .await
     .unwrap();
@@ -1903,6 +1905,7 @@ async fn postgres_a_lost_slot_is_never_recreated_implicitly() -> Result<()> {
         "pglost",
         serde_json::json!({ "spec": { "source": { "config": {
             "snapshot": { "mode": "always" } } } } }),
+        Default::default(),
     )
     .await?;
     until_status(&mgr, "pglost", "failed").await;

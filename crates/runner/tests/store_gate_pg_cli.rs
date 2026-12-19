@@ -390,18 +390,8 @@ async fn pg_a_standby_serves_and_takes_over_after_a_crash() {
     // The first server took a free gate: not a takeover.
     assert_eq!(active.metric(takeovers).await, Some(0.0));
 
-    // The active server is ready, and refuses pipeline changes.
+    // The active server is ready.
     assert_eq!(active.get("/ready").await.0, 200);
-    let r = http()
-        .post(format!("{}/pipelines", active.api))
-        .header("content-type", "application/json")
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 409);
-    let body: serde_json::Value = r.json().await.unwrap();
-    assert_eq!(body["code"], "config_managed");
 
     signal(&active.child, "-KILL");
     wait_exit(&mut active.child);
@@ -530,4 +520,225 @@ async fn pg_a_waiting_standby_stops_on_a_shutdown() {
     assert!(wait_exit(&mut active).success());
     drop(b);
     db.drop_db().await;
+}
+
+/// A PostgreSQL source on the test server (database `db`, publication
+/// `pub_saved`) with its password inline in the DSN, and a Redis sink on a
+/// closed local port: no row is written, so the sink is never used.
+fn saved_spec(name: &str, dsn: &str, slot: &str) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "deltaforge/v1",
+        "kind": "Pipeline",
+        "metadata": { "name": name, "tenant": "t" },
+        "spec": {
+            "source": { "type": "postgres", "config": {
+                "id": format!("{name}-src"), "dsn": dsn,
+                "publication": "pub_saved", "slot": slot,
+                "tables": ["public.t"], "snapshot": { "mode": "never" } } },
+            "processors": [],
+            "sinks": [{ "type": "redis", "config": {
+                "id": "r", "uri": "redis://127.0.0.1:1", "stream": "s" } }]
+        }
+    })
+}
+
+/// A source database with table `public.t` and publication `pub_saved`:
+/// its DSN (with the password) and the database to drop.
+async fn saved_source(tag: &str) -> (String, PgDb) {
+    let (dsn, db) = pg_store(tag).await;
+    let (c, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    c.batch_execute(
+        "CREATE TABLE t (id int PRIMARY KEY); \
+         CREATE PUBLICATION pub_saved FOR TABLE t;",
+    )
+    .await
+    .unwrap();
+    (dsn, db)
+}
+
+/// The status of pipeline `name` on `server`, once it answers.
+async fn pipeline_status(server: &Ha, name: &str) -> (u16, String) {
+    let (status, body) = server.get(&format!("/pipelines/{name}")).await;
+    (
+        status,
+        body["status"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// PostgreSQL, HA mode: a pipeline made and paused through the API on the
+/// active server is saved in the store, and the standby that takes over
+/// has it, still paused. A spec with an inline secret is refused unless
+/// the caller accepts clear text.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_saved_pipelines_survive_a_takeover() {
+    let (dsn, db) = pg_store("saved").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let ttl = ["--gate-ttl", "5"];
+    let mut active = Ha::start(&dsn, dir.path(), "active", &ttl);
+    wait_for_server_gate(&b, active.child.id()).await;
+    active.wait_for_api().await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &ttl);
+    standby.wait_for_api().await;
+
+    let post = |path: String, body: Option<serde_json::Value>| async move {
+        let mut req = http().post(path);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        let r = req.send().await.unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<serde_json::Value>().await.unwrap_or_default(),
+        )
+    };
+
+    // An inline password is refused, and the answer names the override.
+    let (src_dsn, src_db) = saved_source("savedsrc").await;
+    let slot = format!("saved_{}", uuid::Uuid::new_v4().simple());
+    let spec = saved_spec("p", &src_dsn, &slot);
+    let (status, body) =
+        post(format!("{}/pipelines", active.api), Some(spec.clone())).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "INLINE_SECRET");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("?unsafe_store_secrets=true"), "{message}");
+    assert!(message.contains("spec.source.config.dsn"), "{message}");
+    assert!(b.kv_get("pipelines.v1", "p").await.unwrap().is_none());
+
+    // With the override it is created, saved and paused.
+    let (status, body) = post(
+        format!("{}/pipelines?unsafe_store_secrets=true", active.api),
+        Some(spec),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}\n{}", active.log());
+    let saved: serde_json::Value = serde_json::from_slice(
+        &b.kv_get("pipelines.v1", "p").await.unwrap().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["inline_secrets"][0], "spec.source.config.dsn");
+    let (status, body) =
+        post(format!("{}/pipelines/p/pause", active.api), None).await;
+    assert_eq!(status, 200, "{body}\n{}", active.log());
+    assert_eq!(body["status"], "paused", "{}", active.log());
+
+    signal(&active.child, "-KILL");
+    wait_exit(&mut active.child);
+    wait_for_server_gate(&b, standby.child.id()).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, status) = pipeline_status(&standby, "p").await;
+        if code == 200 {
+            assert_eq!(status, "paused", "{}", standby.log());
+            break;
+        }
+        assert!(Instant::now() < deadline, "no pipeline:\n{}", standby.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // An API pipeline can be deleted in HA mode, and stays deleted.
+    let r = http()
+        .delete(format!("{}/pipelines/p", standby.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 204, "{}", standby.log());
+    assert_eq!(pipeline_status(&standby, "p").await.0, 404);
+    let saved = b.kv_get("pipelines.v1", "p").await.unwrap();
+    assert!(saved.is_none(), "the saved record is removed");
+
+    signal(&standby.child, "-TERM");
+    assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
+    drop(b);
+    db.drop_db().await;
+    // The slot outlives the pipeline (delete keeps the source's slot).
+    let _ = src_db
+        .admin
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot])
+        .await;
+    src_db.drop_db().await;
+}
+
+/// One server (no `--standby`) on the SQLite store `db`.
+fn start_single(db: &Path, dir: &Path, name: &str) -> Ha {
+    let (api, metrics) = (free_port(), free_port());
+    let log = dir.join(format!("{name}.log"));
+    let child = bin()
+        .args([
+            "--api-addr",
+            &format!("127.0.0.1:{api}"),
+            "--metrics-addr",
+            &format!("127.0.0.1:{metrics}"),
+            "--storage-backend",
+            "sqlite",
+            "--storage-path",
+            db.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .expect("spawn server");
+    Ha {
+        child,
+        api: format!("http://127.0.0.1:{api}"),
+        metrics: format!("http://127.0.0.1:{metrics}/metrics"),
+        log,
+    }
+}
+
+/// One server on a SQLite store: a pipeline made and stopped through the
+/// API is there again, still stopped, after a restart. (The PostgreSQL
+/// server is only the pipeline's source.)
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn sqlite_saved_pipelines_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("df.db");
+    let (src_dsn, src_db) = saved_source("restartsrc").await;
+    let slot = format!("saved_{}", uuid::Uuid::new_v4().simple());
+
+    let mut first = start_single(&store, dir.path(), "first");
+    first.wait_for_api().await;
+    let r = http()
+        .post(format!("{}/pipelines?unsafe_store_secrets=true", first.api))
+        .json(&saved_spec("p", &src_dsn, &slot))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", first.log());
+    let r = http()
+        .post(format!("{}/pipelines/p/stop", first.api))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", first.log());
+    signal(&first.child, "-TERM");
+    assert!(wait_exit(&mut first.child).success(), "{}", first.log());
+
+    let mut second = start_single(&store, dir.path(), "second");
+    second.wait_for_api().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, status) = pipeline_status(&second, "p").await;
+        if code == 200 {
+            assert_eq!(status, "stopped", "{}", second.log());
+            break;
+        }
+        assert!(Instant::now() < deadline, "no pipeline:\n{}", second.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    signal(&second.child, "-TERM");
+    assert!(wait_exit(&mut second.child).success(), "{}", second.log());
+    let _ = src_db
+        .admin
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot])
+        .await;
+    src_db.drop_db().await;
 }

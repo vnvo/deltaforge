@@ -806,7 +806,12 @@ pub async fn run(
                 dir.join("pipeline.json"),
                 serde_json::to_vec_pretty(&spec)?,
             )?;
-            api(reqwest::Method::POST, "/pipelines", Some(&spec)).await?;
+            api(
+                reqwest::Method::POST,
+                "/pipelines?unsafe_store_secrets=true",
+                Some(&spec),
+            )
+            .await?;
             wait_status(&name, "running").await?;
             cache_limit = df_metrics().await.and_then(|t| cache_limits(&t));
             // A bound asked for is measured only once the runner reports it.

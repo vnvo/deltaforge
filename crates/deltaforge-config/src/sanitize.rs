@@ -127,6 +127,93 @@ pub(crate) fn redact_secrets(value: &mut serde_json::Value) {
     }
 }
 
+/// The fields of `spec` that hold a secret inline (not as a reference), as
+/// dotted JSON paths (`spec.source.config.dsn`,
+/// `spec.sinks.0.config.client_conf.sasl.password`), sorted.
+///
+/// A store that saves pipeline specs refuses these unless the caller
+/// accepts clear text. The classification is the one redaction uses, with
+/// two differences, because a false positive here refuses a request:
+/// user names are not secrets, and `sasl` alone does not make a key secret
+/// (`sasl.mechanism`). Reference objects (`{provider, location, ..}`) are
+/// never secrets.
+pub fn inline_secret_fields(spec: &PipelineSpec) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(v) = serde_json::to_value(spec) {
+        find_inline_secrets(&v, "", false, &mut out);
+    }
+    out.sort();
+    out
+}
+
+fn is_secret_reference(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    map.contains_key("provider") && map.contains_key("location")
+}
+
+fn is_user_name_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k == "user" || k.ends_with("username") || k.ends_with(".user")
+}
+
+fn is_inline_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    is_secret_key(&k)
+        && !(k.contains("sasl")
+            && !["password", "secret", "token", "api_key", "apikey"]
+                .iter()
+                .any(|p| k.contains(p)))
+}
+
+fn find_inline_secrets(
+    v: &serde_json::Value,
+    path: &str,
+    secret: bool,
+    out: &mut Vec<String>,
+) {
+    let join = |k: &str| {
+        if path.is_empty() {
+            k.to_string()
+        } else {
+            format!("{path}.{k}")
+        }
+    };
+    match v {
+        serde_json::Value::Object(map) => {
+            if is_secret_reference(map) {
+                return;
+            }
+            for (k, child) in map {
+                if is_user_name_key(k) {
+                    continue;
+                }
+                let p = join(k);
+                if secret || is_inline_secret_key(k) {
+                    find_inline_secrets(child, &p, true, out);
+                } else if is_url_key(k) {
+                    if let serde_json::Value::String(s) = child {
+                        if redact_conn_password(s).is_some() {
+                            out.push(p);
+                        }
+                    }
+                } else {
+                    find_inline_secrets(child, &p, false, out);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, child) in items.iter().enumerate() {
+                find_inline_secrets(child, &join(&i.to_string()), secret, out);
+            }
+        }
+        serde_json::Value::String(s) if secret && !s.is_empty() => {
+            out.push(path.to_string())
+        }
+        _ => {}
+    }
+}
+
 /// Replace every leaf string within `value` with [`REDACTED`] (a secret field may be a
 /// string, or a nested object/array of secret material).
 fn redact_value(value: &mut serde_json::Value) {

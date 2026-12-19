@@ -308,7 +308,7 @@ spec:
         sr = sr_url(i).await,
     );
     let spec: PipelineSpec = serde_yaml::from_str(&yaml).expect("spec");
-    mgr.create(spec).await.expect("create pipeline");
+    mgr.start_pipeline(spec).await.expect("create pipeline");
     until_status(mgr, name, "running").await;
     name.to_string()
 }

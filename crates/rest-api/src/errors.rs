@@ -28,8 +28,19 @@ pub enum PipelineAPIError {
     /// Whether retained state exists cannot be determined (maps to 503,
     /// retryable).
     RetainedStateUndetermined(String),
+    /// The spec holds secrets inline, and the state store would save them
+    /// in clear text (maps to 400 `INLINE_SECRET`). `fields` are paths.
+    InlineSecret {
+        fields: Vec<String>,
+    },
+    /// The change applies to a pipeline from the config file and cannot be
+    /// saved in this mode (maps to 409 `config_managed`).
+    ConfigManaged(String),
     Failed(anyhow::Error),
 }
+
+/// The query parameter that accepts saving inline secrets in clear text.
+pub const UNSAFE_STORE_SECRETS: &str = "unsafe_store_secrets";
 
 /// Structured error response - parseable by automation and CLIs.
 #[derive(Serialize)]
@@ -67,6 +78,17 @@ impl std::fmt::Display for PipelineAPIError {
             PipelineAPIError::RetainedStateUndetermined(msg) => {
                 write!(f, "{msg}")
             }
+            PipelineAPIError::InlineSecret { fields } => write!(
+                f,
+                "the spec holds secrets inline at: {}. The state store saves \
+                 the pipelines of the API, and it does not save a secret in \
+                 clear text. Give each of these fields as a secret reference \
+                 (provider env, file or vault), or pass \
+                 ?{UNSAFE_STORE_SECRETS}=true to save them in clear text in \
+                 the state store",
+                fields.join(", ")
+            ),
+            PipelineAPIError::ConfigManaged(msg) => write!(f, "{msg}"),
             PipelineAPIError::Failed(e) => std::fmt::Display::fmt(e, f),
         }
     }
@@ -114,6 +136,12 @@ pub fn pipeline_error(err: PipelineAPIError) -> (StatusCode, Json<ApiError>) {
             StatusCode::SERVICE_UNAVAILABLE,
             "RETAINED_STATE_UNDETERMINED",
         ),
+        PipelineAPIError::InlineSecret { .. } => {
+            (StatusCode::BAD_REQUEST, "INLINE_SECRET")
+        }
+        PipelineAPIError::ConfigManaged(_) => {
+            (StatusCode::CONFLICT, "config_managed")
+        }
         PipelineAPIError::Failed(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
         }
@@ -141,5 +169,22 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0.code, "SCHEMA_LINEAGE_NOT_ESTABLISHED");
         assert!(body.0.message.contains("retry once the source is running"));
+    }
+
+    #[test]
+    fn an_inline_secret_is_a_400_that_names_the_fields_and_the_override() {
+        let (status, body) = pipeline_error(PipelineAPIError::InlineSecret {
+            fields: vec![
+                "spec.source.config.dsn".into(),
+                "spec.sinks.0.config.password".into(),
+            ],
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0.code, "INLINE_SECRET");
+        let m = &body.0.message;
+        assert!(m.contains("spec.source.config.dsn"), "{m}");
+        assert!(m.contains("spec.sinks.0.config.password"), "{m}");
+        assert!(m.contains("?unsafe_store_secrets=true"), "{m}");
+        assert!(m.contains("clear text"), "{m}");
     }
 }

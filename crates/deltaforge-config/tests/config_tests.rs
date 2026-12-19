@@ -1473,3 +1473,121 @@ fn mysql_selection_cache_bytes_are_bounded() {
         assert!(err.to_string().contains("selection_cache_bytes"), "{err}");
     }
 }
+
+// --- inline secrets a pipeline store must not save in clear text ---
+
+#[test]
+fn inline_secret_fields_names_every_inline_secret_but_user_names() {
+    let spec =
+        load_from_path(write_temp(ALL_SINKS_YAML).to_str().unwrap()).unwrap();
+    let found = deltaforge_config::inline_secret_fields(&spec);
+    let raw = serde_json::to_value(&spec).unwrap();
+    // Every sentinel but the Kafka user name sits at a reported path.
+    for s in SINK_SENTINELS
+        .iter()
+        .filter(|s| **s != "SENTINEL_KAFKA_USER")
+    {
+        assert!(
+            found.iter().any(|p| value_at(&raw, p).contains(s)),
+            "{s} not reported: {found:?}"
+        );
+    }
+    assert!(
+        !found.iter().any(|p| p.ends_with("sasl.username")),
+        "a user name is not a secret: {found:?}"
+    );
+    assert!(
+        !found.iter().any(|p| p.contains("source")),
+        "the source DSN has no password: {found:?}"
+    );
+}
+
+#[test]
+fn inline_secret_fields_reports_a_source_dsn_password() {
+    for dsn in [
+        "postgres://user:supersecret@db.internal:5432/orders",
+        "host=db user=u password=supersecret dbname=o",
+    ] {
+        let yaml = format!(
+            r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{ name: p, tenant: t }}
+spec:
+  source:
+    type: postgres
+    config: {{ id: pg, dsn: "{dsn}", publication: pub, slot: s, tables: [public.t] }}
+  processors: []
+  sinks: []
+"#
+        );
+        let spec = load_from_path(write_temp(&yaml).to_str().unwrap()).unwrap();
+        assert_eq!(
+            deltaforge_config::inline_secret_fields(&spec),
+            vec!["spec.source.config.dsn".to_string()],
+            "{dsn}"
+        );
+    }
+}
+
+#[test]
+fn inline_secret_fields_accepts_references() {
+    let yaml = r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: { name: refs, tenant: t }
+spec:
+  source:
+    type: postgres
+    config:
+      id: pg
+      dsn: postgres://user@db.internal:5432/orders
+      credentials:
+        password: { provider: file, location: /run/secrets/pg/password }
+      publication: pub
+      slot: s
+      tables: [public.t]
+  processors: []
+  sinks:
+    - type: kafka
+      config:
+        id: k
+        brokers: "b:9092"
+        topic: t
+        client_conf:
+          "sasl.username": user
+          "security.protocol": SASL_SSL
+        secret_refs:
+          "sasl.password": { provider: env, location: KAFKA_PW }
+    - type: nats
+      config:
+        id: n
+        url: "nats://localhost:4222"
+        subject: sub
+        password_ref: { provider: vault, location: secret/nats, selector: password }
+"#;
+    let spec = load_from_path(write_temp(yaml).to_str().unwrap()).unwrap();
+    assert_eq!(
+        deltaforge_config::inline_secret_fields(&spec),
+        Vec::<String>::new()
+    );
+}
+
+/// The string form of the value at a dotted path (`a.b.0.c`; a key with a
+/// dot is matched whole as the last segment).
+fn value_at(v: &serde_json::Value, path: &str) -> String {
+    let mut cur = v;
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(next) = cur.as_object().and_then(|m| m.get(rest)) {
+            return next.to_string();
+        }
+        let (head, tail) = rest.split_once('.').unwrap_or((rest, ""));
+        cur = match head.parse::<usize>() {
+            Ok(i) => &cur[i],
+            Err(_) => &cur[head],
+        };
+        rest = tail;
+    }
+    cur.to_string()
+}
