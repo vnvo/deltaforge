@@ -51,8 +51,9 @@ milliseconds: inserts, updates and deletes are not blocked, DDL on that table
 waits until the capture ends.
 
 **Unsupported:** a tracked table with a stored generated column
-(`GENERATED ALWAYS AS ... STORED`) stops the source before its next row
-(`pg_table_unsupported`): pgoutput does not publish generated columns.
+(`GENERATED ALWAYS AS ... STORED`) is refused (`pg_table_unsupported`)
+before any of its rows, by the snapshot and by the stream: pgoutput does
+not publish generated columns.
 Exclude the table or drop the generation.
 
 ### pg_hba.conf

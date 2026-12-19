@@ -388,7 +388,11 @@ impl MySqlSchemaLoader {
         self.verified_conn().await
     }
 
-    /// Warn when `binlog_row_image` is not FULL (before images incomplete).
+    /// Warn when `binlog_row_image` is not FULL: updates and deletes then
+    /// carry partial images (the columns MySQL did not log are left out of
+    /// a before image and listed in `unchanged_columns` for an after image),
+    /// which sinks needing complete rows refuse. The setting is per
+    /// session, so the decoder, not this check, handles each image.
     /// One query on a verified connection, independent of the catalog.
     pub async fn check_binlog_row_image(&self) -> SourceResult<()> {
         let mut conn = self.verified_conn().await?;
@@ -403,8 +407,10 @@ impl MySqlSchemaLoader {
             warn!(
                 dns=redact_password(self.dsn.current().expose()),
                 binlog_row_image = %row_image,
-                "binlog_row_image is not FULL - before images may be incomplete. \
-                Consider: SET GLOBAL binlog_row_image = 'FULL'"
+                "binlog_row_image is not FULL: updates and deletes carry only \
+                 the columns MySQL logs (after images list the others in \
+                 unchanged_columns); Avro and Parquet sinks refuse them. For \
+                 complete rows: SET GLOBAL binlog_row_image = 'FULL'"
             );
         }
 

@@ -23,7 +23,7 @@ binlog_format = ROW
 gtid_mode = ON                    -- required
 enforce_gtid_consistency = ON     -- required with gtid_mode = ON
 log_replica_updates = ON          -- required (the default); see below
-binlog_row_image = FULL  -- Recommended for complete before-images
+binlog_row_image = FULL  -- Recommended: complete update and delete images
 binlog_row_metadata = FULL  -- Recommended: decodes rows across unobserved schema changes
 ```
 
@@ -31,7 +31,9 @@ binlog_row_metadata = FULL  -- Recommended: decodes rows across unobserved schem
 
 **`gtid_mode = ON` is required on every source.** DeltaForge captures table definitions without taking any lock on the server, and proves which transactions such a read could see from the server's executed GTID set (see [Schema Tracking](#schema-tracking)); a server without GTIDs has no such record. DeltaForge refuses a server whose `gtid_mode` is not `ON` before it writes anything durable or reads any table, and checks again each time a binlog stream opens. To enable it on a running server, follow MySQL's online procedure (`gtid_mode` steps through `OFF_PERMISSIVE` and `ON_PERMISSIVE` on every server of the topology, with `enforce_gtid_consistency = ON`). `enforce_gtid_consistency` refuses a transaction that mixes transactional and non-transactional (for example MyISAM) tables, so applications that do so must change first.
 
-If `binlog_row_image` is not `FULL`, DeltaForge will warn at startup and before-images on UPDATE/DELETE events may be incomplete. For `binlog_row_metadata`, see [Schema Tracking](#schema-tracking).
+**Partial row images.** With `binlog_row_image = MINIMAL` or `NOBLOB` (global or per session), MySQL logs only some columns of an update or a delete. DeltaForge emits the columns MySQL logged: a before image leaves out the others (under `MINIMAL` it holds only the key), and an after image leaves them out and lists them in `unchanged_columns`, as for an unchanged PostgreSQL TOAST value. A column that is not logged is never written as `null`. Avro and Parquet sinks need complete rows, so they refuse such an update or delete (`sink_conversion_failed`). Inserts are always complete. DeltaForge logs a warning at startup when the global setting is not `FULL`. For `binlog_row_metadata`, see [Schema Tracking](#schema-tracking).
+
+**Partial JSON updates.** With `binlog_row_value_options = PARTIAL_JSON`, MySQL logs a JSON column that `JSON_SET`, `JSON_REPLACE` or `JSON_REMOVE` changed as a list of changes to its old value. DeltaForge applies the changes to the old value from the before image and emits the complete new document, with the same text as a full image. This needs the old value in the before image (`binlog_row_image = FULL`, or `NOBLOB` when MySQL logs the JSON column): when the before image does not hold it (`MINIMAL`), the source stops at that row (`source_decode_failed`) and emits nothing for it.
 
 **Initial-snapshot requirements.** When a snapshot runs (`snapshot.mode` = `initial` or `always`), DeltaForge fails closed at preflight unless: `binlog_format = ROW`, and every snapshotted table uses the **InnoDB** storage engine (see [Snapshot](#snapshot-initial-load)). No `RELOAD` privilege is needed. These are checked only when a snapshot actually runs; a CDC-only pipeline (`snapshot.mode = never`) is never rejected for them.
 

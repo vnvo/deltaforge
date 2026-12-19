@@ -60,7 +60,10 @@ pub enum RenderFailure {
         "unsigned 64-bit value above i64::MAX cannot render as a JSON number (json_wide_integers: number)"
     )]
     WideUnsignedNumber,
-    #[error("an unchanged TOAST value has no native rendering")]
+    #[error(
+        "a value the source did not send (unchanged TOAST, or a column a \
+         partial MySQL row image omits) has no native rendering"
+    )]
     Unchanged,
     /// A processor-added extension and a column render under one name.
     #[error("an extension has the name of a rendered column")]

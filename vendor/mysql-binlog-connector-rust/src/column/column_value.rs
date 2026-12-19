@@ -53,6 +53,67 @@ pub enum ColumnValue {
     // An ENUM column can have a maximum of 65,535 distinct elements.
     Enum(u32),
     Json(Vec<u8>),
+    /// DeltaForge patch: a JSON column of a PARTIAL_UPDATE_ROWS after image
+    /// in partial form (`binlog_row_value_options=PARTIAL_JSON`): the
+    /// changes to apply, in order, to the column's before value. Empty: the
+    /// column did not change.
+    JsonDiff(Vec<JsonDiff>),
+}
+
+/// DeltaForge patch: one change of a partial JSON update.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct JsonDiff {
+    pub op: JsonDiffOp,
+    /// The JSON path MySQL wrote (`$.a`, `$.arr[1]`, `$."a b"`).
+    pub path: String,
+    /// The new value as MySQL binary JSON (`None` for a removal).
+    pub value: Option<Vec<u8>>,
+}
+
+/// DeltaForge patch: a partial JSON update's operation (MySQL
+/// `enum_json_diff_operation`).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub enum JsonDiffOp {
+    /// The value at the path is replaced.
+    Replace,
+    /// A value is added at the path (a new object member, or an array
+    /// element inserted before the index).
+    Insert,
+    /// The value at the path is removed.
+    Remove,
+}
+
+impl JsonDiff {
+    /// The diffs of one partial JSON value (its length prefix read).
+    pub fn parse_all(bytes: &[u8]) -> Result<Vec<JsonDiff>, BinlogError> {
+        let owned = bytes.to_vec();
+        let mut cursor = Cursor::new(&owned);
+        let mut out = Vec::new();
+        while (cursor.position() as usize) < owned.len() {
+            let op = match cursor.read_u8()? {
+                0 => JsonDiffOp::Replace,
+                1 => JsonDiffOp::Insert,
+                2 => JsonDiffOp::Remove,
+                other => {
+                    return Err(BinlogError::UnexpectedData(format!(
+                        "partial JSON operation {other}"
+                    )));
+                }
+            };
+            let path_len = cursor.read_packed_number()?;
+            let path = String::from_utf8(cursor.read_bytes(path_len)?).map_err(|_| {
+                BinlogError::UnexpectedData("partial JSON path is not UTF-8".into())
+            })?;
+            let value = if op == JsonDiffOp::Remove {
+                None
+            } else {
+                let n = cursor.read_packed_number()?;
+                Some(cursor.read_bytes(n)?)
+            };
+            out.push(JsonDiff { op, path, value });
+        }
+        Ok(out)
+    }
 }
 
 /// A DATE as stored: zero year, month or day parts are kept.

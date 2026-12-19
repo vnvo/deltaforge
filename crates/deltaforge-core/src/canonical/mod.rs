@@ -114,9 +114,10 @@ pub struct SourceType {
 pub enum CanonicalValue {
     /// SQL NULL.
     Null,
-    /// A PostgreSQL unchanged TOAST value: the column was not sent. Legal
-    /// only in a PostgreSQL update's after image (see
-    /// [`CanonicalRow::check_unchanged_allowed`]).
+    /// A value the source did not send: a PostgreSQL unchanged TOAST value
+    /// (an update's after image), or a column a MySQL partial row image
+    /// omits (`binlog_row_image` MINIMAL or NOBLOB: an update's or a
+    /// delete's image).
     Unchanged,
     /// A schema-typed database value.
     Db(DbValue),

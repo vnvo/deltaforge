@@ -843,6 +843,27 @@ pub(crate) fn snapshot_requirement_unmet(
 }
 
 /// A tracked table uses an unsupported feature (halted before its next row).
+/// A table with stored generated columns: pgoutput (PostgreSQL 17 and
+/// older) does not publish them, so its rows cannot be captured whole.
+/// Refused by the snapshot plan and by the stream alike.
+pub(crate) fn stored_generated_unsupported(
+    source_id: &str,
+    qualified_table: &str,
+    columns: &[&str],
+) -> SourceError {
+    table_unsupported(
+        source_id,
+        qualified_table,
+        "stored_generated_column",
+        format!(
+            "table {qualified_table} has stored generated column(s) {}: \
+             unsupported (pgoutput does not publish them); exclude the \
+             table or drop the generation",
+            columns.join(", ")
+        ),
+    )
+}
+
 pub(crate) fn table_unsupported(
     source_id: &str,
     qualified_table: &str,

@@ -359,6 +359,26 @@ enum Expect {
     /// PostgreSQL, REPLICA IDENTITY FULL: the same update reaches every sink
     /// with the unchanged value reconstructed from the full old row.
     ToastFull,
+    /// MySQL partial row images (`binlog_row_image` MINIMAL or NOBLOB, see
+    /// [`Partial`]): native JSON carries the logged columns and lists the
+    /// others in `unchanged_columns`; Avro and Parquet refuse the first
+    /// partial image (`sink_conversion_failed`) and emit no update or
+    /// delete.
+    PartialImage(Partial),
+    /// The source stops at the first update (`source_decode_failed`):
+    /// snapshot rows and inserts are emitted, no update or delete.
+    RefusedAtUpdate,
+    /// PostgreSQL: the source refuses the table (`pg_table_unsupported`)
+    /// before any row: no event in any snapshot mode.
+    TableRefused,
+}
+
+/// The columns MySQL logs in a partial image (`id` included).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Partial {
+    update_before: &'static [&'static str],
+    update_after: &'static [&'static str],
+    delete_before: &'static [&'static str],
 }
 
 /// One probed row: SQL literals per column, and whether the session must be
@@ -380,6 +400,17 @@ struct Table {
     /// Statements run after `CREATE TABLE` (`{db}` is the database or
     /// schema).
     setup: Vec<String>,
+    /// Statements run before `CREATE TABLE` (types the columns use).
+    pre: Vec<String>,
+    /// Columns in the DDL that no statement writes (generated columns):
+    /// `(name, definition)`.
+    derived: Vec<(&'static str, &'static str)>,
+    /// Session variables set for the table's CDC changes, then reset:
+    /// `(variable, value)`.
+    session: Vec<(&'static str, &'static str)>,
+    /// When set, update `k` runs `updates[k]` (`{db}`, `{id}`) instead of
+    /// setting every column to the next row's values.
+    updates: Vec<&'static str>,
     expect: Expect,
     /// Exact native JSON values: `(row label, column, value)` of the row's
     /// inserted after image.
@@ -389,10 +420,15 @@ struct Table {
 impl Table {
     /// The rows a refusing sink or source must never emit.
     fn refused_row(&self, k: usize) -> bool {
-        self.expect != Expect::Parity
-            && self.expect != Expect::Toast
-            && self.expect != Expect::ToastFull
-            && self.rows[k].label != "null"
+        !matches!(
+            self.expect,
+            Expect::Parity
+                | Expect::Toast
+                | Expect::ToastFull
+                | Expect::PartialImage(_)
+                | Expect::RefusedAtUpdate
+                | Expect::TableRefused
+        ) && self.rows[k].label != "null"
     }
 }
 
@@ -1236,10 +1272,19 @@ impl Sink {
     fn refusal(self, expect: Expect) -> Option<&'static str> {
         match (expect, self) {
             (Expect::Parity | Expect::ToastFull, _)
-            | (Expect::TypedRefused | Expect::Toast, Sink::Json) => None,
-            (Expect::TypedRefused, _) => Some("sink_conversion_failed"),
-            (Expect::Toast, _) => Some("pg_table_unsupported"),
-            (Expect::DecodeRefused, _) => Some("source_decode_failed"),
+            | (Expect::Toast, Sink::Json) => None,
+            (Expect::TypedRefused | Expect::PartialImage(_), Sink::Json) => {
+                None
+            }
+            (Expect::TypedRefused | Expect::PartialImage(_), _) => {
+                Some("sink_conversion_failed")
+            }
+            (Expect::Toast, _) | (Expect::TableRefused, _) => {
+                Some("pg_table_unsupported")
+            }
+            (Expect::DecodeRefused | Expect::RefusedAtUpdate, _) => {
+                Some("source_decode_failed")
+            }
         }
     }
 }
@@ -1840,10 +1885,20 @@ type Images = BTreeMap<(String, i64), Value>;
 type RunImages = BTreeMap<(Sink, &'static str), Images>;
 
 fn tables_of(engine: Engine) -> Vec<Table> {
-    match engine {
+    let mut all = match engine {
         Engine::Mysql => mysql_tables(),
         Engine::Postgres => pg_tables(),
+    };
+    all.extend(match engine {
+        Engine::Mysql => mysql_edge_tables(),
+        Engine::Postgres => pg_edge_tables(),
+    });
+    // Probe convenience: TYPE_PROBE_TABLES=t_a,t_b runs only those.
+    if let Ok(only) = std::env::var("TYPE_PROBE_TABLES") {
+        let only: Vec<&str> = only.split(',').map(str::trim).collect();
+        all.retain(|t| only.contains(&t.name));
     }
+    all
 }
 
 /// The reason codes of a pipeline's incidents.
@@ -1880,9 +1935,13 @@ async fn create_tables(run: &Run, tables: &[Table], sql: &mut Sql) {
         }
     }
     for t in tables {
+        for s in &t.pre {
+            sql.run(&s.replace("{db}", &db), false).await;
+        }
         let cols: Vec<String> = t
             .columns
             .iter()
+            .chain(&t.derived)
             .map(|(c, ty)| format!("{c} {ty}"))
             .collect();
         sql.run(
@@ -1890,7 +1949,8 @@ async fn create_tables(run: &Run, tables: &[Table], sql: &mut Sql) {
                 "CREATE TABLE {db}.{} (id BIGINT PRIMARY KEY, {})",
                 t.name,
                 cols.join(", ")
-            ),
+            )
+            .replace("{db}", &db),
             false,
         )
         .await;
@@ -1938,14 +1998,20 @@ async fn change_rows(run: &Run, tables: &[Table], sql: &mut Sql) {
     let db = run.db();
     for t in tables {
         let n = t.rows.len();
+        for (var, value) in &t.session {
+            sql.run(&format!("SET SESSION {var} = {value}"), false)
+                .await;
+        }
         for (k, r) in t.rows.iter().enumerate() {
             sql.mode(r.permissive).await;
             sql.run(&insert(&db, t, 101 + k as i64, r), false).await;
         }
         sql.mode(true).await;
         for k in 0..n {
-            let stmt = if matches!(t.expect, Expect::Toast | Expect::ToastFull)
-            {
+            let stmt = if let Some(u) = t.updates.get(k) {
+                u.replace("{db}", &db)
+                    .replace("{id}", &(101 + k).to_string())
+            } else if matches!(t.expect, Expect::Toast | Expect::ToastFull) {
                 format!(
                     "UPDATE {db}.{} SET n = n + 1 WHERE id = {}",
                     t.name,
@@ -1962,6 +2028,10 @@ async fn change_rows(run: &Run, tables: &[Table], sql: &mut Sql) {
                 false,
             )
             .await;
+        }
+        for (var, _) in &t.session {
+            sql.run(&format!("SET SESSION {var} = DEFAULT"), false)
+                .await;
         }
         sql.mode(false).await;
     }
@@ -2235,6 +2305,44 @@ fn check(
                 Some(&json!({})),
             );
         }
+        return m;
+    }
+
+    if t.expect == Expect::TableRefused {
+        if !keys.is_empty() {
+            failures
+                .push(format!("{ctx}: refused table, yet emitted {keys:?}"));
+        }
+        return m;
+    }
+
+    if t.expect == Expect::RefusedAtUpdate {
+        for (op, id) in &keys {
+            if !want.contains(&(op.clone(), *id)) || op == "u" || op == "d" {
+                failures.push(format!(
+                    "{ctx}: emitted ({op}, {id}) past the refused update"
+                ));
+            }
+        }
+        for k in 0..n {
+            if run.initial() {
+                expect_eq(
+                    failures,
+                    &ctx,
+                    &format!(
+                        "row {}: snapshot = insert",
+                        t.rows[k as usize].label
+                    ),
+                    image(&m, "r", k + 1, "after"),
+                    image(&m, "c", 101 + k, "after"),
+                );
+            }
+        }
+        return m;
+    }
+
+    if let Expect::PartialImage(p) = t.expect {
+        check_partial(run, t, p, sink, &m, recs, &keys, &want, failures, &ctx);
         return m;
     }
 
@@ -2658,7 +2766,9 @@ fn out_dir() -> PathBuf {
         let log =
             std::fs::File::create(dir.join("deltaforge-warnings.log")).unwrap();
         let _ = tracing_subscriber::fmt()
-            .with_env_filter("warn")
+            .with_env_filter(
+                std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into()),
+            )
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(log))
             .try_init();
@@ -3029,4 +3139,513 @@ spec:
     mgr.delete("p-big-snap").await.ok();
     assert!(incidents.is_empty(), "incidents: {incidents:?}");
     assert_eq!(delivered, rows);
+}
+
+// ---------------------------------------------------------------------------
+// Edge-case probe tables (row images, generated columns, opaque types)
+// ---------------------------------------------------------------------------
+
+/// JSON documents large enough that a partial update is smaller than
+/// them.
+const JSON_DOC_1: &str = concat!(
+    r#"'{"a": 1, "o": {"x b": {"é": [true]}}, "arr": [1, 2, 3], "pad": ""#,
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    r#""}'"#
+);
+const JSON_DOC_2: &str = concat!(
+    r#"'{"a": 2, "o": {"x b": {"é": [true, null]}}, "zz": "new", "arr": [1, 3], "pad": ""#,
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    r#""}'"#
+);
+
+/// What MySQL logs for the image tables' updates (which set only `a`) and
+/// deletes: MINIMAL logs the key before and the set column after; NOBLOB
+/// leaves out the BLOB column a statement does not set (JSON is logged).
+fn partial_of(row_image: &str) -> Partial {
+    match row_image {
+        "MINIMAL" => Partial {
+            update_before: &["id"],
+            update_after: &["a"],
+            delete_before: &["id"],
+        },
+        _ => Partial {
+            update_before: &["id", "a", "v", "j"],
+            update_after: &["id", "a", "v", "j"],
+            delete_before: &["id", "a", "v", "j"],
+        },
+    }
+}
+
+fn mysql_edge_tables() -> Vec<Table> {
+    let image = |name: &'static str, row_image: &'static str| Table {
+        name,
+        columns: vec![
+            ("a", "INT"),
+            ("v", "VARCHAR(16) CHARACTER SET utf8mb4"),
+            ("j", "JSON"),
+            ("b", "BLOB"),
+        ],
+        // Rows differ only in `a`; each update sets only `a`.
+        rows: vec![
+            row("one", &["1", "'same'", "'{\"k\": 1}'", "0xAB"]),
+            row("two", &["2", "'same'", "'{\"k\": 1}'", "0xAB"]),
+        ],
+        session: vec![("binlog_row_image", row_image)],
+        expect: Expect::PartialImage(partial_of(row_image)),
+        updates: vec![
+            Box::leak(
+                format!("UPDATE {{db}}.{name} SET a = 2 WHERE id = {{id}}")
+                    .into_boxed_str(),
+            ),
+            Box::leak(
+                format!("UPDATE {{db}}.{name} SET a = 1 WHERE id = {{id}}")
+                    .into_boxed_str(),
+            ),
+        ],
+        ..Default::default()
+    };
+    // Two documents and the partial updates between them (nested
+    // JSON_SET/JSON_REMOVE: a replaced member, a new member, an element
+    // appended through a quoted and a unicode key, a removed element); `j2`
+    // is set to its own value.
+    let partial = |name: &'static str, row_image: &'static str| Table {
+        name,
+        columns: vec![("j", "JSON"), ("n", "INT"), ("j2", "JSON")],
+        rows: vec![
+            row("one", &[JSON_DOC_1, "1", "'[1]'"]),
+            row("two", &[JSON_DOC_2, "1", "'[1]'"]),
+        ],
+        session: vec![
+            ("binlog_row_image", row_image),
+            ("binlog_row_value_options", "'PARTIAL_JSON'"),
+        ],
+        // MINIMAL logs the key only before: a change cannot be applied.
+        // NOBLOB logs the JSON columns here (measured on 8.4).
+        expect: if row_image == "MINIMAL" {
+            Expect::RefusedAtUpdate
+        } else {
+            Expect::Parity
+        },
+        updates: vec![
+            Box::leak(
+                format!(
+                    "UPDATE {{db}}.{name} SET j = JSON_REMOVE(JSON_SET(j, \
+                     '$.a', 2, '$.zz', 'new', '$.o.\"x b\".\"é\"[1]', \
+                     CAST('null' AS JSON)), '$.arr[1]'), \
+                     j2 = JSON_SET(j2, '$[0]', 1) WHERE id = {{id}}"
+                )
+                .into_boxed_str(),
+            ),
+            Box::leak(
+                format!(
+                    "UPDATE {{db}}.{name} SET j = JSON_SET(JSON_REMOVE(j, \
+                     '$.zz', '$.o.\"x b\".\"é\"[1]'), '$.a', 1, \
+                     '$.arr[1]', 2, '$.arr[2]', 3) WHERE id = {{id}}"
+                )
+                .into_boxed_str(),
+            ),
+        ],
+        ..Default::default()
+    };
+    // Twelve columns: a full image's null bitmap takes two bytes, a
+    // partial one (one column) one byte.
+    let wide_cols: Vec<(&'static str, &'static str)> =
+        std::iter::once(("a", "INT"))
+            .chain((2..=11).map(|i| {
+                (
+                    Box::leak(format!("c{i}").into_boxed_str()) as &'static str,
+                    "INT",
+                )
+            }))
+            .collect();
+    let wide_row = |label: &'static str, a: &'static str| {
+        let mut v = vec![a];
+        v.extend(std::iter::repeat_n("7", 10));
+        row(label, &v)
+    };
+    let wide = Table {
+        name: "t_img_wide",
+        columns: wide_cols,
+        rows: vec![wide_row("one", "1"), wide_row("two", "2")],
+        session: vec![("binlog_row_image", "MINIMAL")],
+        expect: Expect::PartialImage(partial_of("MINIMAL")),
+        updates: vec![
+            "UPDATE {db}.t_img_wide SET a = 2 WHERE id = {id}",
+            "UPDATE {db}.t_img_wide SET a = 1 WHERE id = {id}",
+        ],
+        ..Default::default()
+    };
+    vec![
+        wide,
+        image("t_img_minimal", "MINIMAL"),
+        image("t_img_noblob", "NOBLOB"),
+        partial("t_json_partial_full", "FULL"),
+        partial("t_json_partial_min", "MINIMAL"),
+        partial("t_json_partial_noblob", "NOBLOB"),
+        Table {
+            name: "t_generated",
+            columns: vec![("a", "INT"), ("h", "INT INVISIBLE")],
+            derived: vec![
+                ("g", "INT GENERATED ALWAYS AS (a * 2) VIRTUAL"),
+                ("s", "INT GENERATED ALWAYS AS (a + 1) STORED"),
+            ],
+            rows: vec![
+                row("one", &["1", "10"]),
+                row("two", &["2", "20"]),
+                nulls(2),
+            ],
+            ..Default::default()
+        },
+        Table {
+            name: "t_spatial",
+            columns: vec![
+                ("p", "POINT"),
+                ("g", "GEOMETRY"),
+                ("w", "GEOMETRY SRID 4326"),
+            ],
+            rows: vec![
+                row(
+                    "one",
+                    &[
+                        "ST_GeomFromText('POINT(1 2)')",
+                        "ST_GeomFromText('LINESTRING(0 0,1 1,2 3)')",
+                        "ST_GeomFromText('POINT(45 10)', 4326)",
+                    ],
+                ),
+                row(
+                    "two",
+                    &[
+                        "ST_GeomFromText('POINT(-1.5 0)')",
+                        "ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))')",
+                        "ST_GeomFromText('POINT(-45 -10)', 4326)",
+                    ],
+                ),
+                nulls(3),
+            ],
+            ..Default::default()
+        },
+        Table {
+            name: "t_large",
+            columns: vec![
+                ("lt", "LONGTEXT CHARACTER SET utf8mb4"),
+                ("lb", "LONGBLOB"),
+                ("mt", "MEDIUMTEXT CHARACTER SET utf8mb4"),
+                ("c3", "VARCHAR(8) CHARACTER SET utf8mb3"),
+                ("cs", "CHAR(4) CHARACTER SET utf8mb4"),
+                ("cb", "VARCHAR(8) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"),
+                ("c2", "CHAR(2) CHARACTER SET utf8mb4"),
+            ],
+            rows: vec![
+                row(
+                    "one",
+                    &[
+                        "REPEAT('a', 70000)",
+                        "REPEAT(0x00FF, 35000)",
+                        "REPEAT('é', 35000)",
+                        "'ab é'",
+                        "'ab  '",
+                        "'Ab'",
+                        "'😀😀'",
+                    ],
+                ),
+                row(
+                    "two",
+                    &[
+                        "REPEAT('b😀', 14000)",
+                        "REPEAT(0xC3, 70000)",
+                        "''",
+                        "'€'",
+                        "' a'",
+                        "'aB '",
+                        "'a'",
+                    ],
+                ),
+                nulls(7),
+            ],
+            ..Default::default()
+        },
+    ]
+}
+
+fn pg_edge_tables() -> Vec<Table> {
+    let full =
+        |t: &str| vec![format!("ALTER TABLE {{db}}.{t} REPLICA IDENTITY FULL")];
+    vec![
+        Table {
+            name: "t_pg_generated",
+            columns: vec![("a", "integer")],
+            derived: vec![("g", "integer GENERATED ALWAYS AS (a * 2) STORED")],
+            rows: vec![row("one", &["1"]), row("two", &["2"]), nulls(1)],
+            setup: full("t_pg_generated"),
+            // pgoutput (PostgreSQL 17) does not send stored generated
+            // columns: refused, in the snapshot as in the stream.
+            expect: Expect::TableRefused,
+            ..Default::default()
+        },
+        Table {
+            name: "t_opaque",
+            columns: vec![
+                ("tz", "timetz"),
+                ("mo", "money"),
+                ("ip", "inet"),
+                ("cd", "cidr"),
+                ("mac", "macaddr"),
+                ("mac8", "macaddr8"),
+                ("bt", "bit(4)"),
+                ("vb", "varbit"),
+                ("x", "xml"),
+                ("tv", "tsvector"),
+                ("tq", "tsquery"),
+                ("r4", "int4range"),
+                ("rt", "tstzrange"),
+                ("pt", "point"),
+                ("o", "oid"),
+                ("ch", "\"char\""),
+                ("nm", "name"),
+            ],
+            rows: vec![
+                row(
+                    "one",
+                    &[
+                        "'12:34:56.789+05:30'",
+                        "'12.34'",
+                        "'192.168.0.1/24'",
+                        "'10.0.0.0/8'",
+                        "'08:00:2b:01:02:03'",
+                        "'08:00:2b:01:02:03:04:05'",
+                        "B'1010'",
+                        "B'10101'",
+                        "'<a b=\"1\">t</a>'",
+                        "'a fat cat'",
+                        "'fat & cat'",
+                        "'[1,10)'",
+                        "'[2024-01-01 00:00+00,2024-02-01 00:00+00)'",
+                        "'(1.5,-2)'",
+                        "4294967295",
+                        "'x'",
+                        "'nm'",
+                    ],
+                ),
+                row(
+                    "two",
+                    &[
+                        "'00:00:00-14'",
+                        "'-1.50'",
+                        "'::1'",
+                        "'2001:db8::/32'",
+                        "'ff:ff:ff:ff:ff:ff'",
+                        "'00:00:00:00:00:00:00:00'",
+                        "B'0000'",
+                        "B''",
+                        "'<r/>'",
+                        "''",
+                        "'!a'",
+                        "'empty'",
+                        "'(,)'",
+                        "'(0,0)'",
+                        "0",
+                        "'Z'",
+                        "'pg_x'",
+                    ],
+                ),
+                nulls(17),
+            ],
+            setup: full("t_opaque"),
+            ..Default::default()
+        },
+        Table {
+            name: "t_opaque_array",
+            columns: vec![
+                ("ua", "uuid[]"),
+                ("na", "numeric[]"),
+                ("da", "date[]"),
+                ("ta", "timestamptz[]"),
+                ("ja", "jsonb[]"),
+                ("ia", "interval[]"),
+            ],
+            rows: vec![
+                row(
+                    "one",
+                    &[
+                        "'{a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11,NULL}'",
+                        "'{1.50,NaN,-0}'",
+                        "'{2024-02-29,NULL}'",
+                        "'{\"2024-01-01 00:00:00+00\"}'",
+                        "ARRAY['{\"a\":1}'::jsonb, 'null'::jsonb]",
+                        "'{\"1 day\",\"-00:00:01\"}'",
+                    ],
+                ),
+                row(
+                    "two",
+                    &[
+                        "'{}'",
+                        "'{1}'",
+                        "'{}'",
+                        "'{}'",
+                        "ARRAY[]::jsonb[]",
+                        "'{}'",
+                    ],
+                ),
+                nulls(6),
+            ],
+            setup: full("t_opaque_array"),
+            ..Default::default()
+        },
+        Table {
+            name: "t_user_types",
+            pre: vec![
+                "CREATE TYPE {db}.mood AS ENUM ('sad', 'ok', 'happy')".into(),
+                "CREATE DOMAIN {db}.posint AS integer CHECK (VALUE > 0)".into(),
+                "CREATE TYPE {db}.pair AS (a integer, b text)".into(),
+            ],
+            columns: vec![
+                ("m", "{db}.mood"),
+                ("ma", "{db}.mood[]"),
+                ("d", "{db}.posint"),
+                ("c", "{db}.pair"),
+            ],
+            rows: vec![
+                row("one", &["'happy'", "'{sad,happy}'", "1", "ROW(1, 'a b')"]),
+                row("two", &["'sad'", "'{}'", "2147483647", "ROW(NULL, '')"]),
+                nulls(4),
+            ],
+            setup: full("t_user_types"),
+            ..Default::default()
+        },
+        Table {
+            name: "t_bc",
+            columns: vec![
+                ("d", "date"),
+                ("ts", "timestamp"),
+                ("tz", "timestamptz"),
+                ("n", "numeric"),
+                ("n2", "numeric"),
+            ],
+            rows: vec![
+                row(
+                    "one",
+                    &[
+                        "'4713-01-01 BC'",
+                        "'0001-01-01 00:00:00 BC'",
+                        "'0001-12-31 23:59:59.999999+00 BC'",
+                        "repeat('9', 1000)::numeric",
+                        "'1e-1000'::numeric",
+                    ],
+                ),
+                row(
+                    "two",
+                    &[
+                        "'0001-01-01'",
+                        "'1999-12-31 23:59:59.5'",
+                        "'2000-01-01 00:00:00+00'",
+                        "('-' || repeat('1', 999))::numeric",
+                        "'0.000001'",
+                    ],
+                ),
+                nulls(5),
+            ],
+            setup: full("t_bc"),
+            ..Default::default()
+        },
+    ]
+}
+
+/// `image` with only `columns` (`id` is never in a normalized image).
+fn only(image: Option<&Value>, columns: &[&str]) -> Option<Value> {
+    let o = image?.as_object()?;
+    Some(Value::Object(
+        o.iter()
+            .filter(|(k, _)| columns.contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    ))
+}
+
+/// A table of MySQL partial row images (see [`Expect::PartialImage`]).
+#[allow(clippy::too_many_arguments)]
+fn check_partial(
+    run: &Run,
+    t: &Table,
+    p: Partial,
+    sink: Sink,
+    m: &Images,
+    recs: &[Value],
+    keys: &BTreeSet<(String, i64)>,
+    want: &BTreeSet<(String, i64)>,
+    failures: &mut Vec<String>,
+    ctx: &str,
+) {
+    let n = t.rows.len() as i64;
+    if sink != Sink::Json {
+        // Snapshot rows and inserts are complete; no update or delete (each
+        // carries a partial image) reaches a sink that needs complete rows.
+        for (op, id) in keys {
+            if !want.contains(&(op.clone(), *id)) || op == "u" || op == "d" {
+                failures.push(format!(
+                    "{ctx}: a sink needing complete rows emitted ({op}, {id})"
+                ));
+            }
+        }
+        return;
+    }
+    if keys != want {
+        failures.push(format!("{ctx}: events {keys:?}, expected {want:?}"));
+    }
+    let all: Vec<&str> = t.columns.iter().map(|(c, _)| *c).collect();
+    for k in 0..n {
+        let label = t.rows[k as usize].label;
+        let ins = image(m, "c", 101 + k, "after");
+        let next = image(m, "c", 101 + (k + 1) % n, "after");
+        if run.initial() {
+            expect_eq(
+                failures,
+                ctx,
+                &format!("row {label}: snapshot = insert"),
+                image(m, "r", k + 1, "after"),
+                ins,
+            );
+        }
+        expect_eq(
+            failures,
+            ctx,
+            &format!("row {label}: update before = the logged columns"),
+            image(m, "u", 101 + k, "before"),
+            only(ins, p.update_before).as_ref(),
+        );
+        expect_eq(
+            failures,
+            ctx,
+            &format!("row {label}: update after = the logged columns"),
+            image(m, "u", 101 + k, "after"),
+            only(next, p.update_after).as_ref(),
+        );
+        expect_eq(
+            failures,
+            ctx,
+            &format!("row {label}: delete before = the logged columns"),
+            image(m, "d", 101 + k, "before"),
+            only(next, p.delete_before).as_ref(),
+        );
+    }
+    let mut unchanged: Vec<&str> = std::iter::once("id")
+        .chain(all.iter().copied())
+        .filter(|c| !p.update_after.contains(c))
+        .collect();
+    unchanged.sort();
+    for r in recs.iter().filter(|r| r["op"] == "u") {
+        let mut got: Vec<String> = r["raw"]["unchanged_columns"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        got.sort();
+        if got != unchanged {
+            failures.push(format!(
+                "{ctx}: unchanged_columns {got:?}, expected {unchanged:?}"
+            ));
+        }
+    }
 }

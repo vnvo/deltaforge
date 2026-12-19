@@ -192,6 +192,17 @@ impl BinlogParser {
                 Ok((header, EventData::UpdateRows(event_data)))
             }
 
+            // DeltaForge patch: `binlog_row_value_options=PARTIAL_JSON`.
+            EventType::PartialUpdateRowsEvent => {
+                let event_data = UpdateRowsEvent::parse_with(
+                    &mut cursor,
+                    &mut self.table_map_event_by_table_id,
+                    2,
+                    true,
+                )?;
+                Ok((header, EventData::UpdateRows(event_data)))
+            }
+
             EventType::DeleteRows | EventType::ExtDeleteRows => {
                 let row_event_version = Self::get_row_event_version(&event_type);
                 let event_data = DeleteRowsEvent::parse(
@@ -252,6 +263,7 @@ impl BinlogParser {
                 | EventType::ExtWriteRows
                 | EventType::UpdateRows
                 | EventType::ExtUpdateRows
+                | EventType::PartialUpdateRowsEvent
                 | EventType::DeleteRows
                 | EventType::ExtDeleteRows
         )

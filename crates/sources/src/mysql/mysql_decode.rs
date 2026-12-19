@@ -134,6 +134,20 @@ pub enum ColumnKind {
     Year,
 }
 
+/// What a binlog row image may omit. MySQL logs every column of an insert;
+/// under `binlog_row_image` MINIMAL or NOBLOB an update's or a delete's
+/// image omits columns. An omitted column is
+/// [`CanonicalValue::Unchanged`]: not in the image, never NULL (native
+/// rendering lists it in `unchanged_columns` for an after image and leaves
+/// it out of a before image; sinks that need complete rows refuse it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    /// An insert's image: every column.
+    Complete,
+    /// An update's before or after image, or a delete's image.
+    MayOmit,
+}
+
 impl ColumnKind {
     /// The decoding kind of `col`, or why it has none.
     pub fn of(col: &MySqlColumn) -> Result<ColumnKind, String> {
@@ -291,6 +305,9 @@ pub enum Raw<'a> {
     EpochMicros(i64),
     /// Binlog binary JSON.
     Jsonb(&'a [u8]),
+    /// A partial JSON value that was not resolved against its before image
+    /// (never decodes).
+    PartialJson,
 }
 
 impl<'a> Raw<'a> {
@@ -333,6 +350,7 @@ impl<'a> Raw<'a> {
             ColumnValue::Set(b) => Raw::Index(*b),
             ColumnValue::Enum(i) => Raw::Index(*i as u64),
             ColumnValue::Json(b) => Raw::Jsonb(b),
+            ColumnValue::JsonDiff(_) => Raw::PartialJson,
         }
     }
 
@@ -712,13 +730,49 @@ impl TableDecoder {
         &self,
         included: &[bool],
         values: &[ColumnValue],
+        kind: ImageKind,
     ) -> Result<CanonicalRow, DecodeError> {
-        let mut out = Vec::with_capacity(values.len());
+        self.decode_binlog_image(included, values, kind, None)
+    }
+
+    /// An update's after image: a JSON column in partial form
+    /// (`binlog_row_value_options=PARTIAL_JSON`) is its before value with
+    /// the changes applied; with no change it is the before value, or not
+    /// sent when the before image omits it. A change to a value the before
+    /// image omits cannot be applied and fails (it needs
+    /// `binlog_row_image=FULL`).
+    pub fn decode_update_after(
+        &self,
+        included: &[bool],
+        values: &[ColumnValue],
+        before: (&[bool], &[ColumnValue]),
+    ) -> Result<CanonicalRow, DecodeError> {
+        self.decode_binlog_image(
+            included,
+            values,
+            ImageKind::MayOmit,
+            Some(before),
+        )
+    }
+
+    fn decode_binlog_image(
+        &self,
+        included: &[bool],
+        values: &[ColumnValue],
+        kind: ImageKind,
+        before: Option<(&[bool], &[ColumnValue])>,
+    ) -> Result<CanonicalRow, DecodeError> {
+        // The before value of column `idx`, if the before image holds it.
+        let before_value = |idx: usize| -> Option<&ColumnValue> {
+            let (inc, vals) = before?;
+            if !*inc.get(idx)? {
+                return None;
+            }
+            vals.get(inc[..idx].iter().filter(|i| **i).count())
+        };
+        let mut out = Vec::with_capacity(self.columns.len());
         let mut vi = values.iter();
         for (idx, inc) in included.iter().enumerate() {
-            if !*inc {
-                continue;
-            }
             let col = self.columns.get(idx).ok_or_else(|| DecodeError {
                 column: format!("#{}", idx + 1),
                 column_type: String::new(),
@@ -727,10 +781,67 @@ impl TableDecoder {
                     self.columns.len()
                 ),
             })?;
+            if !*inc {
+                match kind {
+                    ImageKind::MayOmit => {
+                        out.push((col.name.clone(), CanonicalValue::Unchanged));
+                        continue;
+                    }
+                    ImageKind::Complete => {
+                        return Err(col.fail(
+                            "the row image omits the column (an insert \
+                             image is complete in every binlog_row_image mode)",
+                        ));
+                    }
+                }
+            }
             let v = vi.next().ok_or_else(|| {
                 col.fail("the row image is missing the column's value")
             })?;
+            if let ColumnValue::JsonDiff(diffs) = v {
+                if before.is_none() {
+                    return Err(col.fail(
+                        "a partial JSON value outside an update's after image",
+                    ));
+                }
+                let value = match (before_value(idx), diffs.is_empty()) {
+                    (None, true) => CanonicalValue::Unchanged,
+                    (Some(b), true) => col.decode(Raw::from_binlog(b))?,
+                    (Some(ColumnValue::Json(b)), false) => {
+                        let text = super::mysql_json_diff::apply(b, diffs)
+                            .map_err(|e| {
+                                col.fail(format!(
+                                    "a partial JSON update does not apply: {e}"
+                                ))
+                            })?;
+                        col.decode(Raw::Bytes(text.as_bytes()))?
+                    }
+                    (Some(_), false) => {
+                        return Err(col.fail(
+                            "a partial JSON update of a value that is not JSON \
+                             (NULL)",
+                        ));
+                    }
+                    (None, false) => {
+                        return Err(col.fail(
+                            "a partial JSON update without the column's before \
+                             value: binlog_row_value_options=PARTIAL_JSON needs \
+                             binlog_row_image=FULL",
+                        ));
+                    }
+                };
+                out.push((col.name.clone(), value));
+                continue;
+            }
             out.push((col.name.clone(), col.decode(Raw::from_binlog(v))?));
+        }
+        if vi.next().is_some() {
+            return Err(DecodeError {
+                column: String::new(),
+                column_type: String::new(),
+                reason: "the row image has more values than included columns"
+                    .into(),
+            });
         }
         // Columns are taken by increasing ordinal, so each at most once.
         if let Some(distinct) = self.distinct {

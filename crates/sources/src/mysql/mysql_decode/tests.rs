@@ -375,15 +375,49 @@ fn rows_decode_by_ordinal_with_the_image_bitmap() {
         MySqlColumn::new("n", "int", "int", true, 3),
     ]);
     let t = TableDecoder::new(&schema);
+    // A partial image (binlog_row_image MINIMAL or NOBLOB): the column it
+    // omits is not in the image, never NULL.
     let row = t
-        .decode_binlog_row(&[true, false, true], &[Cdc::Long(7), Cdc::None])
+        .decode_binlog_row(
+            &[true, false, true],
+            &[Cdc::Long(7), Cdc::None],
+            ImageKind::MayOmit,
+        )
         .unwrap();
-    assert_eq!(row.names().collect::<Vec<_>>(), ["id", "n"]);
+    assert_eq!(row.names().collect::<Vec<_>>(), ["id", "e", "n"]);
     assert_eq!(
         row.get("id"),
         Some(&CanonicalValue::Db(DbValue::int(7, IntWidth::W32).unwrap()))
     );
-    assert!(t.decode_binlog_row(&[true, true, true, true], &[]).is_err());
+    assert_eq!(row.get("e"), Some(&CanonicalValue::Unchanged));
+    assert_eq!(row.get("n"), Some(&CanonicalValue::Null));
+    // An insert image is always complete: an omitted column fails.
+    let err = t
+        .decode_binlog_row(
+            &[true, false, true],
+            &[Cdc::Long(7), Cdc::None],
+            ImageKind::Complete,
+        )
+        .unwrap_err();
+    assert_eq!(err.column, "e");
+    assert!(err.reason.contains("omits"), "{err:?}");
+    assert!(
+        t.decode_binlog_row(
+            &[true, true, true, true],
+            &[],
+            ImageKind::Complete
+        )
+        .is_err()
+    );
+    // More values than included columns fails too.
+    assert!(
+        t.decode_binlog_row(
+            &[true, false, false],
+            &[Cdc::Long(7), Cdc::Long(8)],
+            ImageKind::MayOmit,
+        )
+        .is_err()
+    );
     assert_eq!(
         t.snapshot_select_list(),
         "`id`, CAST(`e` AS UNSIGNED) AS `e`, `n`"
@@ -408,9 +442,90 @@ fn a_schema_repeating_a_column_name_fails_every_binlog_row() {
     ]);
     let t = TableDecoder::new(&schema);
     let err = t
-        .decode_binlog_row(&[true, true], &[Cdc::Long(1), Cdc::Long(2)])
+        .decode_binlog_row(
+            &[true, true],
+            &[Cdc::Long(1), Cdc::Long(2)],
+            ImageKind::Complete,
+        )
         .unwrap_err();
     assert!(err.reason.contains("duplicate column id"), "{err:?}");
-    // One of the two is no repeat.
-    assert!(t.decode_binlog_row(&[true, false], &[Cdc::Long(1)]).is_ok());
+    // A partial image still carries the omitted column (as not sent):
+    // the repeat fails it too.
+    assert!(
+        t.decode_binlog_row(
+            &[true, false],
+            &[Cdc::Long(1)],
+            ImageKind::MayOmit
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_partial_json_update_applies_to_its_before_value() {
+    use mysql_binlog_connector_rust::column::column_value::{
+        JsonDiff, JsonDiffOp,
+    };
+    let schema = MySqlTableSchema::new(vec![
+        MySqlColumn::new("id", "int", "int", false, 1),
+        MySqlColumn::new("j", "json", "json", true, 2),
+    ]);
+    let t = TableDecoder::new(&schema);
+    // `[1]` as MySQL 8.4 stored it.
+    let one = Cdc::Json(vec![0x02, 0x01, 0x00, 0x07, 0x00, 0x05, 0x01, 0x00]);
+    let append = Cdc::JsonDiff(vec![JsonDiff {
+        op: JsonDiffOp::Insert,
+        path: "$[1]".into(),
+        value: Some(vec![0x05, 0x02, 0x00]),
+    }]);
+    let json = |row: &CanonicalRow| {
+        row.get("j")
+            .map(|v| render_value(v, RenderOpts::default()).unwrap())
+    };
+    let full = [true, true];
+    let key_only = [true, false];
+    let before_full = [Cdc::Long(1), one.clone()];
+    let before_key = [Cdc::Long(1)];
+
+    let row = t
+        .decode_update_after(
+            &full,
+            &[Cdc::Long(1), append.clone()],
+            (&full, &before_full),
+        )
+        .unwrap();
+    assert_eq!(json(&row), Some(json!("[1, 2]")));
+    // No change: the before value.
+    let row = t
+        .decode_update_after(
+            &full,
+            &[Cdc::Long(1), Cdc::JsonDiff(vec![])],
+            (&full, &before_full),
+        )
+        .unwrap();
+    assert_eq!(json(&row), Some(json!("[1]")));
+    // No change and no before value: not sent.
+    let row = t
+        .decode_update_after(
+            &full,
+            &[Cdc::Long(1), Cdc::JsonDiff(vec![])],
+            (&key_only, &before_key),
+        )
+        .unwrap();
+    assert_eq!(row.get("j"), Some(&CanonicalValue::Unchanged));
+    // A change without the before value cannot be applied.
+    let err = t
+        .decode_update_after(
+            &full,
+            &[Cdc::Long(1), append.clone()],
+            (&key_only, &before_key),
+        )
+        .unwrap_err();
+    assert_eq!(err.column, "j");
+    assert!(err.reason.contains("binlog_row_image=FULL"), "{err:?}");
+    // A partial value anywhere else fails.
+    assert!(
+        t.decode_binlog_row(&full, &[Cdc::Long(1), append], ImageKind::MayOmit)
+            .is_err()
+    );
 }

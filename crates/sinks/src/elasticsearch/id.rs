@@ -42,7 +42,7 @@ pub fn derive_id(
             ev.after.as_ref().and_then(|r| r.get(f))
         {
             return Err(SinkError::Serialization {
-                details: format!("elasticsearch _id: field '{f}' was not sent (unchanged TOAST)").into(),
+                details: format!("elasticsearch _id: field '{f}' was not sent by the source (unchanged TOAST or a partial MySQL row image)").into(),
             });
         }
         let v = obj.get(f).ok_or_else(|| SinkError::Serialization {

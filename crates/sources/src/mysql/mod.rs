@@ -68,6 +68,7 @@ use mysql_helpers::{checkpoint_lineage, prepare_client};
 
 pub mod mysql_decode;
 mod mysql_decode_pool;
+mod mysql_json_diff;
 pub mod mysql_jsonb;
 
 mod mysql_schema_loader;
