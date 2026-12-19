@@ -13,7 +13,7 @@ mod sanitize;
 /// The retained-state binding: the canonical spec fields retained state
 /// depends on (`docs/design/retained-state-compatibility.md`).
 pub mod state_binding;
-pub use sanitize::serialize_sanitized_spec;
+pub use sanitize::{inline_secret_fields, serialize_sanitized_spec};
 
 mod snapshot_cfg;
 pub use snapshot_cfg::*;

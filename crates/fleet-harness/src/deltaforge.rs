@@ -149,7 +149,10 @@ impl Api {
     pub async fn create(&self, spec: &Value) -> Result<Value> {
         self.send(
             self.http
-                .post(format!("{}/pipelines", self.base))
+                .post(format!(
+                    "{}/pipelines?unsafe_store_secrets=true",
+                    self.base
+                ))
                 .json(spec),
             "create pipeline",
         )
@@ -213,7 +216,10 @@ impl Api {
     pub async fn patch(&self, name: &str, patch: &Value) -> Result<Value> {
         self.send(
             self.http
-                .patch(format!("{}/pipelines/{name}", self.base))
+                .patch(format!(
+                    "{}/pipelines/{name}?unsafe_store_secrets=true",
+                    self.base
+                ))
                 .json(patch),
             "patch pipeline",
         )

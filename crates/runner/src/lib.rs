@@ -7,6 +7,7 @@ pub mod k8s_role;
 pub mod pg_publication_cli;
 pub mod pipeline_manager;
 pub mod pipeline_metrics;
+pub mod pipeline_store;
 pub mod preflight;
 pub mod recover_cli;
 pub mod recovery;

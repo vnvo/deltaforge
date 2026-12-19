@@ -98,7 +98,7 @@ A [standby server](deployment-support.md#standby-servers-ha) (`--standby`) that 
 {"status": "standby", "holder": {"host": "deltaforge-0", "pid": 1, "epoch": 4, "since_ms": 1797536624371}}
 ```
 
-With `--standby`, the routes that create, change, delete, pause, resume or stop a pipeline return `409` with the code `config_managed`: pipelines come only from the config file.
+<a id="ha-mode"></a>With `--standby`, the API creates, changes, deletes, pauses, resumes and stops the pipelines that it saves, so a takeover keeps the change (see [saved pipelines](#saved-pipelines)). A patch or delete of a pipeline from the config file returns `409` with the code `config_managed`: change the config file of every server instead. Pause, resume and stop of such a pipeline are allowed, because the store keeps its run state.
 
 **Response:** `503 Service Unavailable`
 ```json
@@ -202,14 +202,25 @@ Returns a single pipeline by name with operational status.
 **Errors:**
 - `404 Not Found` - Pipeline doesn't exist
 
+### Saved pipelines
+
+The server saves each pipeline that the API creates or changes in the state store (`pipelines.v1`), with its run state (running, paused or stopped). It also saves the run state of the pipelines from the config file (`--config`), but not their spec: the config file holds it. At each start, and on a standby that takes over, the server starts the config file's pipelines and then the saved pipelines, each in its saved run state. A paused pipeline starts paused and delivers nothing until it is resumed. A stopped pipeline is registered without starting.
+
+- A change is saved before it is applied. If the state store cannot save it, the call fails and nothing changes.
+- A saved pipeline that cannot start (for example, a secret that does not resolve) stays stopped. Its `restore_error` field says why. Resume it after the cause is fixed, or delete it.
+- A start stops with the error `config_name_conflict` when the config file has the name of a pipeline that the API saved. Remove that name from the config file (the saved pipeline then starts), or start without it and delete the saved pipeline.
+- A patch of a pipeline from the config file applies until the next start, which uses the config file again. With `--standby` it is refused (see [HA mode](#ha-mode)).
+
+**Secrets in a saved spec.** The state store does not keep a secret in clear text by default. A create or patch whose spec holds a secret inline (a password in a DSN or URI, `password`, `token`, an inline Kafka `sasl.password`, an S3 key) returns `400` with the code `INLINE_SECRET`. The message names each field and how to override. Give those fields as [secret references](secrets.md) instead, or add `?unsafe_store_secrets=true` to the request to save them in clear text in the state store. Each such call logs a warning with the field names (never the values), the saved record lists the fields, and the gauge `deltaforge_pipelines_with_stored_secrets` counts these pipelines. The API answers still redact the values.
+
 ### Create Pipeline
 
 ```http
-POST /pipelines
+POST /pipelines[?unsafe_store_secrets=true]
 Content-Type: application/json
 ```
 
-Creates a new pipeline from a full spec.
+Creates a new pipeline from a full spec, saves it, and starts it (see [saved pipelines](#saved-pipelines)).
 
 **Request:**
 ```json
@@ -223,7 +234,10 @@ Creates a new pipeline from a full spec.
       "type": "mysql",
       "config": {
         "id": "mysql-1",
-        "dsn": "mysql://user:pass@host/db",
+        "dsn": "mysql://user@host/db",
+        "credentials": {
+          "password": { "provider": "env", "location": "MYSQL_PASSWORD" }
+        },
         "tables": ["shop.orders"]
       }
     },
@@ -253,13 +267,16 @@ Creates a new pipeline from a full spec.
 
 **Errors:**
 - `409 Conflict` - Pipeline already exists
+- `400 Bad Request` with code `INLINE_SECRET` - The spec holds a secret inline (see [saved pipelines](#saved-pipelines))
 
 ### Update Pipeline
 
 ```http
-PATCH /pipelines/{name}
+PATCH /pipelines/{name}[?unsafe_store_secrets=true]
 Content-Type: application/json
 ```
+
+The merged spec of a pipeline that the API created is saved before the pipeline restarts. The same rule for inline secrets applies as for a create.
 
 Applies a partial update to an existing pipeline. The spec is merged, the
 pipeline is restarted from its last saved checkpoint, and the new config takes
@@ -294,6 +311,8 @@ throughput settings before resuming after a planned stop.
 **Errors:**
 - `404 Not Found` - Pipeline doesn't exist
 - `400 Bad Request` - Invalid field value or name mismatch in patch
+- `400 Bad Request` with code `INLINE_SECRET` - The merged spec holds a secret inline
+- `409 Conflict` with code `config_managed` - With `--standby`, the pipeline comes from the config file
 
 ### Pause Pipeline
 

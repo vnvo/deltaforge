@@ -8,9 +8,7 @@ use anyhow::{Context, Result};
 use axum::Router;
 use clap::{Parser, Subcommand};
 use deltaforge_config::{StorageBackendKind, StorageConfig, load_cfg};
-use rest_api::{
-    AppState, PipelineController, SchemaState, SensingState, router_full,
-};
+use rest_api::{AppState, SchemaState, SensingState, router_full};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -891,6 +889,7 @@ async fn serve(
         .await
         .context("build pipeline manager")?,
     );
+    manager.set_ha_mode(args.standby);
     *manager_slot = Some(manager.clone());
     // The recovery admin listener: loopback only, a token always.
     let admin = match &args.admin_token_file {
@@ -960,19 +959,20 @@ async fn serve(
     // broker retries); the API must answer meanwhile, so a liveness probe on
     // `/health` passes. `/ready` stays 503 until every configured pipeline
     // is created.
+    // The config file's pipelines, then the pipelines saved through the
+    // API, each in its saved run state.
+    let plan = manager
+        .startup_plan(pipeline_specs)
+        .await
+        .context("read the saved pipelines")?;
     let startup = rest_api::startup::Startup::new(
-        pipeline_specs
-            .iter()
-            .map(|ps| ps.metadata.name.clone())
-            .collect(),
+        plan.iter().map(|r| r.spec.metadata.name.clone()).collect(),
     );
     let app = rest_api::startup::hold_ready_until_started(app, startup.clone());
     // A standby's API already serves; it switches to the full router.
     let early = match early_api {
         Some(early) => {
-            early
-                .standby
-                .activate(rest_api::standby::refuse_pipeline_changes(app));
+            early.standby.activate(app);
             early
         }
         None => EarlyApi::bind(listeners, shutdown, Some(app)).await?,
@@ -989,11 +989,11 @@ async fn serve(
         return api_ended(api.await);
     }
 
-    for ps in pipeline_specs {
-        let name = ps.metadata.name.clone();
+    for r in plan {
+        let name = r.spec.metadata.name.clone();
         // Never abandoned half-way (see above), so not raced against the
         // API task; an API failure is reported when the task is awaited.
-        manager.create(ps).await?;
+        manager.restore(r).await?;
         startup.created(&name);
         if stop_requested() {
             return api_ended(api.await);

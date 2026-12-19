@@ -959,9 +959,10 @@ impl PipelineRuntime {
             // boundary (see PipeInfo's serialize_with), so status/API output never
             // exposes an inline DSN password.
             spec: self.spec.clone(),
-            ops: None,       // populated async by controller.get()
-            incidents: None, // populated async by the controller
-            recovery: None,  // populated async by the controller
+            ops: None,           // populated async by controller.get()
+            incidents: None,     // populated async by the controller
+            recovery: None,      // populated async by the controller
+            restore_error: None, // populated by the controller
         }
     }
 }
@@ -1097,13 +1098,25 @@ pub struct PipelineManager {
     /// Protected retained state outside the store (a PostgreSQL slot, an
     /// S3 durable_v2 HEAD), consulted by the binding check.
     pub(crate) external: crate::state_binding::SharedExternalState,
+    /// The names of the pipelines from the config file
+    /// (`crate::pipeline_store`).
+    pub(crate) config_names: Arc<RwLock<std::collections::HashSet<String>>>,
+    /// Saved pipelines that could not start at this server's start, and why.
+    pub(crate) restore_errors: Arc<RwLock<HashMap<String, String>>>,
+    /// HA mode (`--standby`): a change the store cannot keep for a takeover
+    /// is refused.
+    pub(crate) ha_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PipelineManager {
     /// Register `runtime` as `name`'s runtime and set its status gauge under
     /// the same lock the boundary watcher reads, so whichever of the two
     /// runs last leaves the gauge matching the reported status.
-    fn register(&self, name: String, runtime: PipelineRuntime) -> PipeInfo {
+    pub(crate) fn register(
+        &self,
+        name: String,
+        runtime: PipelineRuntime,
+    ) -> PipeInfo {
         let mut guard = self.pipelines.write();
         set_status_gauge(&name, runtime.status_gauge());
         let info = runtime.info();
@@ -1172,6 +1185,9 @@ impl PipelineManager {
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
+            config_names: Default::default(),
+            restore_errors: Default::default(),
+            ha_mode: Default::default(),
         })
     }
 
@@ -1202,6 +1218,9 @@ impl PipelineManager {
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
+            config_names: Default::default(),
+            restore_errors: Default::default(),
+            ha_mode: Default::default(),
         }
     }
 
@@ -1249,26 +1268,30 @@ impl PipelineManager {
             })
     }
 
+    #[cfg(test)]
     async fn spawn_pipeline(
         &self,
         spec: PipelineSpec,
     ) -> Result<PipelineRuntime> {
-        self.spawn_pipeline_carrying(spec, Vec::new()).await
+        self.spawn_pipeline_carrying(spec, Vec::new(), false).await
     }
 
     /// Spawn a runtime that also carries incidents a previous runtime could
     /// not persist (they stay visible as durability-pending and keep being
     /// retried).
+    /// `paused`: the runtime starts paused by the operator (a saved pause
+    /// state), so it delivers nothing before a resume.
     async fn spawn_pipeline_carrying(
         &self,
         spec: PipelineSpec,
         carried: Vec<deltaforge_core::IncidentDraft>,
+        paused: bool,
     ) -> Result<PipelineRuntime> {
         // The per-table metrics policy is registered before the source,
         // sinks and coordinator are built, and rolled back if any step fails
         // (a failed start leaves no new entry and no changed policy).
         let registration = crate::pipeline_metrics::register(&spec)?;
-        match self.spawn_pipeline_registered(spec, carried).await {
+        match self.spawn_pipeline_registered(spec, carried, paused).await {
             Ok(runtime) => {
                 registration.commit();
                 Ok(runtime)
@@ -1284,6 +1307,7 @@ impl PipelineManager {
         &self,
         spec: PipelineSpec,
         carried: Vec<deltaforge_core::IncidentDraft>,
+        paused: bool,
     ) -> Result<PipelineRuntime> {
         let pipeline_name = spec.metadata.name.clone();
         counter!("deltaforge_pipelines_total").increment(1);
@@ -1487,6 +1511,9 @@ impl PipelineManager {
             ready: src_ready,
             boundary: src_boundary,
         } = src_handle;
+        if paused {
+            src_paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let (pipelines_for_src, run_for_src, name_for_src) = (
             Arc::clone(&self.pipelines),
             src_boundary.clone(),
@@ -1598,7 +1625,10 @@ impl PipelineManager {
         // Each sink gets its own checkpoint key: "{source_id}::sink::{sink_id}".
         let source_id = spec.spec.source.source_id().to_string();
 
-        let (pause_tx, pause_rx) = watch::channel(PauseState::default());
+        let (pause_tx, pause_rx) = watch::channel(PauseState {
+            operator: paused,
+            ..PauseState::default()
+        });
         // Coordinator -> replay handoff acknowledged-quiesce channel.
         let (quiesce_ack_tx, quiesce_ack_rx) = watch::channel(false);
 
@@ -1983,7 +2013,11 @@ impl PipelineManager {
 
         Ok(PipelineRuntime {
             spec,
-            status: PipelineStatus::Running,
+            status: if paused {
+                PipelineStatus::Paused
+            } else {
+                PipelineStatus::Running
+            },
             health,
             cancel,
             pause: pause_tx,
@@ -2017,6 +2051,15 @@ impl PipelineManager {
     async fn start_pipeline_locked(
         &self,
         spec: PipelineSpec,
+    ) -> Result<PipeInfo, PipelineAPIError> {
+        self.start_pipeline_locked_in(spec, false).await
+    }
+
+    /// [`Self::start_pipeline_locked`], paused from the start when `paused`.
+    pub(crate) async fn start_pipeline_locked_in(
+        &self,
+        spec: PipelineSpec,
+        paused: bool,
     ) -> Result<PipeInfo, PipelineAPIError> {
         let name = spec.metadata.name.clone();
 
@@ -2088,7 +2131,10 @@ impl PipelineManager {
         // pipeline reuses its own claim; a different pipeline is rejected.
         let newly_claimed = self.claim_source_id(&source_id, &name).await?;
 
-        let runtime = match self.spawn_pipeline(spec).await {
+        let runtime = match self
+            .spawn_pipeline_carrying(spec, Vec::new(), paused)
+            .await
+        {
             Ok(runtime) => runtime,
             Err(e) => {
                 // A failed start must not leave behind a claim this call minted.
@@ -2812,6 +2858,7 @@ impl PipelineController for PipelineManager {
         for mut info in infos {
             info.incidents = self.incident_status(&info.name).await;
             info.recovery = self.recovery_status(&info.name).await;
+            info.restore_error = self.restore_error(&info.name);
             out.push(info);
         }
         out
@@ -2842,6 +2889,7 @@ impl PipelineController for PipelineManager {
         });
         info.incidents = self.incident_status(name).await;
         info.recovery = self.recovery_status(name).await;
+        info.restore_error = self.restore_error(name);
 
         Ok(info)
     }
@@ -2948,14 +2996,16 @@ impl PipelineController for PipelineManager {
     async fn create(
         &self,
         spec: PipelineSpec,
+        opts: rest_api::pipelines::SaveOptions,
     ) -> Result<PipeInfo, PipelineAPIError> {
-        self.start_pipeline(spec).await
+        self.create_saved(spec, opts).await
     }
 
     async fn patch(
         &self,
         name: &str,
         patch: Value,
+        opts: rest_api::pipelines::SaveOptions,
     ) -> Result<PipeInfo, PipelineAPIError> {
         // Serialize the whole reconfigure (read -> merge -> stop -> start) against
         // other lifecycle operations.
@@ -2976,6 +3026,7 @@ impl PipelineController for PipelineManager {
             runtime.spec.clone()
         };
 
+        self.refuse_config_change_in_ha_mode(name, "patched")?;
         let new_spec = merge_spec(old_spec.clone(), patch)?;
 
         // Adding or removing a sink means creating or deleting a per-sink
@@ -3026,6 +3077,9 @@ impl PipelineController for PipelineManager {
         #[cfg(test)]
         let _ = crate::pipeline_metrics::run_patch_hook(name);
 
+        // Saved before anything stops: a crash after this point restarts the
+        // pipeline with the new spec.
+        self.save_patched(&new_spec, opts).await?;
         self.stop_pipeline_locked(name).await?;
         self.start_pipeline_locked(new_spec).await
     }
@@ -3033,6 +3087,9 @@ impl PipelineController for PipelineManager {
     async fn pause(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
         let _lifecycle = self.lifecycle.lock().await;
         self.refuse_while_recovering(name).await?;
+        self.require_registered(name)?;
+        self.save_state(name, crate::pipeline_store::RunState::Paused)
+            .await?;
         let mut guard = self.pipelines.write();
         let runtime = guard
             .get_mut(name)
@@ -3056,6 +3113,10 @@ impl PipelineController for PipelineManager {
                 .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
             (rt.status, rt.is_failed())
         };
+        if status != PipelineStatus::Deleting {
+            self.save_state(name, crate::pipeline_store::RunState::Running)
+                .await?;
+        }
 
         // A failed pipeline is restarted like a stopped one: its tasks are
         // awaited to termination, then a fresh runtime is spawned. Its
@@ -3116,9 +3177,10 @@ impl PipelineController for PipelineManager {
                     .spec
                     .clone();
                 let new_runtime = self
-                    .spawn_pipeline_carrying(spec, carried)
+                    .spawn_pipeline_carrying(spec, carried, false)
                     .await
                     .map_err(PipelineAPIError::Failed)?;
+                self.restore_errors.write().remove(name);
                 Ok(self.register(name.to_string(), new_runtime))
             }
             PipelineStatus::Running => Ok(self
@@ -3139,6 +3201,17 @@ impl PipelineController for PipelineManager {
     async fn stop(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
         // Serialize against other lifecycle operations.
         let _lifecycle = self.lifecycle.lock().await;
+        let status = self
+            .pipelines
+            .read()
+            .get(name)
+            .map(|r| r.status)
+            .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
+        if !matches!(status, PipelineStatus::Stopped | PipelineStatus::Deleting)
+        {
+            self.save_state(name, crate::pipeline_store::RunState::Stopped)
+                .await?;
+        }
 
         // Interactive stop stays asynchronous: cancel the tasks and return
         // promptly without awaiting their shutdown (a source may be slow to notice
@@ -3198,6 +3271,11 @@ impl PipelineController for PipelineManager {
             Some(id) => id,
             None => return Err(PipelineAPIError::NotFound(name.to_string())),
         };
+        self.refuse_config_change_in_ha_mode(name, "deleted")?;
+
+        // The saved definition goes first: a delete that stops part-way
+        // never brings the pipeline back at the next start.
+        self.forget_saved(name).await?;
 
         // Fail-closed incarnation invalidation FIRST. If clearing the replay
         // incarnation slot fails, abort the delete: the pipeline stays registered
@@ -3299,6 +3377,7 @@ impl PipelineController for PipelineManager {
 
         // Everything durable is cleaned; now drop the in-memory runtime.
         let removed = self.pipelines.write().remove(name);
+        self.restore_errors.write().remove(name);
         crate::pipeline_metrics::forget(name);
 
         // The binding goes only when nothing it protects remains (state
@@ -3662,7 +3741,7 @@ fn job_error(e: sources::snapshot_jobs::JobError) -> PipelineAPIError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use deltaforge_config::{
         BatchConfig, CommitPolicy, Metadata, MysqlSrcCfg, RedisSinkCfg,
@@ -3916,7 +3995,7 @@ spec:
         );
     }
 
-    pub(super) fn sample_spec(name: &str) -> PipelineSpec {
+    pub(crate) fn sample_spec(name: &str) -> PipelineSpec {
         PipelineSpec {
             metadata: Metadata {
                 name: name.to_string(),
@@ -3976,7 +4055,10 @@ spec:
 
     /// `sample_spec` with per-table detail and no source DSN, so the start
     /// fails while resolving source credentials (after registration).
-    fn failing_spec(name: &str, max_tables: Option<u32>) -> PipelineSpec {
+    pub(crate) fn failing_spec(
+        name: &str,
+        max_tables: Option<u32>,
+    ) -> PipelineSpec {
         let mut spec = sample_spec(name);
         if let SourceCfg::Mysql(c) = &mut spec.spec.source {
             c.dsn = None;
@@ -4081,7 +4163,7 @@ spec:
         let err = mgr
             .patch(
                 name,
-                serde_json::json!({"spec": {"metrics": {"per_table": {"max_tables": 5}}}}),
+                serde_json::json!({"spec": {"metrics": {"per_table": {"max_tables": 5}}}}), Default::default(),
             )
             .await
             .map(|_| ())
@@ -4107,7 +4189,7 @@ spec:
         let info = mgr
             .patch(
                 name,
-                serde_json::json!({"spec": {"metrics": {"per_table": {"lag_idle_secs": 60}}}}),
+                serde_json::json!({"spec": {"metrics": {"per_table": {"lag_idle_secs": 60}}}}), Default::default(),
             )
             .await
             .unwrap_or_else(|e| panic!("a compatible patch applies: {e:?}"));
@@ -4213,6 +4295,9 @@ spec:
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
+            config_names: Default::default(),
+            restore_errors: Default::default(),
+            ha_mode: Default::default(),
         }
     }
 
@@ -4342,7 +4427,7 @@ spec:
 
     /// A registered runtime with no live tasks (unless `join` is supplied), for
     /// driving delete() without spawning a real source.
-    fn bare_runtime(
+    pub(crate) fn bare_runtime(
         spec: PipelineSpec,
         join: Option<JoinHandle<Result<()>>>,
     ) -> PipelineRuntime {
@@ -4899,7 +4984,7 @@ spec:
             "spec": { "sinks": [ { "config": { "id": "redis2" } } ] }
         });
         let err = mgr
-            .patch("pl", patch)
+            .patch("pl", patch, Default::default())
             .await
             .map(|_| ())
             .expect_err("sink-set change must be rejected");
@@ -5028,7 +5113,7 @@ spec:
         let err = mgr
             .patch(
                 "pb",
-                serde_json::json!({"spec": {"sinks": [{"config": {"stream": "other"}}]}}),
+                serde_json::json!({"spec": {"sinks": [{"config": {"stream": "other"}}]}}), Default::default(),
             )
             .await
             .map(|_| ())
@@ -5041,7 +5126,7 @@ spec:
         let err = mgr
             .patch(
                 "pb",
-                serde_json::json!({"spec": {"source": {"config": {"id": "other"}}}}),
+                serde_json::json!({"spec": {"source": {"config": {"id": "other"}}}}), Default::default(),
             )
             .await
             .map(|_| ())
@@ -5416,7 +5501,8 @@ spec:
             Err(PipelineAPIError::Conflict(_))
         ));
         assert!(matches!(
-            mgr.patch("pl", serde_json::json!({})).await,
+            mgr.patch("pl", serde_json::json!({}), Default::default())
+                .await,
             Err(PipelineAPIError::Conflict(_))
         ));
 
@@ -7150,6 +7236,7 @@ spec:
                         m.as_ref(),
                         "p",
                         serde_json::json!({}),
+                        Default::default(),
                     )
                     .await
                     .err(),

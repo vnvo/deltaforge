@@ -2593,9 +2593,13 @@ async fn run_inner(
     // pipeline, or the Debezium connector).
     let create = || async {
         match &process {
-            Sut::Df(_) => api(reqwest::Method::POST, "/pipelines", Some(&spec))
-                .await
-                .map(|_| ()),
+            Sut::Df(_) => api(
+                reqwest::Method::POST,
+                "/pipelines?unsafe_store_secrets=true",
+                Some(&spec),
+            )
+            .await
+            .map(|_| ()),
             Sut::Dbz(c) => {
                 if let Some(sink) = &s3_sink {
                     c.create(sink).await?;

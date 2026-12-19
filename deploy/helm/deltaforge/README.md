@@ -176,8 +176,10 @@ persistence:
 With `ha.enabled`:
 
 - Every pod runs with `--standby`, and preflight runs with `--standby`.
-- Pipelines come only from `pipeline.config`. The API refuses to create,
-  change, delete, pause, resume or stop a pipeline (`409 config_managed`).
+- The state store saves the pipelines that the API creates or changes, and
+  the run state of every pipeline, so the pod that takes over has them. A
+  patch or delete of a pipeline from `pipeline.config` is refused
+  (`409 config_managed`): change the config instead.
 - The readiness probe is `/ready?standby=ok`. A standby pod is ready, so a
   rolling update and a node drain do not wait for it. The active pod is
   ready when its pipelines are ready.

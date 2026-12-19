@@ -45,6 +45,20 @@ pub struct PipeInfo {
     /// cannot be read - populated by the controller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<PipelineRecovery>,
+    /// Why a saved pipeline could not start at the last server start: it
+    /// stays stopped until it is resumed or deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<String>,
+}
+
+/// Options of a pipeline create or patch, from the query string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub struct SaveOptions {
+    /// Save secrets that the spec holds inline in clear text in the state
+    /// store (`?unsafe_store_secrets=true`). Without it such a spec is
+    /// refused with `INLINE_SECRET`.
+    #[serde(default)]
+    pub unsafe_store_secrets: bool,
 }
 
 /// A recovery operation that holds the pipeline stopped
@@ -123,17 +137,19 @@ pub trait PipelineController: Send + Sync {
     /// Get a single pipeline by name.
     async fn get(&self, name: &str) -> Result<PipeInfo, PipelineAPIError>;
 
-    /// Create a new pipeline from spec.
+    /// Create a new pipeline from spec, and save it in the state store.
     async fn create(
         &self,
         spec: PipelineSpec,
+        opts: SaveOptions,
     ) -> Result<PipeInfo, PipelineAPIError>;
 
-    /// Patch pipeline configuration.
+    /// Patch pipeline configuration (a JSON merge patch), and save it.
     async fn patch(
         &self,
         name: &str,
         patch: Value,
+        opts: SaveOptions,
     ) -> Result<PipeInfo, PipelineAPIError>;
 
     /// Pause a running pipeline.
@@ -479,10 +495,11 @@ async fn get_pipeline(
 
 async fn create_pipeline(
     State(st): State<AppState>,
+    Query(opts): Query<SaveOptions>,
     Json(spec): Json<PipelineSpec>,
 ) -> ApiResult<PipeInfo> {
     st.controller
-        .create(spec)
+        .create(spec, opts)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -491,10 +508,11 @@ async fn create_pipeline(
 async fn patch_pipeline(
     State(st): State<AppState>,
     Path(name): Path<String>,
+    Query(opts): Query<SaveOptions>,
     Json(patch): Json<Value>,
 ) -> ApiResult<PipeInfo> {
     st.controller
-        .patch(&name, patch)
+        .patch(&name, patch, opts)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -879,6 +897,7 @@ mod tests {
             ops: None,
             incidents: None,
             recovery: None,
+            restore_error: None,
         }
     }
 
@@ -904,6 +923,7 @@ mod tests {
         async fn create(
             &self,
             _spec: PipelineSpec,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Ok(self.info.clone())
         }
@@ -912,6 +932,7 @@ mod tests {
             &self,
             _name: &str,
             _patch: Value,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Ok(self.info.clone())
         }
@@ -1084,6 +1105,7 @@ mod tests {
         async fn create(
             &self,
             _spec: deltaforge_config::PipelineSpec,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Err(PipelineAPIError::Failed(anyhow::anyhow!("no")))
         }
@@ -1091,6 +1113,7 @@ mod tests {
             &self,
             name: &str,
             _p: Value,
+            _opts: crate::pipelines::SaveOptions,
         ) -> Result<PipeInfo, PipelineAPIError> {
             Err(PipelineAPIError::NotFound(name.to_string()))
         }

@@ -9,18 +9,15 @@
 //! When it takes the gate over, [`Standby::activate`] puts the full router
 //! behind the same listener.
 //!
-//! In HA mode the pipelines come only from the config file, which every
-//! server reads: a pipeline made, changed, deleted, paused, resumed or
-//! stopped through the API would be lost on a takeover, so
-//! [`refuse_pipeline_changes`] refuses those calls with 409
-//! `config_managed`.
+//! In HA mode the pipeline changes that the state store keeps (the
+//! pipelines of the API, and the run state of every pipeline) are allowed;
+//! the pipeline manager refuses the others with 409 `config_managed`.
 
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{Method, StatusCode};
-use axum::middleware::Next;
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -116,47 +113,6 @@ impl Standby {
 /// Whether the query of a `/ready` call accepts a waiting standby as ready.
 fn standby_ok(query: Option<&str>) -> bool {
     query.is_some_and(|q| q.split('&').any(|p| p == "standby=ok"))
-}
-
-/// Whether `method path` makes, changes, deletes, pauses, resumes or stops
-/// a pipeline.
-fn changes_a_pipeline(method: &Method, path: &str) -> bool {
-    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    match parts.as_slice() {
-        ["", "pipelines"] => method == Method::POST,
-        ["", "pipelines", _] => {
-            method == Method::PATCH || method == Method::DELETE
-        }
-        ["", "pipelines", _, "pause" | "resume" | "stop"] => {
-            method == Method::POST
-        }
-        _ => false,
-    }
-}
-
-async fn refuse_changes(req: Request, next: Next) -> Response {
-    if changes_a_pipeline(req.method(), req.uri().path()) {
-        return (
-            StatusCode::CONFLICT,
-            axum::Json(crate::errors::ApiError {
-                code: "config_managed",
-                message: "in HA mode (--standby) pipelines come from the \
-                          config file only: a pipeline made, changed, \
-                          deleted, paused, resumed or stopped through the \
-                          API would be lost on a takeover. Change the \
-                          config file of every server instead."
-                    .into(),
-            }),
-        )
-            .into_response();
-    }
-    next.run(req).await
-}
-
-/// `router` with the pipeline changes of HA mode refused (409
-/// `config_managed`).
-pub fn refuse_pipeline_changes(router: Router) -> Router {
-    router.layer(axum::middleware::from_fn(refuse_changes))
 }
 
 #[cfg(test)]
@@ -261,38 +217,5 @@ mod tests {
         assert_eq!(call(&app, "GET", "/ready").await, (200, "ready".into()));
         assert_eq!(call(&app, "GET", "/pipelines").await, (200, "[]".into()));
         assert_eq!(call(&app, "GET", "/nothing").await.0, 404);
-    }
-
-    #[tokio::test]
-    async fn ha_mode_refuses_every_pipeline_change() {
-        let ok = || async { "ok" };
-        let app = refuse_pipeline_changes(
-            Router::new()
-                .route("/pipelines", get(ok).post(ok))
-                .route("/pipelines/{name}", get(ok).patch(ok).delete(ok))
-                .route("/pipelines/{name}/{action}", axum::routing::post(ok))
-                .route("/pipelines/{name}/journal/dlq", get(ok).delete(ok)),
-        );
-        for (method, uri) in [
-            ("POST", "/pipelines"),
-            ("POST", "/pipelines/"),
-            ("PATCH", "/pipelines/p"),
-            ("DELETE", "/pipelines/p"),
-            ("POST", "/pipelines/p/pause"),
-            ("POST", "/pipelines/p/resume"),
-            ("POST", "/pipelines/p/stop"),
-        ] {
-            let (status, body) = call(&app, method, uri).await;
-            assert_eq!(status, 409, "{method} {uri}");
-            assert!(body.contains("\"code\":\"config_managed\""), "{body}");
-        }
-        for (method, uri) in [
-            ("GET", "/pipelines"),
-            ("GET", "/pipelines/p"),
-            ("DELETE", "/pipelines/p/journal/dlq"),
-            ("POST", "/pipelines/p/acknowledge"),
-        ] {
-            assert_eq!(call(&app, method, uri).await.0, 200, "{method} {uri}");
-        }
     }
 }
