@@ -27,6 +27,7 @@ mod schema_provider;
 mod sensing_api;
 pub mod state_binding;
 pub mod storage_secrets;
+pub mod store_pressure;
 #[cfg(test)]
 mod test_traces;
 

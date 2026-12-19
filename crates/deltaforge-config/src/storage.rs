@@ -31,6 +31,11 @@ pub struct StorageConfig {
     #[serde(default = "default_sqlite_path")]
     pub path: String,
 
+    /// Bound of the SQLite store's page cache, in bytes (sqlite backend
+    /// only). Default: 64 MiB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_bytes: Option<u64>,
+
     /// PostgreSQL connection string (postgres backend only). **Deprecated** when it
     /// carries a password inline; prefer `dsn_secret` or `credentials`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +67,7 @@ impl std::fmt::Debug for StorageConfig {
         f.debug_struct("StorageConfig")
             .field("backend", &self.backend)
             .field("path", &self.path)
+            .field("cache_bytes", &self.cache_bytes)
             .field(
                 "dsn",
                 &self.dsn.as_ref().map(|d| common::dsn::redact_dsn(d)),
@@ -79,6 +85,7 @@ impl Default for StorageConfig {
         Self {
             backend: StorageBackendKind::Sqlite,
             path: default_sqlite_path(),
+            cache_bytes: None,
             dsn: None,
             dsn_secret: None,
             credentials: None,

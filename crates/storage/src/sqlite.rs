@@ -363,9 +363,43 @@ impl std::fmt::Debug for SqliteStorageBackend {
 /// Prepared statements kept per connection.
 const STATEMENT_CACHE: usize = 64;
 
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+/// The smallest and largest page cache a setting may give.
+pub const CACHE_BYTES_MIN: u64 = 16 * MIB;
+pub const CACHE_BYTES_MAX: u64 = 64 * GIB;
+/// `deltaforge_store_cache_limit_bytes`: the page cache bound in force.
+pub const METRIC_CACHE_LIMIT: &str = "deltaforge_store_cache_limit_bytes";
+
+/// The default page cache of the data connection.
+///
+/// The cache is process memory, which host-level reclaim does not take
+/// (no swap), unlike the operating system's page cache. A larger default
+/// was measured (2026-12-19, first-sight admissions on a 300k-table store)
+/// and gave no gain; under a tight memory limit it displaced the operating
+/// system's cache and gave more disk reads. So the default stays, and
+/// `--storage-cache-bytes` sets it.
+pub const DEFAULT_CACHE_BYTES: u64 = 64 * MIB;
+
+/// Options of a SQLite store.
+#[derive(Debug, Clone, Copy)]
+pub struct SqliteOptions {
+    /// The bound of the data connection's page cache, in bytes. SQLite
+    /// fills it as pages are read, so memory grows only up to it.
+    pub cache_bytes: u64,
+}
+
+impl Default for SqliteOptions {
+    fn default() -> Self {
+        Self {
+            cache_bytes: DEFAULT_CACHE_BYTES,
+        }
+    }
+}
+
 /// The schema, and the connection's settings: WAL, `synchronous=NORMAL`, and
-/// a 64 MiB page cache (`cache_size` in KiB when negative) so reads of
-/// recently written pages are served from memory.
+/// a 64 MiB page cache (`cache_size` in KiB when negative) that
+/// [`SqliteOptions::cache_bytes`] replaces when the store opens.
 const SCHEMA: &str = r#"
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
@@ -436,8 +470,51 @@ CREATE INDEX IF NOT EXISTS df_batch_commit_at ON df_batch_commit(committed_at);
 impl SqliteStorageBackend {
     /// Open (or create) a SQLite database at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>> {
+        Self::open_with(path, SqliteOptions::default())
+    }
+
+    /// [`Self::open`] with `opts`.
+    pub fn open_with(
+        path: impl AsRef<Path>,
+        opts: SqliteOptions,
+    ) -> Result<Arc<Self>> {
+        anyhow::ensure!(
+            (CACHE_BYTES_MIN..=CACHE_BYTES_MAX).contains(&opts.cache_bytes),
+            "the store page cache must be {} MiB to {} GiB, not {} bytes",
+            CACHE_BYTES_MIN / MIB,
+            CACHE_BYTES_MAX / GIB,
+            opts.cache_bytes
+        );
         let conn = Connection::open(path.as_ref())?;
-        Self::init(conn, Some(path.as_ref()))
+        let be = Self::init(conn, Some(path.as_ref()))?;
+        be.set_cache_bytes(opts.cache_bytes)?;
+        Ok(be)
+    }
+
+    /// Set the data connection's page cache bound.
+    fn set_cache_bytes(&self, bytes: u64) -> Result<()> {
+        let kib = i64::try_from(bytes / 1024).unwrap_or(i64::MAX);
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("store connection lock poisoned"))?
+            .pragma_update(None, "cache_size", -kib)?;
+        metrics::gauge!(METRIC_CACHE_LIMIT).set(bytes as f64);
+        tracing::info!(cache_mib = bytes / MIB, "state store page cache bound");
+        Ok(())
+    }
+
+    /// The data connection's page cache bound, in bytes.
+    pub fn cache_bytes(&self) -> Result<u64> {
+        let v: i64 = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow!("store connection lock poisoned"))?
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))?;
+        Ok(if v < 0 {
+            (-v as u64) * 1024
+        } else {
+            v as u64 * 4096
+        })
     }
 
     /// In-memory database - for testing only.
@@ -1796,6 +1873,37 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_store_opens_with_the_default_cache() {
+        let store = TempStore::new("df_cache_default");
+        let be = SqliteStorageBackend::open(&store.path).unwrap();
+        assert_eq!(be.cache_bytes().unwrap(), DEFAULT_CACHE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_store_opens_with_its_cache_bound_and_refuses_one_out_of_range() {
+        let store = TempStore::new("df_cache_bound");
+        let path = store.path.clone();
+        let be = SqliteStorageBackend::open_with(
+            &path,
+            SqliteOptions {
+                cache_bytes: 300 * MIB,
+            },
+        )
+        .unwrap();
+        assert_eq!(be.cache_bytes().unwrap(), 300 * MIB);
+        drop(be);
+        for bad in [CACHE_BYTES_MIN - 1, CACHE_BYTES_MAX + 1] {
+            let Err(err) = SqliteStorageBackend::open_with(
+                &path,
+                SqliteOptions { cache_bytes: bad },
+            ) else {
+                panic!("a cache of {bad} bytes must be refused");
+            };
+            assert!(format!("{err:#}").contains("page cache"), "{err:#}");
+        }
+    }
     use crate::LogTruncateRequest;
 
     fn be() -> Arc<dyn StorageBackend> {

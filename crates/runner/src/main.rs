@@ -61,6 +61,11 @@ struct Args {
     /// SQLite database path (sqlite backend only)
     #[arg(long, global = true, default_value = "./data/deltaforge.db")]
     storage_path: String,
+    /// Bound of the SQLite store's page cache, in bytes (sqlite backend
+    /// only; 16 MiB to 64 GiB). Default: 64 MiB. The cache is process
+    /// memory, so host memory pressure does not take it.
+    #[arg(long, global = true, env = "DELTAFORGE_STORAGE_CACHE_BYTES")]
+    storage_cache_bytes: Option<u64>,
     /// PostgreSQL DSN (postgres backend only). Prefer the environment
     /// variable for a DSN with a password: process arguments are visible to
     /// other users of the host.
@@ -1294,6 +1299,7 @@ fn storage_config_from(args: &Args) -> StorageConfig {
             _ => StorageBackendKind::Sqlite,
         },
         path: args.storage_path.clone(),
+        cache_bytes: args.storage_cache_bytes,
         dsn: args.storage_dsn.clone(),
         ..Default::default()
     }
@@ -1314,8 +1320,16 @@ async fn build_storage_backend(
                     .context("create storage directory")?;
             }
             info!(path = %cfg.path, "using SQLite storage backend");
-            storage::SqliteStorageBackend::open(&cfg.path)
-                .map(|b| b as storage::ArcStorageBackend)
+            let mut opts = storage::SqliteOptions::default();
+            if let Some(bytes) = cfg.cache_bytes {
+                opts.cache_bytes = bytes;
+            }
+            let cache_bytes = opts.cache_bytes;
+            let be = storage::SqliteStorageBackend::open_with(&cfg.path, opts);
+            if be.is_ok() {
+                runner::store_pressure::spawn(cache_bytes);
+            }
+            be.map(|b| b as storage::ArcStorageBackend)
                 .context("open SQLite storage backend")
         }
         StorageBackendKind::Postgres => {
