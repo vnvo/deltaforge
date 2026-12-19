@@ -963,6 +963,8 @@ impl PipelineRuntime {
             incidents: None,     // populated async by the controller
             recovery: None,      // populated async by the controller
             restore_error: None, // populated by the controller
+            overlay: None,
+            hold: None,
         }
     }
 }
@@ -1049,7 +1051,7 @@ fn source_in_use(source_id: &str, owner: &str) -> PipelineAPIError {
 }
 
 /// A refused binding check as an API error.
-fn binding_api_error(
+pub(crate) fn binding_api_error(
     e: crate::state_binding::BindingError,
 ) -> PipelineAPIError {
     use crate::state_binding::BindingError as B;
@@ -1098,14 +1100,17 @@ pub struct PipelineManager {
     /// Protected retained state outside the store (a PostgreSQL slot, an
     /// S3 durable_v2 HEAD), consulted by the binding check.
     pub(crate) external: crate::state_binding::SharedExternalState,
-    /// The names of the pipelines from the config file
+    /// The pipelines from the config file, by name, as the file gives them
     /// (`crate::pipeline_store`).
-    pub(crate) config_names: Arc<RwLock<std::collections::HashSet<String>>>,
+    pub(crate) config_specs: Arc<RwLock<HashMap<String, PipelineSpec>>>,
     /// Saved pipelines that could not start at this server's start, and why.
     pub(crate) restore_errors: Arc<RwLock<HashMap<String, String>>>,
-    /// HA mode (`--standby`): a change the store cannot keep for a takeover
-    /// is refused.
-    pub(crate) ha_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Config pipelines held stopped until an operator acts.
+    pub(crate) holds:
+        Arc<RwLock<HashMap<String, rest_api::pipelines::PipelineHold>>>,
+    /// The overlays of config pipelines, as `GET /pipelines` shows them.
+    pub(crate) overlays:
+        Arc<RwLock<HashMap<String, rest_api::pipelines::PipelineOverlay>>>,
 }
 
 impl PipelineManager {
@@ -1185,9 +1190,10 @@ impl PipelineManager {
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
-            config_names: Default::default(),
+            config_specs: Default::default(),
             restore_errors: Default::default(),
-            ha_mode: Default::default(),
+            holds: Default::default(),
+            overlays: Default::default(),
         })
     }
 
@@ -1218,9 +1224,10 @@ impl PipelineManager {
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
-            config_names: Default::default(),
+            config_specs: Default::default(),
             restore_errors: Default::default(),
-            ha_mode: Default::default(),
+            holds: Default::default(),
+            overlays: Default::default(),
         }
     }
 
@@ -2226,7 +2233,7 @@ impl PipelineManager {
     /// source, retention, and replay tasks and **awaits** the coordinator + source
     /// joins so the pipeline is confirmed terminated (no further checkpoint writes)
     /// before this returns - the synchronous teardown that `delete` depends on.
-    async fn stop_pipeline_locked(
+    pub(crate) async fn stop_pipeline_locked(
         &self,
         name: &str,
     ) -> Result<(), PipelineAPIError> {
@@ -2859,6 +2866,8 @@ impl PipelineController for PipelineManager {
             info.incidents = self.incident_status(&info.name).await;
             info.recovery = self.recovery_status(&info.name).await;
             info.restore_error = self.restore_error(&info.name);
+            info.hold = self.hold_of(&info.name);
+            info.overlay = self.overlay_of(&info.name);
             out.push(info);
         }
         out
@@ -2890,6 +2899,8 @@ impl PipelineController for PipelineManager {
         info.incidents = self.incident_status(name).await;
         info.recovery = self.recovery_status(name).await;
         info.restore_error = self.restore_error(name);
+        info.hold = self.hold_of(name);
+        info.overlay = self.overlay_of(name);
 
         Ok(info)
     }
@@ -3026,7 +3037,7 @@ impl PipelineController for PipelineManager {
             runtime.spec.clone()
         };
 
-        self.refuse_config_change_in_ha_mode(name, "patched")?;
+        self.refuse_held(name)?;
         let new_spec = merge_spec(old_spec.clone(), patch)?;
 
         // Adding or removing a sink means creating or deleting a per-sink
@@ -3088,6 +3099,7 @@ impl PipelineController for PipelineManager {
         let _lifecycle = self.lifecycle.lock().await;
         self.refuse_while_recovering(name).await?;
         self.require_registered(name)?;
+        self.refuse_held(name)?;
         self.save_state(name, crate::pipeline_store::RunState::Paused)
             .await?;
         let mut guard = self.pipelines.write();
@@ -3113,6 +3125,7 @@ impl PipelineController for PipelineManager {
                 .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
             (rt.status, rt.is_failed())
         };
+        self.refuse_held(name)?;
         if status != PipelineStatus::Deleting {
             self.save_state(name, crate::pipeline_store::RunState::Running)
                 .await?;
@@ -3252,6 +3265,14 @@ impl PipelineController for PipelineManager {
         Ok(info)
     }
 
+    async fn reset(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        self.reset_overlay(name).await
+    }
+
+    async fn rebase(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        self.rebase_overlay(name).await
+    }
+
     async fn delete(&self, name: &str) -> Result<(), PipelineAPIError> {
         // Serialize the whole destructive teardown against other lifecycle ops so
         // a replacement pipeline cannot start (and claim the freed source id) while
@@ -3271,7 +3292,7 @@ impl PipelineController for PipelineManager {
             Some(id) => id,
             None => return Err(PipelineAPIError::NotFound(name.to_string())),
         };
-        self.refuse_config_change_in_ha_mode(name, "deleted")?;
+        self.refuse_config_delete(name)?;
 
         // The saved definition goes first: a delete that stops part-way
         // never brings the pipeline back at the next start.
@@ -3691,7 +3712,7 @@ fn merge_spec(
         .map_err(|e| PipelineAPIError::Failed(e.into()))
 }
 
-fn merge_values(base: &mut Value, patch: Value) {
+pub(crate) fn merge_values(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
             for (k, v) in p {
@@ -4270,7 +4291,7 @@ spec:
 
     /// A spec whose source points at a dead TCP port, so a spawned source fails to
     /// connect fast and cancels promptly (no dependency on a live database).
-    fn spec_dead(name: &str) -> PipelineSpec {
+    pub(crate) fn spec_dead(name: &str) -> PipelineSpec {
         let mut s = sample_spec(name);
         if let SourceCfg::Mysql(ref mut c) = s.spec.source {
             c.dsn = Some("mysql://root:root@127.0.0.1:59999/db".to_string());
@@ -4295,9 +4316,10 @@ spec:
             lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             recovering: Default::default(),
             external: Arc::new(crate::state_binding::LiveExternalState),
-            config_names: Default::default(),
+            config_specs: Default::default(),
             restore_errors: Default::default(),
-            ha_mode: Default::default(),
+            holds: Default::default(),
+            overlays: Default::default(),
         }
     }
 

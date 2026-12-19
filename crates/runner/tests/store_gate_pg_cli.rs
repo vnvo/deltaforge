@@ -667,10 +667,11 @@ async fn pg_saved_pipelines_survive_a_takeover() {
 }
 
 /// One server (no `--standby`) on the SQLite store `db`.
-fn start_single(db: &Path, dir: &Path, name: &str) -> Ha {
+fn start_single(db: &Path, dir: &Path, name: &str, extra: &[&str]) -> Ha {
     let (api, metrics) = (free_port(), free_port());
     let log = dir.join(format!("{name}.log"));
     let child = bin()
+        .args(extra)
         .args([
             "--api-addr",
             &format!("127.0.0.1:{api}"),
@@ -704,7 +705,7 @@ async fn sqlite_saved_pipelines_survive_a_restart() {
     let (src_dsn, src_db) = saved_source("restartsrc").await;
     let slot = format!("saved_{}", uuid::Uuid::new_v4().simple());
 
-    let mut first = start_single(&store, dir.path(), "first");
+    let mut first = start_single(&store, dir.path(), "first", &[]);
     first.wait_for_api().await;
     let r = http()
         .post(format!("{}/pipelines?unsafe_store_secrets=true", first.api))
@@ -722,7 +723,7 @@ async fn sqlite_saved_pipelines_survive_a_restart() {
     signal(&first.child, "-TERM");
     assert!(wait_exit(&mut first.child).success(), "{}", first.log());
 
-    let mut second = start_single(&store, dir.path(), "second");
+    let mut second = start_single(&store, dir.path(), "second", &[]);
     second.wait_for_api().await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -740,5 +741,190 @@ async fn sqlite_saved_pipelines_survive_a_restart() {
         .admin
         .execute("SELECT pg_drop_replication_slot($1)", &[&slot])
         .await;
+    src_db.drop_db().await;
+}
+
+/// Write pipeline `name` of [`saved_spec`] as a config file, with `tenant`
+/// (part of the retained-state binding) and label `env` (not part of it).
+fn write_config(
+    path: &Path,
+    name: &str,
+    dsn: &str,
+    slot: &str,
+    tenant: &str,
+    env: &str,
+) {
+    let mut spec = saved_spec(name, dsn, slot);
+    spec["metadata"]["tenant"] = serde_json::json!(tenant);
+    spec["metadata"]["labels"] = serde_json::json!({ "env": env });
+    std::fs::write(path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
+}
+
+/// `GET /pipelines/{name}` once the pipeline is registered.
+async fn wait_pipeline(server: &Ha, name: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (code, body) = server.get(&format!("/pipelines/{name}")).await;
+        if code == 200 {
+            return body;
+        }
+        assert!(Instant::now() < deadline, "no pipeline:\n{}", server.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn send(req: reqwest::RequestBuilder) -> (u16, serde_json::Value) {
+    let r = req.send().await.unwrap();
+    (
+        r.status().as_u16(),
+        r.json::<serde_json::Value>().await.unwrap_or_default(),
+    )
+}
+
+fn stop_server(server: &mut Ha) {
+    signal(&server.child, "-TERM");
+    assert!(wait_exit(&mut server.child).success(), "{}", server.log());
+}
+
+/// One server on a SQLite store: an API patch of a config-file pipeline
+/// is saved as an overlay and is there after a restart. When the file
+/// changes under it, the pipeline is held (`config_drift`, `/ready` 503)
+/// until it is rebased. A config pipeline cannot be deleted.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn sqlite_a_config_patch_is_kept_and_a_file_change_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("df.db");
+    let cfg = dir.path().join("pipelines.yaml");
+    let (src_dsn, src_db) = saved_source("overlaysrc").await;
+    let slot = format!("overlay_{}", uuid::Uuid::new_v4().simple());
+    write_config(&cfg, "c", &src_dsn, &slot, "t1", "a");
+    let with_cfg = ["--config", cfg.to_str().unwrap()];
+
+    let mut first = start_single(&store, dir.path(), "first", &with_cfg);
+    wait_pipeline(&first, "c").await;
+    let (code, body) = send(
+        http()
+            .patch(format!("{}/pipelines/c", first.api))
+            .json(&serde_json::json!({"spec": {"batch": {"max_events": 77}}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}\n{}", first.log());
+    let got = wait_pipeline(&first, "c").await;
+    // The file has no batch section, so the overlay holds the whole batch
+    // section of the effective spec (with its defaults).
+    let fields = got["overlay"]["fields"].as_array().unwrap();
+    assert!(fields.contains(&"spec.batch.max_events".into()), "{got}");
+    let (code, body) =
+        send(http().delete(format!("{}/pipelines/c", first.api))).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["code"], "config_managed");
+    stop_server(&mut first);
+
+    // Same file: the patch is applied.
+    let mut second = start_single(&store, dir.path(), "second", &with_cfg);
+    let got = wait_pipeline(&second, "c").await;
+    assert_eq!(got["spec"]["spec"]["batch"]["max_events"], 77, "{got}");
+    assert!(got.get("hold").is_none(), "{got}");
+    stop_server(&mut second);
+
+    // The file changes a bound field: the pipeline is held, and a rebase
+    // is refused by the binding check with nothing changed.
+    write_config(&cfg, "c", &src_dsn, &slot, "t2", "a");
+    let mut third = start_single(&store, dir.path(), "third", &with_cfg);
+    let got = wait_pipeline(&third, "c").await;
+    assert_eq!(got["hold"]["code"], "config_drift", "{got}");
+    assert_eq!(got["status"], "stopped");
+    let (code, ready) = third.get("/ready").await;
+    assert_eq!(code, 503, "{ready}");
+    let (code, body) =
+        send(http().post(format!("{}/pipelines/c/resume", third.api))).await;
+    assert_eq!((code, body["code"].as_str()), (409, Some("config_drift")));
+    let (code, body) =
+        send(http().post(format!("{}/pipelines/c/rebase", third.api))).await;
+    assert_eq!(code, 409, "{body}");
+    assert_eq!(body["code"], "RETAINED_STATE_INCOMPATIBLE");
+    let got = wait_pipeline(&third, "c").await;
+    assert_eq!(got["hold"]["code"], "config_drift", "still held: {got}");
+    stop_server(&mut third);
+
+    // The file changes a field outside the binding: rebase applies the
+    // saved patch on the new file spec.
+    write_config(&cfg, "c", &src_dsn, &slot, "t1", "b");
+    let mut fourth = start_single(&store, dir.path(), "fourth", &with_cfg);
+    let got = wait_pipeline(&fourth, "c").await;
+    assert_eq!(got["hold"]["code"], "config_drift", "{got}");
+    let (code, body) =
+        send(http().post(format!("{}/pipelines/c/rebase", fourth.api))).await;
+    assert_eq!(code, 200, "{body}\n{}", fourth.log());
+    let got = wait_pipeline(&fourth, "c").await;
+    assert!(got.get("hold").is_none(), "{got}");
+    assert_eq!(got["spec"]["spec"]["batch"]["max_events"], 77);
+    assert_eq!(got["spec"]["metadata"]["labels"]["env"], "b");
+    let (code, ready) = fourth.get("/ready").await;
+    assert_ne!(
+        ready["blocked_pipelines"][0]["hold"]["code"], "config_drift",
+        "{code} {ready}"
+    );
+    stop_server(&mut fourth);
+
+    let _ = src_db
+        .admin
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot])
+        .await;
+    src_db.drop_db().await;
+}
+
+/// PostgreSQL, HA mode: an API patch of a config-file pipeline on the
+/// active server is kept by the standby that takes over.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
+async fn pg_a_config_patch_survives_a_takeover() {
+    let (dsn, db) = pg_store("overlayha").await;
+    let b: ArcStorageBackend = storage::PostgresStorageBackend::connect(&dsn)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("pipelines.yaml");
+    let (src_dsn, src_db) = saved_source("overlayhasrc").await;
+    let slot = format!("overlay_{}", uuid::Uuid::new_v4().simple());
+    write_config(&cfg, "c", &src_dsn, &slot, "t1", "a");
+    let args = ["--gate-ttl", "5", "--config", cfg.to_str().unwrap()];
+    let mut active = Ha::start(&dsn, dir.path(), "active", &args);
+    wait_for_server_gate(&b, active.child.id()).await;
+    wait_pipeline(&active, "c").await;
+    let mut standby = Ha::start(&dsn, dir.path(), "standby", &args);
+    standby.wait_for_api().await;
+
+    let (code, body) = send(
+        http()
+            .patch(format!("{}/pipelines/c", active.api))
+            .json(&serde_json::json!({"spec": {"batch": {"max_events": 77}}})),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}\n{}", active.log());
+
+    signal(&active.child, "-KILL");
+    wait_exit(&mut active.child);
+    wait_for_server_gate(&b, standby.child.id()).await;
+    let got = wait_pipeline(&standby, "c").await;
+    assert_eq!(got["spec"]["spec"]["batch"]["max_events"], 77, "{got}");
+    assert!(got.get("hold").is_none(), "{got}");
+
+    stop_server(&mut standby);
+    drop(b);
+    db.drop_db().await;
+    // The slot outlives the servers: wait for the killed server's
+    // replication connection to go, then drop it.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while src_db
+        .admin
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot])
+        .await
+        .is_err()
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     src_db.drop_db().await;
 }

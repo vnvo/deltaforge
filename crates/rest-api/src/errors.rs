@@ -36,6 +36,13 @@ pub enum PipelineAPIError {
     /// The change applies to a pipeline from the config file and cannot be
     /// saved in this mode (maps to 409 `config_managed`).
     ConfigManaged(String),
+    /// A config pipeline and its saved overlay do not fit together (maps to
+    /// 409 with `code`: `config_drift`, `config_overlay_invalid`,
+    /// `config_name_conflict`, `overlay_unrepresentable`).
+    ConfigOverlay {
+        code: &'static str,
+        message: String,
+    },
     Failed(anyhow::Error),
 }
 
@@ -89,6 +96,9 @@ impl std::fmt::Display for PipelineAPIError {
                 fields.join(", ")
             ),
             PipelineAPIError::ConfigManaged(msg) => write!(f, "{msg}"),
+            PipelineAPIError::ConfigOverlay { message, .. } => {
+                write!(f, "{message}")
+            }
             PipelineAPIError::Failed(e) => std::fmt::Display::fmt(e, f),
         }
     }
@@ -142,6 +152,9 @@ pub fn pipeline_error(err: PipelineAPIError) -> (StatusCode, Json<ApiError>) {
         PipelineAPIError::ConfigManaged(_) => {
             (StatusCode::CONFLICT, "config_managed")
         }
+        PipelineAPIError::ConfigOverlay { code, .. } => {
+            (StatusCode::CONFLICT, *code)
+        }
         PipelineAPIError::Failed(_) => {
             (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
         }
@@ -159,6 +172,17 @@ pub fn pipeline_error(err: PipelineAPIError) -> (StatusCode, Json<ApiError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_overlay_error_is_a_409_with_its_own_code() {
+        let (status, body) = pipeline_error(PipelineAPIError::ConfigOverlay {
+            code: "config_drift",
+            message: "reset or rebase".into(),
+        });
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.0.code, "config_drift");
+        assert_eq!(body.0.message, "reset or rebase");
+    }
 
     #[test]
     fn lineage_not_established_is_a_typed_retryable_503() {

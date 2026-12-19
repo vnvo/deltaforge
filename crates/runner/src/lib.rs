@@ -1,3 +1,4 @@
+pub mod config_overlay;
 pub mod coordinator;
 pub mod destination_ownership;
 pub mod dlq;

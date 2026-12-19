@@ -98,7 +98,7 @@ A [standby server](deployment-support.md#standby-servers-ha) (`--standby`) that 
 {"status": "standby", "holder": {"host": "deltaforge-0", "pid": 1, "epoch": 4, "since_ms": 1797536624371}}
 ```
 
-<a id="ha-mode"></a>With `--standby`, the API creates, changes, deletes, pauses, resumes and stops the pipelines that it saves, so a takeover keeps the change (see [saved pipelines](#saved-pipelines)). A patch or delete of a pipeline from the config file returns `409` with the code `config_managed`: change the config file of every server instead. Pause, resume and stop of such a pipeline are allowed, because the store keeps its run state.
+<a id="ha-mode"></a>With `--standby`, the API creates, changes, deletes, pauses, resumes and stops pipelines as with one server. The state store saves each change, so a takeover keeps it (see [saved pipelines](#saved-pipelines)).
 
 **Response:** `503 Service Unavailable`
 ```json
@@ -208,8 +208,19 @@ The server saves each pipeline that the API creates or changes in the state stor
 
 - A change is saved before it is applied. If the state store cannot save it, the call fails and nothing changes.
 - A saved pipeline that cannot start (for example, a secret that does not resolve) stays stopped. Its `restore_error` field says why. Resume it after the cause is fixed, or delete it.
-- A start stops with the error `config_name_conflict` when the config file has the name of a pipeline that the API saved. Remove that name from the config file (the saved pipeline then starts), or start without it and delete the saved pipeline.
-- A patch of a pipeline from the config file applies until the next start, which uses the config file again. With `--standby` it is refused (see [HA mode](#ha-mode)).
+- A pipeline from the config file cannot be deleted through the API (`409 config_managed`): the next start would bring it back. Remove it from the config file.
+
+<a id="overlays"></a>**Patches of a config file pipeline (overlays).** A patch of a pipeline from the config file is saved as an overlay: the difference from the config file spec to the patched spec. The config file's own values (and its inline secrets) do not go to the state store. At each start the server applies the overlay to the config file spec. `GET /pipelines/{name}` shows the overlay as `overlay.fields` (the fields it sets, never the values), `overlay.base_digest` (the config file spec it was made on) and `overlay.file_digest` (the config file spec of this server). A patch back to the config file values removes the overlay. A change that a patch cannot express on the config file spec (a list that gets shorter) returns `409 overlay_unrepresentable`: change the config file instead.
+
+<a id="holds"></a>**Held pipelines.** In these cases a pipeline from the config file does not start. It is registered stopped with a `hold` (`code`, `message`), and `/ready` returns `503` until an operator acts. Resume, pause and patch return `409` with the hold code. The other pipelines start normally.
+
+| `hold.code` | Cause | Action |
+|---|---|---|
+| `config_drift` | The config file spec changed under an overlay (`base_digest` is not `file_digest`). Secret values are not part of the digest, so a rotated password is not a change. | `POST /pipelines/{name}/rebase` applies the overlay to the new config file spec. `POST /pipelines/{name}/reset` removes the overlay. |
+| `config_overlay_invalid` | The overlay does not apply to the config file spec. | `POST /pipelines/{name}/reset`. |
+| `config_name_conflict` | The config file has the name of a pipeline that the API saved. Neither starts. | `POST /pipelines/{name}/reset` deletes the saved API pipeline and runs the config file spec. To keep the saved one, remove the name from the config file and restart. |
+
+`reset` and `rebase` save the change first, then run the result in the saved run state (a paused pipeline stays paused). Both run the retained-state check of a patch first: a spec that the retained state does not accept returns `409` (for example `RETAINED_STATE_INCOMPATIBLE`) and nothing changes. `reset` of a pipeline with no overlay and no hold changes nothing. Both return `409` for a pipeline that the API made, and `rebase` returns `409` when there is no overlay.
 
 **Secrets in a saved spec.** The state store does not keep a secret in clear text by default. A create or patch whose spec holds a secret inline (a password in a DSN or URI, `password`, `token`, an inline Kafka `sasl.password`, an S3 key) returns `400` with the code `INLINE_SECRET`. The message names each field and how to override. Give those fields as [secret references](secrets.md) instead, or add `?unsafe_store_secrets=true` to the request to save them in clear text in the state store. Each such call logs a warning with the field names (never the values), the saved record lists the fields, and the gauge `deltaforge_pipelines_with_stored_secrets` counts these pipelines. The API answers still redact the values.
 
@@ -312,7 +323,8 @@ throughput settings before resuming after a planned stop.
 - `404 Not Found` - Pipeline doesn't exist
 - `400 Bad Request` - Invalid field value or name mismatch in patch
 - `400 Bad Request` with code `INLINE_SECRET` - The merged spec holds a secret inline
-- `409 Conflict` with code `config_managed` - With `--standby`, the pipeline comes from the config file
+- `409 Conflict` with code `overlay_unrepresentable` - The pipeline comes from the config file, and the change cannot be saved as an [overlay](#overlays)
+- `409 Conflict` with the hold code - The pipeline is [held](#holds)
 
 ### Pause Pipeline
 
