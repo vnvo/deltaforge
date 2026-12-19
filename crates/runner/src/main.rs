@@ -889,7 +889,6 @@ async fn serve(
         .await
         .context("build pipeline manager")?,
     );
-    manager.set_ha_mode(args.standby);
     *manager_slot = Some(manager.clone());
     // The recovery admin listener: loopback only, a token always.
     let admin = match &args.admin_token_file {

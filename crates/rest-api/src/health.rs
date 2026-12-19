@@ -46,7 +46,8 @@ async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
     // operator has seen it, not that it is safe; while a recovery is pending;
     // and while it is `starting` (its capture boundary is not yet published,
     // so changes committed now may not be captured). Paused and stopped
-    // pipelines are operator intent and do not hold readiness back.
+    // pipelines are operator intent and do not hold readiness back. A held
+    // pipeline (config drift, a name conflict) is not: an operator must act.
     let pipelines = st.controller.list().await;
     let failed: Vec<_> = pipelines
         .iter()
@@ -65,6 +66,7 @@ async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
                 || p.status == "starting"
                 || p.incidents.as_ref().is_some_and(|i| i.blocks_readiness())
                 || p.recovery.is_some()
+                || p.hold.is_some()
         })
         .map(|p| {
             let i = p.incidents.clone().unwrap_or_default();
@@ -82,6 +84,7 @@ async fn readyz(State(st): State<AppState>) -> impl IntoResponse {
                 })).collect::<Vec<_>>(),
                 "overflow_blocking": i.overflow_blocking,
                 "recovery": p.recovery,
+                "hold": p.hold,
             })
         })
         .collect();

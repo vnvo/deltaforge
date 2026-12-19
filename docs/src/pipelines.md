@@ -20,7 +20,7 @@ The REST API addresses pipelines by `metadata.name` and returns `PipeInfo` recor
 
 Pausing halts both source ingestion and the coordinator. Resuming re-enables both ends so buffered events can drain cleanly.
 
-The state store saves the pipelines that the API creates or changes, and the run state of every pipeline, so a restart or a takeover starts them in the same state. A spec with a secret inline is refused unless the request accepts clear text (see [saved pipelines](apireference.md#saved-pipelines)).
+The state store saves the pipelines that the API creates or changes, and the run state of every pipeline, so a restart or a takeover starts them in the same state. A patch of a pipeline from the config file is saved as an [overlay](apireference.md#overlays) on the config file spec. A spec with a secret inline is refused unless the request accepts clear text (see [saved pipelines](apireference.md#saved-pipelines)).
 
 ## Processors
 

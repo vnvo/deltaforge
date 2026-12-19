@@ -49,6 +49,32 @@ pub struct PipeInfo {
     /// stays stopped until it is resumed or deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
+    /// The saved API patch of a config-file pipeline, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<PipelineOverlay>,
+    /// Why the pipeline is held stopped until an operator acts
+    /// (`config_drift`, `config_overlay_invalid`, `config_name_conflict`).
+    /// A held pipeline keeps `/ready` at 503.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<PipelineHold>,
+}
+
+/// The saved API patch (overlay) of a config-file pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineOverlay {
+    /// The spec fields the overlay sets (paths, never values).
+    pub fields: Vec<String>,
+    /// The digest of the config file spec the overlay was made on.
+    pub base_digest: String,
+    /// The digest of the config file spec this server loaded.
+    pub file_digest: String,
+}
+
+/// A pipeline held stopped until an operator acts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineHold {
+    pub code: String,
+    pub message: String,
 }
 
 /// Options of a pipeline create or patch, from the query string.
@@ -163,6 +189,22 @@ pub trait PipelineController: Send + Sync {
 
     /// Delete a pipeline permanently.
     async fn delete(&self, name: &str) -> Result<(), PipelineAPIError>;
+
+    /// Remove the saved overlay of a config-file pipeline (or, on a name
+    /// conflict, the saved API pipeline): it runs the config file spec.
+    async fn reset(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        Err(PipelineAPIError::Conflict(format!(
+            "pipeline '{name}': reset is not supported by this controller"
+        )))
+    }
+
+    /// Apply the saved overlay of a config-file pipeline on the config
+    /// file spec that this server loaded.
+    async fn rebase(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        Err(PipelineAPIError::Conflict(format!(
+            "pipeline '{name}': rebase is not supported by this controller"
+        )))
+    }
 
     // ── Incident endpoints ─────────────────────────────────────────────
 
@@ -407,6 +449,8 @@ pub fn router(state: AppState) -> Router {
         .route("/pipelines/{name}/pause", post(pause_pipeline))
         .route("/pipelines/{name}/resume", post(resume_pipeline))
         .route("/pipelines/{name}/stop", post(stop_pipeline))
+        .route("/pipelines/{name}/reset", post(reset_pipeline))
+        .route("/pipelines/{name}/rebase", post(rebase_pipeline))
         // DLQ endpoints
         .route(
             "/pipelines/{name}/journal/dlq",
@@ -546,6 +590,28 @@ async fn stop_pipeline(
 ) -> ApiResult<PipeInfo> {
     st.controller
         .stop(&name)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn reset_pipeline(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<PipeInfo> {
+    st.controller
+        .reset(&name)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn rebase_pipeline(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<PipeInfo> {
+    st.controller
+        .rebase(&name)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -898,6 +964,8 @@ mod tests {
             incidents: None,
             recovery: None,
             restore_error: None,
+            overlay: None,
+            hold: None,
         }
     }
 

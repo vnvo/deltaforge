@@ -5,8 +5,9 @@
 //! pipeline name:
 //!
 //! - an `api` record holds the spec the API accepted and its run state;
-//! - a `config` record holds only the run state of a pipeline from the
-//!   config file (the file holds its spec).
+//! - a `config` record holds the run state of a pipeline from the config
+//!   file and, when the API patched it, its overlay
+//!   ([`crate::config_overlay`]); the file holds the spec.
 //!
 //! Every write goes through the state backend, which the store gate fences
 //! on the holder's epoch: a server that lost the gate cannot write here.
@@ -14,7 +15,9 @@
 use anyhow::{Context, Result, bail};
 use deltaforge_config::PipelineSpec;
 use rest_api::PipelineAPIError;
-use rest_api::pipelines::{PipeInfo, SaveOptions};
+use rest_api::pipelines::{
+    PipeInfo, PipelineHold, PipelineOverlay, SaveOptions,
+};
 use serde::{Deserialize, Serialize};
 use storage::ArcStorageBackend;
 
@@ -31,7 +34,8 @@ pub const RECORD_VERSION: u32 = 1;
 pub enum Origin {
     /// Made through the API: the record holds the spec.
     Api,
-    /// From the config file: the record holds only the run state.
+    /// From the config file: the record holds the run state and an
+    /// optional overlay.
     Config,
 }
 
@@ -61,6 +65,19 @@ pub struct PipelineRecord {
     /// (`?unsafe_store_secrets=true`); paths, never values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inline_secrets: Vec<String>,
+    /// The saved API patch of a `config` pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Overlay>,
+}
+
+/// The saved API patch of a config-file pipeline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overlay {
+    /// One patch in the PATCH merge dialect, from the file spec to the
+    /// effective spec.
+    pub patch: serde_json::Value,
+    /// [`crate::config_overlay::digest`] of the file spec it was made on.
+    pub base: String,
 }
 
 impl PipelineRecord {
@@ -76,6 +93,7 @@ impl PipelineRecord {
             revision: 0,
             updated_at_ms: 0,
             inline_secrets,
+            overlay: None,
         }
     }
 
@@ -90,6 +108,7 @@ impl PipelineRecord {
             revision: 0,
             updated_at_ms: 0,
             inline_secrets: Vec::new(),
+            overlay: None,
         }
     }
 }
@@ -140,6 +159,9 @@ fn decode(key: &str, bytes: &[u8]) -> Result<PipelineRecord> {
                 "the saved pipeline record '{key}' is from the config file but has a spec"
             )
         }
+        (Origin::Api, Some(_)) if rec.overlay.is_some() => bail!(
+            "the saved pipeline record '{key}' is from the API but has an overlay"
+        ),
         _ => Ok(rec),
     }
 }
@@ -229,6 +251,19 @@ pub struct Restore {
     pub spec: PipelineSpec,
     pub origin: Origin,
     pub state: RunState,
+    /// Registered stopped, not started, until an operator acts.
+    pub hold: Option<PipelineHold>,
+}
+
+fn hold(code: &str, message: String) -> PipelineHold {
+    PipelineHold {
+        code: code.to_string(),
+        message,
+    }
+}
+
+fn overlay_error(code: &'static str, message: String) -> PipelineAPIError {
+    PipelineAPIError::ConfigOverlay { code, message }
 }
 
 fn save_failed(e: anyhow::Error) -> PipelineAPIError {
@@ -243,36 +278,55 @@ impl PipelineManager {
     }
 
     fn origin_of(&self, name: &str) -> Origin {
-        if self.config_names.read().contains(name) {
+        if self.config_specs.read().contains_key(name) {
             Origin::Config
         } else {
             Origin::Api
         }
     }
 
-    /// Turn HA mode on (`--standby`).
-    pub fn set_ha_mode(&self, on: bool) {
-        self.ha_mode.store(on, std::sync::atomic::Ordering::SeqCst);
+    fn config_spec(&self, name: &str) -> Option<PipelineSpec> {
+        self.config_specs.read().get(name).cloned()
     }
 
-    /// In HA mode, refuse a patch or delete of a config-file pipeline: the
-    /// store does not keep it, so a takeover would undo it.
-    pub(crate) fn refuse_config_change_in_ha_mode(
+    /// Refuse a delete of a config-file pipeline: the file would bring it
+    /// back at the next start.
+    pub(crate) fn refuse_config_delete(
         &self,
         name: &str,
-        what: &str,
     ) -> Result<(), PipelineAPIError> {
-        if self.ha_mode.load(std::sync::atomic::Ordering::SeqCst)
-            && self.origin_of(name) == Origin::Config
-        {
+        if self.origin_of(name) == Origin::Config {
             return Err(PipelineAPIError::ConfigManaged(format!(
-                "pipeline '{name}' comes from the config file, and in HA mode \
-                 (--standby) it cannot be {what} through the API: a takeover \
-                 would undo it. Change the config file of every server \
-                 instead"
+                "pipeline '{name}' comes from the config file and cannot be \
+                 deleted through the API: the next start would bring it back. \
+                 Remove it from the config file instead"
             )));
         }
         Ok(())
+    }
+
+    /// Refuse a lifecycle change of a held pipeline: only `reset` (and
+    /// `rebase` for a drift) releases it.
+    pub(crate) fn refuse_held(
+        &self,
+        name: &str,
+    ) -> Result<(), PipelineAPIError> {
+        let Some(h) = self.holds.read().get(name).cloned() else {
+            return Ok(());
+        };
+        let code = match h.code.as_str() {
+            "config_drift" => "config_drift",
+            "config_overlay_invalid" => "config_overlay_invalid",
+            _ => "config_name_conflict",
+        };
+        Err(overlay_error(
+            code,
+            format!(
+                "pipeline '{name}' is held ({}): {} Use POST \
+                 /pipelines/{name}/reset or /rebase first",
+                h.code, h.message
+            ),
+        ))
     }
 
     pub(crate) fn require_registered(
@@ -344,20 +398,15 @@ impl PipelineManager {
         }
     }
 
-    /// `PATCH`: save the merged spec of an API pipeline before it restarts.
-    /// A config pipeline's patch is not saved: its spec is the config file.
+    /// `PATCH`: save the merged spec of an API pipeline, or the overlay of
+    /// a config pipeline, before it restarts.
     pub(crate) async fn save_patched(
         &self,
         spec: &PipelineSpec,
         opts: SaveOptions,
     ) -> Result<(), PipelineAPIError> {
-        if self.origin_of(&spec.metadata.name) == Origin::Config {
-            tracing::warn!(
-                pipeline = %spec.metadata.name,
-                "a patch of a pipeline from the config file is not saved: the \
-                 next server start uses the config file"
-            );
-            return Ok(());
+        if let Some(file) = self.config_spec(&spec.metadata.name) {
+            return self.save_overlay(&file, spec, opts).await;
         }
         let store = self.pipeline_store();
         if store
@@ -377,6 +426,80 @@ impl PipelineManager {
             .map_err(save_failed)?;
         self.refresh_stored_secrets_gauge().await;
         Ok(())
+    }
+
+    /// Save the overlay that turns the config file spec `file` into
+    /// `effective`. Only the overlay is checked for inline secrets: the
+    /// file's own values never go to the store.
+    async fn save_overlay(
+        &self,
+        file: &PipelineSpec,
+        effective: &PipelineSpec,
+        opts: SaveOptions,
+    ) -> Result<(), PipelineAPIError> {
+        let name = &effective.metadata.name;
+        let patch = crate::config_overlay::overlay_for(file, effective)
+            .map_err(|m| {
+                overlay_error(
+                    "overlay_unrepresentable",
+                    format!("pipeline '{name}': {m}"),
+                )
+            })?;
+        let secrets = patch
+            .as_ref()
+            .map(deltaforge_config::inline_secret_fields_in)
+            .unwrap_or_default();
+        if !secrets.is_empty() {
+            if !opts.unsafe_store_secrets {
+                return Err(PipelineAPIError::InlineSecret { fields: secrets });
+            }
+            tracing::warn!(
+                pipeline = %name, fields = %secrets.join(", "),
+                "saving inline secrets of an overlay in clear text in the \
+                 state store (unsafe_store_secrets=true)"
+            );
+        }
+        let store = self.pipeline_store();
+        let mut rec = store
+            .get(name)
+            .await
+            .map_err(save_failed)?
+            .unwrap_or_else(|| PipelineRecord::config(name, RunState::Running));
+        rec.state = RunState::Running;
+        rec.inline_secrets = secrets;
+        rec.overlay = patch.map(|patch| Overlay {
+            patch,
+            base: crate::config_overlay::digest(file),
+        });
+        let rec = store.put(rec).await.map_err(save_failed)?;
+        self.note_overlay(name, file, rec.overlay.as_ref());
+        self.refresh_stored_secrets_gauge().await;
+        Ok(())
+    }
+
+    /// Keep the overlay view of `GET /pipelines` current.
+    fn note_overlay(
+        &self,
+        name: &str,
+        file: &PipelineSpec,
+        overlay: Option<&Overlay>,
+    ) {
+        let mut overlays = self.overlays.write();
+        match overlay {
+            Some(o) => {
+                overlays.insert(
+                    name.to_string(),
+                    PipelineOverlay {
+                        fields: crate::config_overlay::fields(&o.patch),
+                        base_digest: o.base.clone(),
+                        file_digest: crate::config_overlay::digest(file),
+                    },
+                );
+            }
+            None => {
+                overlays.remove(name);
+            }
+        }
     }
 
     /// Save the run state an operator set, before it is applied.
@@ -427,42 +550,35 @@ impl PipelineManager {
     }
 
     /// The pipelines a server start brings up, in order: the config file's
-    /// (in the run state saved for them), then the saved API pipelines.
+    /// (in their saved run state, with their overlay), then the saved API
+    /// pipelines.
     ///
-    /// Fails when the config file has the name of a saved API pipeline:
-    /// remove the name from the file (the saved pipeline then starts), or
-    /// delete the saved pipeline. A saved state of a name no longer in the
+    /// A config pipeline is held (registered stopped, not started) when:
+    /// - the file changed under its overlay (`config_drift`);
+    /// - its overlay does not apply to the file (`config_overlay_invalid`);
+    /// - a saved API pipeline has its name (`config_name_conflict`).
+    ///
+    /// The other pipelines start. A saved state of a name no longer in the
     /// config file is removed.
     pub async fn startup_plan(
         &self,
         config: Vec<PipelineSpec>,
     ) -> Result<Vec<Restore>> {
+        use crate::config_overlay::{apply, digest};
         let store = self.pipeline_store();
         let records = store.load_all().await?;
-        let names: std::collections::HashSet<String> =
-            config.iter().map(|s| s.metadata.name.clone()).collect();
-        *self.config_names.write() = names.clone();
-
-        let conflicts: Vec<&str> = records
+        *self.config_specs.write() = config
             .iter()
-            .filter(|r| r.origin == Origin::Api && names.contains(&r.name))
-            .map(|r| r.name.as_str())
+            .map(|s| (s.metadata.name.clone(), s.clone()))
             .collect();
-        if !conflicts.is_empty() {
-            bail!(
-                "config_name_conflict: the config file has the names of \
-                 pipelines saved through the API: {}. Remove these names \
-                 from the config file (the saved pipelines then start), or \
-                 start without them and delete the saved pipelines",
-                conflicts.join(", ")
-            );
-        }
-        let mut states = std::collections::HashMap::new();
-        let mut plan = Vec::new();
+        let in_config = |n: &str| config.iter().any(|s| s.metadata.name == n);
+
+        let mut config_recs = std::collections::HashMap::new();
+        let mut conflicts = std::collections::HashSet::new();
         let mut saved = Vec::new();
         for rec in records {
             match rec.origin {
-                Origin::Config if !names.contains(&rec.name) => {
+                Origin::Config if !in_config(&rec.name) => {
                     tracing::info!(
                         pipeline = %rec.name,
                         "removing the saved state of a pipeline that is no \
@@ -471,7 +587,10 @@ impl PipelineManager {
                     store.remove(&rec.name).await?;
                 }
                 Origin::Config => {
-                    states.insert(rec.name.clone(), rec.state);
+                    config_recs.insert(rec.name.clone(), rec);
+                }
+                Origin::Api if in_config(&rec.name) => {
+                    conflicts.insert(rec.name.clone());
                 }
                 Origin::Api => saved.push(Restore {
                     spec: rec
@@ -479,19 +598,77 @@ impl PipelineManager {
                         .expect("decode checks an API record has a spec"),
                     origin: Origin::Api,
                     state: rec.state,
+                    hold: None,
                 }),
             }
         }
-        for spec in config {
-            let state = states
-                .get(&spec.metadata.name)
-                .copied()
-                .unwrap_or(RunState::Running);
-            plan.push(Restore {
-                spec,
+
+        let mut plan = Vec::new();
+        for file in config {
+            let name = file.metadata.name.clone();
+            let rec = config_recs.get(&name);
+            let state = rec.map_or(RunState::Running, |r| r.state);
+            let held = |code: &str, message: String| Restore {
+                spec: file.clone(),
                 origin: Origin::Config,
                 state,
-            });
+                hold: Some(hold(code, message)),
+            };
+            if conflicts.contains(&name) {
+                plan.push(held(
+                    "config_name_conflict",
+                    format!(
+                        "the config file and a pipeline saved through the \
+                         API both have the name '{name}', so neither starts. \
+                         Reset it to run the config file spec (this deletes \
+                         the saved API pipeline), or remove the name from \
+                         the config file and restart to keep the saved one."
+                    ),
+                ));
+                continue;
+            }
+            let overlay = rec.and_then(|r| r.overlay.as_ref());
+            self.note_overlay(&name, &file, overlay);
+            let Some(o) = overlay else {
+                plan.push(Restore {
+                    spec: file,
+                    origin: Origin::Config,
+                    state,
+                    hold: None,
+                });
+                continue;
+            };
+            let file_digest = digest(&file);
+            if file_digest != o.base {
+                plan.push(held(
+                    "config_drift",
+                    format!(
+                        "the config file spec changed under the saved API \
+                         patch of '{name}' (overlay made on {}, file is now \
+                         {file_digest}). Reset it to run the new file spec, \
+                         or rebase it to apply the saved patch on the new \
+                         file spec.",
+                        o.base
+                    ),
+                ));
+                continue;
+            }
+            match apply(&file, &o.patch) {
+                Ok(spec) => plan.push(Restore {
+                    spec,
+                    origin: Origin::Config,
+                    state,
+                    hold: None,
+                }),
+                Err(e) => plan.push(held(
+                    "config_overlay_invalid",
+                    format!(
+                        "the saved API patch of '{name}' does not apply to \
+                         the config file spec: {e}. Reset it to run the file \
+                         spec."
+                    ),
+                )),
+            }
         }
         plan.extend(saved);
         self.refresh_stored_secrets_gauge().await;
@@ -508,6 +685,15 @@ impl PipelineManager {
     ) -> Result<PipeInfo, PipelineAPIError> {
         let _lifecycle = self.lifecycle.lock().await;
         let name = r.spec.metadata.name.clone();
+        if let Some(h) = r.hold {
+            tracing::error!(
+                pipeline = %name, code = %h.code, reason = %h.message,
+                "a pipeline from the config file is held: it does not start \
+                 until it is reset or rebased"
+            );
+            self.holds.write().insert(name.clone(), h);
+            return Ok(self.held_runtime(name, r.spec));
+        }
         let started = match r.state {
             RunState::Running => {
                 self.start_pipeline_locked_in(r.spec.clone(), false).await
@@ -515,16 +701,9 @@ impl PipelineManager {
             RunState::Paused => {
                 self.start_pipeline_locked_in(r.spec.clone(), true).await
             }
-            RunState::Stopped => Ok(self.register(
-                name.clone(),
-                PipelineRuntime::held(
-                    r.spec.clone(),
-                    crate::incidents::IncidentStore::new(
-                        self.backend.clone(),
-                        &name,
-                    ),
-                ),
-            )),
+            RunState::Stopped => {
+                Ok(self.held_runtime(name.clone(), r.spec.clone()))
+            }
         };
         match (started, r.origin) {
             (Ok(info), _) => Ok(info),
@@ -537,18 +716,200 @@ impl PipelineManager {
                      it is resumed or deleted"
                 );
                 self.restore_errors.write().insert(name.clone(), why);
-                Ok(self.register(
-                    name.clone(),
-                    PipelineRuntime::held(
-                        r.spec,
-                        crate::incidents::IncidentStore::new(
-                            self.backend.clone(),
-                            &name,
-                        ),
-                    ),
-                ))
+                Ok(self.held_runtime(name, r.spec))
             }
         }
+    }
+
+    /// Register `spec` stopped, without tasks.
+    fn held_runtime(&self, name: String, spec: PipelineSpec) -> PipeInfo {
+        let incidents =
+            crate::incidents::IncidentStore::new(self.backend.clone(), &name);
+        self.register(name, PipelineRuntime::held(spec, incidents))
+    }
+
+    /// Stop `name` and bring `spec` up in `state` (stopped = registered
+    /// without tasks). Clears its hold and restore error.
+    async fn restart_in(
+        &self,
+        name: &str,
+        spec: PipelineSpec,
+        state: RunState,
+    ) -> Result<PipeInfo, PipelineAPIError> {
+        self.stop_pipeline_locked(name).await?;
+        self.holds.write().remove(name);
+        self.restore_errors.write().remove(name);
+        let started = match state {
+            RunState::Running => {
+                self.start_pipeline_locked_in(spec.clone(), false).await
+            }
+            RunState::Paused => {
+                self.start_pipeline_locked_in(spec.clone(), true).await
+            }
+            RunState::Stopped => {
+                return Ok(self.held_runtime(name.to_string(), spec));
+            }
+        };
+        if let Err(e) = &started {
+            // Keep it visible and resumable: registered stopped, with why.
+            self.restore_errors
+                .write()
+                .insert(name.to_string(), e.to_string());
+            if !self.pipelines.read().contains_key(name) {
+                self.held_runtime(name.to_string(), spec);
+            }
+        }
+        started
+    }
+
+    /// The binding check of a PATCH, for a spec that replaces the
+    /// registered one: before anything is saved or stopped.
+    async fn check_replacement(
+        &self,
+        name: &str,
+        new: &PipelineSpec,
+    ) -> Result<(), PipelineAPIError> {
+        let current =
+            self.pipelines
+                .read()
+                .get(name)
+                .map(|r| r.spec.clone())
+                .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
+        crate::state_binding::check_patch(&self.backend, &current, new)
+            .await
+            .map_err(crate::pipeline_manager::binding_api_error)
+    }
+
+    fn config_only(
+        &self,
+        name: &str,
+    ) -> Result<PipelineSpec, PipelineAPIError> {
+        self.require_registered(name)?;
+        self.config_spec(name).ok_or_else(|| {
+            PipelineAPIError::Conflict(format!(
+                "pipeline '{name}' was made through the API, not from the \
+                 config file: it has no overlay"
+            ))
+        })
+    }
+
+    /// `POST /pipelines/{name}/reset`: remove the overlay (or, on a name
+    /// conflict, the saved API pipeline) and run the config file spec in
+    /// the saved run state. The record is written before the restart.
+    pub(crate) async fn reset_overlay(
+        &self,
+        name: &str,
+    ) -> Result<PipeInfo, PipelineAPIError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.refuse_while_recovering(name).await?;
+        let file = self.config_only(name)?;
+        let held = self.holds.read().contains_key(name);
+        if held || self.overlays.read().contains_key(name) {
+            self.check_replacement(name, &file).await?;
+        }
+        let store = self.pipeline_store();
+        let state = match store.get(name).await.map_err(save_failed)? {
+            Some(rec) if rec.origin == Origin::Api => {
+                tracing::warn!(
+                    pipeline = %name,
+                    "reset: deleting the saved API pipeline that has the name \
+                     of a config file pipeline"
+                );
+                store.remove(name).await.map_err(save_failed)?;
+                RunState::Running
+            }
+            Some(mut rec) if rec.overlay.is_some() || held => {
+                rec.overlay = None;
+                rec.inline_secrets.clear();
+                let state = rec.state;
+                store.put(rec).await.map_err(save_failed)?;
+                state
+            }
+            Some(_) | None if !held => {
+                return self
+                    .pipelines
+                    .read()
+                    .get(name)
+                    .map(|r| r.info())
+                    .ok_or_else(|| PipelineAPIError::NotFound(name.into()));
+            }
+            Some(rec) => rec.state,
+            None => RunState::Running,
+        };
+        self.note_overlay(name, &file, None);
+        self.refresh_stored_secrets_gauge().await;
+        self.restart_in(name, file, state).await
+    }
+
+    /// `POST /pipelines/{name}/rebase`: apply the saved overlay on the
+    /// config file spec this server loaded, save it with the new base, and
+    /// run the result in the saved run state.
+    pub(crate) async fn rebase_overlay(
+        &self,
+        name: &str,
+    ) -> Result<PipeInfo, PipelineAPIError> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.refuse_while_recovering(name).await?;
+        let file = self.config_only(name)?;
+        let store = self.pipeline_store();
+        let mut rec = match store.get(name).await.map_err(save_failed)? {
+            Some(rec)
+                if rec.origin == Origin::Config && rec.overlay.is_some() =>
+            {
+                rec
+            }
+            Some(rec) if rec.origin == Origin::Api => {
+                return Err(overlay_error(
+                    "config_name_conflict",
+                    format!(
+                        "pipeline '{name}' has a name conflict, not an \
+                         overlay: reset it, or remove the name from the \
+                         config file"
+                    ),
+                ));
+            }
+            _ => {
+                return Err(PipelineAPIError::Conflict(format!(
+                    "pipeline '{name}' has no saved overlay to rebase"
+                )));
+            }
+        };
+        let overlay = rec.overlay.clone().expect("matched above");
+        let effective = crate::config_overlay::apply(&file, &overlay.patch)
+            .map_err(|e| {
+                overlay_error(
+                    "config_overlay_invalid",
+                    format!(
+                        "the saved API patch of '{name}' does not apply to \
+                         the config file spec: {e}. Reset it instead"
+                    ),
+                )
+            })?;
+        effective
+            .spec
+            .metrics
+            .per_table
+            .validate()
+            .map_err(PipelineAPIError::BadRequest)?;
+        crate::pipeline_metrics::check(&effective)
+            .map_err(PipelineAPIError::BadRequest)?;
+        self.check_replacement(name, &effective).await?;
+        rec.overlay = Some(Overlay {
+            patch: overlay.patch,
+            base: crate::config_overlay::digest(&file),
+        });
+        let state = rec.state;
+        let rec = store.put(rec).await.map_err(save_failed)?;
+        self.note_overlay(name, &file, rec.overlay.as_ref());
+        self.restart_in(name, effective, state).await
+    }
+
+    pub(crate) fn hold_of(&self, name: &str) -> Option<PipelineHold> {
+        self.holds.read().get(name).cloned()
+    }
+
+    pub(crate) fn overlay_of(&self, name: &str) -> Option<PipelineOverlay> {
+        self.overlays.read().get(name).cloned()
     }
 
     /// The restore error of `name`, if its saved definition did not start.
@@ -679,7 +1040,7 @@ spec:
     // ── The manager saves what the API changes ─────────────────────────────
 
     use crate::pipeline_manager::tests::{
-        bare_runtime, failing_spec, sample_spec,
+        bare_runtime, failing_spec, sample_spec, spec_dead,
     };
     use rest_api::PipelineController;
 
@@ -799,18 +1160,251 @@ spec:
         );
     }
 
+    /// Bring up a whole startup plan, as the server start does.
+    async fn boot(
+        m: &crate::pipeline_manager::PipelineManager,
+        config: Vec<PipelineSpec>,
+    ) -> Vec<Restore> {
+        let plan = m.startup_plan(config).await.unwrap();
+        for r in plan.clone() {
+            m.restore(r).await.expect("restore");
+        }
+        plan
+    }
+
+    fn batch_patch(n: u64) -> serde_json::Value {
+        serde_json::json!({"spec": {"batch": {"max_events": n}}})
+    }
+
+    fn max_events(
+        m: &crate::pipeline_manager::PipelineManager,
+        n: &str,
+    ) -> Option<usize> {
+        m.get_pipeline(n)
+            .and_then(|s| s.spec.spec.batch.as_ref().and_then(|b| b.max_events))
+    }
+
+    fn hold_code(
+        m: &crate::pipeline_manager::PipelineManager,
+        name: &str,
+    ) -> Option<String> {
+        m.hold_of(name).map(|h| h.code)
+    }
+
+    /// A new manager on the same store: a restart or a takeover.
+    fn restart(
+        m: &crate::pipeline_manager::PipelineManager,
+    ) -> crate::pipeline_manager::PipelineManager {
+        let mut n = crate::pipeline_manager::PipelineManager::for_testing();
+        n.backend = m.backend.clone();
+        n
+    }
+
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_config_name_that_is_saved_from_the_api_stops_the_start() {
+    async fn a_config_name_saved_from_the_api_is_held_and_reset_takes_the_file()
+    {
         let (m, s) = manager();
         s.put(PipelineRecord::api(sample_spec("x"), RunState::Running))
             .await
             .unwrap();
-        let err = m.startup_plan(vec![sample_spec("x")]).await.unwrap_err();
-        let text = format!("{err:#}");
+        boot(&m, vec![spec_dead("x")]).await;
+        assert_eq!(hold_code(&m, "x").as_deref(), Some("config_name_conflict"));
+        assert_eq!(m.get("x").await.unwrap().status, "stopped");
+        let Err(PipelineAPIError::ConfigOverlay { code, .. }) =
+            m.resume("x").await
+        else {
+            panic!("a held pipeline must not resume");
+        };
+        assert_eq!(code, "config_name_conflict");
+        assert!(matches!(
+            m.delete("x").await,
+            Err(PipelineAPIError::ConfigManaged(_))
+        ));
+
+        m.reset("x").await.unwrap();
+        assert!(hold_code(&m, "x").is_none());
         assert!(
-            text.contains("config_name_conflict") && text.contains("x"),
-            "{text}"
+            s.get("x").await.unwrap().is_none(),
+            "the API record is gone"
         );
+        assert_ne!(m.get("x").await.unwrap().status, "stopped");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_patch_of_a_config_pipeline_is_saved_as_an_overlay_and_restored()
+    {
+        let (m, s) = manager();
+        boot(&m, vec![spec_dead("c")]).await;
+        m.patch("c", batch_patch(77), SaveOptions::default())
+            .await
+            .unwrap();
+        let rec = s.get("c").await.unwrap().unwrap();
+        assert_eq!(rec.origin, Origin::Config);
+        assert!(rec.spec.is_none(), "only the overlay is saved");
+        let o = rec.overlay.expect("an overlay");
+        assert_eq!(o.patch, batch_patch(77));
+        assert_eq!(o.base, crate::config_overlay::digest(&spec_dead("c")));
+        let shown = m.get("c").await.unwrap().overlay.expect("shown");
+        assert_eq!(shown.fields, ["spec.batch.max_events"]);
+
+        // The next start (same file) runs the patched spec.
+        let n = restart(&m);
+        boot(&n, vec![spec_dead("c")]).await;
+        assert_eq!(max_events(&n, "c"), Some(77));
+        assert!(hold_code(&n, "c").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overlay_with_an_inline_secret_is_refused_unless_allowed() {
+        let (m, s) = manager();
+        boot(&m, vec![spec_dead("c")]).await;
+        let dsn = serde_json::json!({"spec": {"source": {"config": {
+            "dsn": "mysql://root:other@127.0.0.1:59998/db"}}}});
+        let Err(PipelineAPIError::InlineSecret { fields }) =
+            m.patch("c", dsn.clone(), SaveOptions::default()).await
+        else {
+            panic!("an overlay with a password must be refused");
+        };
+        assert_eq!(fields, ["spec.source.config.dsn"]);
+        assert!(s.get("c").await.unwrap().is_none(), "nothing is saved");
+
+        // The file's own DSN password is not an inline secret of the
+        // overlay: a patch of another field is accepted.
+        m.patch("c", batch_patch(5), SaveOptions::default())
+            .await
+            .unwrap();
+        m.patch("c", dsn, allow()).await.unwrap();
+        let rec = s.get("c").await.unwrap().unwrap();
+        assert_eq!(rec.inline_secrets, ["spec.source.config.dsn"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_patch_back_to_the_file_removes_the_overlay() {
+        let (m, s) = manager();
+        let file = spec_dead("c");
+        let before = file.spec.batch.as_ref().and_then(|b| b.max_events);
+        boot(&m, vec![file]).await;
+        m.patch("c", batch_patch(77), SaveOptions::default())
+            .await
+            .unwrap();
+        m.patch(
+            "c",
+            serde_json::json!({"spec": {"batch": {"max_events": before}}}),
+            SaveOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(s.get("c").await.unwrap().unwrap().overlay.is_none());
+        assert!(m.get("c").await.unwrap().overlay.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_change_under_an_overlay_holds_it_until_reset_or_rebase() {
+        let (m, s) = manager();
+        boot(&m, vec![spec_dead("c")]).await;
+        m.patch("c", batch_patch(77), SaveOptions::default())
+            .await
+            .unwrap();
+        m.pause("c").await.unwrap();
+
+        // The file changes a field outside the retained-state binding.
+        let mut file2 = spec_dead("c");
+        file2.metadata.labels.insert("env".into(), "other".into());
+        let n = restart(&m);
+        boot(&n, vec![file2.clone()]).await;
+        assert_eq!(hold_code(&n, "c").as_deref(), Some("config_drift"));
+        let info = n.get("c").await.unwrap();
+        assert_eq!(info.status, "stopped");
+        let shown = info.overlay.expect("the overlay is shown");
+        assert_ne!(shown.base_digest, shown.file_digest);
+        for refused in [
+            n.resume("c").await.map(|_| ()),
+            n.patch("c", batch_patch(1), SaveOptions::default())
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(
+                matches!(&refused, Err(PipelineAPIError::ConfigOverlay { code, .. }) if *code == "config_drift"),
+                "{refused:?}"
+            );
+        }
+
+        // Rebase: the saved patch on the new file, in the saved state.
+        let info = n.rebase("c").await.unwrap();
+        assert_eq!(info.status, "paused");
+        assert!(hold_code(&n, "c").is_none());
+        assert_eq!(max_events(&n, "c"), Some(77));
+        assert_eq!(
+            n.get_pipeline("c").unwrap().spec.metadata.labels["env"],
+            "other"
+        );
+        let o = s.get("c").await.unwrap().unwrap().overlay.unwrap();
+        assert_eq!(o.base, crate::config_overlay::digest(&file2));
+
+        // Another file change, then reset: the file spec, no overlay.
+        let mut file3 = file2.clone();
+        file3.metadata.labels.insert("env".into(), "third".into());
+        let k = restart(&n);
+        boot(&k, vec![file3]).await;
+        assert_eq!(hold_code(&k, "c").as_deref(), Some("config_drift"));
+        let info = k.reset("c").await.unwrap();
+        assert_eq!(info.status, "paused");
+        assert!(hold_code(&k, "c").is_none());
+        assert_eq!(
+            max_events(&k, "c"),
+            spec_dead("c").spec.batch.and_then(|b| b.max_events)
+        );
+        let rec = s.get("c").await.unwrap().unwrap();
+        assert!(rec.overlay.is_none());
+        assert_eq!(rec.state, RunState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rebase_that_the_retained_state_refuses_changes_nothing() {
+        let (m, s) = manager();
+        boot(&m, vec![spec_dead("c")]).await;
+        m.patch("c", batch_patch(77), SaveOptions::default())
+            .await
+            .unwrap();
+        let before = s.get("c").await.unwrap().unwrap();
+
+        // The tenant is part of the retained-state binding.
+        let mut file2 = spec_dead("c");
+        file2.metadata.tenant = "other".into();
+        let n = restart(&m);
+        boot(&n, vec![file2]).await;
+        let err = n.rebase("c").await.map(|_| ()).expect_err("refused");
+        assert!(
+            matches!(&err, PipelineAPIError::RetainedState { .. }),
+            "{err:?}"
+        );
+        assert_eq!(hold_code(&n, "c").as_deref(), Some("config_drift"));
+        let after = s.get("c").await.unwrap().unwrap();
+        assert_eq!(after.revision, before.revision, "nothing saved");
+        assert_eq!(after.overlay, before.overlay);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reset_and_rebase_refuse_an_api_pipeline_and_a_missing_overlay() {
+        let (m, s) = manager();
+        boot(&m, vec![spec_dead("c")]).await;
+        s.put(PipelineRecord::api(sample_spec("a"), RunState::Running))
+            .await
+            .unwrap();
+        m.pipelines
+            .write()
+            .insert("a".into(), bare_runtime(sample_spec("a"), None));
+        assert!(matches!(
+            m.reset("a").await,
+            Err(PipelineAPIError::Conflict(_))
+        ));
+        assert!(matches!(
+            m.rebase("c").await,
+            Err(PipelineAPIError::Conflict(_))
+        ));
+        // Reset with no overlay and no hold changes nothing.
+        m.reset("c").await.unwrap();
+        assert!(s.get("c").await.unwrap().is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -821,6 +1415,7 @@ spec:
                 spec: failing_spec("p", None),
                 origin: Origin::Api,
                 state: RunState::Running,
+                hold: None,
             })
             .await
             .unwrap();
@@ -833,6 +1428,7 @@ spec:
                 spec: failing_spec("c", None),
                 origin: Origin::Config,
                 state: RunState::Running,
+                hold: None,
             })
             .await
             .is_err()
@@ -847,6 +1443,7 @@ spec:
                 spec: failing_spec("p", None),
                 origin: Origin::Api,
                 state: RunState::Stopped,
+                hold: None,
             })
             .await
             .unwrap();
@@ -855,33 +1452,19 @@ spec:
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn ha_mode_refuses_patch_and_delete_of_a_config_pipeline_only() {
+    async fn a_config_pipeline_cannot_be_deleted_but_an_api_pipeline_can() {
         let (m, s) = manager();
-        m.set_ha_mode(true);
         m.startup_plan(vec![sample_spec("c")]).await.unwrap();
         m.pipelines
             .write()
             .insert("c".into(), bare_runtime(sample_spec("c"), None));
-        let patch = serde_json::json!({});
-        for result in [
-            m.patch("c", patch.clone(), SaveOptions::default())
-                .await
-                .map(|_| ()),
-            m.delete("c").await,
-        ] {
-            match result {
-                Err(PipelineAPIError::ConfigManaged(msg)) => {
-                    assert!(msg.contains("config file"), "{msg}")
-                }
-                Err(e) => panic!("expected ConfigManaged, got {e:?}"),
-                Ok(()) => panic!("expected ConfigManaged, got Ok"),
+        match m.delete("c").await {
+            Err(PipelineAPIError::ConfigManaged(msg)) => {
+                assert!(msg.contains("config file"), "{msg}")
             }
+            other => panic!("expected ConfigManaged, got {other:?}"),
         }
-        // Pause and resume are saved, so HA mode allows them.
-        m.pause("c").await.unwrap();
-        assert_eq!(s.get("c").await.unwrap().unwrap().state, RunState::Paused);
-
-        // An API pipeline can be deleted in HA mode.
+        assert!(m.get_pipeline("c").is_some());
         s.put(PipelineRecord::api(sample_spec("a"), RunState::Running))
             .await
             .unwrap();

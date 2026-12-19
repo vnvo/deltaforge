@@ -146,6 +146,25 @@ pub fn inline_secret_fields(spec: &PipelineSpec) -> Vec<String> {
     out
 }
 
+/// [`inline_secret_fields`] for a JSON fragment of a spec, such as a
+/// merge patch: the paths are the same as in the whole spec.
+pub fn inline_secret_fields_in(value: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    find_inline_secrets(value, "", false, &mut out);
+    out.sort();
+    out
+}
+
+/// The spec as public output shows it (secrets redacted), as JSON.
+pub fn sanitized_spec_value(spec: &PipelineSpec) -> serde_json::Value {
+    #[derive(Serialize)]
+    struct Wrap<'a>(
+        #[serde(serialize_with = "serialize_sanitized_spec")] &'a PipelineSpec,
+    );
+    serde_json::to_value(Wrap(spec))
+        .unwrap_or_else(|_| serde_json::Value::String(REDACTED.to_string()))
+}
+
 fn is_secret_reference(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {

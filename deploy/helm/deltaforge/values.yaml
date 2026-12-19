@@ -10,8 +10,8 @@ replicaCount: 1
 # state store (storage.backend: postgres, replicaCount >= 2). The pod that
 # holds the store gate runs the pipelines; the others wait and take over
 # when it stops. Pipelines the API creates or changes, and the run state of
-# every pipeline, are saved in the state store; a patch or delete of a
-# pipeline from the config is refused.
+# every pipeline, are saved in the state store. A patch of a pipeline from
+# the config is saved as an overlay; a delete of one is refused.
 #
 # A standby pod is ready (its readiness probe is /ready?standby=ok), so a
 # rollout or a node drain does not wait for it. The active server labels its

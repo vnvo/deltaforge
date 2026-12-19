@@ -264,6 +264,8 @@ mod tests {
             incidents: None,
             recovery: None,
             restore_error: None,
+            overlay: None,
+            hold: None,
         }
     }
 
@@ -365,6 +367,37 @@ mod tests {
         assert_eq!(
             payload["blocked_pipelines"][0]["recovery"]["state"],
             json!("recovery_pending")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_config_pipeline_is_not_ready_and_names_its_hold() {
+        let mut info = sample_pipe_info();
+        info.status = "stopped".to_string();
+        info.hold = Some(crate::pipelines::PipelineHold {
+            code: "config_drift".into(),
+            message: "the config file spec changed".into(),
+        });
+        let app = router(AppState {
+            controller: Arc::new(HappyController { info }),
+        });
+        let ready = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ready")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::SERVICE_UNAVAILABLE, ready.status());
+        let payload: serde_json::Value = serde_json::from_slice(
+            &to_bytes(ready.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload["blocked_pipelines"][0]["hold"]["code"],
+            json!("config_drift")
         );
     }
 
