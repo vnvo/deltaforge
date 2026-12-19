@@ -2385,7 +2385,7 @@ async fn postgres_cdc_slot_auto_created() -> Result<()> {
     .await;
     let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
     let (tx, mut rx) = test_common::acked_channel(&src, &ckpt, &src.id, 128);
-    let handle = src.run(tx, ckpt).await;
+    let handle = src.run(tx, Arc::clone(&ckpt)).await;
 
     sleep(Duration::from_secs(2)).await;
 
@@ -2413,6 +2413,22 @@ async fn postgres_cdc_slot_auto_created() -> Result<()> {
 
     handle.stop();
     let _ = timeout(Duration::from_secs(5), handle.join()).await;
+
+    // The slot the stream path created is provably this pipeline's: a
+    // restart's preflight accepts it instead of calling it foreign.
+    let verdict =
+        sources::postgres::postgres_slot_owner::preflight_classify_slot(
+            &ckpt,
+            &pg_cdc_dsn(&db).await,
+            &src.id,
+            &src.pipeline,
+            "auto_slot",
+        )
+        .await?;
+    assert_eq!(
+        verdict,
+        sources::postgres::postgres_slot_owner::SlotPreflight::OwnedInactive
+    );
 
     client
         .batch_execute("SELECT pg_drop_replication_slot('auto_slot')")

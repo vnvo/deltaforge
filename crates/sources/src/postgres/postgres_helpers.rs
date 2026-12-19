@@ -1150,7 +1150,8 @@ fn print_connection_hints(err: &PgWireError) {
 /// Verify publication exists and ensure slot exists, get start LSN.
 ///
 /// Publications must be pre-created by a DBA - this function will NOT auto-create them.
-/// Slots will be auto-created if missing (safe, no ownership issues).
+/// Slots will be auto-created if missing, with a durable ownership record
+/// (`owner`), so a later start or preflight proves the slot is this pipeline's.
 ///
 /// Returns LoopControl::Reconnect for missing publication (retryable - admin can create it).
 /// Returns LoopControl::Fail for fatal errors (auth, incompatible config).
@@ -1159,6 +1160,7 @@ pub(super) async fn ensure_slot_and_publication(
     slot: &str,
     publication: &str,
     tables: &[String],
+    owner: &super::postgres_slot_owner::StreamSlotOwner<'_>,
 ) -> Result<Lsn, super::postgres_errors::LoopControl> {
     use super::postgres_errors::LoopControl;
 
@@ -1241,10 +1243,17 @@ pub(super) async fn ensure_slot_and_publication(
             .transpose()?
             .unwrap_or(get_current_wal_lsn(&client).await?)
     } else {
-        // Auto-create slot (safe - only requires REPLICATION privilege). The
+        // Auto-create slot (only requires REPLICATION privilege). The
         // capture boundary is the slot's consistent point: changes committed
         // after it are decoded. A WAL position sampled afterwards could be
         // later, and starting there would skip what committed in between.
+        // The intent is recorded before the slot is created and finalized
+        // after it, as the snapshot anchor does. A store failure is retried:
+        // the slot is not created until the intent is durable.
+        let intent = owner.begin(&client, slot).await.map_err(|e| {
+            error!(error = %format!("{e:#}"), slot = %slot, "failed to record the replication slot ownership intent");
+            LoopControl::Reconnect
+        })?;
         let consistent_point = super::postgres_slot_owner::create_logical_slot(&client, slot)
             .await
             .map_err(|e| {
@@ -1265,10 +1274,17 @@ pub(super) async fn ensure_slot_and_publication(
             })?;
 
         info!(slot = %slot, %consistent_point, "created replication slot");
-        Lsn::parse(&consistent_point).map_err(|e| {
+        let lsn = Lsn::parse(&consistent_point).map_err(|e| {
             error!(error = %e, lsn = %consistent_point, "failed to parse LSN");
             LoopControl::Fail(SourceError::Other(e.into()))
-        })?
+        })?;
+        owner.finish(intent, lsn).await.map_err(|e| {
+            error!(error = %format!("{e:#}"), slot = %slot, "failed to finalize the replication slot ownership record");
+            LoopControl::Fail(SourceError::Checkpoint {
+                details: format!("finalize the slot ownership record: {e:#}").into(),
+            })
+        })?;
+        lsn
     };
 
     Ok(start_lsn)
