@@ -4,7 +4,7 @@ Upstream: https://github.com/apecloud/mysql-binlog-connector-rust (MIT OR
 Apache-2.0, license files kept). Used through `[patch.crates-io]` in the
 workspace manifest. Changes are in `src/event/table_map/` (metadata parsing)
 and one addition in `src/network/packet_channel.rs` / `src/binlog_stream.rs`
-(abortive close); row decoding is untouched.
+(abortive close); row decoding changes are listed under "Row images".
 
 The optional TableMap metadata (`binlog_row_metadata=FULL`) was parsed onto
 the wrong columns, which DeltaForge's schema-signature comparison (design
@@ -206,3 +206,21 @@ with `require_secure_transport=ON` (full and fast authentication over TLS,
 untrusted CA, name mismatch, client certificate, plaintext refused at
 authentication) and by every MySQL source suite running its replication
 sessions over TLS against the shared test server.
+
+## Row images
+
+- **Partial row images** (`binlog_row_image` MINIMAL or NOBLOB):
+  `RowEvent::parse` read the null bitmap with one bit per table column and
+  put `ColumnValue::None` for every column the image did not include. MySQL
+  writes one null bit per INCLUDED column and only their values, so a wide
+  table with few included columns read the wrong bytes, and a consumer
+  could not tell an omitted column from NULL. `column_values` now holds one
+  value per included column, in column order. Unit tests in
+  `src/event/row_event.rs`.
+- **PARTIAL_UPDATE_ROWS** (event 39, `binlog_row_value_options=PARTIAL_JSON`)
+  was `NotSupported`. It is now parsed as `EventData::UpdateRows`: each after
+  image starts with `value_options` (packed) and, when bit 0 is set, one bit
+  per included JSON column; a JSON column in partial form is
+  `ColumnValue::JsonDiff` (operation, path, binary JSON value; empty: no
+  change). `skip_rows` skips it like the other rows events. Unit test in
+  `src/event/update_rows_event.rs` on bytes MySQL 8.4 wrote.

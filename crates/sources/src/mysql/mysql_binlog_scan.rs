@@ -508,7 +508,6 @@ fn harmless_unparsed(event_type: u8) -> bool {
         | 34 // ANONYMOUS_GTID
         | 36 // TRANSACTION_CONTEXT
         | 37 // VIEW_CHANGE
-        | 39 // PARTIAL_UPDATE_ROWS
     )
 }
 
@@ -3742,10 +3741,10 @@ pub(crate) mod tests {
 
     #[test]
     fn only_known_harmless_unparsed_events_are_accepted() {
-        for t in [3u8, 5, 13, 14, 28, 34, 36, 37, 39] {
+        for t in [3u8, 5, 13, 14, 28, 34, 36, 37] {
             assert!(harmless_unparsed(t), "{t}");
         }
-        for t in [0u8, 1, 26, 99, 200] {
+        for t in [0u8, 1, 26, 39, 99, 200] {
             assert!(!harmless_unparsed(t), "{t}");
         }
     }

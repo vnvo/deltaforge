@@ -30,6 +30,7 @@ patched vendor/mysql-binlog-connector-rust src/command/dump_binlog_gtid_command.
 patched vendor/mysql-binlog-connector-rust src/event/delete_rows_event.rs
 patched vendor/mysql-binlog-connector-rust src/event/event_data.rs
 patched vendor/mysql-binlog-connector-rust src/event/gtid_event.rs
+patched vendor/mysql-binlog-connector-rust src/event/row_event.rs
 patched vendor/mysql-binlog-connector-rust src/event/table_map/default_charset.rs
 patched vendor/mysql-binlog-connector-rust src/event/table_map/table_metadata.rs
 patched vendor/mysql-binlog-connector-rust src/event/transaction_payload_event.rs

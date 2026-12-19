@@ -43,11 +43,18 @@ pub fn jsonb_to_mysql_text(bytes: &[u8]) -> Result<String, JsonbError> {
     Ok(out)
 }
 
-fn io_err(e: std::io::Error) -> JsonbError {
+pub(crate) fn io_err(e: std::io::Error) -> JsonbError {
     JsonbError(e.to_string())
 }
 
-fn write_value(
+/// Render one parsed binary JSON value as MySQL's text.
+pub(crate) fn render_value(v: &jsonb::Value<'_>) -> Result<String, JsonbError> {
+    let mut out = String::new();
+    write_value(&mut out, v)?;
+    Ok(out)
+}
+
+pub(crate) fn write_value(
     out: &mut String,
     v: &jsonb::Value<'_>,
 ) -> Result<(), JsonbError> {
@@ -126,7 +133,7 @@ fn write_entry(
     write_value(out, v)
 }
 
-fn write_string(out: &mut String, s: &str) {
+pub(crate) fn write_string(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
         match c {

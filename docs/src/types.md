@@ -50,7 +50,9 @@ epoch microseconds, TIME with six fractional digits, DATETIME as
 A PostgreSQL column that an update did not send (an unchanged TOAST value) is
 filled from the old row when the table has `REPLICA IDENTITY FULL`.
 Otherwise it is never rendered as a value: it is left out of `after` and
-listed in `unchanged_columns`.
+listed in `unchanged_columns`. A column a MySQL partial row image does not
+log (`binlog_row_image` `MINIMAL` or `NOBLOB`) is handled the same way, and
+is also left out of `before`.
 
 Values a processor added to a row (see [Processors](processors.md)) appear
 as ordinary fields in native JSON.

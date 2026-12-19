@@ -179,7 +179,8 @@ impl FilterProcessor {
         {
             anyhow::bail!(
                 "filter {}: column `{column}` of {} was not sent by \
-                 PostgreSQL (unchanged TOAST value): predicate `{}` cannot be \
+                 the source (unchanged TOAST value or a partial MySQL row \
+                 image): predicate `{}` cannot be \
                  evaluated",
                 self.id,
                 event.source.full_table_name(),

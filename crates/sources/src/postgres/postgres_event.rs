@@ -1024,16 +1024,10 @@ async fn catalog_on_relation(
     };
     let generated = attributes.generated_columns();
     if !generated.is_empty() {
-        return Err(crate::incident_drafts::table_unsupported(
+        return Err(crate::incident_drafts::stored_generated_unsupported(
             &ctx.source_id,
             &qualified,
-            "stored_generated_column",
-            format!(
-                "table {qualified} has stored generated column(s) {}: \
-                 unsupported (pgoutput does not publish them); exclude the \
-                 table or drop the generation",
-                generated.join(", ")
-            ),
+            &generated,
         ));
     }
     let scope = ctx.schema.current_scope()?;

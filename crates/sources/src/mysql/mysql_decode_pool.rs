@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use deltaforge_core::{CanonicalRow, Event, SourceItem, SourceResult};
 use mysql_binlog_connector_rust::column::column_value::ColumnValue;
 
-use super::mysql_decode::TableDecoder;
+use super::mysql_decode::{ImageKind, TableDecoder};
 
 /// A rows event's images as received.
 pub(crate) enum Images {
@@ -79,14 +79,15 @@ impl RowsJob {
             images,
             mut shells,
         } = self;
-        let decode = |included: &[bool], values: &[ColumnValue]| {
-            decode_row(&decoder, &source_id, &table, included, values)
-        };
+        let decode =
+            |included: &[bool], values: &[ColumnValue], kind: ImageKind| {
+                decode_row(&decoder, &source_id, &table, included, values, kind)
+            };
         match images {
             Images::Insert { included, rows } => {
                 let afters = rows
                     .iter()
-                    .map(|v| decode(&included, v))
+                    .map(|v| decode(&included, v, ImageKind::Complete))
                     .collect::<SourceResult<Vec<_>>>()?;
                 for (ev, after) in shells.iter_mut().zip(afters) {
                     ev.after = Some(after);
@@ -99,11 +100,20 @@ impl RowsJob {
             } => {
                 let befores = rows
                     .iter()
-                    .map(|(b, _)| decode(&before, b))
+                    .map(|(b, _)| decode(&before, b, ImageKind::MayOmit))
                     .collect::<SourceResult<Vec<_>>>()?;
                 let afters = rows
                     .iter()
-                    .map(|(_, a)| decode(&after, a))
+                    .map(|(b, a)| {
+                        decode_after(
+                            &decoder,
+                            &source_id,
+                            &table,
+                            &after,
+                            a,
+                            (&before, b),
+                        )
+                    })
                     .collect::<SourceResult<Vec<_>>>()?;
                 for ((ev, b), a) in shells.iter_mut().zip(befores).zip(afters) {
                     ev.before = Some(b);
@@ -113,7 +123,7 @@ impl RowsJob {
             Images::Delete { included, rows } => {
                 let befores = rows
                     .iter()
-                    .map(|v| decode(&included, v))
+                    .map(|v| decode(&included, v, ImageKind::MayOmit))
                     .collect::<SourceResult<Vec<_>>>()?;
                 for (ev, before) in shells.iter_mut().zip(befores) {
                     ev.before = Some(before);
@@ -131,24 +141,63 @@ impl RowsJob {
         table: &str,
         images: &Images,
     ) -> Option<deltaforge_core::SourceError> {
-        let check = |included: &[bool], values: &[ColumnValue]| {
-            decode_row(decoder, source_id, table, included, values).err()
+        let check = |included: &[bool],
+                     values: &[ColumnValue],
+                     kind: ImageKind| {
+            decode_row(decoder, source_id, table, included, values, kind).err()
         };
         match images {
-            Images::Insert { included, rows }
-            | Images::Delete { included, rows } => {
-                rows.iter().find_map(|v| check(included, v))
-            }
+            Images::Insert { included, rows } => rows
+                .iter()
+                .find_map(|v| check(included, v, ImageKind::Complete)),
+            Images::Delete { included, rows } => rows
+                .iter()
+                .find_map(|v| check(included, v, ImageKind::MayOmit)),
             Images::Update {
                 before,
                 after,
                 rows,
             } => rows
                 .iter()
-                .find_map(|(b, _)| check(before, b))
-                .or_else(|| rows.iter().find_map(|(_, a)| check(after, a))),
+                .find_map(|(b, _)| check(before, b, ImageKind::MayOmit))
+                .or_else(|| {
+                    rows.iter().find_map(|(b, a)| {
+                        decode_after(
+                            decoder,
+                            source_id,
+                            table,
+                            after,
+                            a,
+                            (before, b),
+                        )
+                        .err()
+                    })
+                }),
         }
     }
+}
+
+/// An update's after image decoded against its before image (partial JSON
+/// values); a failure is the `source_decode_failed` incident.
+fn decode_after(
+    decoder: &TableDecoder,
+    source_id: &str,
+    table: &str,
+    included: &[bool],
+    values: &[ColumnValue],
+    before: (&[bool], &[ColumnValue]),
+) -> SourceResult<CanonicalRow> {
+    decoder
+        .decode_update_after(included, values, before)
+        .map_err(|e| {
+            crate::incident_drafts::source_decode_failed(
+                source_id,
+                table,
+                &e.column,
+                &e.column_type,
+                &e.reason,
+            )
+        })
 }
 
 /// One image decoded; a failure is the `source_decode_failed` incident.
@@ -158,16 +207,19 @@ fn decode_row(
     table: &str,
     included: &[bool],
     values: &[ColumnValue],
+    kind: ImageKind,
 ) -> SourceResult<CanonicalRow> {
-    decoder.decode_binlog_row(included, values).map_err(|e| {
-        crate::incident_drafts::source_decode_failed(
-            source_id,
-            table,
-            &e.column,
-            &e.column_type,
-            &e.reason,
-        )
-    })
+    decoder
+        .decode_binlog_row(included, values, kind)
+        .map_err(|e| {
+            crate::incident_drafts::source_decode_failed(
+                source_id,
+                table,
+                &e.column,
+                &e.column_type,
+                &e.reason,
+            )
+        })
 }
 
 /// An item of a batch: ready as it is, or a rows event to decode.

@@ -373,7 +373,11 @@ fn mysql_build_row(
 ) -> CanonicalRow {
     let included = vec![true; columns.len()];
     TableDecoder::new(&mysql_schema(columns))
-        .decode_binlog_row(&included, &values)
+        .decode_binlog_row(
+            &included,
+            &values,
+            sources::mysql::mysql_decode::ImageKind::Complete,
+        )
         .expect("the source decoder decodes the row")
 }
 

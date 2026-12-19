@@ -838,8 +838,9 @@ impl PostgresSource {
 
     /// Prepare `tables` for a copy, on `client`'s catalog session: their
     /// schemas in one batched catalog read (registered), identity columns
-    /// resolved and their types in one more query. Keyless tables and
-    /// unsupported identity types fail here, before any row.
+    /// resolved and their types in one more query. Keyless tables,
+    /// unsupported identity types and stored generated columns fail here,
+    /// before any row.
     async fn prepare_tables(
         &self,
         loader: &PostgresSchemaLoader,
@@ -853,6 +854,23 @@ impl PostgresSource {
         let mut columns = Vec::with_capacity(tables.len());
         for ((schema, table), loaded) in tables.iter().zip(&loaded) {
             let s = &loaded.schema;
+            // The stream could not send these columns: refused before any
+            // row, as the stream refuses it.
+            let generated: Vec<&str> = s
+                .columns
+                .iter()
+                .filter(|c| c.is_generated)
+                .map(|c| c.name.as_str())
+                .collect();
+            if !generated.is_empty() {
+                return Err(
+                    crate::incident_drafts::stored_generated_unsupported(
+                        &self.id,
+                        &format!("{schema}.{table}"),
+                        &generated,
+                    ),
+                );
+            }
             let col_names: Vec<String> =
                 s.columns.iter().map(|c| c.name.clone()).collect();
             let fqn = format!("{schema}.{table}");

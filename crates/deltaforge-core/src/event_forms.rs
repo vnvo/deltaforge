@@ -28,15 +28,16 @@ impl NativeOpts {
 
 /// An event rendered natively: the Debezium payload structure, with the
 /// row images rendered for the event's mapping version, `type_mapping` in
-/// the `source` block, and (when PostgreSQL did not send some columns)
-/// `unchanged_columns`. The row images are checked [`RowImage`]s, written
+/// the `source` block, and (when the source did not send some columns of
+/// the after image) `unchanged_columns`. The row images are checked [`RowImage`]s, written
 /// as they serialize; the path view uses JSON maps instead.
 #[derive(Debug, Clone)]
 pub struct NativePayload<'a, I = RowImage<'a>> {
     pub event: &'a Event,
     pub before: Option<I>,
     pub after: Option<I>,
-    /// After-image columns PostgreSQL did not send (unchanged TOAST).
+    /// After-image columns the source did not send: unchanged PostgreSQL
+    /// TOAST values, or columns a MySQL partial row image omits.
     pub unchanged_columns: Vec<String>,
 }
 
@@ -58,14 +59,10 @@ impl Event {
             })
         }
         let before = match &self.before {
-            Some(r) => {
-                let (row, unchanged) = image("before", r, opts)?;
-                debug_assert!(
-                    unchanged.is_empty(),
-                    "before images are complete"
-                );
-                Some(row)
-            }
+            // A before image leaves out the columns the source did not
+            // log (a MySQL partial row image), as a PostgreSQL key-only
+            // old image does.
+            Some(r) => Some(image("before", r, opts)?.0),
             None => None,
         };
         let (after, unchanged_columns) = match &self.after {

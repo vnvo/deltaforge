@@ -422,7 +422,8 @@ fn append(
     let db = match v {
         CanonicalValue::Unchanged => {
             return Err(Refused(
-                "PostgreSQL did not send the value (unchanged TOAST)",
+                "the source did not send the value (unchanged TOAST, or a \
+                 column a partial MySQL row image omits)",
             )
             .into());
         }
