@@ -37,7 +37,13 @@ storage:
 
 The PostgreSQL backend connects with TLS as its DSN's libpq settings say, `verify-full` by default, with the same `sslmode`, `sslrootcert`, `sslcert` and `sslkey` settings as the [PostgreSQL source](sources/postgres.md#tls); a database without TLS needs `sslmode=disable`.
 
-The SQLite backend creates the database file and parent directories automatically on first start. The PostgreSQL backend runs schema migrations on first connect - no manual table creation is needed.
+The SQLite backend creates the database file and parent directories automatically on first start.
+
+### SQLite page cache
+
+The SQLite store keeps the store pages it reads in a page cache in the process, 64 MiB by default. Set it with `--storage-cache-bytes` or `DELTAFORGE_STORAGE_CACHE_BYTES` (16 MiB to 64 GiB). The cache fills as pages are read, so the process memory grows only up to the bound. A larger cache is not always better: under a tight memory limit it takes memory from the operating system's page cache, which also holds store pages. The bound in force is the gauge `deltaforge_store_cache_limit_bytes`.
+
+The store pages outside this cache are in the operating system's page cache, which the host can take back under memory pressure. The store is then read again from disk, and every store operation slows. Two counters show it: `deltaforge_process_disk_read_bytes_total` (bytes the process read from storage devices) and `deltaforge_cgroup_file_refaults_total` (file pages of the process's cgroup read again soon after they were evicted, on cgroup v2). When the refaults stay above 1,000 per second over a minute, the server logs a warning, at most every 5 minutes. Raise the cache bound, or give the process memory headroom or protection (see [Capacity envelope](capacity-envelope.md)). The PostgreSQL backend runs schema migrations on first connect - no manual table creation is needed.
 
 > **PostgreSQL backend** is implemented and available under the `postgres` feature flag, but has not yet received the same crash and recovery validation as the SQLite backend. Treat it as beta for production use.
 

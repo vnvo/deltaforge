@@ -179,6 +179,7 @@ mod tests {
         StorageConfig {
             backend: StorageBackendKind::Postgres,
             path: String::new(),
+            cache_bytes: None,
             dsn: dsn.map(String::from),
             dsn_secret: None,
             credentials: None,

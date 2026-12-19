@@ -27,7 +27,7 @@ pub use memory::MemoryStorageBackend;
 #[cfg(feature = "postgres")]
 pub use postgres::PostgresStorageBackend;
 #[cfg(feature = "sqlite")]
-pub use sqlite::SqliteStorageBackend;
+pub use sqlite::{DEFAULT_CACHE_BYTES, SqliteOptions, SqliteStorageBackend};
 
 // Adapter re-exports for ergonomic top-level imports
 pub use adapters::BackendCheckpointStore;
