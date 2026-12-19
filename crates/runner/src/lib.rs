@@ -3,6 +3,7 @@ pub mod destination_ownership;
 pub mod dlq;
 pub mod drift_detector;
 pub mod incidents;
+pub mod k8s_role;
 pub mod pg_publication_cli;
 pub mod pipeline_manager;
 pub mod pipeline_metrics;

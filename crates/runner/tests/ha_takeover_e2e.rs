@@ -47,6 +47,9 @@ const TTL: Duration = Duration::from_secs(5);
 /// Rows written by each test, one source transaction each.
 const ROWS: i64 = 3_000;
 /// The active server is stopped once this many rows are written.
+/// How long the frozen PostgreSQL active server holds the slot after the
+/// takeover (a host loss holds it until `wal_sender_timeout`, 60 s).
+const SLOT_HELD: Duration = Duration::from_secs(45);
 const STOP_AT: i64 = 1_000;
 
 static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -799,7 +802,9 @@ async fn postgres_a_killed_active_under_load_hands_the_slot_over() {
 /// load. Its replication connection stays open, so the standby takes the
 /// gate but cannot stream the slot yet; it keeps trying. When the frozen
 /// server wakes up it exits with the gate-lost status, the slot is free,
-/// and the standby streams every row.
+/// and the standby streams every row. The slot is held for 45 seconds, as
+/// a host loss holds it until `wal_sender_timeout`: the standby must still
+/// start soon after it is free (its retries do not back off for long).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn postgres_a_frozen_active_keeps_the_slot_until_it_stops() {
@@ -818,8 +823,8 @@ async fn postgres_a_frozen_active_keeps_the_slot_until_it_stops() {
     until_written(&written, STOP_AT).await;
     active.signal("-STOP");
     wait_for_holder(&rig.backend, standby.child.id()).await;
-    // A few retries of the slot while the frozen server still holds it.
-    tokio::time::sleep(TTL).await;
+    // Retries of the slot while the frozen server still holds it.
+    tokio::time::sleep(SLOT_HELD).await;
     assert_eq!(slot_pid(rig.pg_port).await, Some(old_walsender));
 
     active.signal("-CONT");
@@ -832,9 +837,13 @@ async fn postgres_a_frozen_active_keeps_the_slot_until_it_stops() {
     );
     let woke = Instant::now();
     standby.wait_ready().await;
+    let started = woke.elapsed();
     eprintln!(
-        "SIGSTOP takeover (PostgreSQL): ready {:?} after the old server stopped",
-        woke.elapsed()
+        "SIGSTOP takeover (PostgreSQL): ready {started:?} after the old server stopped"
+    );
+    assert!(
+        started < Duration::from_secs(10),
+        "the standby started {started:?} after the slot was free"
     );
 
     w.await.unwrap();

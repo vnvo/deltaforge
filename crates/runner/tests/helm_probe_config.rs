@@ -5,6 +5,9 @@
 //! probe would silently break failure surfacing or restart a snapshotting pod.
 //! The chart writes the check itself (`deltaforge.probeCheck`: HTTP or HTTPS GET of
 //! the path, a TCP connection with mutual TLS); values.yaml holds only the timings.
+//! In HA mode the readiness probe accepts a waiting standby
+//! (`/ready?standby=ok`): a rollout or a node drain must not wait for a
+//! standby to become active.
 //! Hermetic: reads the chart files, no cluster.
 
 use std::path::PathBuf;
@@ -89,5 +92,29 @@ fn helm_values_hold_only_probe_timings() {
     assert!(
         helper.contains("path: {{ .path }}"),
         "deltaforge.probeCheck must GET the path it is given"
+    );
+}
+
+/// HA mode: the readiness probe passes on a waiting standby, else the
+/// rollout of a StatefulSet would wait for ever for an updated standby and
+/// a node drain could never evict the active pod under the
+/// PodDisruptionBudget. Liveness stays the plain `/health`.
+#[test]
+fn helm_ha_readiness_probe_accepts_a_standby() {
+    assert!(
+        probe_block("readinessProbe")
+            .contains("\"standbyOk\" .Values.ha.enabled"),
+        "the readiness probe must accept a standby in HA mode"
+    );
+    assert!(
+        !probe_block("livenessProbe").contains("standbyOk"),
+        "liveness must not depend on HA mode"
+    );
+    let helper = chart_file("templates/_helpers.tpl");
+    assert!(
+        helper.contains(
+            "path: {{ .path }}{{ if .standbyOk }}?standby=ok{{ end }}"
+        ),
+        "deltaforge.probeCheck must add ?standby=ok for standbyOk"
     );
 }

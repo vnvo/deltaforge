@@ -11,9 +11,34 @@ spec:
       port: {{ .Values.service.apiPort }}
       targetPort: api
       protocol: TCP
+    {{- if not .Values.ha.enabled }}
+    - name: metrics
+      port: {{ .Values.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "deltaforge.selectorLabels" . | nindent 4 }}
+    {{- if .Values.ha.enabled }}
+    # Only the active server: it labels its own pod.
+    deltaforge.io/role: active
+    {{- end }}
+{{- if .Values.ha.enabled }}
+---
+# Metrics of every pod, the standby servers too.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "deltaforge.fullname" . }}-metrics
+  labels:
+    {{- include "deltaforge.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
     - name: metrics
       port: {{ .Values.service.metricsPort }}
       targetPort: metrics
       protocol: TCP
   selector:
     {{- include "deltaforge.selectorLabels" . | nindent 4 }}
+{{- end }}

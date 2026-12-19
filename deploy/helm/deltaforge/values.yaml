@@ -3,6 +3,28 @@
 
 replicaCount: 1
 
+# ---------------------------------------------------------------------------
+# High availability: active and standby servers
+# ---------------------------------------------------------------------------
+# With ha.enabled, every pod runs with --standby on one shared PostgreSQL
+# state store (storage.backend: postgres, replicaCount >= 2). The pod that
+# holds the store gate runs the pipelines; the others wait and take over
+# when it stops. Pipelines come only from the config: the API refuses to
+# create, change, delete, pause, resume or stop a pipeline.
+#
+# A standby pod is ready (its readiness probe is /ready?standby=ok), so a
+# rollout or a node drain does not wait for it. The active server labels its
+# pod deltaforge.io/role=active, and the Service sends API calls only to that
+# pod. The chart gives the service account a Role to get, list and patch the
+# pods of its namespace. Metrics of every pod are served by the Service
+# <fullname>-metrics.
+ha:
+  enabled: false
+  # Spread the pods over nodes: "soft" (preferred) or "hard" (required: a
+  # pod stays Pending when no other node is free). Not used when affinity is
+  # set.
+  antiAffinity: soft
+
 image:
   repository: ghcr.io/vnvo/deltaforge
   tag: ""              # defaults to Chart.appVersion

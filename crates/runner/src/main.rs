@@ -94,6 +94,19 @@ struct Args {
     /// refuses to make, change, delete, pause, resume or stop a pipeline.
     #[arg(long, env = "DELTAFORGE_STANDBY")]
     standby: bool,
+    /// Kubernetes, with `--standby`: when this server takes the store gate,
+    /// it labels its pod `deltaforge.io/role=active` and removes that label
+    /// from the other pods that match this label selector (the pods of the
+    /// same deployment), so that a Service can send API calls to the active
+    /// server. Needs `DELTAFORGE_POD_NAME` and a service account that may
+    /// get, list and patch pods in its namespace.
+    #[arg(
+        long,
+        env = "DELTAFORGE_K8S_LABEL_ACTIVE_POD",
+        requires = "standby",
+        value_name = "SELECTOR"
+    )]
+    k8s_label_active_pod: Option<String>,
     /// Byte budget for cached latest schema versions, shared by all pipelines
     /// (primary bound; a conservative estimate of resident memory). A schema
     /// larger than the whole budget is served without being cached.
@@ -180,6 +193,11 @@ enum Command {
         /// Emit a JSON report instead of human-readable text.
         #[arg(long)]
         json: bool,
+        /// Preflight of a standby server (HA): a replication slot that this
+        /// config owns and that is active (the active server reads it) is a
+        /// warning, not an error.
+        #[arg(long, env = "DELTAFORGE_STANDBY")]
+        standby: bool,
     },
     /// Migrate pre-upgrade schema history to explicitly mapped sources.
     ///
@@ -446,7 +464,12 @@ async fn main() -> Result<()> {
         .await;
         std::process::exit(code);
     }
-    if let Some(Command::Preflight { config, json }) = &args.command {
+    if let Some(Command::Preflight {
+        config,
+        json,
+        standby,
+    }) = &args.command
+    {
         // Use the deployment's own storage backend so slot-ownership checks see
         // the same durable owner records startup uses.
         let storage_cfg = storage_config_from(&args);
@@ -455,7 +478,8 @@ async fn main() -> Result<()> {
             .context("initialise storage backend for preflight")?;
         let chkpt: Arc<dyn checkpoints::CheckpointStore> =
             Arc::new(storage::BackendCheckpointStore::new(backend));
-        return runner::preflight::run(config, *json, chkpt).await;
+        let options = runner::preflight::Options { standby: *standby };
+        return runner::preflight::run(config, *json, chkpt, options).await;
     }
     if let Some(Command::SchemaMigrate {
         mapping,
@@ -690,6 +714,28 @@ async fn main() -> Result<()> {
         }
         false => None,
     };
+    // Built before the wait, so a wrong setting stops the server at once.
+    let pod_labeler = match &args.k8s_label_active_pod {
+        Some(peers) => {
+            let pod = std::env::var("DELTAFORGE_POD_NAME").context(
+                "--k8s-label-active-pod needs DELTAFORGE_POD_NAME (the \
+                 name of this pod, from the downward API)",
+            )?;
+            let labeler =
+                runner::k8s_role::PodLabeler::in_cluster(pod, peers.clone())
+                    .context("--k8s-label-active-pod")?;
+            // A pod restarted after a crash keeps the label of its earlier
+            // process; this server holds no gate yet.
+            if let Err(e) = labeler.clear_own().await {
+                tracing::warn!(
+                    error = %format!("{e:#}"),
+                    "kubernetes: cannot remove the active label of this pod"
+                );
+            }
+            Some(labeler)
+        }
+        None => None,
+    };
     hold_startup_for_test("before-gate", &shutdown).await;
     if shutdown.is_cancelled() {
         info!("shutdown requested before startup; exiting");
@@ -711,9 +757,17 @@ async fn main() -> Result<()> {
         .context("acquire the store gate")?,
         Some(early) => {
             metrics::gauge!("deltaforge_standby").set(1.0);
+            // 0 while it waits, 1 after it takes the gate over from another
+            // server: summed over the servers, it counts the takeovers.
+            metrics::counter!("deltaforge_standby_takeovers_total").absolute(0);
             info!("standby: waiting for the store gate");
+            let saw_holder = std::sync::atomic::AtomicBool::new(false);
             let on_holder =
                 |h: Option<&storage::adapters::store_gate::GateHolder>| {
+                    if h.is_some() {
+                        saw_holder
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     early.standby.set_holder(h.map(|h| {
                         rest_api::standby::Holder {
                             host: h.hostname.clone(),
@@ -737,6 +791,11 @@ async fn main() -> Result<()> {
             match acquired {
                 Some(gate) => {
                     metrics::gauge!("deltaforge_standby").set(0.0);
+                    if saw_holder.load(std::sync::atomic::Ordering::Relaxed) {
+                        metrics::counter!("deltaforge_standby_takeovers_total")
+                            .increment(1);
+                        info!("standby: took the store gate over");
+                    }
                     gate
                 }
                 None => {
@@ -749,6 +808,9 @@ async fn main() -> Result<()> {
     };
     gate.keep_alive(runner::store_gate_lost);
     info!(holder = %gate.holder(), "store gate acquired");
+    if let Some(labeler) = pod_labeler {
+        labeler.spawn(shutdown.clone());
+    }
 
     let mut manager_slot = None;
     let served = serve(

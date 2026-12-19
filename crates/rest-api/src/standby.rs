@@ -3,6 +3,9 @@
 //! A standby server serves the API while it waits for the store gate. Until
 //! it holds the gate it has no pipeline: `/health` is 200, `/ready` is 503
 //! with the holder it waits for, and every other route is 503 `standby`.
+//! `/ready?standby=ok` is 200 on a waiting standby: a Kubernetes readiness
+//! probe uses it, so that a rollout or a node drain does not wait for a
+//! standby to become active. After a takeover it is the normal `/ready`.
 //! When it takes the gate over, [`Standby::activate`] puts the full router
 //! behind the same listener.
 //!
@@ -84,7 +87,11 @@ impl Standby {
             )
                 .into_response(),
             "/ready" => (
-                StatusCode::SERVICE_UNAVAILABLE,
+                if standby_ok(req.uri().query()) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
                 axum::Json(serde_json::json!({
                     "status": "standby",
                     "holder": *self.holder.lock(),
@@ -104,6 +111,11 @@ impl Standby {
                 .into_response(),
         }
     }
+}
+
+/// Whether the query of a `/ready` call accepts a waiting standby as ready.
+fn standby_ok(query: Option<&str>) -> bool {
+    query.is_some_and(|q| q.split('&').any(|p| p == "standby=ok"))
 }
 
 /// Whether `method path` makes, changes, deletes, pauses, resumes or stops
@@ -197,6 +209,29 @@ mod tests {
         assert_eq!(v["holder"]["host"], "node-a");
         assert_eq!(v["holder"]["pid"], 7);
         assert_eq!(v["holder"]["epoch"], 3);
+    }
+
+    #[tokio::test]
+    async fn a_standby_is_ready_only_when_the_probe_accepts_a_standby() {
+        let s = Standby::new();
+        let app = s.router();
+        s.set_holder(Some(holder()));
+        let (status, body) = call(&app, "GET", "/ready?standby=ok").await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "standby");
+        assert_eq!(v["holder"]["host"], "node-a");
+        assert_eq!(call(&app, "GET", "/ready?x=1&standby=ok").await.0, 200);
+        for uri in ["/ready?standby=no", "/ready?standby=okay", "/ready?x=1"] {
+            assert_eq!(call(&app, "GET", uri).await.0, 503, "{uri}");
+        }
+        assert_eq!(call(&app, "GET", "/pipelines?standby=ok").await.0, 503);
+        // After a takeover the query changes nothing: the normal /ready.
+        s.activate(Router::new().route(
+            "/ready",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "starting") }),
+        ));
+        assert_eq!(call(&app, "GET", "/ready?standby=ok").await.0, 503);
     }
 
     #[tokio::test]

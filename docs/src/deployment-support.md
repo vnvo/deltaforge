@@ -92,7 +92,7 @@ Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasti
 
 Run **one DeltaForge instance per source (per replication slot / binlog reader)**. The store gate stops a second server on the same state store, but nothing stops two instances with *different* state stores from reading the same source; single ownership of a source is enforced at the slot and producer level, not globally.
 
-**Single-instance requirement.** For the supported single-instance deployment, run exactly **one** DeltaForge process against a given checkpoint/state store. Within one process, lifecycle operations (start, stop, delete, patch, resume) are serialized and a durable per-source-id claim rejects a second pipeline that reuses an active source id, so two pipelines can never share a source id and corrupt each other's checkpoints (checkpoints are keyed by source id). Across processes, the [store gate](#store-gate) makes a second server against the same state store refuse to start. Deploy DeltaForge as a single instance (the Helm chart's StatefulSet with `replicaCount: 1`), and do not point a second process at the same state store, except a [standby server](#standby-servers-ha) (`--standby`).
+**Single-instance requirement.** For the supported single-instance deployment, run exactly **one** DeltaForge process against a given checkpoint/state store. Within one process, lifecycle operations (start, stop, delete, patch, resume) are serialized and a durable per-source-id claim rejects a second pipeline that reuses an active source id, so two pipelines can never share a source id and corrupt each other's checkpoints (checkpoints are keyed by source id). Across processes, the [store gate](#store-gate) makes a second server against the same state store refuse to start. Deploy DeltaForge as a single instance (the Helm chart's StatefulSet with `replicaCount: 1`), and do not point a second process at the same state store, except a [standby server](#standby-servers-ha) (`--standby`, or the chart's `ha.enabled`).
 
 - **PostgreSQL**: the replication slot has durable, DeltaForge-recorded ownership. DeltaForge only drops or recreates a slot it can prove it owns, whose lineage matches, and that is inactive; a foreign, ambiguously owned, or active slot **fails closed** with remediation rather than being taken over. A slot created outside DeltaForge (no ownership record) fails closed on re-snapshot - drop it and let DeltaForge recreate it, or run `snapshot.mode = never`.
 - **Kafka**: with `exactly_once: true`, a second producer using the same `transactional.id` fences the first. Fencing is a fatal error that stops the pipeline. This is a safety net, not a substitute for running a single instance.
@@ -149,9 +149,11 @@ A standby server takes over the pipelines when the active server stops, without 
 
 - **While it waits**, a standby server serves its API and metrics:
   - `/health` returns `200`, so a liveness probe passes and the standby is not restarted.
-  - `/ready` returns `503` with `"status": "standby"` and the gate holder (host, pid, epoch, since), so a Service sends no traffic to it.
+  - `/ready` returns `503` with `"status": "standby"` and the gate holder (host, pid, epoch, since), so a load balancer that uses `/ready` sends no traffic to it.
+  - `/ready?standby=ok` returns `200` with the same body. Use it for a readiness probe that must pass on a standby, as in Kubernetes (see below). After a takeover it is the normal `/ready`.
   - Every other API route returns `503` with the code `standby`. The standby has no pipeline.
   - The gauge `deltaforge_standby` is `1`. It changes to `0` when the server takes over.
+  - The counter `deltaforge_standby_takeovers_total` is `0`. It changes to `1` when the server takes the gate over from another server. It stays `0` on a server that found the gate free. The sum over all servers counts the takeovers.
 - **Takeover**: a standby acquires the gate, then creates the configured pipelines, which resume from the durable checkpoints.
   - After a clean shutdown of the active server (`SIGTERM`, a rolling update), the gate is released and a standby takes over at its next look (every tenth of the lease time: 1.5 seconds by default).
   - After a crash or a host loss, a standby takes over when it has seen no lease renewal for the lease time (`--gate-ttl`, 15 seconds by default).
@@ -160,7 +162,39 @@ A standby server takes over the pipelines when the active server stops, without 
 - **Pipelines come only from the config file.** With `--standby`, the API refuses to create, change or delete a pipeline (`POST /pipelines`, `PATCH` and `DELETE /pipelines/{name}`), and to pause, resume or stop one. It returns `409` with the code `config_managed`. Such a change would be lost on a takeover. Change the config file of every server and restart the servers instead. The other pipeline routes (incidents, DLQ, replay, table snapshots, checkpoints) stay available on the active server.
 - **A store that cannot be shared is refused.** `--standby` with SQLite on a local disk stops at startup: the lock file keeps that store to one host.
 - **A standby waits for a schema migration.** A standby that finds the gate held by a schema migration keeps waiting until the migration releases it. An ordinary start exits with an error.
-- The Helm chart does not set up standby servers yet.
+- **Preflight of a standby**: `deltaforge preflight --standby` accepts a replication slot that the config owns and that is active, because the active server reads it. It reports a warning. Without `--standby`, an active slot is an error.
+
+### Standby servers in Kubernetes
+
+Set `ha.enabled: true` in the Helm chart, with `storage.backend: postgres` and `replicaCount: 2` or more. See the chart README for the values. The chart:
+
+- starts every pod with `--standby`, and runs preflight with `--standby`;
+- uses `/ready?standby=ok` for the readiness probe. A standby pod is then ready, so a rolling update and a node drain do not wait for it to become active. The active pod is ready only when its pipelines are ready, as without HA;
+- starts the server with `--k8s-label-active-pod`. When a server takes the gate, it removes the label `deltaforge.io/role=active` from the other pods of the release, then puts it on its own pod. It checks the labels again every 30 seconds. The chart gives the service account a Role to get, list and patch pods in its namespace;
+- sends API calls only to the pod with that label (the Service selector), and serves the metrics of every pod from the Service `<fullname>-metrics`;
+- spreads the pods over nodes (`ha.antiAffinity`: `soft` or `hard`), and keeps the PodDisruptionBudget with `maxUnavailable: 1`.
+
+The label only routes API calls. The store gate decides which server runs the pipelines. If the label cannot be set (for example, the Kubernetes API is not available), the server logs a warning and tries again; its pipelines run.
+
+A rolling update replaces the pods one at a time. When it replaces the active pod, a standby takes over after the clean shutdown. A rolling update can cause two takeovers.
+
+### Takeover times
+
+Measured on a three-node k3d cluster (Kubernetes 1.31) with the Helm chart and its defaults: `ha.enabled`, two pods on two nodes, lease time 15 seconds, readiness probe every 5 seconds. One PostgreSQL pipeline streamed to Redis while a writer committed about 40 rows per second, one row per transaction.
+
+| Event | Store gate taken over | Rows stopped | API not ready |
+|---|---|---|---|
+| Clean shutdown (pod deleted) | about 1 s | 0.7-0.8 s | 1.2-1.3 s |
+| Rolling update (`helm upgrade`, 33 s in total, two takeovers) | about 1 s each | 0.7 s each | 1.3 s each |
+| Node drain (`kubectl drain`, 1-2 s) | about 1 s | 0.6-0.7 s | 1.2-1.3 s |
+| Process crash (`SIGKILL`) | 12.9-15.3 s | 12.7-15.5 s | 13.3-15.3 s |
+| Host loss (the active node cut off from the network) | 15.6 s | 63.3 s | 65.8 s |
+
+- **Rows stopped**: the longest time with no new event at the sink. **API not ready**: the time with no `200` from `/ready` through the chart's Service.
+- After a crash or a host loss, the time is the lease time (15 seconds) or less, plus the pipeline start.
+- After a host loss, a PostgreSQL source also waits for the old replication connection to close. In this test, PostgreSQL closed it after `wal_sender_timeout` (60 seconds), and the stream started 3.5 seconds later. A lower `wal_sender_timeout` gives a faster takeover. A MySQL source does not wait for this.
+- The data was complete after all events: every row was delivered, with 9 duplicates in 123,590 rows (at-least-once).
+- The e2e tests measure the same steps with `--gate-ttl 5` on one host: a process crash is taken over in 4.4 seconds, and the pipeline is ready 5.8 seconds (MySQL) and 6.4-6.9 seconds (PostgreSQL) after the crash.
 
 ## Migrating pre-upgrade schema history
 

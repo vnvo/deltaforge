@@ -136,7 +136,7 @@ persistence:
   size: 1Gi
 ```
 
-**Production (recommended):** PostgreSQL. It survives pod rescheduling, proper backups, supports future multi-replica:
+**Production (recommended):** PostgreSQL. It survives pod rescheduling, has proper backups, and is required for high availability:
 
 ```yaml
 storage:
@@ -153,6 +153,48 @@ secrets:
 `STORAGE_DSN` example: `postgresql://deltaforge:password@postgres.infra:5432/deltaforge`.
 The chart passes it in the environment (`DELTAFORGE_STORAGE_DSN`), not as an
 argument.
+
+### High availability
+
+Run one active server and one or more standby servers on the same
+PostgreSQL state store. The pod that holds the store gate runs the
+pipelines. A standby takes over when the active pod stops: at once after a
+clean shutdown, after the lease time (15 seconds) after a crash or a node
+loss.
+
+```yaml
+replicaCount: 2
+ha:
+  enabled: true
+  antiAffinity: soft    # soft: prefer other nodes; hard: require them
+storage:
+  backend: postgres
+persistence:
+  enabled: false
+```
+
+With `ha.enabled`:
+
+- Every pod runs with `--standby`, and preflight runs with `--standby`.
+- Pipelines come only from `pipeline.config`. The API refuses to create,
+  change, delete, pause, resume or stop a pipeline (`409 config_managed`).
+- The readiness probe is `/ready?standby=ok`. A standby pod is ready, so a
+  rolling update and a node drain do not wait for it. The active pod is
+  ready when its pipelines are ready.
+- The active server labels its pod `deltaforge.io/role=active`, and the
+  Service sends API calls only to that pod. The chart creates a Role and a
+  RoleBinding so that the service account can get, list and patch the pods
+  of the namespace.
+- The Service `<fullname>-metrics` serves the metrics of every pod. The
+  ServiceMonitor scrapes it. The gauge `deltaforge_standby` and the counter
+  `deltaforge_standby_takeovers_total` show the role and the takeovers.
+- The pods are spread over nodes, and the PodDisruptionBudget allows one
+  pod down at a time.
+
+The chart refuses `ha.enabled` without `storage.backend: postgres` or with
+`replicaCount` less than 2. See
+[Standby servers](../../../docs/src/deployment-support.md#standby-servers-ha)
+for the takeover rules and the measured takeover times.
 
 ### Monitoring
 
@@ -182,6 +224,9 @@ grafanaDashboards:
 
 | Key | Default | Description |
 |-----|---------|-------------|
+| `replicaCount` | `1` | Number of pods; 2 or more with `ha.enabled` |
+| `ha.enabled` | `false` | Active and standby servers (needs `storage.backend: postgres`) |
+| `ha.antiAffinity` | `soft` | Spread the pods over nodes: `soft` or `hard`; not used when `affinity` is set |
 | `image.repository` | `ghcr.io/vnvo/deltaforge` | Container image |
 | `image.tag` | Chart appVersion | Image tag |
 | `pipeline.config` | (example) | Pipeline YAML spec |

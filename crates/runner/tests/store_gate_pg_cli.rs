@@ -317,6 +317,11 @@ impl Ha {
 
     /// The value of the `deltaforge_standby` gauge.
     async fn standby_gauge(&self) -> Option<f64> {
+        self.metric("deltaforge_standby").await
+    }
+
+    /// The value of the metric `name` (no labels).
+    async fn metric(&self, name: &str) -> Option<f64> {
         let text = http()
             .get(&self.metrics)
             .send()
@@ -326,7 +331,7 @@ impl Ha {
             .await
             .unwrap();
         text.lines()
-            .find_map(|l| l.strip_prefix("deltaforge_standby "))
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
             .map(|v| v.trim().parse().unwrap())
     }
 }
@@ -339,8 +344,9 @@ fn http() -> reqwest::Client {
 }
 
 /// PostgreSQL: a standby serves the API while another server runs (alive,
-/// not ready, naming the holder, no pipeline routes), and takes over after
-/// the active server crashes, within its lease time plus a poll. In HA mode
+/// not ready, naming the holder, no pipeline routes; ready for a probe that
+/// accepts a standby), and takes over after the active server crashes,
+/// within its lease time plus a poll, which counts one takeover. In HA mode
 /// the API refuses pipeline changes.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (DELTAFORGE_IT_PG_DSN)"]
@@ -376,6 +382,13 @@ async fn pg_a_standby_serves_and_takes_over_after_a_crash() {
     assert_eq!(status, 503, "{body}");
     assert_eq!(body["code"], "standby");
     assert_eq!(standby.standby_gauge().await, Some(1.0));
+    let takeovers = "deltaforge_standby_takeovers_total";
+    assert_eq!(standby.metric(takeovers).await, Some(0.0));
+    let (status, body) = standby.get("/ready?standby=ok").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "standby");
+    // The first server took a free gate: not a takeover.
+    assert_eq!(active.metric(takeovers).await, Some(0.0));
 
     // The active server is ready, and refuses pipeline changes.
     assert_eq!(active.get("/ready").await.0, 200);
@@ -406,6 +419,7 @@ async fn pg_a_standby_serves_and_takes_over_after_a_crash() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(standby.standby_gauge().await, Some(0.0));
+    assert_eq!(standby.metric(takeovers).await, Some(1.0));
 
     signal(&standby.child, "-TERM");
     assert!(wait_exit(&mut standby.child).success(), "{}", standby.log());
