@@ -48,9 +48,8 @@ impl RowEvent {
         included_columns: &[bool],
         value_options: bool,
     ) -> Result<Self, BinlogError> {
-        let json = |i: usize| {
-            table_map_event.column_types.get(i).copied() == Some(ColumnType::Json as u8)
-        };
+        let json =
+            |i: usize| table_map_event.column_types.get(i).copied() == Some(ColumnType::Json as u8);
         let mut partial_json: Vec<bool> = Vec::new();
         if value_options {
             let options = cursor.read_packed_number()?;
@@ -99,7 +98,9 @@ impl RowEvent {
             if partial {
                 let size = cursor.read_uint::<LittleEndian>(column_meta as usize)? as usize;
                 let bytes = cursor.read_bytes(size)?;
-                column_values.push(ColumnValue::JsonDiff(crate::column::column_value::JsonDiff::parse_all(&bytes)?));
+                column_values.push(ColumnValue::JsonDiff(
+                    crate::column::column_value::JsonDiff::parse_all(&bytes)?,
+                ));
                 continue;
             }
             let mut column_type = table_map_event.column_types[i];
@@ -154,7 +155,10 @@ mod tests {
         bytes.extend(42i32.to_le_bytes()); // the next row's data
         let mut cursor = Cursor::new(&bytes);
         let row = RowEvent::parse(&mut cursor, &tm, &included).unwrap();
-        assert_eq!(row.column_values, vec![ColumnValue::Long(7), ColumnValue::None]);
+        assert_eq!(
+            row.column_values,
+            vec![ColumnValue::Long(7), ColumnValue::None]
+        );
         assert_eq!(cursor.position(), 5, "the next row starts after this one");
     }
 
@@ -168,7 +172,11 @@ mod tests {
         let row = RowEvent::parse(&mut cursor, &tm, &[true; 3]).unwrap();
         assert_eq!(
             row.column_values,
-            vec![ColumnValue::Long(1), ColumnValue::None, ColumnValue::Long(3)]
+            vec![
+                ColumnValue::Long(1),
+                ColumnValue::None,
+                ColumnValue::Long(3)
+            ]
         );
     }
 }
