@@ -2137,6 +2137,11 @@ impl PostgresSource {
                         &self.slot,
                         &self.publication,
                         &self.tables,
+                        &postgres_slot_owner::StreamSlotOwner {
+                            chkpt: &chkpt_store,
+                            pipeline: &self.pipeline,
+                            source_id: &self.id,
+                        },
                     )
                     .await
                 };

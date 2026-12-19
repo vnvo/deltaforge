@@ -323,18 +323,16 @@ async fn write_owner(
     Ok(())
 }
 
-/// Create a fresh slot with the full intent -> finalize ownership lifecycle and
-/// return its consistent point.
-async fn create_owned_slot(
-    client: &tokio_postgres::Client,
+/// Persist the intent to create `slot` (a `Creating` record), BEFORE the slot
+/// is created. The returned record is finalized by [`finish_owned_slot`].
+async fn begin_owned_slot(
     chkpt: &Arc<dyn CheckpointStore>,
     slot: &str,
     pipeline: &str,
     source_id: &str,
     id: &ServerDbIdentity,
-) -> Result<Lsn> {
-    // Persist intent BEFORE creating the slot.
-    let mut rec = SlotOwnership {
+) -> Result<SlotOwnership> {
+    let rec = SlotOwnership {
         record_version: SLOT_OWNER_RECORD_VERSION,
         source_id: source_id.to_string(),
         pipeline: pipeline.to_string(),
@@ -348,14 +346,65 @@ async fn create_owned_slot(
         created_at_ms: now_ms(),
     };
     write_owner(chkpt, &rec).await?;
+    Ok(rec)
+}
 
-    let c = create_slot(client, slot).await?;
-
-    // Finalize after creation.
+/// Finalize an ownership record after its slot was created at `consistent`.
+async fn finish_owned_slot(
+    chkpt: &Arc<dyn CheckpointStore>,
+    mut rec: SlotOwnership,
+    consistent: Lsn,
+) -> Result<()> {
     rec.lifecycle = SlotLifecycle::Created;
-    rec.consistent_lsn = Some(c.to_string());
-    write_owner(chkpt, &rec).await?;
+    rec.consistent_lsn = Some(consistent.to_string());
+    write_owner(chkpt, &rec).await
+}
+
+/// Create a fresh slot with the full intent -> finalize ownership lifecycle and
+/// return its consistent point.
+async fn create_owned_slot(
+    client: &tokio_postgres::Client,
+    chkpt: &Arc<dyn CheckpointStore>,
+    slot: &str,
+    pipeline: &str,
+    source_id: &str,
+    id: &ServerDbIdentity,
+) -> Result<Lsn> {
+    let rec = begin_owned_slot(chkpt, slot, pipeline, source_id, id).await?;
+    let c = create_slot(client, slot).await?;
+    finish_owned_slot(chkpt, rec, c).await?;
     Ok(c)
+}
+
+/// The ownership store of a stream start (no initial snapshot) that creates
+/// its slot: the same intent -> finalize lifecycle as the snapshot anchor,
+/// so a later start or preflight proves the slot is this pipeline's.
+pub(super) struct StreamSlotOwner<'a> {
+    pub chkpt: &'a Arc<dyn CheckpointStore>,
+    pub pipeline: &'a str,
+    pub source_id: &'a str,
+}
+
+impl StreamSlotOwner<'_> {
+    /// Record the intent to create `slot` on the server `client` reaches.
+    pub(super) async fn begin(
+        &self,
+        client: &tokio_postgres::Client,
+        slot: &str,
+    ) -> Result<SlotOwnership> {
+        let id = fetch_identity(client).await?;
+        begin_owned_slot(self.chkpt, slot, self.pipeline, self.source_id, &id)
+            .await
+    }
+
+    /// Finalize the record after the slot was created at `consistent`.
+    pub(super) async fn finish(
+        &self,
+        rec: SlotOwnership,
+        consistent: Lsn,
+    ) -> Result<()> {
+        finish_owned_slot(self.chkpt, rec, consistent).await
+    }
 }
 
 fn fail_closed(msg: String) -> SourceError {
