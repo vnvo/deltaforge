@@ -795,7 +795,13 @@ async fn handle_rows(
 
     // Shared by every row of this event.
     let ts_ms = ts_sec_to_ms(header.timestamp);
+    // The rows share the event's length (the remainder goes to the first
+    // rows), so the batch and transaction byte caps count the event once.
     let event_len = header.event_length as usize;
+    let rows = images.rows().max(1);
+    let row_len = |ordinal: usize| {
+        event_len / rows + usize::from(ordinal < event_len % rows)
+    };
     // Inside a transaction a row's checkpoint is the last proven boundary:
     // a resume from it re-reads the transaction, never starts inside it.
     let checkpoint = ctx.row_checkpoint();
@@ -847,7 +853,7 @@ async fn handle_rows(
             None,
             ctx.type_mapping,
             ts_ms,
-            event_len,
+            row_len(row_ordinal),
         )
         .with_tenant(ctx.tenant.clone())
         .with_checkpoint(checkpoint.clone());
@@ -2283,6 +2289,39 @@ pub(crate) mod tests {
             produced.transaction.as_ref().unwrap().id,
             "3e11fa47-71ca-11e1-9e33-c80aa9429562:5"
         );
+    }
+
+    /// The rows of one binlog rows event share its length: the batch and
+    /// transaction byte caps see the event once, not once per row.
+    #[tokio::test]
+    async fn the_rows_of_one_event_share_its_length() {
+        let (tx, mut rx) = mpsc::channel::<SourceItem>(8);
+        let mut ctx = make_runctx(tx);
+        let rows = (1..=3)
+            .map(|i| RowEvent {
+                column_values: vec![
+                    ColumnValue::LongLong(i),
+                    ColumnValue::String(format!("sku-{i}").into_bytes()),
+                ],
+            })
+            .collect();
+        let ev = WriteRowsEvent {
+            table_id: TABLE_ID,
+            included_columns: vec![true, true],
+            rows,
+        };
+        prove_orders(&mut ctx).await;
+
+        handle_write_rows(&mut ctx, &make_header(), ev)
+            .await
+            .expect("write rows should succeed");
+
+        let mut sizes = Vec::new();
+        for _ in 0..3 {
+            sizes.push(recv_event(&mut rx).await.expect("row").size_bytes);
+        }
+        // 100 bytes over 3 rows: the remainder goes to the first rows.
+        assert_eq!(sizes, vec![34, 33, 33]);
     }
 
     #[tokio::test]

@@ -112,8 +112,11 @@ enum Db {
 impl Db {
     async fn mysql() -> Db {
         let c = GenericImage::new("mysql", "8.4")
+            // The image's init script first runs a temporary server
+            // without TCP (`port: 0`) that logs the same readiness line;
+            // only the real server listens on 3306.
             .with_wait_for(WaitFor::message_on_stderr(
-                "ready for connections. Version: '8.4",
+                "port: 3306  MySQL Community Server",
             ))
             .with_env_var("MYSQL_ROOT_PASSWORD", PW)
             .with_cmd(vec![

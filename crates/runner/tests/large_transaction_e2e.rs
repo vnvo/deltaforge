@@ -115,8 +115,11 @@ enum Db {
 impl Db {
     async fn mysql() -> Db {
         let c = GenericImage::new("mysql", "8.4")
+            // The image's init script first runs a temporary server
+            // without TCP (`port: 0`) that logs the same readiness line;
+            // only the real server listens on 3306.
             .with_wait_for(WaitFor::message_on_stderr(
-                "ready for connections. Version: '8.4",
+                "port: 3306  MySQL Community Server",
             ))
             .with_env_var("MYSQL_ROOT_PASSWORD", PW)
             .with_cmd(vec![
@@ -361,15 +364,20 @@ spec:
 
 /// One transaction inserting rows 1..=ROWS of `shop.big`.
 fn large_tx(db: &Db) -> String {
+    insert_tx(db, ROWS)
+}
+
+/// One transaction inserting rows 1..=`n` of `shop.big`.
+fn insert_tx(db: &Db, n: i64) -> String {
     match db {
         Db::Mysql(_) => db.tx(&[&format!(
-            "SET SESSION cte_max_recursion_depth = {ROWS}; \
+            "SET SESSION cte_max_recursion_depth = {n}; \
              INSERT INTO shop.big WITH RECURSIVE s(n) AS \
-             (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {ROWS}) \
+             (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {n}) \
              SELECT n, n FROM s"
         )]),
         Db::Postgres(_) => db.tx(&[&format!(
-            "INSERT INTO shop.big SELECT n, n FROM generate_series(1, {ROWS}) n"
+            "INSERT INTO shop.big SELECT n, n FROM generate_series(1, {n}) n"
         )]),
     }
 }
@@ -491,6 +499,41 @@ async fn a_large_transaction_is_delivered_in_pieces(db: Db, name: &str) {
     let ids: BTreeSet<i64> = again.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), want);
     mgr.stop(name).await.unwrap();
+}
+
+/// A transaction below `max_tx_events` with narrow rows stays whole under a
+/// small `max_tx_bytes`: each row counts its own bytes, not the length of
+/// the whole binlog rows event that holds it.
+async fn a_narrow_transaction_counts_its_own_bytes(db: Db, name: &str) {
+    const NARROW: i64 = 1_500;
+    kafka().await;
+    db.setup().await;
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let mgr = PipelineManager::with_backend(backend).await.unwrap();
+    let mut s = spec(name, &db.source_yaml(&format!("src-{name}")).await, "");
+    s.spec.batch.as_mut().unwrap().max_tx_bytes = Some(1 << 20);
+    mgr.start_pipeline(s).await.expect("create pipeline");
+    until_status(&mgr, name, "running").await;
+
+    db.sql(&[&insert_tx(&db, NARROW)]).await;
+    let got = rows(&records(&format!("{name}_rows"), NARROW as usize).await);
+    let expected: Vec<(i64, bool)> = (1..=NARROW).map(|n| (n, false)).collect();
+    assert_eq!(got, expected, "one whole transaction, not split");
+    mgr.stop(name).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn mysql_a_narrow_transaction_is_not_split_by_bytes() {
+    a_narrow_transaction_counts_its_own_bytes(Db::mysql().await, "ltnmy").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn postgres_a_narrow_transaction_is_not_split_by_bytes() {
+    a_narrow_transaction_counts_its_own_bytes(Db::postgres().await, "ltnpg")
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
