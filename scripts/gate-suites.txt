@@ -65,6 +65,7 @@ parallel   sources/mysql_ddl_replay_failclosed -p sources --test mysql_ddl_repla
 parallel   sources/mysql_failover_drift_e2e -p sources --test mysql_failover_drift_e2e
 parallel   sources/mysql_history_cache_e2e  -p sources --test mysql_history_cache_e2e
 parallel   sources/mysql_lineage_failclosed -p sources --test mysql_lineage_failclosed
+parallel   sources/mariadb_refused_e2e      -p sources --test mariadb_refused_e2e
 parallel   sources/mysql_proof_matrix_e2e   -p sources --test mysql_proof_matrix_e2e
 parallel   sources/mysql_reconnect_boundaries_e2e -p sources --test mysql_reconnect_boundaries_e2e
 parallel   sources/mysql_replica_binlog_e2e -p sources --test mysql_replica_binlog_e2e

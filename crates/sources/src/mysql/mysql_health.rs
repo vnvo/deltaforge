@@ -158,6 +158,12 @@ async fn run_preflight_on<S: AsRef<str>>(
         retention_secs: None,
     };
 
+    // 0. A supported server: the other checks are MySQL 8 queries.
+    if let Err(refusal) = require_supported_version(conn).await {
+        report.hard_errors.push(refusal);
+        return Ok(report);
+    }
+
     // 1. binlog enabled and ROW format
 
     let log_bin: Option<String> = conn
@@ -850,10 +856,11 @@ pub(crate) fn server_version_refusal(version: &str) -> Option<String> {
     }
 }
 
-/// Refuse a server DeltaForge cannot run against: its version
-/// ([`server_version_refusal`]), then its binlog
-/// ([`require_complete_binlog`]). Fails closed when either cannot be read.
-pub(crate) async fn require_supported_server(
+/// Refuse a server whose version DeltaForge does not support
+/// ([`server_version_refusal`]); `SELECT VERSION()` is the one query every
+/// MySQL-protocol server answers, so this runs before any MySQL-only query
+/// (`@@server_uuid`, `@@gtid_mode`). Fails closed when it cannot be read.
+pub(crate) async fn require_supported_version(
     conn: &mut mysql_async::Conn,
 ) -> std::result::Result<(), String> {
     let version: Option<String> = conn
@@ -862,9 +869,19 @@ pub(crate) async fn require_supported_server(
         .map_err(|e| format!("cannot read the server version: {e}"))?;
     let version =
         version.ok_or_else(|| "the server reported no version".to_string())?;
-    if let Some(refusal) = server_version_refusal(&version) {
-        return Err(refusal);
+    match server_version_refusal(&version) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
     }
+}
+
+/// Refuse a server DeltaForge cannot run against: its version
+/// ([`server_version_refusal`]), then its binlog
+/// ([`require_complete_binlog`]). Fails closed when either cannot be read.
+pub(crate) async fn require_supported_server(
+    conn: &mut mysql_async::Conn,
+) -> std::result::Result<(), String> {
+    require_supported_version(conn).await?;
     require_gtid_mode(conn).await?;
     require_complete_binlog(conn).await
 }

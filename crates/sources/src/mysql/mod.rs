@@ -1864,6 +1864,14 @@ impl MySqlSource {
             )
             .await
             .map_err(|e| e.into_connect_error("read the server position"))?;
+        // The first query of a run: a server DeltaForge does not support
+        // (MariaDB, an old MySQL) is refused here, before any MySQL-only
+        // query fails on it with a server error.
+        mysql_health::require_supported_version(&mut conn)
+            .await
+            .map_err(|details| SourceError::Incompatible {
+                details: details.into(),
+            })?;
         let uuid: Option<String> = conn
             .query_first("SELECT @@global.server_uuid")
             .await
