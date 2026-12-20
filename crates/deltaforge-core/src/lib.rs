@@ -15,10 +15,7 @@ use async_trait::async_trait;
 use checkpoints::CheckpointStore;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use tokio::{
-    sync::{Notify, mpsc},
-    task::JoinHandle,
-};
+use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -68,6 +65,12 @@ pub use event_forms::{DurableEvent, NativeOpts, NativePayload};
 pub mod replay;
 
 pub mod table_metrics;
+
+pub mod source_queue;
+pub use source_queue::{
+    SOURCE_QUEUE_BYTES, SOURCE_QUEUE_ITEMS, SourcePermit, SourceRx, SourceTx,
+    source_queue,
+};
 
 /// Long operations recorded for trace export.
 pub mod op_trace;
@@ -1084,11 +1087,26 @@ pub trait CheckpointComparator: Send + Sync {
 
 #[async_trait]
 pub trait Source: Send + Sync {
-    async fn run(
+    /// Start the source; its items go to `tx` (see [`source_queue`]).
+    async fn run_queue(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: SourceTx,
         checkpoint_store: Arc<dyn CheckpointStore>,
     ) -> SourceHandle;
+
+    /// [`Source::run_queue`] with anything that converts into the queue (a
+    /// plain `mpsc` channel has no byte bound).
+    async fn run<T>(
+        &self,
+        tx: T,
+        checkpoint_store: Arc<dyn CheckpointStore>,
+    ) -> SourceHandle
+    where
+        T: Into<SourceTx> + Send + 'async_trait,
+        Self: Sized,
+    {
+        self.run_queue(tx.into(), checkpoint_store).await
+    }
 
     /// Compare two checkpoint byte slices using structured source semantics.
     ///

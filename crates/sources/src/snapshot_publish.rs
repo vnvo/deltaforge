@@ -16,7 +16,7 @@ use deltaforge_core::{
     Barrier, BarrierKind, CheckpointMeta, Event, GenerationStart,
     SourceBoundary, SourceItem,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::snapshot_position::{ChunkCursor, LaneCursor};
@@ -59,7 +59,7 @@ struct Progress {
 /// Publishes one generation, for one run.
 pub struct GenerationPublisher {
     store: QueueStore,
-    tx: mpsc::Sender<SourceItem>,
+    tx: deltaforge_core::SourceTx,
     control: GenerationControl,
     run: String,
     incomplete: Incomplete,
@@ -71,7 +71,7 @@ impl GenerationPublisher {
     /// by `run`); `incomplete` its incomplete-snapshot position.
     pub fn new(
         store: QueueStore,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         control: GenerationControl,
         run: &str,
         incomplete: Vec<u8>,
@@ -91,7 +91,7 @@ impl GenerationPublisher {
     /// cursor ([`Self::take`], [`Self::finish`]).
     pub fn copying(
         store: QueueStore,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         control: GenerationControl,
         run: &str,
         anchor: serde_json::Value,
@@ -310,6 +310,7 @@ impl GenerationPublisher {
 mod tests {
     use super::*;
     use crate::snapshot_queue::contract;
+    use tokio::sync::mpsc;
 
     fn event() -> Event {
         let source = deltaforge_core::SourceInfo {
@@ -399,7 +400,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(64);
         let p = GenerationPublisher::copying(
             q.clone(),
-            tx,
+            tx.into(),
             c.clone(),
             "r1",
             serde_json::json!({"lsn": "0/10"}),
@@ -439,7 +440,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(16);
         let p = GenerationPublisher::new(
             q.clone(),
-            tx,
+            tx.into(),
             c.clone(),
             "r1",
             b"incomplete".to_vec(),

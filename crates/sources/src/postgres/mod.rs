@@ -11,7 +11,7 @@ use deltaforge_config::{OnSchemaDrift, SnapshotMode};
 use pgwire_replication::{Lsn, ReplicationClient};
 use serde::{Deserialize, Serialize};
 use storage::{ArcStorageBackend, DurableSchemaRegistry};
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -430,7 +430,7 @@ pub(crate) struct RunCtx {
     /// table's schema is `source.schema`).
     pub database: String,
     pub dsn: crate::credentials::ProtectedDsn,
-    pub tx: mpsc::Sender<SourceItem>,
+    pub tx: deltaforge_core::SourceTx,
     #[allow(dead_code)]
     pub chkpt: Arc<dyn CheckpointStore>,
     pub cancel: CancellationToken,
@@ -1278,7 +1278,7 @@ impl PostgresSource {
         inputs: &PgGenerationInputs,
         loader: &PostgresSchemaLoader,
         chkpt_store: &Arc<dyn CheckpointStore>,
-        tx: &mpsc::Sender<SourceItem>,
+        tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
     ) -> SourceResult<Lsn> {
         use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
@@ -1810,7 +1810,7 @@ impl PostgresSource {
         inputs: &PgGenerationInputs,
         loader: &PostgresSchemaLoader,
         chkpt_store: &Arc<dyn CheckpointStore>,
-        tx: &mpsc::Sender<SourceItem>,
+        tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
     ) -> SourceResult<ChunkedPrep> {
         let other = |e: anyhow::Error| SourceError::Other(e);
@@ -2034,7 +2034,7 @@ impl PostgresSource {
     #[allow(clippy::too_many_arguments)]
     async fn run_inner(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         chkpt_store: Arc<dyn CheckpointStore>,
         cancel: CancellationToken,
         paused: Arc<AtomicBool>,
@@ -3587,9 +3587,9 @@ fn compare_pg_stream_checkpoints(a: &[u8], b: &[u8]) -> CheckpointOrder {
 
 #[async_trait]
 impl Source for PostgresSource {
-    async fn run(
+    async fn run_queue(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         chkpt_store: Arc<dyn CheckpointStore>,
     ) -> SourceHandle {
         let cancel = CancellationToken::new();

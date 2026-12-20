@@ -351,7 +351,7 @@ async fn pg_to_kafka_backlog_drain_throughput() -> Result<()> {
         .with_checkpoint_generation(checkpoint_generation.clone()),
     );
     let (event_tx, event_rx) = mpsc::channel::<SourceItem>(8192);
-    let src_handle = src.run(event_tx, proxy).await;
+    let src_handle = src.run_queue(event_tx.into(), proxy).await;
 
     let cancel = CancellationToken::new();
     let kafka = Arc::new(KafkaSink::new(

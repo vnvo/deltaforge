@@ -217,7 +217,7 @@ async fn start(
         .with_checkpoint_generation(commit.clone()),
     );
     let (tx, rx) = mpsc::channel::<SourceItem>(8192);
-    let handle = src.run(tx, proxy).await;
+    let handle = src.run_queue(tx.into(), proxy).await;
     let cancel = CancellationToken::new();
     let processors: Arc<[ArcDynProcessor]> = Arc::from(vec![]);
     let coord = Coordinator::builder(SOURCE)

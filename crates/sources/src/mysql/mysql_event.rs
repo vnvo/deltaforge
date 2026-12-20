@@ -161,10 +161,7 @@ impl Outbox {
 /// machine per row), the awaiting `send` only when it is full
 /// (backpressure). False when the channel is closed (shutdown).
 #[inline]
-async fn send_item(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
-    item: SourceItem,
-) -> bool {
+async fn send_item(tx: &deltaforge_core::SourceTx, item: SourceItem) -> bool {
     match tx.try_send(item) {
         Ok(()) => true,
         Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
@@ -178,7 +175,7 @@ async fn send_item(
 /// loop holds, else sent at once. False when the channel is closed
 /// (shutdown): what was held is dropped with it.
 pub(crate) async fn emit(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
+    tx: &deltaforge_core::SourceTx,
     out: &mut Outbox,
     item: SourceItem,
 ) -> bool {
@@ -203,7 +200,7 @@ pub(crate) async fn emit(
 /// Queue a rows event for the decode workers (only while
 /// [`Outbox::parallel`]), after everything emitted before it.
 pub(super) async fn queue_rows(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
+    tx: &deltaforge_core::SourceTx,
     out: &mut Outbox,
     job: RowsJob,
 ) -> bool {
@@ -215,10 +212,7 @@ pub(super) async fn queue_rows(
 /// After an item was gathered: outside the read loop's hold everything goes
 /// out now; inside it a full batch is queued, finished batches are held,
 /// and a full hold is sent.
-async fn gathered(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
-    out: &mut Outbox,
-) -> bool {
+async fn gathered(tx: &deltaforge_core::SourceTx, out: &mut Outbox) -> bool {
     if !out.hold {
         return flush(tx, out).await;
     }
@@ -239,7 +233,7 @@ async fn gathered(
 /// room for it in hand, so an interrupted flush loses nothing. A decode
 /// failure found here is left for [`Outbox::take_failure`].
 pub(crate) async fn flush(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
+    tx: &deltaforge_core::SourceTx,
     out: &mut Outbox,
 ) -> bool {
     out.drain().await;
@@ -261,17 +255,15 @@ pub(crate) async fn barrier(ctx: &mut RunCtx) -> SourceResult<()> {
 }
 
 /// Send what is held, in order (see [`flush`]).
-async fn send_held(
-    tx: &tokio::sync::mpsc::Sender<SourceItem>,
-    out: &mut Outbox,
-) -> bool {
+async fn send_held(tx: &deltaforge_core::SourceTx, out: &mut Outbox) -> bool {
     use tokio::sync::mpsc::error::TrySendError;
     while let Some(item) = out.held.pop_front() {
         match tx.try_send(item) {
             Ok(()) => {}
             Err(TrySendError::Full(item)) => {
                 out.held.push_front(item);
-                let Ok(room) = tx.reserve().await else {
+                let front = out.held.front().expect("the item put back");
+                let Ok(room) = tx.reserve_for(front).await else {
                     out.held.clear();
                     return false;
                 };
@@ -1975,7 +1967,9 @@ pub(crate) mod tests {
         .flatten()
     }
 
-    pub(crate) fn make_runctx(tx: mpsc::Sender<SourceItem>) -> RunCtx {
+    pub(crate) fn make_runctx(
+        tx: impl Into<deltaforge_core::SourceTx>,
+    ) -> RunCtx {
         // A static test schema: `id BIGINT`, `sku VARCHAR(255)` (utf8mb4).
         let mut sku = crate::mysql::MySqlColumn::new(
             "sku",
@@ -2036,7 +2030,7 @@ pub(crate) mod tests {
             host: "localhost".to_string(),
             default_db: "test".to_string(),
             server_id: 1,
-            tx,
+            tx: tx.into(),
             chkpt: Arc::new(checkpoints::MemCheckpointStore::new().unwrap()),
             cancel: CancellationToken::new(),
             paused: Arc::new(AtomicBool::new(false)),
@@ -4951,6 +4945,7 @@ mod outbox_tests {
     #[tokio::test]
     async fn held_items_go_out_in_order_on_a_flush() {
         let (tx, mut rx) = mpsc::channel(1024);
+        let tx: deltaforge_core::SourceTx = tx.into();
         let mut out = Outbox::new();
         assert!(emit(&tx, &mut out, item(0)).await);
         assert_eq!(drain(&mut rx), numbers(0..1));
@@ -4970,6 +4965,7 @@ mod outbox_tests {
     #[tokio::test]
     async fn the_bound_sends_what_is_held() {
         let (tx, mut rx) = mpsc::channel(1024);
+        let tx: deltaforge_core::SourceTx = tx.into();
         let mut out = Outbox::new();
         out.set_hold(true);
         for n in 0..OUTBOX_ITEMS - 1 {
@@ -4985,6 +4981,7 @@ mod outbox_tests {
     #[tokio::test]
     async fn an_immediate_item_follows_what_was_held() {
         let (tx, mut rx) = mpsc::channel(1024);
+        let tx: deltaforge_core::SourceTx = tx.into();
         let mut out = Outbox::new();
         out.set_hold(true);
         assert!(emit(&tx, &mut out, item(0)).await);
@@ -4999,6 +4996,7 @@ mod outbox_tests {
     #[tokio::test]
     async fn an_interrupted_flush_loses_nothing() {
         let (tx, mut rx) = mpsc::channel(2);
+        let tx: deltaforge_core::SourceTx = tx.into();
         let mut out = Outbox::new();
         out.set_hold(true);
         for n in 0..5 {
@@ -5030,6 +5028,7 @@ mod outbox_tests {
     #[tokio::test]
     async fn a_closed_channel_drops_what_is_held() {
         let (tx, rx) = mpsc::channel(8);
+        let tx: deltaforge_core::SourceTx = tx.into();
         drop(rx);
         let mut out = Outbox::new();
         out.set_hold(true);
