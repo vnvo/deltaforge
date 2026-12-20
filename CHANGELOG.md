@@ -65,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MySQL rows counted the whole binlog event's bytes** - every row of a binlog rows event counted the length of the whole event, so a narrow-row transaction reached `max_bytes`, `max_tx_bytes` and the oversized-transaction limit many times too early (with `oversized_tx: fail` a much smaller transaction than the cap stopped the pipeline). The rows of an event now share its length.
 - **PostgreSQL stored generated columns in the snapshot** - a table with a stored generated column is now refused (`pg_table_unsupported`) before the snapshot reads it, as the stream already refused it. Before, with `snapshot.mode: initial` its snapshot rows carried the generated column and its stream rows did not.
 - **PostgreSQL: preflight refused to restart a pipeline without an initial snapshot** - with `snapshot.mode: never`, the stream created its replication slot without an ownership record. Preflight then called the slot foreign at every restart, so a deployment that runs preflight (the Helm chart does by default) never started again. The stream now records the ownership of the slot it creates, as the snapshot does.
 - **PostgreSQL: a takeover starts the stream soon after the slot is free** - the first replication connect of a stream retried a busy slot with a backoff up to 60 seconds, so a standby that waited for the old server's connection to close (up to `wal_sender_timeout` after a host loss) could start up to 30 seconds late. The retries now wait at most 5 seconds.
