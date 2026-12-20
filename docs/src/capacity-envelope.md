@@ -28,9 +28,9 @@ Everything else is detailed below.
 DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte budget** [code-derived - confirmed absent]. Resident memory is bounded only indirectly by the levers below, so you must provision headroom rather than rely on a cap.
 
 - **Source→coordinator channel: 32,768 items, item-count bound only, no byte cap** [code-derived]. A burst of large change events can hold up to 32,768 `SourceItem`s resident with no byte ceiling. This is the primary backpressure lever and is **not operator-configurable**. Worst-case channel memory ≈ `32768 × (largest event size)`; size RAM for your widest rows/transactions accordingly.
-- **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **64 MiB** with `oversized_tx: split`, **512 MiB** with `fail` [operator], only when `respect_source_tx = true`). With `split` a larger transaction is delivered in pieces, so memory stays at the cap; with `fail` the pipeline stops.
+- **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **16 MiB** with `oversized_tx: split`, **512 MiB** with `fail` [operator], only when `respect_source_tx = true`), and by `batch.max_tx_events` (default **10,000** with `split`, **1,000,000** with `fail`). The byte settings count the size of the change at the source, not the memory of the decoded event: see [Memory of a held transaction](#memory-of-a-held-transaction).
 - **Schema cache**: only the latest version of tables in use is cached, process-wide, bounded by `--schema-cache-max-bytes` (default **64 MiB**, a conservative estimate of resident bytes) and `--schema-cache-max-entries` (default **50,000**) [operator]. Older versions and unused tables stay in the state store and are read on demand. See [Schema registry at scale](#schema-registry-at-scale).
-- **Guidance**: budget ≈ (channel depth × typical event size) + `max_tx_bytes` per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
+- **Guidance**: budget ≈ (channel depth × typical event size) + the memory of one held transaction at the caps (below) per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
 
 ## Transaction and batch size
 
@@ -39,16 +39,33 @@ DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte bud
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_events` | 2000 | events per batch |
-| `max_bytes` | 16 MiB | serialized bytes per batch |
+| `max_bytes` | 16 MiB | source bytes per batch |
 | `max_ms` | 50 ms | batch flush interval |
 | `min_flush_interval_ms` | 40 ms | minimum time between flushes of a drained input |
 | `respect_source_tx` | true | align batches to source transactions |
 | `max_inflight` | 1 | batch depth (see [Concurrency](#concurrency-and-in-flight)) |
-| `max_tx_events` | 100,000 (`split`), 1,000,000 (`fail`) | events in one source transaction |
-| `max_tx_bytes` | 64 MiB (`split`), 512 MiB (`fail`) | serialized bytes in one source transaction |
+| `max_tx_events` | 10,000 (`split`), 1,000,000 (`fail`) | events in one source transaction |
+| `max_tx_bytes` | 16 MiB (`split`), 512 MiB (`fail`) | source bytes in one source transaction |
 | `oversized_tx` | `split` (`fail` with exactly-once Kafka, durable_v2 S3 or replay capture) | behaviour when a transaction exceeds the caps |
 
-A single source transaction larger than `max_tx_events`/`max_tx_bytes` is delivered in pieces by default (`oversized_tx: split`), so the byte budget per pipeline stays at `max_tx_bytes`. A pipeline that needs whole transactions per batch (exactly-once Kafka, durable_v2 S3, replay capture) uses `fail`: there a larger transaction stops the pipeline, and the caps are the memory it may use.
+A single source transaction larger than `max_tx_events`/`max_tx_bytes` is delivered in pieces by default (`oversized_tx: split`). The coordinator holds a transaction until it reaches a cap, so the caps set the peak memory of a pipeline. A pipeline that needs whole transactions per batch (exactly-once Kafka, durable_v2 S3, replay capture) uses `fail`: there a larger transaction stops the pipeline.
+
+### Memory of a held transaction
+
+The byte caps count the size of each change at the source (the MySQL binlog bytes, the PostgreSQL message bytes), not the memory of the decoded event. Measured peak memory of one pipeline (Kafka JSON sink, release build) holding one transaction, above the idle process:
+
+| Rows | Policy, caps | MySQL | PostgreSQL |
+|---|---|---|---|
+| 999,000 narrow (two integer columns) | `fail`, 1,000,000 / 512 MiB | 2.5 GB | 2.5 GB |
+| 250,000 wide (2 KB text) | `fail`, 1,000,000 / 512 MiB | 1.18 GB | 1.18 GB |
+| 9,900 narrow | `split`, 10,000 / 16 MiB (held whole) | 44 MB | 30 MB |
+| 7,500 wide | `split`, 10,000 / 16 MiB (held whole) | 53 MB | 82 MB |
+| 300,000 narrow | `split`, 10,000 / 16 MiB (in pieces) | 162 MB | 245 MB |
+| 100,000 wide | `split`, 10,000 / 16 MiB (in pieces) | 219 MB | 246 MB |
+
+A held narrow event costs about 2.5 to 3 KB, so with narrow rows the event cap limits memory; the byte cap applies to wide rows, at about 2.3 to 3.9 times the counted bytes. Size memory for these numbers, not for `max_tx_bytes`.
+
+A transaction delivered in pieces, or any backlog that the source reads faster than the sinks write, also fills the source-to-coordinator channel (32,768 events, no byte bound, see above). Most of the higher peak of the last two rows is that channel: 30 whole transactions of 9,900 rows read as one backlog reached about 115 MB, and with a 2,048-event channel the pieces cases reached 81 to 118 MB.
 
 ## Concurrency and in-flight
 
