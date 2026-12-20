@@ -42,6 +42,9 @@ pub use outbox_capture::{
     OutboxProcessorCfg, PgOutboxCapture,
 };
 
+mod transaction_cfg;
+pub use transaction_cfg::*;
+
 mod filter_cfg;
 pub use filter_cfg::{
     FieldOp, FieldPredicate, FilterProcessorCfg, MatchMode, OpFilter,
@@ -997,6 +1000,12 @@ pub enum ProcessorCfg {
     Filter {
         #[serde(flatten)]
         config: Box<FilterProcessorCfg>,
+    },
+    /// One grouped event per source transaction.
+    #[serde(rename = "transaction")]
+    Transaction {
+        #[serde(flatten)]
+        config: Box<TransactionProcessorCfg>,
     },
 }
 

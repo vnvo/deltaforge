@@ -1380,6 +1380,7 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
             ProcessorCfg::Outbox { .. } => "outbox",
             ProcessorCfg::Flatten { .. } => "flatten",
             ProcessorCfg::Filter { .. } => "filter",
+            ProcessorCfg::Transaction { .. } => "transaction",
         })
         .collect();
 

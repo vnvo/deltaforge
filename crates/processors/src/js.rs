@@ -54,6 +54,20 @@ function derive(parent, output) {
         (parent && typeof parent === 'object') ? parent.__df_id : parent;
     return output;
 }
+// The batch grouped by source transaction, in source order:
+// [{id, events}]. A batch holds whole transactions when
+// batch.respect_source_tx is on (the default); an event outside a
+// transaction (a snapshot row) is a group of its own with id null.
+function transactions(events) {
+    const out = [];
+    for (const ev of events) {
+        const id = ev.transaction ? ev.transaction.id : null;
+        const last = out[out.length - 1];
+        if (id !== null && last && last.id === id) last.events.push(ev);
+        else out.push({ id, events: [ev] });
+    }
+    return out;
+}
 function __df_setup(events, existingRouting) {
     for (let i = 0; i < events.length; i++) {
         const ev = events[i];

@@ -1558,3 +1558,47 @@ async fn js_binary_and_temporal_values_pass_through_unchanged() {
     assert_eq!(row.get("bin"), Some(&bin));
     assert_eq!(row.get("ts"), Some(&ts));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_transactions_groups_the_batch_by_source_transaction() {
+    let in_tx = |row: u32, tx: Option<&str>| {
+        let mut e = event_with_id(parent_id(row));
+        e.transaction = tx.map(|id| deltaforge_core::Transaction {
+            id: id.into(),
+            total_order: None,
+            data_collection_order: None,
+        });
+        e
+    };
+    let js = r#"function processBatch(e){
+        for (const t of transactions(e))
+            for (const ev of t.events)
+                ev.tags = [String(t.id), String(t.events.length)];
+        return e;
+    }"#;
+    let out = run(
+        js,
+        vec![
+            in_tx(0, Some("a")),
+            in_tx(1, Some("a")),
+            in_tx(2, None),
+            in_tx(3, None),
+            in_tx(4, Some("b")),
+        ],
+    )
+    .await
+    .unwrap();
+    let tags: Vec<Vec<String>> =
+        out.iter().map(|e| e.tags.clone().unwrap()).collect();
+    assert_eq!(
+        tags,
+        [
+            ["a", "2"],
+            ["a", "2"],
+            ["null", "1"],
+            ["null", "1"],
+            ["b", "1"]
+        ]
+        .map(|t| t.map(String::from).to_vec())
+    );
+}
