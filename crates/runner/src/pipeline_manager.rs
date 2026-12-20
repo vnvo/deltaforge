@@ -598,6 +598,38 @@ fn check_exactly_once_batching(spec: &PipelineSpec) -> Result<()> {
     Ok(())
 }
 
+/// A `transaction` processor groups whole source transactions, so batches
+/// must hold whole transactions; its grouped events are documents, not rows
+/// of a table, so no typed sink (needing complete rows) may receive them.
+/// Refused at start, before any sink is built.
+fn check_transaction_processors(spec: &PipelineSpec) -> Result<()> {
+    let Some(id) = spec.spec.processors.iter().find_map(|p| match p {
+        deltaforge_config::ProcessorCfg::Transaction { config } => {
+            Some(config.id.as_str())
+        }
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    if spec.spec.batch.as_ref().and_then(|b| b.respect_source_tx) == Some(false)
+    {
+        anyhow::bail!(
+            "transaction processor {id} needs transaction-aligned batching: \
+             remove batch.respect_source_tx: false"
+        );
+    }
+    if let Some(sink) = spec.spec.sinks.iter().find(|s| s.needs_complete_rows())
+    {
+        anyhow::bail!(
+            "transaction processor {id}: sink {} writes typed rows (Avro, \
+             Parquet or ClickHouse) and cannot carry grouped events; use a \
+             JSON sink for them",
+            sink.sink_id()
+        );
+    }
+    Ok(())
+}
+
 /// The store key recording that exactly-once sink `sink` has committed a
 /// progress record (outside `{source}::sink::`, which holds positions only).
 fn progress_marker_key(source_id: &str, sink: &str) -> String {
@@ -1349,6 +1381,7 @@ impl PipelineManager {
         )
         .await
         .context("build source")?;
+        check_transaction_processors(&spec)?;
         let processors = build_processors(&spec, &pipeline_name)
             .context("build processors")?;
         let schema_loader = build_schema_loader(
@@ -3891,6 +3924,45 @@ spec:
         });
         let e = check_exactly_once_batching(&spec).unwrap_err().to_string();
         assert!(e.contains("respect_source_tx"), "{e}");
+    }
+
+    #[test]
+    fn a_transaction_processor_needs_whole_transactions_and_json_sinks() {
+        let spec = |sinks: &str, batch: &str| -> PipelineSpec {
+            serde_yaml::from_str(&format!(
+                r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: mysql
+    config: {{id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}}
+  processors:
+    - type: transaction
+      id: tx
+      tables: ["d.t"]
+  sinks:
+{sinks}
+{batch}
+"#
+            ))
+            .unwrap()
+        };
+        let json = "    - type: kafka\n      config: {id: k, brokers: \"b:9092\", topic: t}";
+        assert!(check_transaction_processors(&spec(json, "")).is_ok());
+        let e = check_transaction_processors(&spec(
+            json,
+            "  batch: {respect_source_tx: false}",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("respect_source_tx"), "{e}");
+        let avro = "    - type: kafka\n      config: {id: k, brokers: \"b:9092\", topic: t, encoding: {type: avro, schema_registry_url: \"http://sr:8081\"}}";
+        let e = check_transaction_processors(&spec(avro, ""))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("sink k") && e.contains("typed"), "{e}");
     }
 
     struct RowsSink(bool);

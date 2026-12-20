@@ -22,6 +22,9 @@ pub use flatten::FlattenProcessor;
 mod filter;
 pub use filter::FilterProcessor;
 
+mod transaction;
+pub use transaction::TransactionProcessor;
+
 pub fn build_processors(
     ps: &PipelineSpec,
     pipeline: &str,
@@ -46,6 +49,12 @@ pub fn build_processors(
             ProcessorCfg::Filter { config } => {
                 Arc::new(FilterProcessor::new(config.as_ref().clone())?)
                     as ArcDynProcessor
+            }
+            ProcessorCfg::Transaction { config } => {
+                Arc::new(TransactionProcessor::new(
+                    config.as_ref().clone(),
+                    pipeline.to_string(),
+                )?) as ArcDynProcessor
             }
         };
         out.push(SyntheticMarkingProcessor::wrap(proc));

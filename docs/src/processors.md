@@ -10,6 +10,7 @@ Processors can transform, modify or take extra action per event batch between th
 | [`outbox`](#outbox) | Transactional outbox pattern - extracts payload, resolves topic, sets routing headers |
 | [`flatten`](#flatten) | Flatten nested JSON objects into conmbined keys |
 | [`filter`](#filter) | Drop events by op type, table pattern, or field value |
+| [`transaction`](#transaction) | One grouped event per source transaction, with the transaction's rows of the listed tables |
 
 
 ## JavaScript
@@ -52,6 +53,8 @@ JavaScript processing adds a fixed overhead per batch plus linear scaling per ev
 - Return an empty array to drop all events in a batch.
 - Return multiple copies of an event to fan out.
 - 64-bit integers (BIGINT, bigint) reach scripts as exact decimal strings, so no value passes through a JavaScript number.
+- `transactions(events)` returns the batch grouped by source transaction, in source order: `[{id, events}]`. With `batch.respect_source_tx` on (the default) a batch holds whole transactions only. An event outside a transaction (a snapshot row) is a group of its own with `id` `null`.
+- A batch can be processed again after a restart (it is delivered again from the last checkpoint), and which transactions share a batch can differ then. For the same output on every run, build each output only from its own transaction's events, and do not use the current time or random values.
 
 ### Values and types
 
@@ -71,6 +74,71 @@ each returned row is typed again:
 
 If the event's schema version cannot be resolved, a changed or added value
 fails the batch rather than losing its type.
+
+## Transaction
+
+Groups the rows of one source transaction into one event. Use it to publish
+one message per business transaction, for example an order and its items
+written in one transaction, instead of one message per row.
+
+```yaml
+processors:
+  - type: transaction
+    id: orders_tx
+    tables: ["shop.orders", "shop.order_items"]
+    topic: orders.placed
+    key: shop.orders.id
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `id` | string | *(required)* | Processor identifier |
+| `tables` | array | *(required)* | The tables whose rows are grouped (`namespace.table` patterns) |
+| `keep_rows` | bool | `true` | Whether the grouped row events also pass on. Rows of other tables always pass on |
+| `topic` | string | – | The grouped event's topic (`routing.topic`); without it the sink's topic |
+| `key` | string | – | `<namespace>.<table>.<column>`: the grouped event's key is that column's value in the transaction's first row of that table. No such row, or `NULL`: no key |
+| `max_rows` | int | `10000` | Most rows in one grouped event |
+| `max_bytes` | int | `1048576` | Most bytes of rendered rows in one grouped event |
+
+For each source transaction with rows of `tables`, one grouped event follows
+the transaction's last event and ends the transaction (`tx_end`):
+
+```json
+{"op": "c",
+ "after": {
+   "transaction": {"id": "<GTID or xid>", "rows": 3},
+   "tables": {
+     "shop.orders": [{"op": "c", "before": null, "after": {"id": 7, "total": 30}}],
+     "shop.order_items": [
+       {"op": "c", "before": null, "after": {"id": 1, "order_id": 7}},
+       {"op": "c", "before": null, "after": {"id": 2, "order_id": 7}}]}}}
+```
+
+- Rows are in source order within each table, with their images as row
+  events carry them. A column the source did not send is listed in the row's
+  `unchanged_columns` and has no value.
+- Snapshot rows have no transaction and are never grouped.
+- The grouped event's `event_id` is derived from the transaction's first
+  grouped row. A transaction that is delivered again after a restart gives
+  the same grouped event with the same id, so consumers can deduplicate.
+
+**Large transactions.** When a transaction's grouped rows pass `max_rows` or
+`max_bytes`, it gets no grouped event. All its rows pass on as row events
+(also with `keep_rows: false`), and a marker event takes the grouped event's
+place: `{"transaction": {...}, "oversized": true, "tables": {"shop.orders": 1,
+"shop.order_items": 4000}}` (row counts). The pipeline does not stop. The
+counter `deltaforge_transaction_groups_oversized_total` counts these, and a
+warning is logged at most once a minute (`deltaforge_transaction_groups_total`
+counts grouped events). If you change `max_rows` or `max_bytes`, a
+transaction delivered again after a restart can come out in the other form.
+
+**Requirements**, checked at start:
+
+- `batch.respect_source_tx` must be on (the default): a batch then holds
+  whole transactions.
+- No sink of the pipeline may write typed rows (Avro encoding, Parquet files,
+  ClickHouse): a grouped event is a document, not a row of a table. Use a
+  JSON sink.
 
 ## Outbox
 

@@ -412,6 +412,21 @@ impl SinkCfg {
             Self::Elasticsearch(c) => &c.id,
         }
     }
+    /// Whether the configured sink writes typed columns and so needs complete
+    /// rows of a known table (Avro encoding, Parquet files, ClickHouse): the
+    /// configuration side of `Sink::requires_complete_rows`, for checks that
+    /// run before any sink is built.
+    pub fn needs_complete_rows(&self) -> bool {
+        let avro = |e: &EncodingCfg| matches!(e, EncodingCfg::Avro { .. });
+        match self {
+            Self::Kafka(c) => avro(&c.encoding),
+            Self::Redis(c) => avro(&c.encoding),
+            Self::Nats(c) => avro(&c.encoding),
+            Self::S3(c) => c.format == S3FileFormat::Parquet,
+            Self::ClickHouse(_) => true,
+            Self::Http(_) | Self::Elasticsearch(_) => false,
+        }
+    }
 }
 
 // ============================================================================
