@@ -29,9 +29,9 @@ struct FakeSource {
 
 #[async_trait]
 impl Source for FakeSource {
-    async fn run(
+    async fn run_queue(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         _ckpt: Arc<dyn CheckpointStore>,
     ) -> SourceHandle {
         let cancel = CancellationToken::new();

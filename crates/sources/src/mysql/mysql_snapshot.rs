@@ -30,9 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use checkpoints::CheckpointStore;
 use deltaforge_config::SnapshotCfg;
 use deltaforge_core::op_trace::LongOp;
-use deltaforge_core::{
-    Event, EventId, Op, SourceInfo, SourceItem, SourcePosition,
-};
+use deltaforge_core::{Event, EventId, Op, SourceInfo, SourcePosition};
 use metrics::counter;
 use mysql_async::{Conn, Opts, Row, prelude::Queryable};
 use tokio::time::timeout;
@@ -45,7 +43,6 @@ use crate::snapshot_publish::GenerationPublisher;
 use crate::snapshot_queue::{PlanItem, QueueStore};
 use scopeguard;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -132,7 +129,7 @@ pub struct SnapshotCtx<'a> {
     pub table_patterns: &'a [String],
     pub schema_loader: &'a MySqlSchemaLoader,
     pub chkpt_store: Arc<dyn CheckpointStore>,
-    pub tx: mpsc::Sender<SourceItem>,
+    pub tx: deltaforge_core::SourceTx,
     pub cancel: CancellationToken,
     /// Durable snapshot generation (allocated before any row).
     pub generation: u64,

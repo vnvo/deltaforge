@@ -274,7 +274,7 @@ async fn vault_kv_rotation_reconnects_postgres_and_continues_cdc() -> Result<()>
     let ckpt: Arc<dyn CheckpointStore> = Arc::new(MemCheckpointStore::new()?);
     let (tx, mut rx) =
         test_common::acked_channel_dyn(&source, &ckpt, "pg-vault-rot", 256);
-    let handle = source.run(tx, ckpt).await;
+    let handle = source.run_queue(tx.into(), ckpt).await;
 
     let pid_before =
         wait_for_active_pid(&admin, &slot, Duration::from_secs(30)).await?;

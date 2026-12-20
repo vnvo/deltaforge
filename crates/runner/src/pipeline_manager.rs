@@ -311,7 +311,7 @@ impl CheckpointStore for PerSinkCheckpointProxy {
     }
 }
 use deltaforge_config::{PipelineSpec, SourceCfg};
-use deltaforge_core::{SourceError, SourceHandle, SourceItem};
+use deltaforge_core::{SourceError, SourceHandle};
 use metrics::{counter, gauge};
 use parking_lot::RwLock;
 use processors::build_processors;
@@ -325,10 +325,7 @@ use storage::{
     ArcStorageBackend, BackendCheckpointStore, DurableSchemaRegistry,
     MemoryStorageBackend,
 };
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -1550,7 +1547,12 @@ impl PipelineManager {
         )
         .await?;
 
-        let (event_tx, event_rx) = mpsc::channel::<SourceItem>(32_768);
+        // Bounded by items and by source bytes: a backlog fills it, so the
+        // bounds are the memory it may hold (see `source_queue`).
+        let (event_tx, event_rx) = deltaforge_core::source_queue(
+            deltaforge_core::SOURCE_QUEUE_ITEMS,
+            deltaforge_core::SOURCE_QUEUE_BYTES,
+        );
         // Signal the source (change-driven) after each per-sink commit so it refreshes
         // WAL feedback from the newly persisted durable minimum instead of polling.
         let checkpoint_generation = checkpoints::CheckpointGeneration::new();
@@ -1583,7 +1585,7 @@ impl PipelineManager {
         )
         .await
         .context("exactly-once Kafka start")?;
-        let src_handle = source.run(event_tx, source_ckpt).await;
+        let src_handle = source.run_queue(event_tx, source_ckpt).await;
 
         // Supervise the source task: the moment it exits without an explicit
         // cancellation the pipeline is Failed with the source's incident (its
@@ -5876,9 +5878,9 @@ spec:
     struct FailCheckSource;
     #[async_trait]
     impl deltaforge_core::Source for FailCheckSource {
-        async fn run(
+        async fn run_queue(
             &self,
-            _tx: mpsc::Sender<SourceItem>,
+            _tx: deltaforge_core::SourceTx,
             _ckpt: Arc<dyn CheckpointStore>,
         ) -> SourceHandle {
             unimplemented!("not started in this test")

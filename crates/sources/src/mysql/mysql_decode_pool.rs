@@ -606,6 +606,7 @@ mod tests {
         #[tokio::test]
         async fn items_and_rows_keep_their_order_across_batches() {
             let (tx, mut rx) = mpsc::channel(100_000);
+            let tx: deltaforge_core::SourceTx = tx.into();
             let mut out = Outbox::with_workers(3);
             out.set_hold(true);
             let mut want = Vec::new();
@@ -632,6 +633,7 @@ mod tests {
         #[tokio::test]
         async fn nothing_after_a_decode_failure_is_sent() {
             let (tx, mut rx) = mpsc::channel(1024);
+            let tx: deltaforge_core::SourceTx = tx.into();
             let mut out = Outbox::with_workers(2);
             out.set_hold(true);
             assert!(emit(&tx, &mut out, ready(0)).await);
@@ -653,6 +655,7 @@ mod tests {
         #[tokio::test]
         async fn an_immediate_item_follows_queued_rows() {
             let (tx, mut rx) = mpsc::channel(1024);
+            let tx: deltaforge_core::SourceTx = tx.into();
             let mut out = Outbox::with_workers(2);
             out.set_hold(true);
             assert!(

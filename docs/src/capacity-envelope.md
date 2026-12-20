@@ -27,10 +27,10 @@ Everything else is detailed below.
 
 DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte budget** [code-derived - confirmed absent]. Resident memory is bounded only indirectly by the levers below, so you must provision headroom rather than rely on a cap.
 
-- **Source→coordinator channel: 32,768 items, item-count bound only, no byte cap** [code-derived]. A burst of large change events can hold up to 32,768 `SourceItem`s resident with no byte ceiling. This is the primary backpressure lever and is **not operator-configurable**. Worst-case channel memory ≈ `32768 × (largest event size)`; size RAM for your widest rows/transactions accordingly.
+- **Source→coordinator queue: 8,192 items and 32 MiB of source bytes** [code-derived]. A backlog that the source reads faster than the sinks write fills it to one of the two bounds: the item bound limits narrow rows, the byte bound (`size_bytes` of the events, as the batch settings count it) limits wide rows. An event larger than 32 MiB passes alone, once the queue holds no other event bytes. This is the primary backpressure lever and is **not operator-configurable**. The memory it holds is the decoded form of those events (see [Memory of a held transaction](#memory-of-a-held-transaction) for the ratio).
 - **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **16 MiB** with `oversized_tx: split`, **128 MiB** with `fail` [operator], only when `respect_source_tx = true`), and by `batch.max_tx_events` (default **10,000** with `split`, **250,000** with `fail`). The byte settings count the size of the change at the source, not the memory of the decoded event: see [Memory of a held transaction](#memory-of-a-held-transaction).
 - **Schema cache**: only the latest version of tables in use is cached, process-wide, bounded by `--schema-cache-max-bytes` (default **64 MiB**, a conservative estimate of resident bytes) and `--schema-cache-max-entries` (default **50,000**) [operator]. Older versions and unused tables stay in the state store and are read on demand. See [Schema registry at scale](#schema-registry-at-scale).
-- **Guidance**: budget ≈ (channel depth × typical event size) + the memory of one held transaction at the caps (below) per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
+- **Guidance**: budget ≈ the memory of a full source queue plus one held transaction at the caps (measured below) per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
 
 ## Transaction and batch size
 
@@ -62,12 +62,12 @@ The byte caps count the size of each change at the source (the MySQL binlog byte
 | 65,000 wide | `fail`, 250,000 / 128 MiB | 358 MB | 368 MB |
 | 9,900 narrow | `split`, 10,000 / 16 MiB (held whole) | 44 MB | 30 MB |
 | 7,500 wide | `split`, 10,000 / 16 MiB (held whole) | 53 MB | 82 MB |
-| 300,000 narrow | `split`, 10,000 / 16 MiB (in pieces) | 162 MB | 245 MB |
-| 100,000 wide | `split`, 10,000 / 16 MiB (in pieces) | 219 MB | 246 MB |
+| 300,000 narrow | `split`, 10,000 / 16 MiB (in pieces) | 104 MB | 139 MB |
+| 100,000 wide | `split`, 10,000 / 16 MiB (in pieces) | 126 MB | 237 MB |
 
 A held narrow event costs about 2.5 to 3 KB, so with narrow rows the event cap limits memory; the byte cap applies to wide rows, at about 2.3 to 3.9 times the counted bytes. Size memory for these numbers, not for `max_tx_bytes`.
 
-A transaction delivered in pieces, or any backlog that the source reads faster than the sinks write, also fills the source-to-coordinator channel (32,768 events, no byte bound, see above). Most of the higher peak of the last two rows is that channel: 30 whole transactions of 9,900 rows read as one backlog reached about 115 MB, and with a 2,048-event channel the pieces cases reached 81 to 118 MB.
+A transaction delivered in pieces, or any backlog that the source reads faster than the sinks write, also fills the source-to-coordinator queue (8,192 items / 32 MiB, see above). The last two rows include it: 30 whole transactions of 9,900 rows read as one backlog reached 97 MB (MySQL) and 113 MB (PostgreSQL). With the earlier queue of 32,768 items and no byte bound the last two rows were 162 to 246 MB, and a backlog at 500 rows per transaction peaked at 215 MB (MySQL) and 328 MB (PostgreSQL) instead of 163 and 200 MB, at the same drain rate.
 
 ## Concurrency and in-flight
 

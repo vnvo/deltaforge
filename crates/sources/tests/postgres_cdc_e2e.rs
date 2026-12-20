@@ -1901,7 +1901,7 @@ async fn pg_two_sink_restart_resumes_from_slowest_sink() -> Result<()> {
             PerSinkCheckpointProxy::for_source(store, sid.to_string(), &src),
         );
         let (tx, mut rx) = mpsc::channel(128);
-        let handle = src.run(tx, proxy).await;
+        let handle = src.run_queue(tx.into(), proxy).await;
         wait_ready(&handle, Duration::from_secs(5)).await?;
 
         let events = collect_until(&mut rx, Duration::from_secs(15), |e| {
@@ -1941,7 +1941,7 @@ async fn pg_two_sink_restart_resumes_from_slowest_sink() -> Result<()> {
             PerSinkCheckpointProxy::for_source(store, sid.to_string(), &src),
         );
         let (tx, mut rx) = mpsc::channel(128);
-        let handle = src.run(tx, proxy).await;
+        let handle = src.run_queue(tx.into(), proxy).await;
 
         // The source must fail closed reading its resume position: it dies before
         // becoming ready, its task returns an error, and it delivers nothing.

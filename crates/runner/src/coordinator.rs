@@ -731,7 +731,7 @@ async fn drained_step(
     cancel: &CancellationToken,
     ticker: &mut tokio::time::Interval,
     pause_rx: &mut watch::Receiver<PauseState>,
-    event_rx: &mut tokio::sync::mpsc::Receiver<SourceItem>,
+    event_rx: &mut deltaforge_core::SourceRx,
 ) -> Result<Step> {
     let delivery_done = drained.notified();
     tokio::pin!(delivery_done);
@@ -1678,10 +1678,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
     /// FIFO order, preserving checkpoint ordering.
     pub async fn run(
         self,
-        mut event_rx: tokio::sync::mpsc::Receiver<SourceItem>,
+        event_rx: impl Into<deltaforge_core::SourceRx>,
         cancel: CancellationToken,
         mut pause_rx: watch::Receiver<PauseState>,
     ) -> Result<()> {
+        let mut event_rx: deltaforge_core::SourceRx = event_rx.into();
         let tick_ms = self.batch_cfg_eff.max_ms.unwrap_or(200);
         let min_flush_interval = Duration::from_millis(
             self.batch_cfg_eff.min_flush_interval_ms.unwrap_or(0),
@@ -6302,9 +6303,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl deltaforge_core::Source for SeqSource {
-        async fn run(
+        async fn run_queue(
             &self,
-            _tx: tokio::sync::mpsc::Sender<SourceItem>,
+            _tx: deltaforge_core::SourceTx,
             _chkpt: Arc<dyn CheckpointStore>,
         ) -> deltaforge_core::SourceHandle {
             unreachable!("not run")
@@ -9897,9 +9898,9 @@ mod barrier_tests {
 
     #[async_trait::async_trait]
     impl deltaforge_core::Source for StartSource {
-        async fn run(
+        async fn run_queue(
             &self,
-            _tx: tokio::sync::mpsc::Sender<SourceItem>,
+            _tx: deltaforge_core::SourceTx,
             _chkpt: Arc<dyn CheckpointStore>,
         ) -> deltaforge_core::SourceHandle {
             unreachable!("not run")
@@ -10350,9 +10351,9 @@ mod generation_flow_tests {
 
     #[async_trait::async_trait]
     impl deltaforge_core::Source for TeSource {
-        async fn run(
+        async fn run_queue(
             &self,
-            _tx: tokio::sync::mpsc::Sender<SourceItem>,
+            _tx: deltaforge_core::SourceTx,
             _chkpt: Arc<dyn CheckpointStore>,
         ) -> deltaforge_core::SourceHandle {
             unreachable!("not run")

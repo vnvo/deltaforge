@@ -3905,7 +3905,7 @@ mod tests {
             ))
             .await;
             let (tx, mut rx) = mpsc::channel(8);
-            ctx.tx = tx;
+            ctx.tx = tx.into();
             admit(&mut ctx, &["t1"], vec![entry("t1", 51)])
                 .await
                 .unwrap();

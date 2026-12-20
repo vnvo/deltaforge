@@ -2888,7 +2888,7 @@ pub(crate) mod tests {
             "the run's context is built from the run's DSN and stop"
         );
         assert!(
-            run.contains("asyncfnrun_inner(&self,tx:mpsc::Sender<SourceItem>,chkpt_store:Arc<dynCheckpointStore>,cancel:CancellationToken,"),
+            run.contains("asyncfnrun_inner(&self,tx:deltaforge_core::SourceTx,chkpt_store:Arc<dynCheckpointStore>,cancel:CancellationToken,"),
             "`cancel` is the run's stop token"
         );
         // Every production capture, by path: what it passes as its context.

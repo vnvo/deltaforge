@@ -11,7 +11,7 @@ use mysql_binlog_connector_rust::{
 };
 use serde::{Deserialize, Serialize};
 use storage::{ArcStorageBackend, DurableSchemaRegistry};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -308,7 +308,7 @@ pub(crate) struct RunCtx {
     host: String,
     default_db: String,
     server_id: u64,
-    tx: mpsc::Sender<SourceItem>,
+    tx: deltaforge_core::SourceTx,
     chkpt: Arc<dyn CheckpointStore>,
     cancel: CancellationToken,
     paused: Arc<AtomicBool>,
@@ -1072,7 +1072,7 @@ impl MySqlSource {
         loader: &MySqlSchemaLoader,
         drift: Option<&DriftCheck<'_>>,
         server_uuid: &str,
-        tx: &mpsc::Sender<SourceItem>,
+        tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
     ) -> SourceResult<MyGenerationRun> {
         use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
@@ -1602,7 +1602,7 @@ impl MySqlSource {
         loader: &MySqlSchemaLoader,
         drift: Option<&DriftCheck<'_>>,
         server_uuid: &str,
-        tx: &mpsc::Sender<SourceItem>,
+        tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
     ) -> SourceResult<OnlinePrep> {
         let other = |e: anyhow::Error| SourceError::Other(e);
@@ -1910,7 +1910,7 @@ impl MySqlSource {
     #[allow(clippy::too_many_arguments)]
     async fn run_inner(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         chkpt_store: Arc<dyn CheckpointStore>,
         cancel: CancellationToken,
         paused: Arc<AtomicBool>,
@@ -3101,9 +3101,9 @@ pub(crate) fn job_mark(raw: &[u8]) -> serde_json::Result<Option<JobMark>> {
 
 #[async_trait]
 impl Source for MySqlSource {
-    async fn run(
+    async fn run_queue(
         &self,
-        tx: mpsc::Sender<SourceItem>,
+        tx: deltaforge_core::SourceTx,
         chkpt_store: Arc<dyn CheckpointStore>,
     ) -> SourceHandle {
         let cancel = CancellationToken::new();
