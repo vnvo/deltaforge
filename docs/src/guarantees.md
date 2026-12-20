@@ -110,7 +110,7 @@ To avoid ambiguity, here is exactly what DeltaForge guarantees about transaction
 
 ### Large transactions
 
-A transaction is kept in one batch up to `batch.max_tx_events` / `batch.max_tx_bytes` (defaults 100,000 events / 64 MiB with `oversized_tx: split`). Above the caps the `oversized_tx` policy applies:
+A transaction is kept in one batch up to `batch.max_tx_events` / `batch.max_tx_bytes` (defaults 10,000 events / 16 MiB with `oversized_tx: split`). Above the caps the `oversized_tx` policy applies:
 
 | Policy | Above the caps |
 |--------|----------------|
