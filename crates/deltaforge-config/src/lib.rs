@@ -1058,7 +1058,7 @@ impl OversizedTxPolicy {
     /// The `max_tx_events` cap when the pipeline does not set one.
     pub fn default_max_tx_events(self) -> usize {
         match self {
-            Self::Fail => 1_000_000,
+            Self::Fail => 250_000,
             Self::Split => 10_000,
         }
     }
@@ -1066,7 +1066,7 @@ impl OversizedTxPolicy {
     /// The `max_tx_bytes` cap when the pipeline does not set one.
     pub fn default_max_tx_bytes(self) -> usize {
         match self {
-            Self::Fail => 512 * 1024 * 1024,
+            Self::Fail => 128 * 1024 * 1024,
             Self::Split => 16 * 1024 * 1024,
         }
     }

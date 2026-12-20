@@ -28,7 +28,7 @@ Everything else is detailed below.
 DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte budget** [code-derived - confirmed absent]. Resident memory is bounded only indirectly by the levers below, so you must provision headroom rather than rely on a cap.
 
 - **Source→coordinator channel: 32,768 items, item-count bound only, no byte cap** [code-derived]. A burst of large change events can hold up to 32,768 `SourceItem`s resident with no byte ceiling. This is the primary backpressure lever and is **not operator-configurable**. Worst-case channel memory ≈ `32768 × (largest event size)`; size RAM for your widest rows/transactions accordingly.
-- **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **16 MiB** with `oversized_tx: split`, **512 MiB** with `fail` [operator], only when `respect_source_tx = true`), and by `batch.max_tx_events` (default **10,000** with `split`, **1,000,000** with `fail`). The byte settings count the size of the change at the source, not the memory of the decoded event: see [Memory of a held transaction](#memory-of-a-held-transaction).
+- **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **16 MiB** with `oversized_tx: split`, **128 MiB** with `fail` [operator], only when `respect_source_tx = true`), and by `batch.max_tx_events` (default **10,000** with `split`, **250,000** with `fail`). The byte settings count the size of the change at the source, not the memory of the decoded event: see [Memory of a held transaction](#memory-of-a-held-transaction).
 - **Schema cache**: only the latest version of tables in use is cached, process-wide, bounded by `--schema-cache-max-bytes` (default **64 MiB**, a conservative estimate of resident bytes) and `--schema-cache-max-entries` (default **50,000**) [operator]. Older versions and unused tables stay in the state store and are read on demand. See [Schema registry at scale](#schema-registry-at-scale).
 - **Guidance**: budget ≈ (channel depth × typical event size) + the memory of one held transaction at the caps (below) per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
 
@@ -44,8 +44,8 @@ DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte bud
 | `min_flush_interval_ms` | 40 ms | minimum time between flushes of a drained input |
 | `respect_source_tx` | true | align batches to source transactions |
 | `max_inflight` | 1 | batch depth (see [Concurrency](#concurrency-and-in-flight)) |
-| `max_tx_events` | 10,000 (`split`), 1,000,000 (`fail`) | events in one source transaction |
-| `max_tx_bytes` | 16 MiB (`split`), 512 MiB (`fail`) | source bytes in one source transaction |
+| `max_tx_events` | 10,000 (`split`), 250,000 (`fail`) | events in one source transaction |
+| `max_tx_bytes` | 16 MiB (`split`), 128 MiB (`fail`) | source bytes in one source transaction |
 | `oversized_tx` | `split` (`fail` with exactly-once Kafka, durable_v2 S3 or replay capture) | behaviour when a transaction exceeds the caps |
 
 A single source transaction larger than `max_tx_events`/`max_tx_bytes` is delivered in pieces by default (`oversized_tx: split`). The coordinator holds a transaction until it reaches a cap, so the caps set the peak memory of a pipeline. A pipeline that needs whole transactions per batch (exactly-once Kafka, durable_v2 S3, replay capture) uses `fail`: there a larger transaction stops the pipeline.
@@ -56,8 +56,10 @@ The byte caps count the size of each change at the source (the MySQL binlog byte
 
 | Rows | Policy, caps | MySQL | PostgreSQL |
 |---|---|---|---|
-| 999,000 narrow (two integer columns) | `fail`, 1,000,000 / 512 MiB | 2.5 GB | 2.5 GB |
-| 250,000 wide (2 KB text) | `fail`, 1,000,000 / 512 MiB | 1.18 GB | 1.18 GB |
+| 999,000 narrow (two integer columns) | `fail`, earlier caps 1,000,000 / 512 MiB | 2.5 GB | 2.5 GB |
+| 250,000 wide (2 KB text) | `fail`, earlier caps 1,000,000 / 512 MiB | 1.18 GB | 1.18 GB |
+| 249,000 narrow | `fail`, 250,000 / 128 MiB | 686 MB | 625 MB |
+| 65,000 wide | `fail`, 250,000 / 128 MiB | 358 MB | 368 MB |
 | 9,900 narrow | `split`, 10,000 / 16 MiB (held whole) | 44 MB | 30 MB |
 | 7,500 wide | `split`, 10,000 / 16 MiB (held whole) | 53 MB | 82 MB |
 | 300,000 narrow | `split`, 10,000 / 16 MiB (in pieces) | 162 MB | 245 MB |
