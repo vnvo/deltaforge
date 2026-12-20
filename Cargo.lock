@@ -3411,6 +3411,7 @@ dependencies = [
  "base64 0.22.1",
  "byteorder",
  "dotenv",
+ "flate2",
  "futures-rustls",
  "lazy_static",
  "log",

@@ -16,6 +16,16 @@ pub struct QueryEvent {
 
 impl QueryEvent {
     pub fn parse(cursor: &mut Cursor<&Vec<u8>>) -> Result<Self, BinlogError> {
+        Self::parse_with(cursor, false)
+    }
+
+    /// DeltaForge patch: a MariaDB QUERY_COMPRESSED_EVENT (165): the query
+    /// text is compressed (see [`uncompress`](super::mariadb_event::uncompress)).
+    pub fn parse_compressed(cursor: &mut Cursor<&Vec<u8>>) -> Result<Self, BinlogError> {
+        Self::parse_with(cursor, true)
+    }
+
+    fn parse_with(cursor: &mut Cursor<&Vec<u8>>, compressed: bool) -> Result<Self, BinlogError> {
         // refer: https://dev.mysql.com/doc/dev/mysql-server/latest/classbinary__log_1_1Query__event.html
         // Post-Header for Query_event
         let thread_id = cursor.read_u32::<LittleEndian>()?;
@@ -31,7 +41,14 @@ impl QueryEvent {
         let schema = cursor.read_string_without_terminator(schema_length as usize)?;
 
         let mut query = String::new();
-        cursor.read_to_string(&mut query)?;
+        if compressed {
+            let mut bytes = Vec::new();
+            cursor.read_to_end(&mut bytes)?;
+            query = String::from_utf8(super::mariadb_event::uncompress(&bytes)?)
+                .map_err(|e| BinlogError::UnexpectedData(format!("compressed query: {e}")))?;
+        } else {
+            cursor.read_to_string(&mut query)?;
+        }
 
         Ok(Self {
             thread_id,

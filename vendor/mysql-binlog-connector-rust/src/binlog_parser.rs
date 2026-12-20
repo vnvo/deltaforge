@@ -2,14 +2,26 @@ use crate::{
     binlog_error::BinlogError,
     constants,
     event::{
-        delete_rows_event::DeleteRowsEvent, event_data::*, event_header::EventHeader,
-        gtid_event::GtidEvent, previous_gtids_event::PreviousGtidsEvent, query_event::QueryEvent,
-        rotate_event::RotateEvent, rows_query_event::RowsQueryEvent,
-        table_map_event::TableMapEvent, transaction_payload_event::TransactionPayloadEvent,
-        update_rows_event::UpdateRowsEvent, write_rows_event::WriteRowsEvent,
-        xa_prepare_event::XaPrepareEvent, xid_event::XidEvent,
+        delete_rows_event::DeleteRowsEvent,
+        event_data::*,
+        event_header::EventHeader,
+        gtid_event::GtidEvent,
+        mariadb_event::{
+            self, AnnotateRowsEvent, BinlogCheckpointEvent, MariadbGtidEvent, MariadbGtidListEvent,
+        },
+        previous_gtids_event::PreviousGtidsEvent,
+        query_event::QueryEvent,
+        rotate_event::RotateEvent,
+        rows_query_event::RowsQueryEvent,
+        table_map_event::TableMapEvent,
+        transaction_payload_event::TransactionPayloadEvent,
+        update_rows_event::UpdateRowsEvent,
+        write_rows_event::WriteRowsEvent,
+        xa_prepare_event::XaPrepareEvent,
+        xid_event::XidEvent,
     },
     event::{event_type::EventType, format_description_event::FormatDescriptionEvent},
+    ext::cursor_ext::CursorExt,
 };
 
 use std::{
@@ -153,6 +165,68 @@ impl BinlogParser {
 
             EventType::Query => Ok((header, EventData::Query(QueryEvent::parse(&mut cursor)?))),
 
+            // DeltaForge patch: MariaDB events.
+            EventType::QueryCompressed => Ok((
+                header,
+                EventData::Query(QueryEvent::parse_compressed(&mut cursor)?),
+            )),
+
+            EventType::MariadbGtid => {
+                let server_id = header.server_id;
+                Ok((
+                    header,
+                    EventData::MariadbGtid(MariadbGtidEvent::parse(&mut cursor, server_id)?),
+                ))
+            }
+
+            EventType::MariadbGtidList => Ok((
+                header,
+                EventData::MariadbGtidList(MariadbGtidListEvent::parse(&mut cursor)?),
+            )),
+
+            EventType::AnnotateRows => Ok((
+                header,
+                EventData::AnnotateRows(AnnotateRowsEvent::parse(&mut cursor)?),
+            )),
+
+            EventType::BinlogCheckpoint => Ok((
+                header,
+                EventData::BinlogCheckpoint(BinlogCheckpointEvent::parse(&mut cursor)?),
+            )),
+
+            EventType::WriteRowsCompressedV1 | EventType::WriteRowsCompressed => {
+                let version = Self::get_row_event_version(&event_type);
+                let rows = Self::uncompress_rows(&buf, version, false)?;
+                let event_data = WriteRowsEvent::parse(
+                    &mut Cursor::new(&rows),
+                    &mut self.table_map_event_by_table_id,
+                    version,
+                )?;
+                Ok((header, EventData::WriteRows(event_data)))
+            }
+
+            EventType::UpdateRowsCompressedV1 | EventType::UpdateRowsCompressed => {
+                let version = Self::get_row_event_version(&event_type);
+                let rows = Self::uncompress_rows(&buf, version, true)?;
+                let event_data = UpdateRowsEvent::parse(
+                    &mut Cursor::new(&rows),
+                    &mut self.table_map_event_by_table_id,
+                    version,
+                )?;
+                Ok((header, EventData::UpdateRows(event_data)))
+            }
+
+            EventType::DeleteRowsCompressedV1 | EventType::DeleteRowsCompressed => {
+                let version = Self::get_row_event_version(&event_type);
+                let rows = Self::uncompress_rows(&buf, version, false)?;
+                let event_data = DeleteRowsEvent::parse(
+                    &mut Cursor::new(&rows),
+                    &mut self.table_map_event_by_table_id,
+                    version,
+                )?;
+                Ok((header, EventData::DeleteRows(event_data)))
+            }
+
             EventType::TableMap => {
                 let event_data = match self.reusable_table_map(&buf) {
                     Some(tm) => tm,
@@ -254,6 +328,23 @@ impl BinlogParser {
         Ok(buf)
     }
 
+    /// DeltaForge patch: a MariaDB compressed rows event's body with its
+    /// rows uncompressed. Only the rows are compressed: the header (table
+    /// id, flags, v2 extra data, column count and bitmaps) is not.
+    fn uncompress_rows(buf: &[u8], version: u8, update: bool) -> Result<Vec<u8>, BinlogError> {
+        let owned = buf.to_vec();
+        let mut cursor = Cursor::new(&owned);
+        let (_, column_count, _) =
+            EventHeader::parse_rows_event_common_header(&mut cursor, version)?;
+        if update {
+            cursor.read_bits(column_count, false)?;
+        }
+        let head = cursor.position() as usize;
+        let mut out = buf[..head].to_vec();
+        out.extend(mariadb_event::uncompress(&buf[head..])?);
+        Ok(out)
+    }
+
     /// DeltaForge patch: the events [`skip_rows`](Self::skip_rows) skips.
     fn is_rows_or_table_map(event_type: &EventType) -> bool {
         matches!(
@@ -266,12 +357,23 @@ impl BinlogParser {
                 | EventType::PartialUpdateRowsEvent
                 | EventType::DeleteRows
                 | EventType::ExtDeleteRows
+                | EventType::WriteRowsCompressedV1
+                | EventType::UpdateRowsCompressedV1
+                | EventType::DeleteRowsCompressedV1
+                | EventType::WriteRowsCompressed
+                | EventType::UpdateRowsCompressed
+                | EventType::DeleteRowsCompressed
         )
     }
 
     fn get_row_event_version(event_type: &EventType) -> u8 {
         match event_type {
-            EventType::ExtWriteRows | EventType::ExtUpdateRows | EventType::ExtDeleteRows => 2,
+            EventType::ExtWriteRows
+            | EventType::ExtUpdateRows
+            | EventType::ExtDeleteRows
+            | EventType::WriteRowsCompressed
+            | EventType::UpdateRowsCompressed
+            | EventType::DeleteRowsCompressed => 2,
             _ => 1,
         }
     }

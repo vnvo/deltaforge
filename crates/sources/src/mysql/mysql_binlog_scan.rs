@@ -855,6 +855,13 @@ impl Walk {
                     self.event(&inner, d)?;
                 }
             }
+            // MariaDB events: a MySQL server never writes them.
+            EventData::MariadbGtid(_)
+            | EventData::MariadbGtidList(_)
+            | EventData::AnnotateRows(_)
+            | EventData::BinlogCheckpoint(_) => {
+                return Err(ProofError::UnsupportedEvent(header.event_type));
+            }
             EventData::NotSupported => {
                 if header.event_type == 26 {
                     return Err(ProofError::Incident);

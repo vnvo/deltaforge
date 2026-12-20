@@ -224,3 +224,30 @@ sessions over TLS against the shared test server.
   `ColumnValue::JsonDiff` (operation, path, binary JSON value; empty: no
   change). `skip_rows` skips it like the other rows events. Unit test in
   `src/event/update_rows_event.rs` on bytes MySQL 8.4 wrote.
+
+## MariaDB events and GTID dump
+
+- **Events** (`src/event/mariadb_event.rs`): GTID (162, domain, server id
+  from the header, sequence, flags, group commit id), GTID_LIST (163),
+  ANNOTATE_ROWS (160) and BINLOG_CHECKPOINT (161) were `NotSupported`; they
+  are now parsed into their own `EventData` variants. The other MariaDB
+  types (164-171) are named in `EventType`.
+- **Compressed events** (`log_bin_compress`): QUERY_COMPRESSED (165) is
+  parsed as `EventData::Query` and the compressed rows events (166-171) as
+  the rows events, after `mariadb_event::uncompress` (header byte with
+  zlib only, big-endian length, zlib stream; any other header or a length
+  mismatch is an error). Only the rows of a rows event are compressed, not
+  its header and bitmaps. `skip_rows` skips them like the other rows
+  events. Needs `flate2`.
+- **GTID dump** (`BinlogClient::mariadb_gtid`, `StartPosition::MariadbGtid`):
+  `SET @mariadb_slave_capability=4`, `SET @slave_connect_state='<pos>'`,
+  then COM_BINLOG_DUMP with no file name. The position is sent only as the
+  canonical text of `mariadb_connect_state` (digits, one GTID per domain),
+  checked before the connection opens. The server refuses a GTID of a known
+  domain that is not in its binlog; it accepts a domain it never had and
+  sends sequence numbers out of order, so the caller checks both.
+
+Verified by unit tests on two binlog files MariaDB 11.4 wrote
+(`tests/fixtures/`, `src/mariadb_fixture_tests.rs`: every event of a binlog
+with plain and compressed DDL and rows on two domains) and by DeltaForge's
+live suite `sources/mariadb_binlog_e2e` (MariaDB 11.4, compressed binlog).
