@@ -760,8 +760,10 @@ fn write_config(
     std::fs::write(path, serde_json::to_string_pretty(&spec).unwrap()).unwrap();
 }
 
-/// `GET /pipelines/{name}` once the pipeline is registered.
+/// `GET /pipelines/{name}` once the API answers and the pipeline is
+/// registered.
 async fn wait_pipeline(server: &Ha, name: &str) -> serde_json::Value {
+    server.wait_for_api().await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let (code, body) = server.get(&format!("/pipelines/{name}")).await;
