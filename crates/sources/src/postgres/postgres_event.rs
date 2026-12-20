@@ -1339,6 +1339,7 @@ async fn handle_insert(
             id: tx_id.to_string(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
     }
 
@@ -1493,6 +1494,7 @@ async fn handle_update(
             id: tx_id.to_string(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
     }
 
@@ -1595,6 +1597,7 @@ async fn handle_delete(
             id: tx_id.to_string(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
     }
 
@@ -1712,6 +1715,7 @@ async fn handle_truncate(
                 id: tx_id.to_string(),
                 total_order: None,
                 data_collection_order: None,
+                split: false,
             });
         }
 

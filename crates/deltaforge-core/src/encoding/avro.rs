@@ -1161,6 +1161,18 @@ impl AvroEncoder {
             // An inferred schema carries extensions as row fields.
             o.remove("before_extensions");
             o.remove("after_extensions");
+            // The Avro schemas have no `transaction.split` (a DDL schema's
+            // Transaction record has none either): an inferred schema must
+            // not change when a transaction is delivered in pieces.
+            if let Some(serde_json::Value::Object(t)) = o.get_mut("transaction")
+            {
+                t.remove("split");
+            }
+            if let Some(serde_json::Value::Object(t)) =
+                o.get_mut("payload").and_then(|p| p.get_mut("transaction"))
+            {
+                t.remove("split");
+            }
         }
         let json_value = inference_json(json_value, event)?;
         self.encode_inferred(

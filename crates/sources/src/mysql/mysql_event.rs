@@ -803,6 +803,7 @@ async fn handle_rows(
         id: gtid.clone(),
         total_order: None,
         data_collection_order: None,
+        split: false,
     });
     // Standalone (non-GTID) rows carry their binlog watermark atomically
     // with their checkpoint; shared across every row in this binlog event.
@@ -1375,6 +1376,7 @@ async fn emit_ddl_event(
         id: gtid.clone(),
         total_order: None,
         data_collection_order: None,
+        split: false,
     });
 
     if !emit(&ctx.tx, &mut ctx.outbox, SourceItem::event(ev)).await {

@@ -53,7 +53,7 @@ JavaScript processing adds a fixed overhead per batch plus linear scaling per ev
 - Return an empty array to drop all events in a batch.
 - Return multiple copies of an event to fan out.
 - 64-bit integers (BIGINT, bigint) reach scripts as exact decimal strings, so no value passes through a JavaScript number.
-- `transactions(events)` returns the batch grouped by source transaction, in source order: `[{id, events}]`. With `batch.respect_source_tx` on (the default) a batch holds whole transactions only. An event outside a transaction (a snapshot row) is a group of its own with `id` `null`.
+- `transactions(events)` returns the batch grouped by source transaction, in source order: `[{id, split, events}]`. With `batch.respect_source_tx` on (the default) a batch holds whole transactions only, except a transaction above the transaction cap with `oversized_tx: split`: its group holds a piece of it and has `split` `true`. An event outside a transaction (a snapshot row) is a group of its own with `id` `null`.
 - A batch can be processed again after a restart (it is delivered again from the last checkpoint), and which transactions share a batch can differ then. For the same output on every run, build each output only from its own transaction's events, and do not use the current time or random values.
 
 ### Values and types
@@ -131,6 +131,13 @@ counter `deltaforge_transaction_groups_oversized_total` counts these, and a
 warning is logged at most once a minute (`deltaforge_transaction_groups_total`
 counts grouped events). If you change `max_rows` or `max_bytes`, a
 transaction delivered again after a restart can come out in the other form.
+
+A transaction above the pipeline's transaction cap (`batch.oversized_tx:
+split`, see [Guarantees](guarantees.md#large-transactions)) arrives in
+several batches, its events marked `transaction.split`. The processor keeps
+no state across batches, so it gives such a transaction no grouped event and
+no marker: its rows pass on (also with `keep_rows: false`) and the oversized
+counter counts each piece.
 
 **Requirements**, checked at start:
 

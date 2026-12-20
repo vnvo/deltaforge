@@ -187,6 +187,7 @@ mod tests {
                 id: "tx-golden".into(),
                 total_order: None,
                 data_collection_order: None,
+                split: false,
             }),
             type_mapping: TypeMapping::V2,
             event_id: Some(deltaforge_core::EventId::mysql_row_server(
@@ -397,6 +398,7 @@ mod tests {
                 id: "tx-1".into(),
                 total_order: None,
                 data_collection_order: None,
+                split: false,
             }),
             type_mapping: TypeMapping::V2,
             event_id: Some(deltaforge_core::EventId::mysql_row_server(

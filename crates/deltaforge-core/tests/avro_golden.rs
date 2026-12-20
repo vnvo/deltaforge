@@ -320,6 +320,7 @@ fn event(i: usize, op: Op, ddl_schema: bool) -> Event {
         id: format!("gtid:{i}"),
         total_order: Some(i as u64),
         data_collection_order: None,
+        split: false,
     });
     if ddl_schema {
         e.schema_version = Some("fp-orders".into());
@@ -329,6 +330,11 @@ fn event(i: usize, op: Op, ddl_schema: bool) -> Event {
 }
 
 async fn golden() -> String {
+    golden_with(false).await
+}
+
+/// The golden lines, every event's transaction marked `split` or not.
+async fn golden_with(split: bool) -> String {
     let encoder = AvroEncoder::with_source_schemas(
         &registry(),
         SubjectStrategy::TopicName,
@@ -356,7 +362,8 @@ async fn golden() -> String {
             .enumerate()
         {
             for ddl in [true, false] {
-                let e = event(i, op, ddl);
+                let mut e = event(i, op, ddl);
+                e.transaction.as_mut().unwrap().split = split;
                 let data = envelope.wrap(&e, NativeOpts::default()).unwrap();
                 let topic =
                     format!("{name}-{}", if ddl { "ddl" } else { "inf" });
@@ -383,4 +390,11 @@ async fn avro_encodings_match_the_golden_bytes() {
         assert_eq!(a, g);
     }
     assert_eq!(actual.lines().count(), golden.lines().count());
+}
+
+/// The Avro schemas carry no `split` field: a transaction delivered in
+/// pieces (`oversized_tx: split`) encodes to the same bytes.
+#[tokio::test]
+async fn a_split_transaction_encodes_to_the_same_avro_bytes() {
+    assert_eq!(golden_with(true).await, golden().await);
 }

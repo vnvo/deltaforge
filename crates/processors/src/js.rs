@@ -55,16 +55,19 @@ function derive(parent, output) {
     return output;
 }
 // The batch grouped by source transaction, in source order:
-// [{id, events}]. A batch holds whole transactions when
-// batch.respect_source_tx is on (the default); an event outside a
-// transaction (a snapshot row) is a group of its own with id null.
+// [{id, split, events}]. A batch holds whole transactions when
+// batch.respect_source_tx is on (the default), except a transaction above
+// the transaction cap with oversized_tx: split: its groups have split true
+// and hold only a piece of it. An event outside a transaction (a snapshot
+// row) is a group of its own with id null.
 function transactions(events) {
     const out = [];
     for (const ev of events) {
         const id = ev.transaction ? ev.transaction.id : null;
+        const split = !!(ev.transaction && ev.transaction.split);
         const last = out[out.length - 1];
         if (id !== null && last && last.id === id) last.events.push(ev);
-        else out.push({ id, events: [ev] });
+        else out.push({ id, split, events: [ev] });
     }
     return out;
 }

@@ -96,6 +96,7 @@ parallel   runner/publication_contract_e2e  -p runner --test publication_contrac
 parallel   runner/kafka_outage_restart_e2e  -p runner --test kafka_outage_restart_e2e
 parallel   runner/kafka_exactly_once_e2e    -p runner --test kafka_exactly_once_e2e
 parallel   runner/transaction_processor_e2e -p runner --test transaction_processor_e2e
+parallel   runner/large_transaction_e2e     -p runner --test large_transaction_e2e
 parallel   runner/mysql_unsigned_avro_e2e  -p runner --test mysql_unsigned_avro_e2e -- --include-ignored --test-threads=1
 parallel   runner/preflight_e2e             -p runner --test preflight_e2e
 parallel   runner/s3_e2e_tests              -p runner --test s3_e2e_tests

@@ -129,6 +129,7 @@ pub fn to_event(
             id: xid.to_string(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
     }
     event

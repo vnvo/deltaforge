@@ -141,6 +141,7 @@ fn event(i: usize) -> Event {
         id: format!("3e11fa47-71ca-11e1-9e33-c80aa9429562:{}", 1 + i / 500),
         total_order: None,
         data_collection_order: None,
+        split: false,
     });
     e.schema_version = Some("fp1".into());
     e.schema_sequence = Some(1);

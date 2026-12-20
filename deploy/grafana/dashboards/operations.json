@@ -1036,7 +1036,7 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "Oversized / near-limit transactions/s (top 10)",
+      "title": "Oversized / split / near-limit transactions/s (top 10)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -1065,6 +1065,15 @@
           "expr": "topk(10, sum by(pipeline, limit)(rate(deltaforge_tx_approaching_limit_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
           "legendFormat": "near {{limit}} {{pipeline}}",
           "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(10, sum by(pipeline)(rate(deltaforge_transactions_split_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[5m])))",
+          "legendFormat": "split {{pipeline}}",
+          "refId": "C"
         },
         {
           "datasource": {
