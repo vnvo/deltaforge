@@ -105,8 +105,19 @@ To avoid ambiguity, here is exactly what DeltaForge guarantees about transaction
 
 ### Edge cases
 
-- A single database transaction that exceeds `max_events` or `max_bytes` is still kept in one batch. The limits are exceeded rather than the transaction being split.
+- A single database transaction that exceeds `max_events` or `max_bytes` is still kept in one batch. The limits are exceeded rather than the transaction being split, up to the transaction caps (see [Large transactions](#large-transactions)).
 - With `respect_source_tx: false`, batches are split purely by size/time limits regardless of transaction boundaries. Cross-table transaction atomicity is not preserved in this mode.
+
+### Large transactions
+
+A transaction is kept in one batch up to `batch.max_tx_events` / `batch.max_tx_bytes` (defaults 100,000 events / 64 MiB with `oversized_tx: split`). Above the caps the `oversized_tx` policy applies:
+
+| Policy | Above the caps |
+|--------|----------------|
+| `split` (default) | The transaction is delivered in pieces of the batch size (`max_events` / `max_bytes`). The checkpoint stays before the transaction until its last piece is delivered, so a crash or restart reads it again from its start: pieces already delivered can be delivered again (at-least-once, same event ids). Every event of the transaction carries `transaction.split: true` (JSON forms; the Avro and Parquet schemas do not carry it). The next transaction is in one batch again. Counter `deltaforge_transactions_split_total`. |
+| `fail` | The pipeline stops with `OversizedTxError` and the checkpoint does not move. A restart reads the same transaction again, so raise the caps or reduce the transaction at the source. |
+
+A consumer that needs atomic transactions can see from `transaction.split` that this one arrives in several batches. With `split`, a transaction above the caps is not atomic for an exactly-once Kafka consumer, and a durable_v2 S3 sink and replay capture need every batch to end at a transaction: so for a pipeline with any of these the default is `fail`, and an explicit `split` is refused at start.
 
 ### Disconnect inside a transaction (PostgreSQL)
 

@@ -614,8 +614,11 @@ batch:
 | `max_events` | int | `2000` | Flush after this many events |
 | `max_bytes` | int | `16777216` | Flush after size reaches limit (16 MiB) |
 | `max_ms` | int | `50` | Flush after time (ms) |
-| `respect_source_tx` | bool | `true` | Never split source transactions |
+| `respect_source_tx` | bool | `true` | Never split source transactions (except by `oversized_tx: split`) |
 | `max_inflight` | int | `1` | Max concurrent batches |
+| `max_tx_events` | int | `100000` (`split`), `1000000` (`fail`) | Events of one source transaction before `oversized_tx` applies |
+| `max_tx_bytes` | int | 64 MiB (`split`), 512 MiB (`fail`) | Bytes of one source transaction before `oversized_tx` applies |
+| `oversized_tx` | `split` \| `fail` | `split`; `fail` with exactly-once Kafka, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of the batch size (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
 
 </td>
 </tr>

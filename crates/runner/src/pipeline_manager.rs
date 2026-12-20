@@ -630,6 +630,55 @@ fn check_transaction_processors(spec: &PipelineSpec) -> Result<()> {
     Ok(())
 }
 
+/// Why a pipeline needs every batch to end at a source transaction, so
+/// that a transaction is never delivered in pieces.
+fn whole_transactions_needed(spec: &PipelineSpec) -> Option<&'static str> {
+    use deltaforge_config::{S3Durability, SinkCfg};
+    let sinks = &spec.spec.sinks;
+    if sinks
+        .iter()
+        .any(|s| matches!(s, SinkCfg::Kafka(k) if k.exactly_once == Some(true)))
+    {
+        return Some("an exactly-once Kafka sink");
+    }
+    if sinks.iter().any(|s| {
+        matches!(s, SinkCfg::S3(c) if c.durability == S3Durability::DurableV2)
+    }) {
+        return Some("a durable_v2 S3 sink");
+    }
+    let replay = spec
+        .spec
+        .journal
+        .as_ref()
+        .filter(|j| j.enabled)
+        .and_then(|j| j.replay.as_ref())
+        .is_some_and(|r| r.enabled);
+    replay.then_some("replay capture")
+}
+
+/// The batch settings the coordinator runs with: an unset `oversized_tx` is
+/// `split`, or `fail` for a pipeline that needs whole transactions, where
+/// an explicit `split` is refused. The spec itself is not changed (it is
+/// what the API shows and the store binds).
+fn effective_batch(
+    spec: &PipelineSpec,
+) -> Result<deltaforge_config::BatchConfig> {
+    use deltaforge_config::OversizedTxPolicy;
+    let mut batch = spec.spec.batch.clone().unwrap_or_default();
+    let needed = whole_transactions_needed(spec);
+    batch.oversized_tx = match (batch.oversized_tx, needed) {
+        (Some(OversizedTxPolicy::Split), Some(why)) => anyhow::bail!(
+            "batch.oversized_tx: split delivers a large transaction in \
+             pieces, but {why} needs every batch to end at a source \
+             transaction: use oversized_tx: fail"
+        ),
+        (Some(p), _) => Some(p),
+        (None, Some(_)) => Some(OversizedTxPolicy::Fail),
+        (None, None) => Some(OversizedTxPolicy::Split),
+    };
+    Ok(batch)
+}
+
 /// The store key recording that exactly-once sink `sink` has committed a
 /// progress record (outside `{source}::sink::`, which holds positions only).
 fn progress_marker_key(source_id: &str, sink: &str) -> String {
@@ -1382,6 +1431,7 @@ impl PipelineManager {
         .await
         .context("build source")?;
         check_transaction_processors(&spec)?;
+        effective_batch(&spec)?;
         let processors = build_processors(&spec, &pipeline_name)
             .context("build processors")?;
         let schema_loader = build_schema_loader(
@@ -1683,7 +1733,7 @@ impl PipelineManager {
 
         let mut builder = Coordinator::builder(pipeline_name.clone())
             .sinks(sinks.clone())
-            .batch_config(spec.spec.batch.clone())
+            .batch_config(Some(effective_batch(&spec)?))
             .commit_policy(spec.spec.commit_policy.clone())
             .sink_batch_deadline(
                 spec.spec
@@ -3963,6 +4013,62 @@ spec:
             .unwrap_err()
             .to_string();
         assert!(e.contains("sink k") && e.contains("typed"), "{e}");
+    }
+
+    #[test]
+    fn an_unset_oversized_policy_is_split_unless_whole_transactions_are_needed()
+    {
+        use deltaforge_config::OversizedTxPolicy::{Fail, Split};
+        let spec = |sink: &str, extra: &str| -> PipelineSpec {
+            serde_yaml::from_str(&format!(
+                r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: mysql
+    config: {{id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}}
+  processors: []
+  sinks:
+    - type: kafka
+      config: {{id: k, brokers: "b:9092", topic: t{sink}}}
+{extra}
+"#
+            ))
+            .unwrap()
+        };
+        let policy =
+            |s: &PipelineSpec| effective_batch(s).unwrap().oversized_tx;
+        let plain = spec("", "");
+        assert_eq!(policy(&plain), Some(Split));
+        // The spec itself is unchanged (the API shows it, the store binds it).
+        assert!(plain.spec.batch.is_none());
+        let fail = spec("", "  batch: {oversized_tx: fail}");
+        assert_eq!(policy(&fail), Some(Fail));
+
+        let eos = spec(", exactly_once: true", "");
+        assert_eq!(policy(&eos), Some(Fail));
+        let e = effective_batch(&spec(
+            ", exactly_once: true",
+            "  batch: {oversized_tx: split}",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("exactly-once Kafka") && e.contains("fail"),
+            "{e}"
+        );
+
+        let replay = "  journal: {enabled: true, replay: {enabled: true}}";
+        assert_eq!(policy(&spec("", replay)), Some(Fail));
+        let e = effective_batch(&spec(
+            "",
+            &format!("{replay}\n  batch: {{oversized_tx: split}}"),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("replay capture"), "{e}");
     }
 
     struct RowsSink(bool);

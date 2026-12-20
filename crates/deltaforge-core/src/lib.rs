@@ -345,6 +345,12 @@ pub struct Transaction {
         skip_serializing_if = "Option::is_none"
     )]
     pub data_collection_order: Option<u64>,
+
+    /// The transaction was larger than the pipeline's transaction cap and is
+    /// delivered in several batches (`oversized_tx: split`). Absent (false)
+    /// for a transaction delivered in one batch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split: bool,
 }
 
 // ============================================================================
@@ -1425,6 +1431,7 @@ mod tests {
                 id: t.into(),
                 total_order: None,
                 data_collection_order: None,
+                split: false,
             });
             assert_eq!(
                 e.idempotency_key(),

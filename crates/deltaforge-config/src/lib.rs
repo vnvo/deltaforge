@@ -1044,9 +1044,32 @@ pub struct ConnectionLimits {
 pub enum OversizedTxPolicy {
     /// Stop the pipeline with a typed fatal error rather than split or drop the
     /// transaction. The transaction is replayed whole from the last checkpoint
-    /// on restart. This is the only supported policy in the first cut.
+    /// on restart.
     #[default]
     Fail,
+    /// Deliver the transaction in pieces of the batch size. The checkpoint
+    /// stays before the transaction until its last piece, so a restart reads
+    /// it again from its start (at-least-once). Its events carry
+    /// `transaction.split: true`.
+    Split,
+}
+
+impl OversizedTxPolicy {
+    /// The `max_tx_events` cap when the pipeline does not set one.
+    pub fn default_max_tx_events(self) -> usize {
+        match self {
+            Self::Fail => 1_000_000,
+            Self::Split => 100_000,
+        }
+    }
+
+    /// The `max_tx_bytes` cap when the pipeline does not set one.
+    pub fn default_max_tx_bytes(self) -> usize {
+        match self {
+            Self::Fail => 512 * 1024 * 1024,
+            Self::Split => 64 * 1024 * 1024,
+        }
+    }
 }
 
 /// The pipeline-level batch (the **commit unit**). Coordinator will build batches
@@ -1071,12 +1094,17 @@ pub struct BatchConfig {
     pub max_inflight: Option<usize>,
     /// Hard cap on events buffered for one source transaction before the
     /// `oversized_tx` policy fires. Only consulted when `respect_source_tx`.
+    /// Unset: [`OversizedTxPolicy::default_max_tx_events`] of the policy.
     pub max_tx_events: Option<usize>,
     /// Hard cap on accumulated serialized bytes for one source transaction
     /// before the `oversized_tx` policy fires. Only consulted when
-    /// `respect_source_tx`.
+    /// `respect_source_tx`. Unset: [`OversizedTxPolicy::default_max_tx_bytes`]
+    /// of the policy.
     pub max_tx_bytes: Option<usize>,
     /// What to do when a transaction exceeds `max_tx_events`/`max_tx_bytes`.
+    /// Unset: the runner picks `split`, or `fail` for a pipeline that needs
+    /// every batch to end at a source transaction (exactly-once Kafka,
+    /// durable S3, replay capture).
     pub oversized_tx: Option<OversizedTxPolicy>,
 }
 
@@ -1089,9 +1117,9 @@ impl Default for BatchConfig {
             min_flush_interval_ms: Some(40),
             respect_source_tx: Some(true),
             max_inflight: Some(1),
-            max_tx_events: Some(1_000_000),
-            max_tx_bytes: Some(512 * 1024 * 1024),
-            oversized_tx: Some(OversizedTxPolicy::Fail),
+            max_tx_events: None,
+            max_tx_bytes: None,
+            oversized_tx: None,
         }
     }
 }

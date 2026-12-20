@@ -256,6 +256,17 @@ impl TransactionProcessor {
             out.extend(group);
             return;
         };
+        if group[first].transaction.as_ref().is_some_and(|t| t.split) {
+            // A piece of a transaction above the pipeline's transaction cap
+            // (`oversized_tx: split`): the other pieces are in other
+            // batches, so nothing is grouped. Its rows pass on, marked.
+            self.warn_split(id);
+            counter!("deltaforge_transaction_groups_oversized_total",
+                "pipeline" => self.pipeline.clone(), "processor" => self.id.clone())
+            .increment(1);
+            out.extend(group);
+            return;
+        }
         let g = self.group(&group);
         let parent = group[first].clone();
         let last = group.last().expect("a group has an event");
@@ -347,6 +358,21 @@ impl TransactionProcessor {
             );
         }
     }
+
+    fn warn_split(&self, id: &str) {
+        let mut last = self.last_warning.lock().expect("not poisoned");
+        if last.is_none_or(|w| w.elapsed() >= WARN_EVERY) {
+            *last = Some(Instant::now());
+            warn!(
+                pipeline = %self.pipeline,
+                processor = %self.id,
+                transaction = %id,
+                "a transaction above the pipeline's transaction cap is \
+                 delivered in pieces (oversized_tx: split): its rows pass on \
+                 as row events, with no grouped event"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +431,7 @@ mod tests {
             id: id.into(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
         e.tx_end = false;
         e
@@ -420,6 +447,7 @@ mod tests {
                 id: id.into(),
                 total_order: None,
                 data_collection_order: None,
+                split: false,
             });
         }
         evs
@@ -503,6 +531,35 @@ mod tests {
         }
         // The non-grouped table's row passes on in place.
         assert_eq!(out[2].source.table, "audit");
+    }
+
+    #[tokio::test]
+    async fn a_split_transaction_piece_passes_on_ungrouped() {
+        // keep_rows: false must not drop rows of a piece: nothing groups
+        // them, so dropping would lose them.
+        let p = proc(TransactionProcessorCfg {
+            keep_rows: false,
+            ..cfg()
+        });
+        let piece = |end: bool| {
+            let mut evs = order_tx("big", 10);
+            for e in &mut evs {
+                e.transaction.as_mut().unwrap().split = true;
+            }
+            evs.last_mut().unwrap().tx_end = end;
+            evs
+        };
+        let mut input = piece(false);
+        input.extend(order_tx("t2", 20));
+        let out = run(&p, input).await;
+        // The piece's 4 rows unchanged, then t2's rows and grouped event.
+        assert_eq!(out.len(), 4 + 2, "{out:?}");
+        assert!(out[..4].iter().all(|e| e.routing.is_none() && !e.tx_end));
+        assert_eq!(out[5].transaction.as_ref().unwrap().id, "t2");
+        // The last piece keeps its tx_end on its own last row.
+        let out = run(&p, piece(true)).await;
+        assert_eq!(out.len(), 4);
+        assert!(out[3].tx_end && out[3].synthetic.is_none());
     }
 
     #[tokio::test]

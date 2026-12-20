@@ -211,6 +211,7 @@ fn make_order(
             id: format!("tx-{id}"),
             total_order: None,
             data_collection_order: None,
+            split: false,
         }),
         event_id: None,
         tenant_id: None,

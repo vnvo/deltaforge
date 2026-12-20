@@ -1567,6 +1567,7 @@ async fn js_transactions_groups_the_batch_by_source_transaction() {
             id: id.into(),
             total_order: None,
             data_collection_order: None,
+            split: false,
         });
         e
     };
