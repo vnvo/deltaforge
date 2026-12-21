@@ -94,6 +94,11 @@ pub struct MySqlColumn {
     /// Never set for MySQL, so MySQL schemas and fingerprints do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charset_name: Option<String>,
+    /// MariaDB: a character column with the check `json_valid(col)`
+    /// (MariaDB's JSON type is LONGTEXT with that check); it decodes as JSON.
+    /// Never set for MySQL, so MySQL schemas and fingerprints do not change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub json_check: bool,
 }
 
 impl MySqlTableSchema {
@@ -162,6 +167,7 @@ impl MySqlColumn {
             datetime_precision: None,
             primary_key_prefix: None,
             charset_name: None,
+            json_check: false,
         }
     }
 

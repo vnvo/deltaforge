@@ -128,10 +128,15 @@ pub(crate) fn parse_server_version(text: &str) -> Option<u32> {
 /// wrote the binlog (its format description).
 ///
 /// `None` on anything the classifier must not interpret: an optimizer hint;
-/// a versioned comment whose guard is not five digits or whose server
-/// version is unknown; a MariaDB executable comment; a comment inside an
-/// executable comment; unterminated quotes or comments.
-fn tokenize(sql: &str, server_version: Option<u32>) -> Option<Vec<Tok>> {
+/// a versioned comment whose guard is not five digits (MariaDB: five or
+/// six) or whose server version is unknown; a MariaDB executable comment
+/// in a MySQL binlog; a comment inside an executable comment; unterminated
+/// quotes or comments.
+fn tokenize(
+    sql: &str,
+    server_version: Option<u32>,
+    dialect: Dialect,
+) -> Option<Vec<Tok>> {
     let c: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
@@ -148,35 +153,43 @@ fn tokenize(sql: &str, server_version: Option<u32>) -> Option<Vec<Tok>> {
             if executable {
                 return None;
             }
-            match (c.get(i + 2), c.get(i + 3)) {
-                // An optimizer hint, or a MariaDB executable comment.
-                (Some('+'), _) | (Some('M'), Some('!')) => return None,
-                (Some('!'), _) => {
-                    let digits = c[i + 3..]
-                        .iter()
-                        .take_while(|d| d.is_ascii_digit())
-                        .count();
-                    let body = i + 3 + digits;
-                    let applies = match digits {
-                        0 => true,
-                        5 => {
-                            let guard: u32 = c[i + 3..body]
-                                .iter()
-                                .collect::<String>()
-                                .parse()
-                                .ok()?;
-                            server_version? >= guard
-                        }
-                        _ => return None,
-                    };
-                    if applies {
-                        executable = true;
-                        i = body;
-                    } else {
-                        i = comment_end(&c, body)?;
-                    }
+            // The first guard digit, and whether it is a MariaDB comment.
+            let start = match (c.get(i + 2), c.get(i + 3)) {
+                // An optimizer hint.
+                (Some('+'), _) => return None,
+                (Some('M'), Some('!')) => match dialect {
+                    Dialect::Mariadb => Some((i + 4, true)),
+                    Dialect::Mysql => return None,
+                },
+                (Some('!'), _) => Some((i + 3, false)),
+                _ => None,
+            };
+            let Some((from, mariadb_comment)) = start else {
+                i = comment_end(&c, i + 2)?;
+                continue;
+            };
+            let digits =
+                c[from..].iter().take_while(|d| d.is_ascii_digit()).count();
+            let body = from + digits;
+            let guard = || -> Option<u32> {
+                c[from..body].iter().collect::<String>().parse().ok()
+            };
+            let applies = match (dialect, digits) {
+                (_, 0) => true,
+                (Dialect::Mysql, 5) => server_version? >= guard()?,
+                // MariaDB skips MySQL 5.7+ guards outside its own comments.
+                (Dialect::Mariadb, 5 | 6) => {
+                    let g = guard()?;
+                    server_version? >= g
+                        && (mariadb_comment || !(50_700..=99_999).contains(&g))
                 }
-                _ => i = comment_end(&c, i + 2)?,
+                _ => return None,
+            };
+            if applies {
+                executable = true;
+                i = body;
+            } else {
+                i = comment_end(&c, body)?;
             }
         } else if ch == '#'
             || (ch == '-'
@@ -262,7 +275,7 @@ pub(crate) fn executable_words(
     sql: &str,
     server_version: Option<u32>,
 ) -> Option<Vec<String>> {
-    tokenize(sql, server_version).map(|toks| {
+    tokenize(sql, server_version, Dialect::Mysql).map(|toks| {
         toks.into_iter()
             .filter_map(|t| match t {
                 Tok::Word(w) => Some(w.to_ascii_uppercase()),
@@ -409,6 +422,30 @@ pub(crate) fn classify(
     classify_statement(sql, default_db, server_version).effect
 }
 
+/// The server family whose lexer wrote the statement: MariaDB runs `/*M!`
+/// comments and 6-digit guards, and skips MySQL 5.7+ guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dialect {
+    Mysql,
+    Mariadb,
+}
+
+/// [`classify`] for a statement of a MariaDB binlog.
+pub(crate) fn classify_mariadb(
+    sql: &str,
+    default_db: Option<&str>,
+    server_version: Option<u32>,
+) -> DdlEffect {
+    let mut named = Vec::new();
+    classify_inner(
+        sql,
+        default_db,
+        server_version,
+        Dialect::Mariadb,
+        &mut named,
+    )
+}
+
 /// Classify one statement with the objects it acts on: the attributed
 /// tables (statement order), a database barrier's database, or the views it
 /// names when resolvable. Uncertain statements have no objects.
@@ -418,7 +455,13 @@ pub(crate) fn classify_statement(
     server_version: Option<u32>,
 ) -> Classified {
     let mut named = Vec::new();
-    let effect = classify_inner(sql, default_db, server_version, &mut named);
+    let effect = classify_inner(
+        sql,
+        default_db,
+        server_version,
+        Dialect::Mysql,
+        &mut named,
+    );
     let table = |t: &TableName| DdlObject {
         kind: ObjectKind::Table,
         db: t.db.clone(),
@@ -443,11 +486,12 @@ fn classify_inner(
     sql: &str,
     default_db: Option<&str>,
     server_version: Option<u32>,
+    dialect: Dialect,
     named: &mut Vec<DdlObject>,
 ) -> DdlEffect {
     let lineage = DdlEffect::Barrier(BarrierScopeOf::Lineage);
     let default_db = default_db.filter(|d| !d.is_empty());
-    let Some(mut toks) = tokenize(sql, server_version) else {
+    let Some(mut toks) = tokenize(sql, server_version, dialect) else {
         return lineage;
     };
     // One statement, at most one trailing `;`. Strings and comments are
@@ -480,7 +524,7 @@ fn classify_inner(
 /// Whether `sql` is a `DROP [TEMPORARY] TABLE[S]` statement: its tables get
 /// no forward proof (a later CREATE is its own DDL with its own proof).
 pub(crate) fn is_drop_table(sql: &str, server_version: Option<u32>) -> bool {
-    let Some(toks) = tokenize(sql, server_version) else {
+    let Some(toks) = tokenize(sql, server_version, Dialect::Mysql) else {
         return false;
     };
     let mut p = P {
@@ -1107,6 +1151,77 @@ mod tests {
                 "{sql} / {version:?}"
             );
         }
+    }
+
+    /// MariaDB runs `/*M!` comments, skips MySQL 5.7+ guards
+    /// (50700..=99999) in `/*!`, and takes 6-digit guards (live probes on
+    /// 10.11, 11.4 and 11.8: the columns each ALTER added).
+    #[test]
+    fn mariadb_executable_comments_follow_the_mariadb_lexer() {
+        const V11_4: Option<u32> = Some(110414);
+        const V10_11: Option<u32> = Some(101120);
+        let a = || tables(&[("shop", "a")]);
+        let ab = || tables(&[("shop", "a"), ("shop", "b")]);
+        let rename = |guard: &str| {
+            format!(
+                "ALTER TABLE shop.a ADD x INT {guard} , RENAME TO shop.b */"
+            )
+        };
+        for (guard, version, want) in [
+            ("/*!", V11_4, ab()),
+            ("/*!50100", V11_4, ab()),
+            ("/*!50699", V11_4, ab()),
+            // MySQL 5.7+ guards are plain comments on MariaDB.
+            ("/*!50700", V11_4, a()),
+            ("/*!80036", V11_4, a()),
+            ("/*!99999", V11_4, a()),
+            ("/*!100000", V11_4, ab()),
+            ("/*!109999", V11_4, ab()),
+            ("/*!109999", V10_11, a()),
+            ("/*!101120", V10_11, ab()),
+            ("/*!110400", V10_11, a()),
+            ("/*!999999", V11_4, a()),
+            ("/*M!", V11_4, ab()),
+            ("/*M!100100", V11_4, ab()),
+            // No 5.7 exclusion in MariaDB comments.
+            ("/*M!80036", V11_4, ab()),
+            ("/*M!999999", V11_4, a()),
+        ] {
+            let sql = rename(guard);
+            assert_eq!(
+                classify_mariadb(&sql, None, version),
+                want,
+                "{sql} / {version:?}"
+            );
+        }
+        // A whole statement in a skipped guard is no statement.
+        assert_eq!(
+            classify_mariadb(
+                "/*!80036 ALTER TABLE shop.a ADD x INT */",
+                None,
+                V11_4
+            ),
+            DdlEffect::None
+        );
+        // Uncertain forms stay lineage barriers.
+        for (sql, version) in [
+            ("/*M!100100 ALTER TABLE shop.a ADD x INT */", None),
+            ("/*!50100 ALTER TABLE shop.a ADD x INT */", None),
+            ("/*M!1001 ALTER TABLE shop.a ADD x INT */", V11_4),
+            ("/*!1001000 ALTER TABLE shop.a ADD x INT */", V11_4),
+            ("/*M!1001000 ALTER TABLE shop.a ADD x INT */", V11_4),
+            ("/*M! ALTER TABLE shop.a /* c */ ADD x INT */", V11_4),
+            ("ALTER /*+ hint */ TABLE shop.a ADD x INT", V11_4),
+        ] {
+            assert_eq!(
+                classify_mariadb(sql, None, version),
+                LINEAGE,
+                "{sql} / {version:?}"
+            );
+        }
+        // MySQL keeps its own rules.
+        assert_eq!(super::classify(&rename("/*!80036"), None, V8036), ab());
+        assert_eq!(super::classify(&rename("/*M!"), None, V8036), LINEAGE);
     }
 
     #[test]

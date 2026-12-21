@@ -562,3 +562,159 @@ fn a_partial_json_update_applies_to_its_before_value() {
             .is_err()
     );
 }
+
+/// A MariaDB column (`json_check` is set by the MariaDB catalog only).
+fn mariadb(column_type: &str) -> MySqlColumn {
+    let mut c = MySqlColumn::new("c", column_type, column_type, true, 1);
+    c.charset_name = Some("utf8mb4".into());
+    c
+}
+
+#[test]
+fn mariadb_uuid_decodes_from_its_bytes_on_both_paths() {
+    let u = mariadb("uuid");
+    let bytes = |hex: &str| {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect::<Vec<u8>>()
+    };
+    // A version 1 UUID: the binlog and CAST(u AS BINARY(16)) carry the
+    // text order.
+    let v1 = bytes("6ccd780cbaba102695645b8c656024db");
+    assert_eq!(
+        parity(&u, Cdc::String(v1.clone()), Snap::Bytes(v1)),
+        json!("6ccd780c-baba-1026-9564-5b8c656024db")
+    );
+    // The binlog drops trailing zero bytes.
+    let z = bytes("123e4567e89b12d3a456426614170000");
+    assert_eq!(
+        parity(&u, Cdc::String(z[..14].to_vec()), Snap::Bytes(z)),
+        json!("123e4567-e89b-12d3-a456-426614170000")
+    );
+    assert_eq!(
+        parity(&u, Cdc::String(Vec::new()), Snap::Bytes(vec![0; 16])),
+        json!("00000000-0000-0000-0000-000000000000")
+    );
+    assert!(cdc(&u, Cdc::String(vec![1; 17])).is_err());
+}
+
+#[test]
+fn mariadb_inet_text_is_the_servers_text() {
+    let v4 = mariadb("inet4");
+    for (b, text) in [
+        (vec![192, 168, 0, 1], "192.168.0.1"),
+        (vec![10, 0, 0, 0], "10.0.0.0"),
+        (vec![0, 0, 0, 0], "0.0.0.0"),
+        (vec![255, 255, 255, 255], "255.255.255.255"),
+    ] {
+        let trimmed = b.len() - b.iter().rev().take_while(|x| **x == 0).count();
+        assert_eq!(
+            parity(&v4, Cdc::String(b[..trimmed].to_vec()), Snap::Bytes(b)),
+            json!(text)
+        );
+    }
+    // MariaDB's text for each address (live probe on 11.4).
+    let v6 = mariadb("inet6");
+    for (hex, text) in [
+        ("20010db8000000000000ff0000428329", "2001:db8::ff00:42:8329"),
+        ("00000000000000000000ffff01020304", "::ffff:1.2.3.4"),
+        ("00000000000000000000000001020304", "::1.2.3.4"),
+        ("00000000000000000000000000000001", "::1"),
+        ("00000000000000000000000000000000", "::"),
+        ("00010000000200030004000500060007", "1::2:3:4:5:6:7"),
+        ("00010000000000020000000000030004", "1::2:0:0:3:4"),
+        ("00000000000000000000000000010000", "::0.1.0.0"),
+        ("00000000000000000000000000000100", "::100"),
+        ("00010002000300040005000600070000", "1:2:3:4:5:6:7::"),
+        ("00000001000200030004000500060007", "::1:2:3:4:5:6:7"),
+        ("00000000000000000000ffff00000001", "::ffff:0.0.0.1"),
+        ("00000000000000000000ffff00010000", "::ffff:0.1.0.0"),
+        ("00000000000000000000000100000000", "::1:0:0"),
+        ("abcdef01000000000000000000000000", "abcd:ef01::"),
+        (
+            "ffffffffffffffffffffffffffffffff",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ),
+    ] {
+        let b: Vec<u8> = (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let trimmed = b.len() - b.iter().rev().take_while(|x| **x == 0).count();
+        let v = cdc(&v6, Cdc::String(b[..trimmed].to_vec())).unwrap();
+        assert_eq!(v, snap(&v6, Snap::Bytes(b)).unwrap(), "{hex}");
+        match v {
+            CanonicalValue::Opaque(o) => {
+                assert_eq!(o.text, text, "{hex}");
+                assert_eq!(o.source_type.name, "inet6");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(cdc(&v4, Cdc::String(vec![1; 5])).is_err());
+}
+
+#[test]
+fn a_mariadb_json_column_decodes_as_json_and_refuses_other_text() {
+    let mut j = mariadb("longtext");
+    j.json_check = true;
+    assert_eq!(
+        parity(
+            &j,
+            Cdc::Blob(br#"{"a":1}"#.to_vec()),
+            Snap::Bytes(br#"{"a":1}"#.to_vec())
+        ),
+        json!(r#"{"a":1}"#)
+    );
+    assert!(matches!(
+        cdc(&j, Cdc::Blob(b"null".to_vec())).unwrap(),
+        CanonicalValue::Db(DbValue::Json(_))
+    ));
+    // Written with checks disabled: never emitted as JSON.
+    assert!(cdc(&j, Cdc::Blob(b"{oops".to_vec())).is_err());
+    // Without the check: text.
+    let t = mariadb("longtext");
+    assert_eq!(
+        cdc(&t, Cdc::Blob(b"{oops".to_vec())).unwrap(),
+        CanonicalValue::Db(DbValue::Text("{oops".into()))
+    );
+}
+
+#[test]
+fn a_column_without_a_json_check_keeps_its_fingerprint() {
+    use schema_registry::SourceSchema;
+    let c = mariadb("longtext");
+    let json = serde_json::to_string(&c).unwrap();
+    assert!(!json.contains("json_check"), "{json}");
+    let before = MySqlTableSchema::new(vec![c.clone()]).fingerprint();
+    let mut checked = c;
+    checked.json_check = true;
+    assert_ne!(before, MySqlTableSchema::new(vec![checked]).fingerprint());
+}
+
+#[test]
+fn mariadb_binary_types_are_selected_as_their_bytes() {
+    let schema = MySqlTableSchema::new(vec![
+        {
+            let mut c = mariadb("uuid");
+            c.name = "u".into();
+            c
+        },
+        {
+            let mut c = mariadb("inet4");
+            c.name = "i4".into();
+            c
+        },
+        {
+            let mut c = mariadb("inet6");
+            c.name = "i6".into();
+            c
+        },
+    ]);
+    assert_eq!(
+        TableDecoder::new(&schema).snapshot_select_list(),
+        "CAST(`u` AS BINARY(16)) AS `u`, CAST(`i4` AS BINARY(4)) AS `i4`, \
+         CAST(`i6` AS BINARY(16)) AS `i6`"
+    );
+}

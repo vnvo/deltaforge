@@ -8,6 +8,8 @@
 //!
 //! MySQL has no native UUID or boolean type: UUIDs live in `CHAR(36)` (→ Text)
 //! or `BINARY(16)` (→ Bytes), and booleans are `TINYINT` (→ Int/UInt).
+//! MariaDB's `UUID` is Uuid (its 16 bytes); `INET4`/`INET6` are Text (the
+//! source text, one per address).
 //! Unsupported identity types (float/double/set/json/bit/geometry/…) are
 //! rejected before allocation.
 
@@ -69,6 +71,9 @@ pub fn mysql_identity_kind(
         "date" | "datetime" | "timestamp" | "time" => IdentityKind::DateTime,
         "enum" => IdentityKind::Enum,
         "float" | "double" | "real" | "double precision" => IdentityKind::Float,
+        // MariaDB: UUID by its 16 bytes, INET by its text (one per address).
+        "uuid" => IdentityKind::Uuid,
+        "inet4" | "inet6" => IdentityKind::Text,
         _ => {
             return Err(MysqlIdentityError::UnsupportedType {
                 column: col.name.clone(),
@@ -108,6 +113,10 @@ pub fn mysql_identity_cell(
     let db = match val {
         CanonicalValue::Null => return Ok(OwnedIdentityCell::Null(kind)),
         CanonicalValue::Db(db) => db,
+        // MariaDB INET4/INET6: the source text.
+        CanonicalValue::Opaque(o) if kind == IdentityKind::Text => {
+            return Ok(OwnedIdentityCell::Text(o.text.clone()));
+        }
         _ => return Err(mismatch(col, "not a database value")),
     };
     let cell = match (kind, db) {
@@ -160,8 +169,9 @@ pub fn mysql_identity_cell(
                 bits: f.to_bits(),
             }
         }
-        // MySQL never maps a column to these kinds.
-        (IdentityKind::Uuid | IdentityKind::Bool, _) => {
+        (IdentityKind::Uuid, DbValue::Uuid(u)) => OwnedIdentityCell::Uuid(*u),
+        // MySQL never maps a column to this kind.
+        (IdentityKind::Bool, _) => {
             return Err(mismatch(col, "unexpected kind for MySQL"));
         }
         _ => return Err(mismatch(col, "value does not match the column type")),
@@ -292,6 +302,34 @@ mod tests {
         assert_eq!(
             cell(&signed, Value::Int(-7)).unwrap(),
             OwnedIdentityCell::Int(-7)
+        );
+    }
+
+    /// MariaDB UUID keys are their 16 bytes; INET keys their text (one
+    /// text per address), the same from both read paths.
+    #[test]
+    fn mariadb_uuid_and_inet_keys_have_stable_cells() {
+        let u = col("u", "uuid", "uuid");
+        assert_eq!(mysql_identity_kind(&u).unwrap(), IdentityKind::Uuid);
+        let mut bytes = [0u8; 16];
+        bytes[0] = 0x6c;
+        bytes[15] = 0xdb;
+        assert_eq!(
+            cell(&u, Value::Bytes(bytes.to_vec())).unwrap(),
+            OwnedIdentityCell::Uuid(bytes)
+        );
+        let i = col("i", "inet6", "inet6");
+        assert_eq!(mysql_identity_kind(&i).unwrap(), IdentityKind::Text);
+        let mut v6 = [0u8; 16];
+        v6[15] = 1;
+        assert_eq!(
+            cell(&i, Value::Bytes(v6.to_vec())).unwrap(),
+            OwnedIdentityCell::Text("::1".into())
+        );
+        let i4 = col("i4", "inet4", "inet4");
+        assert_eq!(
+            cell(&i4, Value::Bytes(vec![10, 0, 0, 1])).unwrap(),
+            OwnedIdentityCell::Text("10.0.0.1".into())
         );
     }
 

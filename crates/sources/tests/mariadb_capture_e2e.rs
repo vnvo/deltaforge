@@ -203,13 +203,22 @@ async fn compressed_unattributable_and_other_domain_ddl_are_found() {
         Some("0-7-4")
     );
 
-    // A MariaDB executable comment cannot be attributed: every table.
+    // A MariaDB executable comment is part of the statement: db.u only.
     let mid = after.clone();
     s.run(&["/*M!100100 ALTER TABLE db.u ADD COLUMN c INT */"])
         .await;
+    assert_eq!(changed_by(&s.prove(&reader, "t", &mid).await), None);
     assert_eq!(
-        changed_by(&s.prove(&reader, "t", &mid).await).as_deref(),
+        changed_by(&s.prove(&reader, "u", &mid).await).as_deref(),
         Some("0-7-5")
+    );
+
+    // A statement the classifier cannot attribute: every table.
+    let before_seq = s.run(&[]).await;
+    s.run(&["CREATE SEQUENCE db.s"]).await;
+    assert_eq!(
+        changed_by(&s.prove(&reader, "t", &before_seq).await).as_deref(),
+        Some("0-7-6")
     );
 
     // Another domain.

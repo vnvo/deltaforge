@@ -1593,7 +1593,7 @@ pub(crate) async fn evaluate_candidates(
 
 /// The unique match: exactly one distinct candidate matches and none is
 /// unverifiable.
-fn unique_match(
+pub(crate) fn unique_match(
     candidates: &[(i32, String, Verdict)],
 ) -> Result<(i32, String), String> {
     let unverifiable = candidates
@@ -2259,7 +2259,7 @@ async fn loaded(
 }
 
 /// The schema a registered version selects.
-fn loaded_of(
+pub(crate) fn loaded_of(
     v: &schema_registry::SchemaVersion,
 ) -> anyhow::Result<LoadedSchema> {
     Ok(LoadedSchema::new(

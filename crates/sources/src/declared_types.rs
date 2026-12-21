@@ -26,6 +26,15 @@ fn mysql_type(col: &MySqlColumn) -> ColumnType {
         Ok(ColumnKind::Enum { labels }) => ColumnType::Enum { labels },
         Ok(ColumnKind::Set { labels }) => ColumnType::Set { labels },
         Ok(ColumnKind::Json) => ColumnType::Json,
+        Ok(ColumnKind::Uuid) => ColumnType::Uuid,
+        Ok(ColumnKind::Inet { v6 }) => {
+            ColumnType::Opaque(deltaforge_core::canonical::SourceType {
+                engine: deltaforge_core::canonical::Engine::Mysql,
+                name: if v6 { "inet6" } else { "inet4" }.into(),
+                oid: None,
+                typmod: None,
+            })
+        }
         Ok(ColumnKind::Date) => ColumnType::Date,
         Ok(ColumnKind::Time { precision }) => ColumnType::Time { precision },
         Ok(ColumnKind::DateTime { precision }) => {
@@ -89,7 +98,8 @@ pub fn column_types(
     sequence: Option<u64>,
 ) -> Result<ColumnTypes> {
     let columns = match connector {
-        "mysql" => {
+        // MariaDB registers the MySQL schema shape.
+        "mysql" | "mariadb" => {
             let schema: MySqlTableSchema =
                 serde_json::from_value(schema_json.clone()).map_err(|e| {
                     anyhow!("registered MySQL schema unreadable: {e}")
@@ -292,6 +302,30 @@ mod tests {
             })
         );
         assert!(matches!(t.get("v"), Some(ColumnType::Unsupported(_))));
+    }
+
+    #[test]
+    fn mariadb_types_come_from_the_decoder_mapping() {
+        let mut j = MySqlColumn::new("j", "longtext", "longtext", true, 3);
+        j.charset_name = Some("utf8mb4".into());
+        j.json_check = true;
+        let schema = MySqlTableSchema::new(vec![
+            MySqlColumn::new("u", "uuid", "uuid", false, 1),
+            MySqlColumn::new("i", "inet6", "inet6", true, 2),
+            j,
+        ]);
+        let t = column_types(
+            "mariadb",
+            &serde_json::to_value(&schema).unwrap(),
+            "fp".into(),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(t.get("u"), Some(&ColumnType::Uuid));
+        assert!(
+            matches!(t.get("i"), Some(ColumnType::Opaque(s)) if s.name == "inet6")
+        );
+        assert_eq!(t.get("j"), Some(&ColumnType::Json));
     }
 
     /// The snapshot (catalog) and CDC (event) schema of the same DDL give

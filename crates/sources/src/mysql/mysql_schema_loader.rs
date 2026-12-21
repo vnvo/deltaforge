@@ -1547,6 +1547,7 @@ pub(crate) fn column_from_row(row: &mut Row) -> MySqlColumn {
             .unwrap(),
         primary_key_prefix: None,
         charset_name: None,
+        json_check: false,
     }
 }
 

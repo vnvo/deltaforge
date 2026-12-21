@@ -167,7 +167,7 @@ impl DdlIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mysql::mysql_ddl_attribution::classify;
+    use crate::mysql::mysql_ddl_attribution::classify_mariadb;
 
     fn p(t: &str) -> MariadbGtidPosition {
         MariadbGtidPosition::parse(t).unwrap()
@@ -182,7 +182,7 @@ mod tests {
     }
 
     fn ddl(sql: &str) -> Vec<DdlEffect> {
-        vec![classify(sql, Some("db"), Some(110_414))]
+        vec![classify_mariadb(sql, Some("db"), Some(110_414))]
     }
 
     /// db.t altered at 0-7-3, db.u at 0-7-5, rows at 0-7-2/4/6.
@@ -287,14 +287,25 @@ mod tests {
             i.verdict("other", "t", &p(""), &p("0-7-2")),
             Verdict::Changed(g(0, 2))
         );
-        // A MariaDB executable comment cannot be attributed: every table.
+        // A MariaDB executable comment is part of the statement.
         i.record(g(0, 3), ddl("/*M!100100 ALTER TABLE x ADD COLUMN c INT */"))
             .unwrap();
         assert_eq!(
-            i.verdict("db", "t", &p("0-7-2"), &p("0-7-3")),
+            i.verdict("db", "x", &p("0-7-2"), &p("0-7-3")),
             Verdict::Changed(g(0, 3))
         );
-        assert_eq!(i.len(), 2);
+        assert_eq!(
+            i.verdict("db", "t", &p("0-7-2"), &p("0-7-3")),
+            Verdict::Proven
+        );
+        // A guard that is not five or six digits: every table.
+        i.record(g(0, 4), ddl("/*M!1001 ALTER TABLE x ADD COLUMN c INT */"))
+            .unwrap();
+        assert_eq!(
+            i.verdict("db", "t", &p("0-7-3"), &p("0-7-4")),
+            Verdict::Changed(g(0, 4))
+        );
+        assert_eq!(i.len(), 3);
     }
 
     #[test]
