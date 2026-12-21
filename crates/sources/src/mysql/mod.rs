@@ -38,7 +38,7 @@ mod mysql_cache_index;
 mod mysql_checkpoint_lineage;
 pub mod mysql_connections;
 pub mod mysql_control;
-mod mysql_ddl_attribution;
+pub(crate) mod mysql_ddl_attribution;
 mod mysql_definitions;
 mod mysql_failover_drift;
 mod mysql_failure;
@@ -71,7 +71,7 @@ mod mysql_decode_pool;
 mod mysql_json_diff;
 pub mod mysql_jsonb;
 
-mod mysql_schema_loader;
+pub(crate) mod mysql_schema_loader;
 pub(crate) use mysql_activation::ACTIVATION_NS as ACTIVATION_NS_NAME;
 pub(crate) use mysql_history::{
     TIMELINE_MAX_BYTES, TooLarge as TimelineTooLarge,

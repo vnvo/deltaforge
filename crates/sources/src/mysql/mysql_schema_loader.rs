@@ -1426,34 +1426,7 @@ pub(crate) async fn fetch_table_schemas_within(
             stop = Some((rank, None));
             break;
         }
-        let column = MySqlColumn {
-            name: row.take("COLUMN_NAME").unwrap(),
-            column_type: row.take("COLUMN_TYPE").unwrap(),
-            data_type: row.take("DATA_TYPE").unwrap(),
-            nullable: row.take::<String, _>("IS_NULLABLE").unwrap() == "YES",
-            ordinal_position: row.take("ORDINAL_POSITION").unwrap(),
-            // nullable columns
-            default_value: row
-                .take::<Option<String>, _>("COLUMN_DEFAULT")
-                .unwrap(),
-            extra: row.take::<Option<String>, _>("EXTRA").unwrap(),
-            comment: row.take::<Option<String>, _>("COLUMN_COMMENT").unwrap(),
-            char_max_length: row
-                .take::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")
-                .unwrap(),
-            numeric_precision: row
-                .take::<Option<i64>, _>("NUMERIC_PRECISION")
-                .unwrap(),
-            numeric_scale: row.take::<Option<i64>, _>("NUMERIC_SCALE").unwrap(),
-            char_octet_length: row
-                .take::<Option<i64>, _>("CHARACTER_OCTET_LENGTH")
-                .unwrap(),
-            collation_id: row.take::<Option<i64>, _>("COLLATION_ID").unwrap(),
-            datetime_precision: row
-                .take::<Option<i64>, _>("DATETIME_PRECISION")
-                .unwrap(),
-            primary_key_prefix: None,
-        };
+        let column = column_from_row(&mut row);
         entry.2.columns.push(column);
     }
     // The rows past the stop are read off the connection, never kept.
@@ -1542,6 +1515,38 @@ pub(crate) async fn fetch_table_schemas_within(
         kept,
         oversized,
     })
+}
+
+/// One column of a table from a row of an INFORMATION_SCHEMA.COLUMNS read
+/// that selects the columns below (`COLLATION_ID`: the column's collation
+/// id). Shared by the MySQL and MariaDB catalog reads.
+pub(crate) fn column_from_row(row: &mut Row) -> MySqlColumn {
+    MySqlColumn {
+        name: row.take("COLUMN_NAME").unwrap(),
+        column_type: row.take("COLUMN_TYPE").unwrap(),
+        data_type: row.take("DATA_TYPE").unwrap(),
+        nullable: row.take::<String, _>("IS_NULLABLE").unwrap() == "YES",
+        ordinal_position: row.take("ORDINAL_POSITION").unwrap(),
+        // nullable columns
+        default_value: row.take::<Option<String>, _>("COLUMN_DEFAULT").unwrap(),
+        extra: row.take::<Option<String>, _>("EXTRA").unwrap(),
+        comment: row.take::<Option<String>, _>("COLUMN_COMMENT").unwrap(),
+        char_max_length: row
+            .take::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")
+            .unwrap(),
+        numeric_precision: row
+            .take::<Option<i64>, _>("NUMERIC_PRECISION")
+            .unwrap(),
+        numeric_scale: row.take::<Option<i64>, _>("NUMERIC_SCALE").unwrap(),
+        char_octet_length: row
+            .take::<Option<i64>, _>("CHARACTER_OCTET_LENGTH")
+            .unwrap(),
+        collation_id: row.take::<Option<i64>, _>("COLLATION_ID").unwrap(),
+        datetime_precision: row
+            .take::<Option<i64>, _>("DATETIME_PRECISION")
+            .unwrap(),
+        primary_key_prefix: None,
+    }
 }
 
 /// Test-only: an action run between the schema read's queries (after query
