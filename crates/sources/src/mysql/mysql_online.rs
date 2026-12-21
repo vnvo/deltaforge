@@ -133,7 +133,7 @@ fn float_text(f: f64) -> String {
 
 /// A key column as the reader binds it.
 #[derive(Debug, Clone)]
-struct KeyCol {
+pub(crate) struct KeyCol {
     name: String,
     kind: ColumnKind,
     /// DECIMAL's declared precision and scale.
@@ -141,7 +141,7 @@ struct KeyCol {
     scale: Option<i64>,
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
@@ -298,6 +298,92 @@ fn keyset(
         ors.push(format!("({})", ands.join(" AND ")));
     }
     Ok((ors.join(" OR "), params))
+}
+
+/// The key columns `identity` of a loaded table, as the reader binds them.
+pub(crate) fn key_cols(
+    loaded: &LoadedSchema,
+    identity: &[String],
+    db: &str,
+    table: &str,
+) -> anyhow::Result<Vec<KeyCol>> {
+    let mut keys = Vec::with_capacity(identity.len());
+    for name in identity {
+        let decoder = loaded
+            .decoder
+            .columns
+            .iter()
+            .find(|c| c.name == *name)
+            .ok_or_else(|| {
+            anyhow!("key column {name:?} of {db}.{table} is gone")
+        })?;
+        let column = loaded.schema.column(name);
+        keys.push(KeyCol {
+            name: name.clone(),
+            kind: decoder.kind.clone().map_err(|e| {
+                anyhow!("key column {name:?} of {db}.{table}: {e}")
+            })?,
+            precision: column.and_then(|c| c.numeric_precision),
+            scale: column.and_then(|c| c.numeric_scale),
+        });
+    }
+    Ok(keys)
+}
+
+/// The statement and parameters reading the `limit` rows after `after` in
+/// key order.
+pub(crate) fn chunk_sql(
+    shape: &RowShape,
+    keys: &[KeyCol],
+    after: Option<&Key>,
+    limit: usize,
+) -> anyhow::Result<(String, Vec<Value>)> {
+    let (filter, params) = match after {
+        None => (String::new(), Vec::new()),
+        Some(after) => {
+            let (f, p) = keyset(keys, after)?;
+            (format!("WHERE {f}"), p)
+        }
+    };
+    let order = keys
+        .iter()
+        .map(|k| quote(&k.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok((
+        format!(
+            "SELECT {} FROM {}.{} {filter} ORDER BY {order} LIMIT {limit}",
+            shape.select_list()?,
+            quote(&shape.db),
+            quote(&shape.table),
+        ),
+        params,
+    ))
+}
+
+/// The key of each snapshot row, in order.
+pub(crate) fn row_keys(
+    events: &[deltaforge_core::Event],
+    keys: &[KeyCol],
+    db: &str,
+    table: &str,
+) -> anyhow::Result<Vec<Key>> {
+    events
+        .iter()
+        .map(|ev| {
+            let row = ev.after.as_ref().ok_or_else(|| {
+                anyhow!("a snapshot row of {db}.{table} without its values")
+            })?;
+            keys.iter()
+                .map(|k| {
+                    let v = row.get(&k.name).ok_or_else(|| {
+                        anyhow!("key column {} missing from a row", k.name)
+                    })?;
+                    key_text(v).map_err(|e| anyhow!("{db}.{table}: {e}"))
+                })
+                .collect()
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -464,26 +550,7 @@ impl Reader {
         let identity: Vec<String> =
             serde_json::from_value(item.identity.clone())
                 .context("the plan item's identity columns")?;
-        let mut keys = Vec::with_capacity(identity.len());
-        for name in &identity {
-            let decoder = loaded
-                .decoder
-                .columns
-                .iter()
-                .find(|c| c.name == *name)
-                .ok_or_else(|| {
-                    anyhow!("key column {name:?} of {db}.{table} is gone")
-                })?;
-            let column = loaded.schema.column(name);
-            keys.push(KeyCol {
-                name: name.clone(),
-                kind: decoder.kind.clone().map_err(|e| {
-                    anyhow!("key column {name:?} of {db}.{table}: {e}")
-                })?,
-                precision: column.and_then(|c| c.numeric_precision),
-                scale: column.and_then(|c| c.numeric_scale),
-            });
-        }
+        let keys = key_cols(&loaded, &identity, db, table)?;
         let read = TableRead {
             db: db.clone(),
             table: table.clone(),
@@ -614,26 +681,8 @@ impl Reader {
             // binlog carries a transaction before its engine commit (a
             // semi-synchronous source commits only after a replica's ack).
             let l = self.executed_after(c, &req.seen).await?;
-            let (filter, params) = match &req.after {
-                None => (String::new(), Vec::new()),
-                Some(after) => {
-                    let (f, p) = keyset(&t.keys, after)?;
-                    (format!("WHERE {f}"), p)
-                }
-            };
-            let order = t
-                .keys
-                .iter()
-                .map(|k| quote(&k.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "SELECT {} FROM {}.{} {filter} ORDER BY {order} LIMIT {}",
-                t.shape.select_list()?,
-                quote(db),
-                quote(name),
-                req.limit,
-            );
+            let (sql, params) =
+                chunk_sql(&t.shape, &t.keys, req.after.as_ref(), req.limit)?;
             c.query_drop(
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
             )
@@ -663,23 +712,7 @@ impl Reader {
             }
             let n = rows.len();
             let events = t.shape.rows_to_events(rows)?;
-            let mut keys = Vec::with_capacity(events.len());
-            for ev in &events {
-                let row = ev.after.as_ref().ok_or_else(|| {
-                    anyhow!("a snapshot row of {db}.{name} without its values")
-                })?;
-                let key = t
-                    .keys
-                    .iter()
-                    .map(|k| {
-                        let v = row.get(&k.name).ok_or_else(|| {
-                            anyhow!("key column {} missing from a row", k.name)
-                        })?;
-                        key_text(v).map_err(|e| anyhow!("{db}.{name}: {e}"))
-                    })
-                    .collect::<anyhow::Result<Key>>()?;
-                keys.push(key);
-            }
+            let keys = row_keys(&events, &t.keys, db, name)?;
             return Ok(ChunkRead {
                 end: n < req.limit,
                 last: keys.last().cloned(),
@@ -875,7 +908,7 @@ impl Engine for My {
         pos: &GtidSet,
         seq: u64,
         completed: bool,
-    ) -> Arc<[u8]> {
+    ) -> Option<Arc<[u8]>> {
         let pos = match mark {
             Mark::Generation {
                 chain,
@@ -896,7 +929,9 @@ impl Engine for My {
                 done: completed,
             },
         };
-        Arc::from(DurableWatermark::new(lineage.clone(), pos).to_bytes())
+        Some(Arc::from(
+            DurableWatermark::new(lineage.clone(), pos).to_bytes(),
+        ))
     }
 }
 
@@ -1023,9 +1058,19 @@ pub(crate) fn note_rows(
     let Some(d) = ctx.chunked.as_mut() else {
         return;
     };
-    let Some(window) = d.window_on(db, table) else {
-        return;
-    };
+    if let Some(window) = d.window_on(db, table) {
+        note_images(window, tx, decoder, images);
+    }
+}
+
+/// Record the keys of a rows event's images (before and after) in the
+/// window of its table, as changed by transaction `tx`.
+pub(crate) fn note_images<E: Engine>(
+    window: &mut online_snapshot::Window<E>,
+    tx: Option<E::Tx>,
+    decoder: &TableDecoder,
+    images: &Images,
+) {
     let ordinals: Option<Vec<usize>> = window
         .key_cols()
         .iter()
@@ -1067,7 +1112,19 @@ pub(crate) fn note_statement(ctx: &mut RunCtx, effect: &DdlEffect) {
     let Some(d) = ctx.chunked.as_mut() else {
         return;
     };
-    for w in d.windows() {
+    note_statement_in(d.windows(), effect, lctn, tx, &ctx.source_id);
+}
+
+/// A statement of transaction `tx` that may change tables without row
+/// events: every window it may touch records it.
+pub(crate) fn note_statement_in<'a, E: Engine>(
+    windows: impl Iterator<Item = &'a mut online_snapshot::Window<E>>,
+    effect: &DdlEffect,
+    lctn: u8,
+    tx: Option<E::Tx>,
+    source_id: &str,
+) {
+    for w in windows {
         let hit = match effect {
             DdlEffect::None => false,
             DdlEffect::Tables(ts) | DdlEffect::SameShape(ts) => {
@@ -1083,7 +1140,7 @@ pub(crate) fn note_statement(ctx: &mut RunCtx, effect: &DdlEffect) {
         };
         if hit {
             debug!(
-                source_id = %ctx.source_id,
+                source_id = %source_id,
                 table = %format!("{}.{}", w.schema(), w.table()),
                 "a statement in the chunk's window"
             );

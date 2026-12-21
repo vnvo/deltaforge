@@ -110,14 +110,15 @@ pub(crate) trait Engine: Sized + Send + Sync + 'static {
         done: bool,
     ) -> Arc<str>;
 
-    /// The durable watermark of a position at `pos` of the copy.
+    /// The durable watermark of a position at `pos` of the copy (`None`:
+    /// the engine has no durable watermarks yet).
     fn watermark(
         lineage: &PersistedLineage,
         mark: Mark<'_, Self>,
         pos: &Self::Pos,
         seq: u64,
         completed: bool,
-    ) -> Arc<[u8]>;
+    ) -> Option<Arc<[u8]>>;
 }
 
 /// Whose copy a position marks.
@@ -641,7 +642,11 @@ impl<E: Engine> ChunkDriver<E> {
     }
 
     /// The watermark of a position at `pos` of this copy.
-    pub(crate) fn watermark(&self, pos: &E::Pos, completed: bool) -> Arc<[u8]> {
+    pub(crate) fn watermark(
+        &self,
+        pos: &E::Pos,
+        completed: bool,
+    ) -> Option<Arc<[u8]>> {
         self.watermark_at(pos, self.seq, completed)
     }
 
@@ -650,7 +655,7 @@ impl<E: Engine> ChunkDriver<E> {
         pos: &E::Pos,
         seq: u64,
         completed: bool,
-    ) -> Arc<[u8]> {
+    ) -> Option<Arc<[u8]>> {
         E::watermark(&self.lineage, self.mark(), pos, seq, completed)
     }
 
@@ -1079,7 +1084,7 @@ async fn emit<E: Engine, S: Stream<E>>(
     s.set_progress(Some(d.members()));
     let boundary = SourceBoundary {
         checkpoint: s.checkpoint_at(pos),
-        durable_watermark: Some(d.watermark(pos, false)),
+        durable_watermark: d.watermark(pos, false),
     };
     let mut rows: Vec<Event> = read
         .rows
@@ -1172,7 +1177,7 @@ async fn finish_job<E: Engine, S: Stream<E>>(
     s.set_progress(Some(d.members_done(true)));
     let boundary = SourceBoundary {
         checkpoint: s.checkpoint_at(&pos),
-        durable_watermark: Some(d.watermark_at(&pos, d.seq, true)),
+        durable_watermark: d.watermark_at(&pos, d.seq, true),
     };
     s.send(SourceItem::Boundary { boundary })
         .await
@@ -1256,7 +1261,7 @@ async fn finish_generation<E: Engine, S: Stream<E>>(
             produced.generation,
             &produced.snapshot_chain,
         ),
-        durable_watermark: Some(d.watermark_at(&pos, d.seq + 1, true)),
+        durable_watermark: d.watermark_at(&pos, d.seq + 1, true),
     };
     s.send(SourceItem::Barrier {
         barrier: Barrier {
@@ -1325,8 +1330,8 @@ mod tests {
             _: &u64,
             _: u64,
             _: bool,
-        ) -> Arc<[u8]> {
-            Arc::from(Vec::new())
+        ) -> Option<Arc<[u8]>> {
+            None
         }
     }
 

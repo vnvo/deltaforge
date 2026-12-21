@@ -1092,7 +1092,7 @@ async fn emit_tx_commit(ctx: &mut RunCtx) {
         &ctx.chunked,
         &ctx.last_gtid,
     ) {
-        (Some(_), Some(d), Some(set)) => Some(d.watermark(set, false)),
+        (Some(_), Some(d), Some(set)) => d.watermark(set, false),
         (w, _, _) => w,
     };
     let checkpoint = ctx.boundary_checkpoint(gtid.as_deref());
