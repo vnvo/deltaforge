@@ -2301,7 +2301,9 @@ mod tests {
         StartInput {
             anchor_of: &|a| match a {
                 EngineAnchor::Postgres { lsn, .. } => lsn.parse().ok(),
-                EngineAnchor::Mysql { .. } => None,
+                EngineAnchor::Mysql { .. } | EngineAnchor::Mariadb { .. } => {
+                    None
+                }
             },
             ..input(q, ck)
         }

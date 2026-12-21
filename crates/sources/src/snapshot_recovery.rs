@@ -128,8 +128,10 @@ pub fn persisted_lineage(
             crate::mysql::mysql_event_id::parse_uuid16(server_uuid)
                 .map(|source_uuid| PersistedLineage::MysqlGtid { source_uuid })
         }
-        // No MariaDB snapshot generations yet.
-        LineageDescriptor::Mariadb { .. } => None,
+        LineageDescriptor::Mariadb { topology } => {
+            crate::mariadb::topology_bytes(topology)
+                .map(|topology| PersistedLineage::Mariadb { topology })
+        }
     }
 }
 
@@ -532,6 +534,19 @@ mod tests {
             }),
             None
         );
+        let maria = LineageDescriptor::Mariadb {
+            topology: "0123456789abcdef0123456789abcdef".into(),
+        };
+        let topology = persisted_lineage(&maria).unwrap();
+        assert_eq!(lineage_matches(&topology, &maria), Some(true));
+        assert_eq!(
+            lineage_matches(
+                &PersistedLineage::Mariadb { topology: [9; 16] },
+                &maria
+            ),
+            Some(false)
+        );
+        assert_eq!(lineage_matches(&uuid, &maria), Some(false));
     }
 
     /// The `applied` audit entry of `proof` authorizing `generation`.

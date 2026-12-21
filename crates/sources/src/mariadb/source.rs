@@ -247,10 +247,8 @@ impl MariadbSource {
             }
             None => {
                 let pos = super::catalog::binlog_position(&mut catalog).await?;
-                let start = MariadbCheckpoint {
-                    lineage: lineage.clone(),
-                    position: pos.clone(),
-                };
+                let start =
+                    MariadbCheckpoint::new(lineage.clone(), pos.clone());
                 chkpt
                     .initialize_sink_checkpoints(&self.id, &start.to_bytes())
                     .await
@@ -410,11 +408,8 @@ fn ts_ms(header: &EventHeader) -> i64 {
 impl Run<'_> {
     fn checkpoint(&self) -> CheckpointMeta {
         CheckpointMeta::from_vec(
-            MariadbCheckpoint {
-                lineage: self.lineage.clone(),
-                position: self.position.clone(),
-            }
-            .to_bytes(),
+            MariadbCheckpoint::new(self.lineage.clone(), self.position.clone())
+                .to_bytes(),
         )
     }
 
@@ -796,5 +791,9 @@ impl Source for MariadbSource {
 
     fn compare_checkpoints(&self, a: &[u8], b: &[u8]) -> CheckpointOrder {
         compare_checkpoints(a, b)
+    }
+
+    fn checkpoint_is_snapshot(&self, raw: &[u8]) -> bool {
+        super::checkpoint::is_snapshot(raw)
     }
 }

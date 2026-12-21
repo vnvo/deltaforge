@@ -1157,7 +1157,10 @@ fn build_cdc_watermark_at(
             )?
         }
         // Not a MySQL lineage - should never happen for this source.
-        PersistedLineage::Postgres { .. } => return None,
+        PersistedLineage::Postgres { .. }
+        | PersistedLineage::Mariadb { .. } => {
+            return None;
+        }
     };
     Some(std::sync::Arc::from(wm.to_bytes()))
 }

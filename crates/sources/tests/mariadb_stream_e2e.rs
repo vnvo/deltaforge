@@ -393,13 +393,13 @@ async fn a_position_of_another_history_is_refused() {
     let _ = handle.join.await;
     let lineage = f.checkpoint().await.lineage;
     // A domain this server has never had.
-    let foreign = MariadbCheckpoint {
+    let foreign = MariadbCheckpoint::new(
         lineage,
-        position: sources::mariadb::gtid_position::MariadbGtidPosition::parse(
+        sources::mariadb::gtid_position::MariadbGtidPosition::parse(
             "0-7-3,9-7-5",
         )
         .unwrap(),
-    };
+    );
     f.ckpt.put_raw("maria", &foreign.to_bytes()).await.unwrap();
     match f.stopped(&s).await {
         Err(SourceError::Lineage { details }) => {
@@ -414,13 +414,11 @@ async fn a_position_of_another_history_is_refused() {
 async fn a_checkpoint_of_another_lineage_is_refused() {
     let s = Server::start(false).await;
     let f = Fixture::new();
-    let other = MariadbCheckpoint {
-        lineage: "0123456789abcdef0123456789abcdef".into(),
-        position: sources::mariadb::gtid_position::MariadbGtidPosition::parse(
-            "0-7-3",
-        )
-        .unwrap(),
-    };
+    let other = MariadbCheckpoint::new(
+        "0123456789abcdef0123456789abcdef".into(),
+        sources::mariadb::gtid_position::MariadbGtidPosition::parse("0-7-3")
+            .unwrap(),
+    );
     f.ckpt.put_raw("maria", &other.to_bytes()).await.unwrap();
     let result = f.stopped(&s).await;
     assert!(

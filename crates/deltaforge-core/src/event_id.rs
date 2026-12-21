@@ -151,6 +151,8 @@ pub enum SourceLineage<'a> {
     MysqlGtid { source_uuid: [u8; 16] },
     /// MySQL non-GTID fallback — server id + binlog filename context.
     MysqlServer { server_id: u32, file: &'a str },
+    /// MariaDB topology: the id the source minted at its first start.
+    Mariadb { topology: [u8; 16] },
 }
 
 impl SourceLineage<'_> {
@@ -164,6 +166,9 @@ impl SourceLineage<'_> {
             }
             SourceLineage::MysqlServer { server_id, file } => {
                 c.u8(0x03).u32(*server_id).str(file);
+            }
+            SourceLineage::Mariadb { topology } => {
+                c.u8(0x04).bytes16(topology);
             }
         }
     }
@@ -767,6 +772,22 @@ mod tests {
         assert_eq!(
             EventId::synthetic(&parent, "js:abc123", 0).to_string(),
             "dfid:v1:syn:e6e4b2a25cdb888cf8ff42bc36c64934"
+        );
+    }
+
+    #[test]
+    fn a_mariadb_topology_is_its_own_lineage() {
+        // The same 16 bytes as a MySQL server UUID give another id: the tag
+        // byte keeps the lineages apart.
+        let maria = SourceLineage::Mariadb { topology: sid() };
+        let mysql = SourceLineage::MysqlGtid { source_uuid: sid() };
+        let key = [iv("id", IdentityCell::Int(42))];
+        let a = EventId::snapshot(&maria, 1, "orders", "customers", &key);
+        let b = EventId::snapshot(&mysql, 1, "orders", "customers", &key);
+        assert_ne!(a, b);
+        assert_eq!(
+            a.to_string(),
+            "dfid:v1:snap:a257b3af51c5c72d0f9563107be02c8f"
         );
     }
 

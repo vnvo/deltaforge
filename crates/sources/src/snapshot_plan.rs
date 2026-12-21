@@ -20,6 +20,8 @@ pub struct PlannedTable<I> {
     /// [`schema_signature`] of the schema the plan was prepared from;
     /// verified against the catalog at the snapshot anchor.
     pub signature: String,
+    /// The registry version of that schema.
+    pub schema_version: u64,
     /// The plan item's key (the copy cursor's item).
     pub plan_key: String,
     /// Not copied: carried from the generation its generation replaced.

@@ -685,7 +685,8 @@ fn pg_anchor_of(a: &crate::snapshot_queue::EngineAnchor) -> Option<PgAnchor> {
             chain: chain.clone(),
             transition: *transition,
         }),
-        crate::snapshot_queue::EngineAnchor::Mysql { .. } => None,
+        crate::snapshot_queue::EngineAnchor::Mysql { .. }
+        | crate::snapshot_queue::EngineAnchor::Mariadb { .. } => None,
     }
 }
 
