@@ -8,6 +8,7 @@ pub mod ddl_index;
 pub mod ddl_reader;
 pub(crate) mod generation;
 pub mod gtid_position;
+mod jobs;
 pub(crate) mod online;
 pub mod prover;
 pub(crate) mod session;

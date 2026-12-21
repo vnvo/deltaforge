@@ -42,6 +42,10 @@ struct Wire {
     /// position the checkpoint is the same without it.
     #[serde(default, rename = "snapshot_progress", skip_serializing)]
     _snapshot_progress: Option<serde::de::IgnoredAny>,
+    /// A running table job's mark: it orders positions at one GTID
+    /// position ([`stream_order`]); the position is the same without it.
+    #[serde(default, rename = "snapshot_job", skip_serializing)]
+    _snapshot_job: Option<serde::de::IgnoredAny>,
 }
 
 impl From<MariadbCheckpoint> for Wire {
@@ -53,6 +57,7 @@ impl From<MariadbCheckpoint> for Wire {
             snapshot_completed: c.snapshot_completed,
             snapshot_chain: c.snapshot_chain,
             _snapshot_progress: None,
+            _snapshot_job: None,
         }
     }
 }
@@ -122,13 +127,29 @@ pub fn is_snapshot(raw: &[u8]) -> bool {
     )
 }
 
-/// Two stream checkpoints of one lineage, by position, domain by domain.
+/// Two stream checkpoints of one lineage, by position, domain by domain;
+/// at one position, by their table job marks (unmarked first).
 fn stream_order(a: &[u8], b: &[u8]) -> CheckpointOrder {
-    match (MariadbCheckpoint::parse(a), MariadbCheckpoint::parse(b)) {
-        (Ok(a), Ok(b)) if a.lineage == b.lineage => {
-            a.position.compare(&b.position)
+    use crate::snapshot_jobs::JobMark;
+    let (ca, cb) =
+        match (MariadbCheckpoint::parse(a), MariadbCheckpoint::parse(b)) {
+            (Ok(ca), Ok(cb)) if ca.lineage == cb.lineage => (ca, cb),
+            _ => return CheckpointOrder::Incomparable,
+        };
+    match ca.position.compare(&cb.position) {
+        CheckpointOrder::Equal => {
+            match (crate::mysql::job_mark(a), crate::mysql::job_mark(b)) {
+                (Ok(ma), Ok(mb)) => match JobMark::key(ma.as_ref())
+                    .cmp(&JobMark::key(mb.as_ref()))
+                {
+                    std::cmp::Ordering::Less => CheckpointOrder::Before,
+                    std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+                    std::cmp::Ordering::Greater => CheckpointOrder::After,
+                },
+                _ => CheckpointOrder::Incomparable,
+            }
         }
-        _ => CheckpointOrder::Incomparable,
+        other => other,
     }
 }
 
@@ -283,6 +304,40 @@ mod tests {
             "another topology"
         );
         assert_eq!(compare_checkpoints(b"{}", b"{}"), Incomparable);
+    }
+
+    /// A checkpoint at `gtid` with table job mark `(id, seq, done)`.
+    fn job_cp(gtid: &str, mark: Option<(u64, u64, bool)>) -> Vec<u8> {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&cp(L, gtid)).unwrap();
+        if let Some((id, seq, done)) = mark {
+            v["snapshot_job"] = serde_json::json!(
+                {"id": id, "seq": seq, "done": done, "cursor": {}}
+            );
+        }
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    #[test]
+    fn job_marks_order_checkpoints_at_one_position() {
+        let chain = [
+            job_cp("0-7-5", None),
+            job_cp("0-7-5", Some((1, 1, false))),
+            job_cp("0-7-5", Some((1, 2, false))),
+            job_cp("0-7-5", Some((1, 2, true))),
+            job_cp("0-7-5", Some((2, 1, false))),
+            job_cp("0-7-6", None),
+            job_cp("0-7-7", Some((1, 1, false))),
+        ];
+        for w in chain.windows(2) {
+            assert_eq!(compare_checkpoints(&w[0], &w[1]), Before);
+            assert_eq!(compare_checkpoints(&w[1], &w[0]), After);
+        }
+        let marked = job_cp("0-7-5", Some((1, 2, false)));
+        assert_eq!(compare_checkpoints(&marked, &marked), Equal);
+        // A marked checkpoint is a stream position.
+        assert!(!is_snapshot(&marked));
+        assert_eq!(MariadbCheckpoint::parse(&marked).unwrap(), at(L, "0-7-5"));
     }
 
     #[test]

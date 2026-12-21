@@ -214,7 +214,7 @@ impl MariadbSource {
     /// A table's plan item from its registered schema: identity resolved,
     /// its types checked (keyless tables or unsupported identity types
     /// fail).
-    fn plan_item(
+    pub(super) fn plan_item(
         &self,
         db: String,
         table: String,
@@ -739,7 +739,7 @@ impl MariadbSource {
 
     /// The connections an online generation reads with, taken before
     /// anything else (cancellable while queued).
-    async fn online_permits(
+    pub(super) async fn online_permits(
         &self,
         cancel: &CancellationToken,
     ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {

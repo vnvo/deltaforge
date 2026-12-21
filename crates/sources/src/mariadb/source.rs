@@ -59,6 +59,9 @@ const HARMLESS_UNPARSED: [u8; 4] = [3, 5, 13, 14];
 /// Stream reconnects in a row before the source stops.
 const MAX_RECONNECTS: u32 = 5;
 
+/// How often the loop looks for a table job while no copy runs.
+const JOB_POLL: Duration = Duration::from_secs(2);
+
 /// A MariaDB stream source.
 #[derive(Clone)]
 pub struct MariadbSource {
@@ -125,10 +128,14 @@ struct Run<'a> {
     chunked: Option<Box<online::ChunkDriver>>,
     /// The progress members every checkpoint carries while it runs.
     progress: Arc<str>,
+    /// The topology id the lineage hashes (table job rows carry it).
+    topology: [u8; 16],
+    /// The signal table (`database`, `table`), if configured.
+    signals: Option<(String, String)>,
 }
 
 impl MariadbSource {
-    fn connect_opts(&self) -> SourceResult<mysql_async::Opts> {
+    pub(super) fn connect_opts(&self) -> SourceResult<mysql_async::Opts> {
         crate::mysql::connect_opts(&self.dsn)
             .map_err(|e| SourceError::Connect { details: e.into() })
     }
@@ -487,9 +494,19 @@ impl MariadbSource {
                 .as_ref()
                 .map_or_else(|| Arc::from(""), |d| d.members()),
             chunked,
+            topology,
+            signals: crate::snapshot_jobs::split_table(
+                &self.snapshot_cfg.signal_table,
+            ),
         };
         run.step().await?;
         let mut reconnects = 0u32;
+        // Table jobs: a run id (a job records the run copying it) and a
+        // timer, so an idle stream still takes them.
+        let job_run = format!("{:032x}", rand::random::<u128>());
+        let mut job_poll = tokio::time::interval(JOB_POLL);
+        job_poll
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             while paused.load(Ordering::SeqCst) && !cancel.is_cancelled() {
                 let woken = pause_notify.notified();
@@ -507,6 +524,12 @@ impl MariadbSource {
                     run.on_result(r).await?;
                     if run.chunked.is_none() {
                         chunk_rx = None;
+                    }
+                    continue;
+                }
+                _ = job_poll.tick(), if run.chunked.is_none() && run.group.is_none() => {
+                    if let Some(rx) = run.poll_jobs(&chkpt, &job_run, &cancel).await? {
+                        chunk_rx = Some(rx);
                     }
                     continue;
                 }
@@ -635,6 +658,77 @@ impl Run<'_> {
             crate::online_snapshot::accept(d, &self.src.id, result)?;
         }
         self.step().await
+    }
+
+    /// With no copy running, at a transaction boundary: a table job pass
+    /// (a failed pass is logged and tried again at the next one). A started
+    /// job's copy becomes the running one; its results arrive on the
+    /// returned channel.
+    async fn poll_jobs(
+        &mut self,
+        chkpt: &Arc<dyn CheckpointStore>,
+        job_run: &str,
+        cancel: &CancellationToken,
+    ) -> SourceResult<Option<tokio::sync::mpsc::Receiver<online::ChunkResult>>>
+    {
+        let polled = self
+            .src
+            .poll_jobs(super::jobs::JobCtx {
+                chkpt,
+                run: job_run,
+                lineage: &self.lineage,
+                topology: self.topology,
+                conn: &mut self.catalog,
+                ddl: Arc::clone(&self.reader),
+                position: &self.position,
+                cancel,
+            })
+            .await;
+        match polled {
+            Ok(Some((driver, rx))) => {
+                self.progress = driver.members();
+                self.chunked = Some(driver);
+                self.step().await?;
+                Ok(Some(rx))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                warn!(source_id = %self.src.id, error = %e, "snapshot jobs not polled");
+                Ok(None)
+            }
+        }
+    }
+
+    /// Rows of the signal table: inserted rows ask for (or cancel) table
+    /// jobs; nothing of them is delivered.
+    async fn signal(&mut self, db: &str, table: &str, images: &Images) {
+        let Images::Insert { included, rows } = images else {
+            return;
+        };
+        let loaded = match self.schema(db, table).await {
+            Ok(l) => l,
+            Err(e) => {
+                warn!(source_id = %self.src.id, error = %e, "signal table schema not loaded; signal ignored");
+                return;
+            }
+        };
+        let jobs = self.src.jobs();
+        for (id, kind, data) in crate::mysql::mysql_signal::signal_rows(
+            &self.src.id,
+            &loaded.schema.columns,
+            included,
+            rows,
+        ) {
+            crate::snapshot_jobs::on_signal(
+                &jobs,
+                &self.src.id,
+                crate::snapshot_jobs::JobOrigin::SignalTable,
+                id,
+                &kind,
+                data,
+            )
+            .await;
+        }
     }
 
     /// Drive the online copy ([`crate::online_snapshot::drive`]).
@@ -921,6 +1015,15 @@ impl Run<'_> {
         };
         if self.group.is_none() {
             return Err(framing("rows outside a transaction".into()));
+        }
+        if self
+            .signals
+            .as_ref()
+            .is_some_and(|(d, t)| *d == tm.database_name && *t == tm.table_name)
+        {
+            self.signal(&tm.database_name, &tm.table_name, &images)
+                .await;
+            return Ok(());
         }
         if !self.allow.matches(&tm.database_name, &tm.table_name) {
             return Ok(());
