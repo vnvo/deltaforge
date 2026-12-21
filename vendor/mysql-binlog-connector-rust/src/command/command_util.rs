@@ -124,6 +124,25 @@ impl CommandUtil {
         channel.write(&buf, 0).await
     }
 
+    /// DeltaForge patch: MariaDB's GTID dump. `state` is the canonical
+    /// text of [`mariadb_connect_state`](crate::binlog_client::mariadb_connect_state).
+    pub async fn dump_binlog_mariadb(
+        channel: &mut PacketChannel,
+        server_id: u64,
+        state: &str,
+    ) -> Result<(), BinlogError> {
+        // GTID events in the stream (MARIA_SLAVE_CAPABILITY_GTID).
+        Self::execute_sql(channel, "SET @mariadb_slave_capability=4").await?;
+        Self::execute_sql(channel, &format!("SET @slave_connect_state='{state}'")).await?;
+        // The server picks the file from the connect state.
+        let mut command = DumpBinlogCommand {
+            binlog_filename: String::new(),
+            binlog_position: 4,
+            server_id,
+        };
+        channel.write(&command.to_bytes()?, 0).await
+    }
+
     pub fn parse_result(buf: &Vec<u8>) -> Result<(), BinlogError> {
         match buf[0] {
             MysqlRespCode::OK => Ok(()),

@@ -50,6 +50,16 @@ pub enum EventType {
     BinlogCheckpoint = 161,
     MariadbGtid = 162,
     MariadbGtidList = 163,
+    // DeltaForge patch: the other MariaDB event types, so they are named
+    // (refer: https://mariadb.com/kb/en/2-binlog-event-header/).
+    StartEncryption = 164,
+    QueryCompressed = 165,
+    WriteRowsCompressedV1 = 166,
+    UpdateRowsCompressedV1 = 167,
+    DeleteRowsCompressedV1 = 168,
+    WriteRowsCompressed = 169,
+    UpdateRowsCompressed = 170,
+    DeleteRowsCompressed = 171,
 }
 
 impl EventType {

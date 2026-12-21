@@ -570,6 +570,16 @@ async fn dispatch_kind(
         EventData::Skipped => Err(SourceError::Other(anyhow::anyhow!(
             "mysql binlog: a rows or table map event was not parsed"
         ))),
+        // MariaDB events: a MySQL server never writes them.
+        EventData::MariadbGtid(_)
+        | EventData::MariadbGtidList(_)
+        | EventData::AnnotateRows(_)
+        | EventData::BinlogCheckpoint(_) => {
+            Err(SourceError::Other(anyhow::anyhow!(
+                "mysql binlog: a MariaDB event (type {})",
+                header.event_type
+            )))
+        }
     }
 }
 

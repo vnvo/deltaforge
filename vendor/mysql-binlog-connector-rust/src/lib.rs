@@ -7,4 +7,6 @@ pub mod command;
 mod constants;
 pub mod event;
 mod ext;
+#[cfg(test)]
+mod mariadb_fixture_tests;
 mod network;

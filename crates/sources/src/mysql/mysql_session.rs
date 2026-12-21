@@ -206,6 +206,8 @@ async fn open_session(
         gtid_enabled: client.gtid_enabled,
         gtid_set: client.gtid_set.clone(),
         gtid_start: client.gtid_start.clone(),
+        // A MySQL session.
+        mariadb_gtid: None,
         heartbeat_interval_secs: client.heartbeat_interval_secs,
         timeout_secs,
         keepalive_idle_secs: 0,

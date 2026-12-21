@@ -12,6 +12,10 @@ pub enum StartPosition {
     BinlogPosition(String, u32),
     Gtid(String),
     Latest,
+    /// DeltaForge patch: a MariaDB GTID position (`domain-server-seq`, one
+    /// per domain, comma separated; empty: the start of the binlog), see
+    /// [`BinlogClient::mariadb_gtid`].
+    MariadbGtid(String),
 }
 
 #[derive(Default)]
@@ -39,6 +43,15 @@ pub struct BinlogClient {
     /// must be a transaction boundary the caller has observed in a stream
     /// and validates when the dump opens.
     pub gtid_start: Option<(String, u32)>,
+    /// DeltaForge patch: MariaDB GTID mode. The dump starts after this
+    /// position (`@slave_connect_state`, MariaDB's GTID dump protocol over
+    /// COM_BINLOG_DUMP) and sends MariaDB GTID events
+    /// (`@mariadb_slave_capability=4`). The server refuses a GTID of a
+    /// domain it has that is not in its binlog, but it accepts a domain it
+    /// has never had and sends a domain out of sequence order: the caller
+    /// checks both. The binlog file, position and `gtid_enabled` are not
+    /// used. Only the canonical text of [`mariadb_connect_state`] is sent.
+    pub mariadb_gtid: Option<String>,
     /// Heartbeat interval in seconds
     /// Server will send a heartbeat event if no binlog events are received within this interval
     /// If heartbeat_interval_secs=0, server won't send heartbeat events
@@ -78,6 +91,7 @@ impl BinlogClient {
                 client.gtid_enabled = true;
             }
             StartPosition::Latest => {}
+            StartPosition::MariadbGtid(pos) => client.mariadb_gtid = Some(pos),
         }
         client
     }
@@ -105,6 +119,11 @@ impl BinlogClient {
     }
 
     pub async fn connect(&mut self) -> Result<BinlogStream, BinlogError> {
+        // Checked before anything is sent.
+        let mariadb_gtid = match &self.mariadb_gtid {
+            Some(pos) => Some(mariadb_connect_state(pos)?),
+            None => None,
+        };
         // init connect
         let timeout_secs = if self.timeout_secs > 0 {
             self.timeout_secs
@@ -115,7 +134,9 @@ impl BinlogClient {
             Authenticator::new(&self.url, timeout_secs, self.build_keepalive_config())?;
         let mut channel = authenticator.connect().await?;
 
-        if self.gtid_enabled {
+        if mariadb_gtid.is_some() {
+            // MariaDB GTID mode: the server picks the file from the position.
+        } else if self.gtid_enabled {
             if self.gtid_set.is_empty() {
                 let (_, _, gtid_set) = CommandUtil::fetch_binlog_info(&mut channel).await?;
                 self.gtid_set = gtid_set;
@@ -145,7 +166,12 @@ impl BinlogClient {
         }
 
         // dump binlog
-        CommandUtil::dump_binlog(&mut channel, self).await?;
+        match &mariadb_gtid {
+            Some(state) => {
+                CommandUtil::dump_binlog_mariadb(&mut channel, self.server_id, state).await?
+            }
+            None => CommandUtil::dump_binlog(&mut channel, self).await?,
+        }
 
         // list for binlog
         let parser = BinlogParser::new(binlog_checksum.get_length());
@@ -162,5 +188,63 @@ impl BinlogClient {
             keepidle_secs: self.keepalive_idle_secs,
             keepintvl_secs: self.keepalive_interval_secs,
         })
+    }
+}
+
+/// DeltaForge patch: the canonical text of a MariaDB GTID position
+/// (`domain-server-seq`, comma separated, at most one GTID per domain;
+/// empty for the start of the binlog). Anything else is refused: the text is
+/// sent in a SQL statement.
+pub fn mariadb_connect_state(pos: &str) -> Result<String, BinlogError> {
+    let bad = || BinlogError::UnexpectedData(format!("not a MariaDB GTID position: {pos:?}"));
+    let mut domains = std::collections::BTreeSet::new();
+    let mut parts = Vec::new();
+    for part in pos.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut it = part.split('-');
+        let (Some(d), Some(s), Some(n), None) = (it.next(), it.next(), it.next(), it.next()) else {
+            return Err(bad());
+        };
+        let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+        if !(digits(d) && digits(s) && digits(n)) {
+            return Err(bad());
+        }
+        let domain: u32 = d.parse().map_err(|_| bad())?;
+        let server: u32 = s.parse().map_err(|_| bad())?;
+        let seq: u64 = n.parse().map_err(|_| bad())?;
+        if !domains.insert(domain) {
+            return Err(bad());
+        }
+        parts.push(format!("{domain}-{server}-{seq}"));
+    }
+    Ok(parts.join(","))
+}
+
+#[cfg(test)]
+mod mariadb_tests {
+    use super::*;
+
+    #[test]
+    fn a_mariadb_position_is_sent_in_its_canonical_text() {
+        assert_eq!(
+            mariadb_connect_state("0-7-3, 5-7-01").unwrap(),
+            "0-7-3,5-7-1"
+        );
+        assert_eq!(mariadb_connect_state("").unwrap(), "");
+    }
+
+    #[test]
+    fn anything_but_a_mariadb_position_is_refused() {
+        for bad in [
+            "0-7",
+            "0-7-3-4",
+            "0-7-x",
+            "0-7-3,0-8-4",
+            "0-7-3'; DROP TABLE t; --",
+            "-1-7-3",
+            "4294967296-7-3",
+            "uuid:1-5",
+        ] {
+            assert!(mariadb_connect_state(bad).is_err(), "{bad}");
+        }
     }
 }
