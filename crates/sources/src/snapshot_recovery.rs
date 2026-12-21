@@ -128,6 +128,8 @@ pub fn persisted_lineage(
             crate::mysql::mysql_event_id::parse_uuid16(server_uuid)
                 .map(|source_uuid| PersistedLineage::MysqlGtid { source_uuid })
         }
+        // No MariaDB snapshot generations yet.
+        LineageDescriptor::Mariadb { .. } => None,
     }
 }
 

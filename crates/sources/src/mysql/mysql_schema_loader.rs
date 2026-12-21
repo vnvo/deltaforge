@@ -1546,6 +1546,7 @@ pub(crate) fn column_from_row(row: &mut Row) -> MySqlColumn {
             .take::<Option<i64>, _>("DATETIME_PRECISION")
             .unwrap(),
         primary_key_prefix: None,
+        charset_name: None,
     }
 }
 

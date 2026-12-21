@@ -56,6 +56,14 @@ pub enum LineageDescriptor {
     Mysql {
         server_uuid: String,
     },
+    /// MariaDB has no durable server identity (`server_uid` is a hash of
+    /// the host's network address), so its lineage is a replication
+    /// topology: an id minted at the source's first start (32 lowercase
+    /// hex digits), bound to the GTID history the source then checks on
+    /// every start and reconnect.
+    Mariadb {
+        topology: String,
+    },
 }
 
 impl LineageDescriptor {
@@ -92,6 +100,23 @@ impl LineageDescriptor {
         })
     }
 
+    /// A MariaDB topology lineage. Fails closed on anything but 32 lowercase
+    /// hex digits, or all zeros.
+    pub fn mariadb(topology: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            topology.len() == 32
+                && topology
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && topology.bytes().any(|b| b != b'0'),
+            "refusing schema-registry access: {topology:?} is not a MariaDB \
+             topology id"
+        );
+        Ok(Self::Mariadb {
+            topology: topology.to_string(),
+        })
+    }
+
     /// Re-check a descriptor read back from durable storage with the same rules
     /// the constructors enforce (non-zero PostgreSQL identifiers; a non-empty,
     /// non-zero, normalized MySQL UUID). A stored descriptor that would not
@@ -103,6 +128,7 @@ impl LineageDescriptor {
                 database_oid,
             } => Self::postgres(*system_identifier, *database_oid)?,
             Self::Mysql { server_uuid } => Self::mysql(server_uuid)?,
+            Self::Mariadb { topology } => Self::mariadb(topology)?,
         };
         anyhow::ensure!(
             &rebuilt == self,
@@ -131,6 +157,12 @@ impl LineageDescriptor {
             LineageDescriptor::Mysql { server_uuid } => {
                 h.update([0x02]);
                 let b = server_uuid.as_bytes();
+                h.update((b.len() as u64).to_be_bytes());
+                h.update(b);
+            }
+            LineageDescriptor::Mariadb { topology } => {
+                h.update([0x03]);
+                let b = topology.as_bytes();
                 h.update((b.len() as u64).to_be_bytes());
                 h.update(b);
             }
@@ -217,6 +249,44 @@ impl SchemaKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mariadb_topology_is_32_lowercase_hex_digits() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let d = LineageDescriptor::mariadb(id).unwrap();
+        d.validate().unwrap();
+        for bad in [
+            "",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef",
+            "00000000000000000000000000000000",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            assert!(LineageDescriptor::mariadb(bad).is_err(), "{bad}");
+            let stored = LineageDescriptor::Mariadb {
+                topology: bad.into(),
+            };
+            assert!(stored.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mariadb_lineage_hash_is_its_own() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let mariadb = LineageDescriptor::mariadb(id).unwrap().lineage_hash();
+        // The same text as a MySQL UUID field hashes elsewhere.
+        let mysql = LineageDescriptor::Mysql {
+            server_uuid: id.into(),
+        }
+        .lineage_hash();
+        assert_ne!(mariadb, mysql);
+        assert_eq!(mariadb.len(), 32);
+        let other =
+            LineageDescriptor::mariadb("1123456789abcdef0123456789abcdef")
+                .unwrap()
+                .lineage_hash();
+        assert_ne!(mariadb, other);
+    }
 
     #[test]
     fn pg_and_mysql_lineage_never_collide() {

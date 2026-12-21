@@ -3,6 +3,7 @@
 //! server identity or catalog, so it has its own position type and stream.
 
 pub mod catalog;
+pub mod checkpoint;
 pub mod ddl_index;
 pub mod ddl_reader;
 pub mod gtid_position;

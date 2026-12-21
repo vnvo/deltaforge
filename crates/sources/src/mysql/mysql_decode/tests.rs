@@ -139,6 +139,39 @@ fn text_decodes_from_the_column_charset() {
 }
 
 #[test]
+fn a_mariadb_column_decodes_from_its_charset_name() {
+    // MariaDB 11.4's default collation id is not a MySQL id.
+    let mut c = col("varchar(10)", "varchar");
+    c.collation_id = Some(2304);
+    assert!(cdc(&c, Cdc::String("héllo".into())).is_err(), "id only");
+    c.charset_name = Some("utf8mb4".into());
+    assert_eq!(
+        parity(&c, Cdc::String("héllo".into()), Snap::Bytes("héllo".into())),
+        json!("héllo")
+    );
+    // The name decides, not the id.
+    c.charset_name = Some("latin1".into());
+    assert_eq!(
+        parity(&c, Cdc::String(vec![0x80]), Snap::Bytes(vec![0x80])),
+        json!("\u{20AC}")
+    );
+    c.charset_name = Some("gbk".into());
+    assert!(cdc(&c, Cdc::String(b"a".to_vec())).is_err(), "unsupported");
+}
+
+#[test]
+fn a_column_without_a_charset_name_keeps_its_fingerprint() {
+    use schema_registry::SourceSchema;
+    let c = col("varchar(10)", "varchar");
+    let json = serde_json::to_string(&c).unwrap();
+    assert!(!json.contains("charset_name"), "{json}");
+    let before = MySqlTableSchema::new(vec![c.clone()]).fingerprint();
+    let mut named = c;
+    named.charset_name = Some("utf8mb4".into());
+    assert_ne!(before, MySqlTableSchema::new(vec![named]).fingerprint());
+}
+
+#[test]
 fn char_drops_trailing_spaces_and_varchar_keeps_them() {
     let c = col("char(5)", "char");
     assert_eq!(

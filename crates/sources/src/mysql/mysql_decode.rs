@@ -53,6 +53,18 @@ impl Charset {
         }
     }
 
+    /// The supported character sets by name (MariaDB's catalog,
+    /// `CHARACTER_SET_NAME`). `None` for every other name.
+    pub fn from_name(name: &str) -> Option<Charset> {
+        match name.to_ascii_lowercase().as_str() {
+            "utf8mb4" => Some(Charset::Utf8mb4),
+            "utf8mb3" | "utf8" => Some(Charset::Utf8mb3),
+            "ascii" => Some(Charset::Ascii),
+            "latin1" => Some(Charset::Latin1),
+            _ => None,
+        }
+    }
+
     fn decode(self, bytes: &[u8]) -> Result<String, &'static str> {
         match self {
             Charset::Utf8mb4 => std::str::from_utf8(bytes)
@@ -159,6 +171,11 @@ impl ColumnKind {
             Precision::fixed(fsp(col) as u8).map_err(|e| e.0)
         };
         let charset = || -> Result<Charset, String> {
+            if let Some(name) = &col.charset_name {
+                return Charset::from_name(name).ok_or_else(|| {
+                    format!("character set {name} is not supported")
+                });
+            }
             let id = col
                 .collation_id
                 .ok_or("the schema does not record the column's collation")?;

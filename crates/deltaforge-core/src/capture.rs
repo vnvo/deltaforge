@@ -51,14 +51,21 @@ pub enum CaptureStart {
         slot: String,
         lsn: String,
     },
+    Mariadb {
+        origin: CaptureOrigin,
+        /// The source's schema-registry lineage hash.
+        lineage: Option<String>,
+        /// The GTID position (`domain-server-seq`, one per domain).
+        gtid: String,
+    },
 }
 
 impl CaptureStart {
     pub fn origin(&self) -> CaptureOrigin {
         match self {
-            Self::Mysql { origin, .. } | Self::Postgres { origin, .. } => {
-                *origin
-            }
+            Self::Mysql { origin, .. }
+            | Self::Postgres { origin, .. }
+            | Self::Mariadb { origin, .. } => *origin,
         }
     }
 }
