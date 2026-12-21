@@ -38,6 +38,7 @@ use tracing::{info, warn};
 
 use super::checkpoint::{MariadbCheckpoint, compare_checkpoints};
 use super::ddl_reader::{DdlReader, ReaderTarget};
+use super::generation::{Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
 use super::prover::{Proof, ProofLimits, prove};
 use crate::mysql::LoadedSchema;
@@ -46,6 +47,7 @@ use crate::mysql::mysql_ddl_attribution::{
 };
 use crate::mysql::mysql_decode_pool::{Images, RowsJob};
 use crate::registry_scope::{SharedRegistryScope, establish_scope};
+use crate::snapshot_generation::PersistedLineage;
 
 /// The oldest MariaDB release line the source supports (10.11 LTS).
 const MIN_VERSION: u32 = 10_11_00;
@@ -75,6 +77,9 @@ pub struct MariadbSource {
     /// one. Both must be unique on the server.
     pub server_id: u64,
     pub limits: ProofLimits,
+    pub snapshot_cfg: deltaforge_config::SnapshotCfg,
+    /// The pipeline's frozen sink cohort, set before the run.
+    pub snapshot_cohort: crate::SnapshotCohortSlot,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {
@@ -113,7 +118,7 @@ struct Run<'a> {
     table_maps: HashMap<u64, Arc<TableMapEvent>>,
     schemas: HashMap<(String, String), Arc<LoadedSchema>>,
     server_version: Option<u32>,
-    reader: DdlReader,
+    reader: Arc<DdlReader>,
     catalog: Conn,
 }
 
@@ -164,9 +169,10 @@ impl MariadbSource {
         }
     }
 
-    /// The topology lineage: the recorded one, else a new one. A lineage of
-    /// another engine under this source id is refused.
-    async fn lineage(&self) -> SourceResult<String> {
+    /// The topology lineage (its registry hash and topology id): the
+    /// recorded one, else a new one. A lineage of another engine under this
+    /// source id is refused.
+    async fn lineage(&self) -> SourceResult<(String, [u8; 16])> {
         let recorded = storage::adapters::source_lineage::load(
             &self.backend,
             &self.tenant,
@@ -191,6 +197,19 @@ impl MariadbSource {
                     .map_err(SourceError::Other)?
             }
         };
+        let topology = match &descriptor {
+            LineageDescriptor::Mariadb { topology } => {
+                super::topology_bytes(topology)
+            }
+            _ => None,
+        }
+        .ok_or_else(|| SourceError::Lineage {
+            details: format!(
+                "source {}: malformed topology {descriptor:?}",
+                self.id
+            )
+            .into(),
+        })?;
         let change = establish_scope(
             &self.backend,
             &self.registry_scope,
@@ -200,7 +219,7 @@ impl MariadbSource {
         )
         .await
         .map_err(|e| SourceError::Other(anyhow::anyhow!("{e}")))?;
-        Ok(change.scope.lineage().lineage_hash.clone())
+        Ok((change.scope.lineage().lineage_hash.clone(), topology))
     }
 
     // The run's channel, store and handle parts, as in the MySQL source.
@@ -217,21 +236,23 @@ impl MariadbSource {
     ) -> SourceResult<()> {
         let mut catalog = self.conn().await?;
         self.check_server(&mut catalog).await?;
-        let lineage = self.lineage().await?;
-        let lower_case_table_names: Option<u8> = catalog
+        let (lineage, topology) = self.lineage().await?;
+        let lower_case_table_names: u8 = catalog
             .query_first("SELECT @@lower_case_table_names")
             .await
-            .map_err(sql_error)?;
+            .map_err(sql_error)?
+            .unwrap_or(0);
 
-        // The committed position, else the server's (a first start).
+        // The committed stream position, if the sinks hold one (a snapshot
+        // position is the generation driver's).
         let stored = chkpt.get_raw(&self.id).await.map_err(|e| {
             SourceError::Checkpoint {
                 details: format!("read the checkpoint: {e}").into(),
             }
         })?;
-        let (position, origin) = match stored {
-            Some(raw) => {
-                let cp = MariadbCheckpoint::parse(&raw).map_err(|e| {
+        let stream_resume = match &stored {
+            Some(raw) if !super::checkpoint::is_snapshot(raw) => {
+                let cp = MariadbCheckpoint::parse(raw).map_err(|e| {
                     SourceError::Checkpoint { details: e.into() }
                 })?;
                 if cp.lineage != lineage {
@@ -243,50 +264,129 @@ impl MariadbSource {
                         .into(),
                     });
                 }
-                (cp.position, CaptureOrigin::Resume)
+                Some(cp.position)
             }
-            None => {
-                let pos = super::catalog::binlog_position(&mut catalog).await?;
-                let start =
-                    MariadbCheckpoint::new(lineage.clone(), pos.clone());
-                chkpt
-                    .initialize_sink_checkpoints(&self.id, &start.to_bytes())
-                    .await
-                    .map_err(|e| SourceError::Checkpoint {
-                        details: format!(
-                            "initialize the sink checkpoints: {e}"
-                        )
-                        .into(),
-                    })?;
-                (pos, CaptureOrigin::FirstStart)
+            _ => None,
+        };
+
+        // The snapshot decision is the generation driver's: an incomplete
+        // generation is replaced, never resumed as a stream; a completed one
+        // streams.
+        let (start, inputs) = self
+            .decide_snapshot(&chkpt, PersistedLineage::Mariadb { topology })
+            .await?;
+        let mut generation_run = None;
+        let (position, origin) = match start {
+            Start::Stream { completed_anchor } => {
+                match (stream_resume, completed_anchor, &stored) {
+                    (Some(p), _, _) => (p, CaptureOrigin::Resume),
+                    (None, Some(anchor), _) => (
+                        completed_start(anchor, &lineage).ok_or_else(|| {
+                            SourceError::Lineage {
+                                details: "the completed snapshot belongs to \
+                                          another lineage"
+                                    .into(),
+                            }
+                        })?,
+                        CaptureOrigin::Snapshot,
+                    ),
+                    (None, None, None) => (
+                        super::catalog::binlog_position(&mut catalog).await?,
+                        CaptureOrigin::FirstStart,
+                    ),
+                    (None, None, Some(_)) => {
+                        return Err(SourceError::Checkpoint {
+                            details: format!(
+                                "source {}: the sinks hold a snapshot position \
+                                 and no generation completes it",
+                                self.id
+                            )
+                            .into(),
+                        });
+                    }
+                }
+            }
+            Start::Generation { version, control } => {
+                if self.snapshot_cfg.strategy
+                    == deltaforge_config::SnapshotStrategy::Online
+                {
+                    return Err(incompatible(format!(
+                        "source {}: online snapshots of MariaDB are not \
+                         supported yet; use snapshot.strategy: point_in_time",
+                        self.id
+                    )));
+                }
+                info!(source_id = %self.id, generation = control.generation, "starting the snapshot generation");
+                let ran = self
+                    .run_generation(
+                        version,
+                        *control,
+                        inputs.as_ref().expect("a generation has its inputs"),
+                        &lineage,
+                        lower_case_table_names,
+                        &tx,
+                        &cancel,
+                    )
+                    .await?;
+                let start = ran.start.position.clone();
+                generation_run = Some(ran);
+                (start, CaptureOrigin::Snapshot)
             }
         };
+        chkpt
+            .initialize_sink_checkpoints(
+                &self.id,
+                &MariadbCheckpoint::new(lineage.clone(), position.clone())
+                    .to_bytes(),
+            )
+            .await
+            .map_err(|e| SourceError::Checkpoint {
+                details: format!("initialize the sink checkpoints: {e}").into(),
+            })?;
         check_position(&mut catalog, &position).await?;
 
         let dump = self.dsn.clone();
-        let reader = DdlReader::spawn(
-            ReaderTarget {
-                url: dump.clone(),
-                server_id: self.server_id + 1,
-            },
-            position.clone(),
-            lower_case_table_names.unwrap_or(0),
-        );
+        let reader = match &generation_run {
+            Some(ran) => Arc::clone(&ran.reader),
+            None => Arc::new(DdlReader::spawn(
+                ReaderTarget {
+                    url: dump.clone(),
+                    server_id: self.server_id + 1,
+                },
+                position.clone(),
+                lower_case_table_names,
+            )),
+        };
         let mut stream = open_stream(&dump, self.server_id, &position).await?;
         info!(source_id = %self.id, position = %position, "mariadb stream open");
-        ready.mark();
-        boundary.publish(CaptureStart::Mariadb {
+        let capture_start = CaptureStart::Mariadb {
             origin,
             lineage: Some(lineage.clone()),
             gtid: position.to_string(),
-        });
+        };
+        // A generation's rows are produced only once its stream is open;
+        // its capture boundary is published when it completes.
+        if let Some(ran) = &generation_run {
+            self.finish_generation(ran).await?;
+            crate::snapshot_driver::spawn_completion_watch(
+                inputs.clone().expect("a generation has its inputs"),
+                self.incidents(),
+                Arc::clone(&self.snapshot_cohort),
+                cancel.clone(),
+                (boundary.clone(), capture_start.clone()),
+            );
+        }
+        ready.mark();
+        if generation_run.is_none() {
+            boundary.publish(capture_start);
+        }
 
         let mut run = Run {
             src: self,
             tx,
             lineage,
             allow: AllowList::new(&self.tables),
-            lower_case_table_names: lower_case_table_names.unwrap_or(0),
+            lower_case_table_names,
             position,
             file: String::new(),
             group: None,
@@ -793,7 +893,38 @@ impl Source for MariadbSource {
         compare_checkpoints(a, b)
     }
 
+    fn checkpoint_generation_start(
+        &self,
+        prev: Option<&[u8]>,
+        start: &deltaforge_core::GenerationStart,
+    ) -> deltaforge_core::CheckpointStart {
+        let lineage = self
+            .registry_scope
+            .current()
+            .ok()
+            .map(|s| s.lineage().lineage_hash.clone());
+        crate::snapshot_position::checkpoint_start(
+            &super::checkpoint::MariadbOrder,
+            prev,
+            lineage.as_deref(),
+            start,
+        )
+    }
+
     fn checkpoint_is_snapshot(&self, raw: &[u8]) -> bool {
         super::checkpoint::is_snapshot(raw)
+    }
+
+    fn set_snapshot_cohort(&self, cohort: deltaforge_core::SnapshotCohort) {
+        self.snapshot_cohort.lock().expect("not poisoned").cohort =
+            Some(cohort);
+    }
+
+    fn resume_exclusions(&self) -> Vec<String> {
+        self.snapshot_cohort
+            .lock()
+            .expect("not poisoned")
+            .resume_exclusions
+            .clone()
     }
 }

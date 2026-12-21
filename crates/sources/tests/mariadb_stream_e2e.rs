@@ -103,6 +103,9 @@ impl Fixture {
             type_mapping: deltaforge_core::TypeMapping::V2,
             server_id: 9100,
             limits: Default::default(),
+            // Stream only: no snapshot.
+            snapshot_cfg: Default::default(),
+            snapshot_cohort: Default::default(),
         }
     }
 

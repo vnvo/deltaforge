@@ -168,6 +168,21 @@ impl crate::snapshot_position::EngineOrder for MariadbOrder {
     }
 }
 
+/// A control record's anchor as a MariaDB anchor (`None`: another engine's,
+/// or malformed).
+pub(crate) fn anchor_of(a: &EngineAnchor) -> Option<MariadbCheckpoint> {
+    match a {
+        EngineAnchor::Mariadb { gtid, lineage } => {
+            super::topology_bytes(lineage)?;
+            Some(MariadbCheckpoint::new(
+                lineage.clone(),
+                MariadbGtidPosition::parse(gtid).ok()?,
+            ))
+        }
+        EngineAnchor::Postgres { .. } | EngineAnchor::Mysql { .. } => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +314,39 @@ mod tests {
         assert_eq!(MariadbOrder.anchor_stream(&anchor), stream);
         assert_eq!(MariadbOrder.anchor_vs_stream(&anchor, &stream), Equal);
         assert_eq!(MariadbOrder.stream_engine_anchor(b"{}"), None);
+    }
+
+    #[test]
+    fn a_control_record_anchor_reads_back_as_the_stream_anchor() {
+        let stream = cp(L, "0-7-5,1-7-2");
+        let engine = MariadbOrder.stream_engine_anchor(&stream).unwrap();
+        assert_eq!(
+            engine,
+            EngineAnchor::Mariadb {
+                gtid: "0-7-5,1-7-2".into(),
+                lineage: L.into(),
+            }
+        );
+        let anchor = anchor_of(&engine).unwrap();
+        assert_eq!(MariadbOrder.anchor_stream(&anchor), stream);
+        assert_eq!(MariadbOrder.anchor_vs_stream(&anchor, &stream), Equal);
+        for foreign in [
+            EngineAnchor::Mariadb {
+                gtid: "x".into(),
+                lineage: L.into(),
+            },
+            EngineAnchor::Mariadb {
+                gtid: "0-7-5".into(),
+                lineage: "nope".into(),
+            },
+            EngineAnchor::Mysql {
+                file: "b.1".into(),
+                pos: 4,
+                gtid_set: None,
+                lineage: None,
+            },
+        ] {
+            assert_eq!(anchor_of(&foreign), None, "{foreign:?}");
+        }
     }
 }

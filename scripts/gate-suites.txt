@@ -69,6 +69,7 @@ parallel   sources/mariadb_refused_e2e      -p sources --test mariadb_refused_e2
 parallel   sources/mariadb_binlog_e2e       -p sources --test mariadb_binlog_e2e
 parallel   sources/mariadb_capture_e2e      -p sources --test mariadb_capture_e2e
 parallel   sources/mariadb_stream_e2e       -p sources --test mariadb_stream_e2e
+parallel   sources/mariadb_snapshot_e2e     -p sources --test mariadb_snapshot_e2e
 parallel   sources/mysql_proof_matrix_e2e   -p sources --test mysql_proof_matrix_e2e
 parallel   sources/mysql_reconnect_boundaries_e2e -p sources --test mysql_reconnect_boundaries_e2e
 parallel   sources/mysql_replica_binlog_e2e -p sources --test mysql_replica_binlog_e2e

@@ -129,6 +129,9 @@ pub enum ReasonCode {
     /// for at least 30 s; then the source stops before any row (auto
     /// retry on restart).
     MysqlSnapshotAnchorRefused,
+    /// A MariaDB snapshot's anchor kept being refused, as
+    /// [`Self::MysqlSnapshotAnchorRefused`].
+    MariadbSnapshotAnchorRefused,
     /// A snapshot strategy needs a source setting the server does not have
     /// (MySQL `online`: `gtid_mode = ON`, `binlog_row_image = FULL`): the
     /// source stopped before any row.
@@ -137,7 +140,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 33] = [
+    pub const ALL: [ReasonCode; 34] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -170,6 +173,7 @@ impl ReasonCode {
         Self::MysqlTimelineTooLarge,
         Self::MysqlForwardProofUnavailable,
         Self::MysqlSnapshotAnchorRefused,
+        Self::MariadbSnapshotAnchorRefused,
         Self::SnapshotRequirementUnmet,
     ];
 
@@ -215,6 +219,9 @@ impl ReasonCode {
                 "mysql_forward_proof_unavailable"
             }
             Self::MysqlSnapshotAnchorRefused => "mysql_snapshot_anchor_refused",
+            Self::MariadbSnapshotAnchorRefused => {
+                "mariadb_snapshot_anchor_refused"
+            }
             Self::SnapshotRequirementUnmet => "snapshot_requirement_unmet",
         }
     }
@@ -1004,7 +1011,8 @@ pub fn explain(
             ev.show(K::ReasonClass),
             ev.show(K::CheckpointPosition),
         ),
-        ReasonCode::MysqlSnapshotAnchorRefused => format!(
+        ReasonCode::MysqlSnapshotAnchorRefused
+        | ReasonCode::MariadbSnapshotAnchorRefused => format!(
             "{component} could not anchor its snapshot: {} attempt(s) were \
              refused ({}; last: {}). No row was read and no lock was taken on \
              the source; a restart takes the anchor again.",

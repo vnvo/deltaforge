@@ -358,7 +358,8 @@ pub fn verified_start_check(
             | ReasonCode::MysqlControlPlaneSaturated
             | ReasonCode::MysqlTimelineTooLarge
             | ReasonCode::MysqlForwardProofUnavailable
-            | ReasonCode::MysqlSnapshotAnchorRefused,
+            | ReasonCode::MysqlSnapshotAnchorRefused
+            | ReasonCode::MariadbSnapshotAnchorRefused,
             Component::Source { .. },
         ) => Some(PIPELINE_RECOVERED),
         _ => None,

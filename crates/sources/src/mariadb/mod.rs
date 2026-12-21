@@ -6,9 +6,11 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod ddl_index;
 pub mod ddl_reader;
+pub(crate) mod generation;
 pub mod gtid_position;
 pub mod prover;
 pub(crate) mod session;
+pub(crate) mod snapshot;
 pub mod source;
 
 /// A topology id (32 lowercase hex digits, as the lineage records it) as

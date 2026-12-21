@@ -135,6 +135,24 @@ impl DdlIndex {
             .map_or(Verdict::Proven, |e| Verdict::Changed(e.gtid))
     }
 
+    /// The first DDL in (q, a] whose effect `hits` (its GTID and what
+    /// `hits` says of it); `Err(())` when the index does not cover (q, a].
+    pub(crate) fn first_in(
+        &self,
+        q: &MariadbGtidPosition,
+        a: &MariadbGtidPosition,
+        hits: impl Fn(&DdlEffect) -> Option<String>,
+    ) -> Result<Option<(MariadbGtid, String)>, ()> {
+        if !within(&self.start, q) || !within(a, &self.frontier) {
+            return Err(());
+        }
+        Ok(self
+            .entries
+            .iter()
+            .filter(|e| !holds(q, &e.gtid) && holds(a, &e.gtid))
+            .find_map(|e| hits(&e.effect).map(|why| (e.gtid, why))))
+    }
+
     /// Forget what the stream has passed: entries `committed` holds. Only
     /// when `committed` is between the start and the frontier (else
     /// nothing changes); verdicts then need `q` at or after `committed`.
@@ -211,6 +229,37 @@ mod tests {
             i.verdict("db", "t", &p("0-7-1"), &p("0-7-2")),
             Verdict::Proven
         );
+    }
+
+    #[test]
+    fn the_first_matching_ddl_of_an_interval_is_found() {
+        let i = index();
+        let any = |e: &DdlEffect| Some(format!("{e:?}"));
+        let of_u = |e: &DdlEffect| match e {
+            DdlEffect::Tables(ts) if ts.iter().any(|t| t.table == "u") => {
+                Some("u".to_string())
+            }
+            _ => None,
+        };
+        assert_eq!(
+            i.first_in(&p("0-7-2"), &p("0-7-6"), any)
+                .unwrap()
+                .unwrap()
+                .0,
+            g(0, 3)
+        );
+        assert_eq!(
+            i.first_in(&p("0-7-2"), &p("0-7-6"), of_u).unwrap(),
+            Some((g(0, 5), "u".into()))
+        );
+        // (q, a] excludes q's own transaction and what follows a.
+        assert_eq!(i.first_in(&p("0-7-3"), &p("0-7-4"), any).unwrap(), None);
+        assert_eq!(
+            i.first_in(&p("0-7-3"), &p("0-7-5"), of_u).unwrap(),
+            Some((g(0, 5), "u".into()))
+        );
+        assert_eq!(i.first_in(&p("0-7-4"), &p("0-7-7"), any), Err(()));
+        assert_eq!(i.first_in(&p(""), &p("0-7-6"), any), Err(()));
     }
 
     #[test]

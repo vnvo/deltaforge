@@ -49,7 +49,7 @@ use tracing::{debug, error, info, warn};
 use super::mysql_health as health;
 use super::{MySqlCheckpoint, MySqlSchemaLoader};
 
-const POSITION_GUARD_INTERVAL: std::time::Duration =
+pub(crate) const POSITION_GUARD_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 
 // ============================================================================
@@ -762,8 +762,8 @@ impl std::ops::DerefMut for CopyConn {
 
 /// Anchor attempts refused by a plan-moving statement are retried at least
 /// this many times, and for at least [`ANCHOR_REFUSED_FOR`].
-const ANCHOR_ATTEMPTS: u32 = 3;
-const ANCHOR_REFUSED_FOR: Duration = Duration::from_secs(30);
+pub(crate) const ANCHOR_ATTEMPTS: u32 = 3;
+pub(crate) const ANCHOR_REFUSED_FOR: Duration = Duration::from_secs(30);
 
 /// Test-only: the attempts the last anchor took.
 #[cfg(test)]
@@ -1020,18 +1020,27 @@ pub(crate) fn moves_plan(
     allow: &common::AllowList,
     lctn: u8,
 ) -> Option<String> {
+    effect_moves_plan(&st.effect, allow, lctn)
+}
+
+/// [`moves_plan`] of a statement's effect.
+pub(crate) fn effect_moves_plan(
+    effect: &super::mysql_ddl_attribution::DdlEffect,
+    allow: &common::AllowList,
+    lctn: u8,
+) -> Option<String> {
     use super::mysql_ddl_attribution::{BarrierScopeOf, DdlEffect};
     let matches = |db: &str, table: &str| {
         allow.matches(db, table)
             || (lctn != 0
                 && allow.matches(&db.to_lowercase(), &table.to_lowercase()))
     };
-    match &st.effect {
+    match effect {
         DdlEffect::None | DdlEffect::SameShape(_) => None,
         DdlEffect::Barrier(BarrierScopeOf::Lineage) => {
             Some("a statement no table can be attributed to".into())
         }
-        _ if lctn == 2 => Some(format!("{:?}", st.effect)),
+        _ if lctn == 2 => Some(format!("{effect:?}")),
         DdlEffect::Barrier(BarrierScopeOf::Database(d)) => (allow
             .may_match_qualifier(d)
             || (lctn != 0 && allow.may_match_qualifier(&d.to_lowercase())))

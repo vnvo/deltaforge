@@ -236,6 +236,16 @@ impl DdlReader {
         self.shared.index.lock().unwrap().verdict(db, table, q, a)
     }
 
+    /// See [`DdlIndex::first_in`].
+    pub(crate) fn first_in(
+        &self,
+        q: &MariadbGtidPosition,
+        a: &MariadbGtidPosition,
+        hits: impl Fn(&DdlEffect) -> Option<String>,
+    ) -> Result<Option<(MariadbGtid, String)>, ()> {
+        self.shared.index.lock().unwrap().first_in(q, a, hits)
+    }
+
     /// See [`DdlIndex::trim`].
     pub fn trim(&self, committed: &MariadbGtidPosition) {
         self.shared.index.lock().unwrap().trim(committed)
