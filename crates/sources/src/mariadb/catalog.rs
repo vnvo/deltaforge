@@ -60,6 +60,7 @@ const COLUMNS: &str = r#"
         NUMERIC_SCALE,
         CHARACTER_OCTET_LENGTH,
         DATETIME_PRECISION,
+        CHARACTER_SET_NAME,
         (SELECT a.ID
          FROM INFORMATION_SCHEMA.COLLATION_CHARACTER_SET_APPLICABILITY a
          WHERE a.FULL_COLLATION_NAME = c.COLLATION_NAME) AS COLLATION_ID
@@ -122,7 +123,14 @@ pub async fn read_table(
     let mut schema = MySqlTableSchema {
         columns: rows
             .into_iter()
-            .map(|mut r| column_from_row(&mut r))
+            .map(|mut r| {
+                let mut c = column_from_row(&mut r);
+                // MariaDB's collation ids are not MySQL's: the decoder
+                // takes the character set from its name.
+                c.charset_name =
+                    r.take("CHARACTER_SET_NAME").unwrap_or_default();
+                c
+            })
             .collect(),
         primary_key: Vec::new(),
         engine: None,

@@ -116,8 +116,8 @@ const SETUP: [&str; 3] = [
 async fn a_shape_after_the_tables_last_ddl_is_proven() {
     let s = Server::start().await;
     s.run(&SETUP).await;
-    let q = s.run(&["ALTER TABLE db.t ADD COLUMN c INT"]).await;
-    s.run(&["INSERT INTO db.t VALUES (1, 1)"]).await;
+    let q = s.run(&["ALTER TABLE db.t ADD COLUMN c VARCHAR(10)"]).await;
+    s.run(&["INSERT INTO db.t VALUES (1, 'one')"]).await;
     let reader = s.reader(&q);
     let proof = s.prove(&reader, "t", &q).await;
     assert_eq!(changed_by(&proof), None);
@@ -125,7 +125,13 @@ async fn a_shape_after_the_tables_last_ddl_is_proven() {
     let Proof::Proven(c) = proof else {
         unreachable!()
     };
-    assert_eq!(c.schema.unwrap().primary_key, ["id"]);
+    let schema = c.schema.unwrap();
+    assert_eq!(schema.primary_key, ["id"]);
+    // MariaDB 11.4's default collation, and its character set by name.
+    let text = &schema.columns[1];
+    assert_eq!(text.collation_id, Some(2304));
+    assert_eq!(text.charset_name.as_deref(), Some("utf8mb4"));
+    assert_eq!(schema.columns[0].charset_name, None);
 
     // Rows at a position the server has not reached are another history.
     let ahead = MariadbGtidPosition::parse("0-7-99").unwrap();

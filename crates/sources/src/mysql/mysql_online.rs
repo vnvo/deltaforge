@@ -1307,6 +1307,7 @@ mod tests {
             collation_id: None,
             datetime_precision: None,
             primary_key_prefix: None,
+            charset_name: None,
         };
         let decoder =
             TableDecoder::new(&super::super::MySqlTableSchema::new(vec![

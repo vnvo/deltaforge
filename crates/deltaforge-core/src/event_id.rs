@@ -440,6 +440,25 @@ impl EventId {
         Self::from_coordinates(EventClass::MyRow, &c)
     }
 
+    /// MariaDB row: the transaction's GTID (`domain-server-seq`) + the row's
+    /// ordinal in the transaction. Failover-stable (the GTID travels with
+    /// the transaction). MariaDB writes no position for events inside a
+    /// transaction, so none is used.
+    pub fn mariadb_row(
+        domain_id: u32,
+        server_id: u32,
+        sequence: u64,
+        row_ordinal: u32,
+    ) -> Self {
+        let mut c = Coordinates::default();
+        c.u8(0x02) // form: MariaDB GTID
+            .u32(domain_id)
+            .u32(server_id)
+            .u64(sequence)
+            .u32(row_ordinal);
+        Self::from_coordinates(EventClass::MyRow, &c)
+    }
+
     /// PostgreSQL row: cluster `system_identifier` + transaction final LSN +
     /// relation OID + per-transaction change ordinal.
     pub fn pg_row(
@@ -633,6 +652,23 @@ impl<'de> Deserialize<'de> for EventId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mariadb_row_id_is_its_coordinates_and_its_own_form() {
+        let a = EventId::mariadb_row(0, 7, 5, 1);
+        assert_eq!(a, EventId::mariadb_row(0, 7, 5, 1));
+        assert_eq!(a.class(), EventClass::MyRow);
+        for other in [
+            EventId::mariadb_row(1, 7, 5, 1),
+            EventId::mariadb_row(0, 8, 5, 1),
+            EventId::mariadb_row(0, 7, 6, 1),
+            EventId::mariadb_row(0, 7, 5, 2),
+        ] {
+            assert_ne!(a, other);
+        }
+        // The MySQL forms never give a MariaDB id.
+        assert_ne!(a, EventId::mysql_row_server(7, "", 5, 1));
+    }
 
     #[test]
     fn the_text_form_is_the_class_and_the_hex_digest() {

@@ -87,6 +87,13 @@ pub struct MySqlColumn {
     /// Prefix length when this column is part of the primary key by prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_key_prefix: Option<i64>,
+
+    /// MariaDB: the character set of a character column. MariaDB's
+    /// collation ids are not MySQL's (2304 is `utf8mb4_uca1400_ai_ci`), so
+    /// the decoder takes the character set from this name when it is set.
+    /// Never set for MySQL, so MySQL schemas and fingerprints do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charset_name: Option<String>,
 }
 
 impl MySqlTableSchema {
@@ -154,6 +161,7 @@ impl MySqlColumn {
             collation_id: None,
             datetime_precision: None,
             primary_key_prefix: None,
+            charset_name: None,
         }
     }
 
