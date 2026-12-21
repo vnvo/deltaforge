@@ -5,7 +5,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mysql_binlog_connector_rust::binlog_client::{BinlogClient, StartPosition};
 use mysql_binlog_connector_rust::event::event_data::EventData;
 use mysql_binlog_connector_rust::event::mariadb_event::MariadbGtid;
 use tokio::sync::watch;
@@ -118,7 +117,8 @@ impl Framer {
 /// Where the reader connects (the binlog dump of a MariaDB server).
 #[derive(Debug, Clone)]
 pub struct ReaderTarget {
-    /// `mysql://user:password@host:port`.
+    /// The source's DSN (`mysql://user:password@host:port/?ssl-mode=...`):
+    /// the dump uses its TLS settings.
     pub url: String,
     /// The replica server id of the dump (unique on the server).
     pub server_id: u64,
@@ -265,18 +265,17 @@ async fn read_loop(
         }
         // A reconnect resumes after the last whole transaction read.
         let start = shared.index.lock().unwrap().frontier().clone();
-        let mut client = BinlogClient::new(
-            &target.url,
-            target.server_id,
-            StartPosition::MariadbGtid(start.to_string()),
-        )
-        .with_master_heartbeat(Duration::from_secs(10));
         let mut stream = tokio::select! {
-            r = client.connect() => match r {
+            r = super::session::open_dump(
+                &target.url,
+                target.server_id,
+                &start,
+                Duration::from_secs(10),
+            ) => match r {
                 Ok(s) => s,
                 Err(e) => {
                     failures += 1;
-                    last_error = e.to_string();
+                    last_error = e;
                     continue;
                 }
             },

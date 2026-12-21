@@ -66,7 +66,11 @@ impl Server {
     fn reader(&self, start: &MariadbGtidPosition) -> DdlReader {
         DdlReader::spawn(
             ReaderTarget {
-                url: format!("mysql://root:pw@127.0.0.1:{}", self.port),
+                // MariaDB 11.4 serves a self-signed certificate.
+                url: format!(
+                    "mysql://root:pw@127.0.0.1:{}/?ssl-mode=DISABLED",
+                    self.port
+                ),
                 server_id: 9002,
             },
             start.clone(),

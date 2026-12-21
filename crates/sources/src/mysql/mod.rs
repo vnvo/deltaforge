@@ -67,7 +67,7 @@ mod mysql_window_speculation;
 use mysql_helpers::{checkpoint_lineage, prepare_client};
 
 pub mod mysql_decode;
-mod mysql_decode_pool;
+pub(crate) mod mysql_decode_pool;
 mod mysql_json_diff;
 pub mod mysql_jsonb;
 
