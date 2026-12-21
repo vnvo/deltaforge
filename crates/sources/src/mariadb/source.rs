@@ -1,0 +1,800 @@
+//! The MariaDB stream source (docs/specs/mariadb-design.md, section 10):
+//! stream only (no snapshot), refused for pipelines until the MariaDB track
+//! is complete (no pipeline config names it yet).
+//!
+//! Startup: the server version and binlog settings, the topology lineage
+//! (minted at the first start, then reused), the resume position (the
+//! committed checkpoint, else the server's current position) and its check
+//! against the server's GTID state. Then the DDL reader and the stream open
+//! at that position. Each transaction is a TxBegin, its rows, a TxCommit at
+//! its end; a table's schema is proven at its first rows (and after each
+//! DDL that may change it) by [`prove`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use checkpoints::CheckpointStore;
+use common::AllowList;
+use deltaforge_core::{
+    CaptureBoundary, CaptureOrigin, CaptureStart, CheckpointMeta,
+    CheckpointOrder, Event, Op, Source, SourceBoundary, SourceError,
+    SourceHandle, SourceInfo, SourceItem, SourcePosition, SourceReady,
+    SourceResult, SourceTx, Transaction, TypeMapping,
+};
+use mysql_async::Conn;
+use mysql_async::prelude::Queryable;
+use mysql_binlog_connector_rust::binlog_stream::BinlogStream;
+use mysql_binlog_connector_rust::event::event_data::EventData;
+use mysql_binlog_connector_rust::event::event_header::EventHeader;
+use mysql_binlog_connector_rust::event::mariadb_event::MariadbGtid;
+use mysql_binlog_connector_rust::event::table_map_event::TableMapEvent;
+use storage::adapters::LineageDescriptor;
+use storage::{ArcStorageBackend, DurableSchemaRegistry};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
+
+use super::checkpoint::{MariadbCheckpoint, compare_checkpoints};
+use super::ddl_reader::{DdlReader, ReaderTarget};
+use super::gtid_position::MariadbGtidPosition;
+use super::prover::{Proof, ProofLimits, prove};
+use crate::mysql::LoadedSchema;
+use crate::mysql::mysql_ddl_attribution::{
+    BarrierScopeOf, DdlEffect, classify, parse_server_version, same_name,
+};
+use crate::mysql::mysql_decode_pool::{Images, RowsJob};
+use crate::registry_scope::{SharedRegistryScope, establish_scope};
+
+/// The oldest MariaDB release line the source supports (10.11 LTS).
+const MIN_VERSION: u32 = 10_11_00;
+
+/// Event types with no effect on the stream: STOP, INTVAR, RAND, USER_VAR.
+const HARMLESS_UNPARSED: [u8; 4] = [3, 5, 13, 14];
+
+/// Stream reconnects in a row before the source stops.
+const MAX_RECONNECTS: u32 = 5;
+
+/// A MariaDB stream source.
+#[derive(Clone)]
+pub struct MariadbSource {
+    pub id: String,
+    /// `mysql://user:password@host:port/` with the MySQL DSN options
+    /// (`ssl-mode`, VERIFY_IDENTITY by default): every connection, the
+    /// binlog dumps included, uses its TLS settings.
+    pub dsn: String,
+    pub tables: Vec<String>,
+    pub tenant: String,
+    pub pipeline: String,
+    pub registry: Arc<DurableSchemaRegistry>,
+    pub registry_scope: SharedRegistryScope,
+    pub backend: ArcStorageBackend,
+    pub type_mapping: TypeMapping,
+    /// Replica server id of the stream's dump; the DDL reader uses the next
+    /// one. Both must be unique on the server.
+    pub server_id: u64,
+    pub limits: ProofLimits,
+}
+
+fn sql_error(e: mysql_async::Error) -> SourceError {
+    SourceError::Connect {
+        details: e.to_string().into(),
+    }
+}
+
+fn incompatible(details: String) -> SourceError {
+    SourceError::Incompatible {
+        details: details.into(),
+    }
+}
+
+/// The open transaction (event group).
+struct Group {
+    gtid: MariadbGtid,
+    standalone: bool,
+    /// Rows of the group so far (the next row's ordinal).
+    rows: u32,
+    file: String,
+    pos: u64,
+}
+
+/// One run's state.
+struct Run<'a> {
+    src: &'a MariadbSource,
+    tx: SourceTx,
+    lineage: String,
+    allow: AllowList,
+    lower_case_table_names: u8,
+    /// After the last whole transaction.
+    position: MariadbGtidPosition,
+    file: String,
+    group: Option<Group>,
+    table_maps: HashMap<u64, Arc<TableMapEvent>>,
+    schemas: HashMap<(String, String), Arc<LoadedSchema>>,
+    server_version: Option<u32>,
+    reader: DdlReader,
+    catalog: Conn,
+}
+
+impl MariadbSource {
+    fn connect_opts(&self) -> SourceResult<mysql_async::Opts> {
+        crate::mysql::connect_opts(&self.dsn)
+            .map_err(|e| SourceError::Connect { details: e.into() })
+    }
+
+    async fn conn(&self) -> SourceResult<Conn> {
+        Conn::new(self.connect_opts()?).await.map_err(sql_error)
+    }
+
+    /// MariaDB 10.11 or later, with a row-based full-image binlog.
+    async fn check_server(&self, conn: &mut Conn) -> SourceResult<()> {
+        let version: String = conn
+            .query_first("SELECT VERSION()")
+            .await
+            .map_err(sql_error)?
+            .unwrap_or_default();
+        if !version.contains("MariaDB") {
+            return Err(incompatible(format!(
+                "the MariaDB source needs a MariaDB server, not {version}"
+            )));
+        }
+        match parse_server_version(&version) {
+            Some(v) if v >= MIN_VERSION => {}
+            _ => {
+                return Err(incompatible(format!(
+                    "MariaDB {version} is older than 10.11"
+                )));
+            }
+        }
+        let row: Option<(i64, String, String)> = conn
+            .query_first(
+                "SELECT @@log_bin, @@binlog_format, @@binlog_row_image",
+            )
+            .await
+            .map_err(sql_error)?;
+        match row {
+            Some((1, format, image)) if format == "ROW" && image == "FULL" => {
+                Ok(())
+            }
+            other => Err(incompatible(format!(
+                "the MariaDB source needs log_bin=ON, binlog_format=ROW and \
+                 binlog_row_image=FULL; the server has {other:?}"
+            ))),
+        }
+    }
+
+    /// The topology lineage: the recorded one, else a new one. A lineage of
+    /// another engine under this source id is refused.
+    async fn lineage(&self) -> SourceResult<String> {
+        let recorded = storage::adapters::source_lineage::load(
+            &self.backend,
+            &self.tenant,
+            &self.id,
+        )
+        .await
+        .map_err(SourceError::Other)?;
+        let descriptor = match recorded.map(|r| r.current.descriptor) {
+            Some(d @ LineageDescriptor::Mariadb { .. }) => d,
+            Some(other) => {
+                return Err(SourceError::Lineage {
+                    details: format!(
+                        "source {} has the lineage of another engine: {other:?}",
+                        self.id
+                    )
+                    .into(),
+                });
+            }
+            None => {
+                let topology = format!("{:032x}", rand::random::<u128>() | 1);
+                LineageDescriptor::mariadb(&topology)
+                    .map_err(SourceError::Other)?
+            }
+        };
+        let change = establish_scope(
+            &self.backend,
+            &self.registry_scope,
+            &self.tenant,
+            &self.id,
+            descriptor,
+        )
+        .await
+        .map_err(|e| SourceError::Other(anyhow::anyhow!("{e}")))?;
+        Ok(change.scope.lineage().lineage_hash.clone())
+    }
+
+    // The run's channel, store and handle parts, as in the MySQL source.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_inner(
+        &self,
+        tx: SourceTx,
+        chkpt: Arc<dyn CheckpointStore>,
+        cancel: CancellationToken,
+        paused: Arc<AtomicBool>,
+        pause_notify: Arc<Notify>,
+        ready: SourceReady,
+        boundary: CaptureBoundary,
+    ) -> SourceResult<()> {
+        let mut catalog = self.conn().await?;
+        self.check_server(&mut catalog).await?;
+        let lineage = self.lineage().await?;
+        let lower_case_table_names: Option<u8> = catalog
+            .query_first("SELECT @@lower_case_table_names")
+            .await
+            .map_err(sql_error)?;
+
+        // The committed position, else the server's (a first start).
+        let stored = chkpt.get_raw(&self.id).await.map_err(|e| {
+            SourceError::Checkpoint {
+                details: format!("read the checkpoint: {e}").into(),
+            }
+        })?;
+        let (position, origin) = match stored {
+            Some(raw) => {
+                let cp = MariadbCheckpoint::parse(&raw).map_err(|e| {
+                    SourceError::Checkpoint { details: e.into() }
+                })?;
+                if cp.lineage != lineage {
+                    return Err(SourceError::Lineage {
+                        details: format!(
+                            "the checkpoint belongs to lineage {}, the source is {lineage}",
+                            cp.lineage
+                        )
+                        .into(),
+                    });
+                }
+                (cp.position, CaptureOrigin::Resume)
+            }
+            None => {
+                let pos = super::catalog::binlog_position(&mut catalog).await?;
+                let start = MariadbCheckpoint {
+                    lineage: lineage.clone(),
+                    position: pos.clone(),
+                };
+                chkpt
+                    .initialize_sink_checkpoints(&self.id, &start.to_bytes())
+                    .await
+                    .map_err(|e| SourceError::Checkpoint {
+                        details: format!(
+                            "initialize the sink checkpoints: {e}"
+                        )
+                        .into(),
+                    })?;
+                (pos, CaptureOrigin::FirstStart)
+            }
+        };
+        check_position(&mut catalog, &position).await?;
+
+        let dump = self.dsn.clone();
+        let reader = DdlReader::spawn(
+            ReaderTarget {
+                url: dump.clone(),
+                server_id: self.server_id + 1,
+            },
+            position.clone(),
+            lower_case_table_names.unwrap_or(0),
+        );
+        let mut stream = open_stream(&dump, self.server_id, &position).await?;
+        info!(source_id = %self.id, position = %position, "mariadb stream open");
+        ready.mark();
+        boundary.publish(CaptureStart::Mariadb {
+            origin,
+            lineage: Some(lineage.clone()),
+            gtid: position.to_string(),
+        });
+
+        let mut run = Run {
+            src: self,
+            tx,
+            lineage,
+            allow: AllowList::new(&self.tables),
+            lower_case_table_names: lower_case_table_names.unwrap_or(0),
+            position,
+            file: String::new(),
+            group: None,
+            table_maps: HashMap::new(),
+            schemas: HashMap::new(),
+            server_version: None,
+            reader,
+            catalog,
+        };
+        let mut reconnects = 0u32;
+        loop {
+            while paused.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                let woken = pause_notify.notified();
+                if !paused.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = woken => {}
+                    _ = cancel.cancelled() => {}
+                }
+            }
+            let read = tokio::select! {
+                r = stream.read() => r,
+                _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
+            };
+            match read {
+                Ok((header, data)) => {
+                    run.event(&header, data).await?;
+                    if run.group.is_none() {
+                        reconnects = 0;
+                    }
+                }
+                Err(e) => {
+                    reconnects += 1;
+                    if reconnects > MAX_RECONNECTS {
+                        return Err(SourceError::Connect {
+                            details: format!(
+                                "the binlog stream failed {MAX_RECONNECTS} times: {e}"
+                            )
+                            .into(),
+                        });
+                    }
+                    warn!(source_id = %self.id, error = %e, "binlog stream lost, reconnecting");
+                    run.abandon().await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(200 << reconnects)) => {}
+                        _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
+                    }
+                    check_position(&mut run.catalog, &run.position).await?;
+                    stream = match open_stream(
+                        &dump,
+                        self.server_id,
+                        &run.position,
+                    )
+                    .await
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!(source_id = %self.id, error = %e, "reconnect failed");
+                            continue;
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// Every domain of `position` must be in the server's GTID state: the
+/// server accepts a domain it never had (and would send it from its start),
+/// so another server's position would pass unseen. A GTID of a known domain
+/// that is not in the binlog is refused by the server when the dump opens.
+async fn check_position(
+    conn: &mut Conn,
+    position: &MariadbGtidPosition,
+) -> SourceResult<()> {
+    let state: Option<String> = conn
+        .query_first("SELECT @@gtid_binlog_state")
+        .await
+        .map_err(sql_error)?;
+    let domains: HashSet<u32> = state
+        .unwrap_or_default()
+        .split(',')
+        .filter_map(|g| g.trim().split('-').next()?.parse().ok())
+        .collect();
+    let missing: Vec<String> = position
+        .gtids()
+        .filter(|g| !domains.contains(&g.domain_id))
+        .map(|g| g.to_string())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(SourceError::Lineage {
+            details: format!(
+                "the resume position {position} has domains the server has never had \
+                 ({}): another server's history",
+                missing.join(", ")
+            )
+            .into(),
+        })
+    }
+}
+
+async fn open_stream(
+    dsn: &str,
+    server_id: u64,
+    position: &MariadbGtidPosition,
+) -> SourceResult<BinlogStream> {
+    super::session::open_dump(dsn, server_id, position, Duration::from_secs(10))
+        .await
+        .map_err(|e| SourceError::Connect { details: e.into() })
+}
+
+fn ts_ms(header: &EventHeader) -> i64 {
+    i64::from(header.timestamp) * 1000
+}
+
+impl Run<'_> {
+    fn checkpoint(&self) -> CheckpointMeta {
+        CheckpointMeta::from_vec(
+            MariadbCheckpoint {
+                lineage: self.lineage.clone(),
+                position: self.position.clone(),
+            }
+            .to_bytes(),
+        )
+    }
+
+    /// A clean stop. A store that does not keep per-sink checkpoints gets
+    /// the position after the last whole transaction (its sinks' commits
+    /// never reach it); a per-sink store is never written here, so the
+    /// resume position is what every sink acknowledged.
+    async fn stop(&self, chkpt: &dyn CheckpointStore) -> SourceResult<()> {
+        if !chkpt.manages_per_sink_checkpoints() {
+            chkpt
+                .put_raw(&self.src.id, self.checkpoint().as_bytes())
+                .await
+                .map_err(|e| SourceError::Checkpoint {
+                    details: format!("write the stop checkpoint: {e}").into(),
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn send(&self, item: SourceItem) -> SourceResult<()> {
+        self.tx.send(item).await.map_err(|_| SourceError::Cancelled)
+    }
+
+    /// The stream was lost inside a transaction: it is sent again in full
+    /// after the reconnect.
+    async fn abandon(&mut self) {
+        if let Some(g) = self.group.take() {
+            let _ = self
+                .send(SourceItem::TxAbort {
+                    tx_id: g.gtid.to_string(),
+                })
+                .await;
+        }
+        self.table_maps.clear();
+    }
+
+    async fn event(
+        &mut self,
+        header: &EventHeader,
+        data: EventData,
+    ) -> SourceResult<()> {
+        match data {
+            EventData::FormatDescription(fde) => {
+                self.server_version = parse_server_version(&fde.server_version);
+            }
+            EventData::Rotate(r) => self.file = r.binlog_filename,
+            EventData::MariadbGtid(g) => {
+                if let Some(open) = &self.group {
+                    return Err(framing(format!(
+                        "GTID {} inside the open transaction {}",
+                        g.gtid, open.gtid
+                    )));
+                }
+                if g.xa() {
+                    return Err(incompatible(format!(
+                        "XA transaction {} (not supported yet)",
+                        g.gtid
+                    )));
+                }
+                self.group = Some(Group {
+                    gtid: g.gtid,
+                    standalone: g.standalone(),
+                    rows: 0,
+                    file: self.file.clone(),
+                    pos: u64::from(header.next_event_position),
+                });
+                self.send(SourceItem::TxBegin {
+                    tx_id: g.gtid.to_string(),
+                })
+                .await?;
+            }
+            EventData::TableMap(tm) => {
+                self.table_maps.insert(tm.table_id, tm);
+            }
+            EventData::WriteRows(w) => {
+                let images = Images::Insert {
+                    included: w.included_columns,
+                    rows: w.rows.into_iter().map(|r| r.column_values).collect(),
+                };
+                self.rows(header, w.table_id, Op::Create, images).await?;
+            }
+            EventData::UpdateRows(u) => {
+                let images = Images::Update {
+                    before: u.included_columns_before,
+                    after: u.included_columns_after,
+                    rows: u
+                        .rows
+                        .into_iter()
+                        .map(|(b, a)| (b.column_values, a.column_values))
+                        .collect(),
+                };
+                self.rows(header, u.table_id, Op::Update, images).await?;
+            }
+            EventData::DeleteRows(d) => {
+                let images = Images::Delete {
+                    included: d.included_columns,
+                    rows: d.rows.into_iter().map(|r| r.column_values).collect(),
+                };
+                self.rows(header, d.table_id, Op::Delete, images).await?;
+            }
+            EventData::Query(q) => {
+                let Some(group) = &self.group else {
+                    return Err(framing(format!(
+                        "a statement outside a transaction: {:.80}",
+                        q.query
+                    )));
+                };
+                let upper = q.query.trim().to_ascii_uppercase();
+                let ends = group.standalone
+                    || upper == "COMMIT"
+                    || upper == "ROLLBACK";
+                let effect =
+                    classify(&q.query, Some(&q.schema), self.server_version);
+                self.invalidate(&effect);
+                if ends {
+                    self.commit().await?;
+                }
+            }
+            EventData::Xid(_) => self.commit().await?,
+            EventData::AnnotateRows(_)
+            | EventData::HeartBeat
+            | EventData::MariadbGtidList(_)
+            | EventData::BinlogCheckpoint(_)
+            | EventData::RowsQuery(_) => {}
+            EventData::NotSupported
+                if HARMLESS_UNPARSED.contains(&header.event_type) => {}
+            _ => {
+                return Err(framing(format!(
+                    "binlog event type {} is not expected in a MariaDB stream",
+                    header.event_type
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget the schemas a DDL may change.
+    fn invalidate(&mut self, effect: &DdlEffect) {
+        let lc = self.lower_case_table_names;
+        match effect {
+            DdlEffect::Tables(ts) => self.schemas.retain(|(db, table), _| {
+                !ts.iter().any(|t| {
+                    same_name(&t.db, db, lc) && same_name(&t.table, table, lc)
+                })
+            }),
+            DdlEffect::Barrier(BarrierScopeOf::Database(d)) => {
+                self.schemas.retain(|(db, _), _| !same_name(d, db, lc))
+            }
+            DdlEffect::Barrier(BarrierScopeOf::Lineage) => self.schemas.clear(),
+            DdlEffect::None | DdlEffect::SameShape(_) => {}
+        }
+    }
+
+    async fn commit(&mut self) -> SourceResult<()> {
+        let Some(group) = self.group.take() else {
+            return Err(framing("a transaction end without a GTID".into()));
+        };
+        self.position
+            .apply(group.gtid)
+            .map_err(|e| SourceError::Lineage { details: e.into() })?;
+        // Verdicts are asked for rows at this position or later.
+        self.reader.trim(&self.position);
+        let boundary = SourceBoundary::checkpoint_only(self.checkpoint());
+        self.send(SourceItem::TxCommit {
+            tx_id: group.gtid.to_string(),
+            boundary,
+        })
+        .await
+    }
+
+    /// The schema of `db`.`table` for rows at the current position.
+    async fn schema(
+        &mut self,
+        db: &str,
+        table: &str,
+    ) -> SourceResult<Arc<LoadedSchema>> {
+        let key = (db.to_string(), table.to_string());
+        if let Some(s) = self.schemas.get(&key) {
+            return Ok(Arc::clone(s));
+        }
+        let src = self.src;
+        let proof = prove(
+            &self.reader,
+            &mut self.catalog,
+            db,
+            table,
+            &self.position,
+            src.limits,
+        )
+        .await?;
+        let captured = match proof {
+            Proof::Proven(c) => c,
+            Proof::Changed { ddl, .. } => {
+                return Err(SourceError::Schema {
+                    details: format!(
+                        "the schema of {db}.{table} at {} cannot be proven: DDL {ddl} \
+                         changed it before the catalog could be read",
+                        self.position
+                    )
+                    .into(),
+                });
+            }
+        };
+        let Some(schema) = captured.schema else {
+            return Err(SourceError::Schema {
+                details: format!(
+                    "{db}.{table} has rows at {} but no catalog entry",
+                    self.position
+                )
+                .into(),
+            });
+        };
+        let scope = src.registry_scope.current()?;
+        let fingerprint = schema_registry::SourceSchema::fingerprint(&schema);
+        let json = serde_json::to_value(&schema)
+            .map_err(|e| SourceError::Other(e.into()))?;
+        let registered = src
+            .registry
+            .register_version(
+                &scope.key(db, table),
+                &fingerprint,
+                &json,
+                Some(self.checkpoint().as_bytes()),
+            )
+            .await
+            .map_err(SourceError::Other)?;
+        let loaded = Arc::new(LoadedSchema::new(
+            schema,
+            registered.version,
+            fingerprint.into(),
+            registered.sequence,
+        ));
+        self.schemas.insert(key, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    async fn rows(
+        &mut self,
+        header: &EventHeader,
+        table_id: u64,
+        op: Op,
+        images: Images,
+    ) -> SourceResult<()> {
+        let Some(tm) = self.table_maps.get(&table_id).cloned() else {
+            return Err(framing(format!(
+                "rows of unmapped table id {table_id}"
+            )));
+        };
+        if self.group.is_none() {
+            return Err(framing("rows outside a transaction".into()));
+        }
+        if !self.allow.matches(&tm.database_name, &tm.table_name) {
+            return Ok(());
+        }
+        let loaded = self.schema(&tm.database_name, &tm.table_name).await?;
+        if tm.column_types.len() != loaded.schema.columns.len() {
+            return Err(SourceError::Schema {
+                details: format!(
+                    "{}.{}: the binlog has {} columns, the proven schema {}",
+                    tm.database_name,
+                    tm.table_name,
+                    tm.column_types.len(),
+                    loaded.schema.columns.len()
+                )
+                .into(),
+            });
+        }
+        // Inside a transaction a row's checkpoint is the boundary before it.
+        let checkpoint = self.checkpoint();
+        let event_len = header.event_length as usize;
+        let n = images.rows().max(1);
+        let group = self.group.as_mut().expect("checked above");
+        let transaction = Transaction {
+            id: group.gtid.to_string(),
+            total_order: None,
+            data_collection_order: None,
+            split: false,
+        };
+        let mut shells = Vec::with_capacity(images.rows());
+        for i in 0..images.rows() {
+            let ordinal = group.rows;
+            group.rows += 1;
+            let source = SourceInfo {
+                version: concat!("deltaforge-", env!("CARGO_PKG_VERSION"))
+                    .to_string(),
+                connector: "mariadb".to_string(),
+                name: self.src.pipeline.clone(),
+                ts_ms: ts_ms(header),
+                db: tm.database_name.clone(),
+                schema: None,
+                table: tm.table_name.clone(),
+                snapshot: None,
+                position: SourcePosition::mysql(
+                    group.gtid.server_id,
+                    Some(group.gtid.to_string()),
+                    Some(group.file.clone()),
+                    Some(group.pos),
+                    Some(ordinal),
+                ),
+            };
+            let id = deltaforge_core::EventId::mariadb_row(
+                group.gtid.domain_id,
+                group.gtid.server_id,
+                group.gtid.sequence,
+                ordinal,
+            );
+            let size = event_len / n + usize::from(i < event_len % n);
+            let mut ev = Event::new_row(
+                id,
+                source,
+                op,
+                None,
+                None,
+                self.src.type_mapping,
+                ts_ms(header),
+                size,
+            )
+            .with_tenant(self.src.tenant.clone())
+            .with_checkpoint(checkpoint.clone());
+            ev.transaction = Some(transaction.clone());
+            ev.schema_version = Some(loaded.fingerprint.to_string());
+            ev.schema_sequence = Some(loaded.sequence);
+            shells.push(ev);
+        }
+        let job = RowsJob {
+            decoder: Arc::clone(&loaded.decoder),
+            source_id: self.src.id.clone(),
+            table: format!("{}.{}", tm.database_name, tm.table_name),
+            images,
+            shells,
+        };
+        for ev in job.fill()? {
+            self.send(SourceItem::event(ev)).await?;
+        }
+        Ok(())
+    }
+}
+
+fn framing(details: String) -> SourceError {
+    SourceError::Other(anyhow::anyhow!("mariadb binlog: {details}"))
+}
+
+#[async_trait::async_trait]
+impl Source for MariadbSource {
+    async fn run_queue(
+        &self,
+        tx: SourceTx,
+        chkpt: Arc<dyn CheckpointStore>,
+    ) -> SourceHandle {
+        let cancel = CancellationToken::new();
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_notify = Arc::new(Notify::new());
+        let ready = SourceReady::new();
+        let boundary = CaptureBoundary::new();
+        let this = self.clone();
+        let (c, p, n, r, b) = (
+            cancel.clone(),
+            Arc::clone(&paused),
+            Arc::clone(&pause_notify),
+            ready.clone(),
+            boundary.clone(),
+        );
+        let join = tokio::spawn(async move {
+            let res = this.run_inner(tx, chkpt, c, p, n, r, b).await;
+            if let Err(e) = &res {
+                tracing::error!(error = ?e, "mariadb source ended with an error");
+            }
+            res
+        });
+        SourceHandle {
+            cancel,
+            paused,
+            pause_notify,
+            join,
+            ready,
+            boundary,
+        }
+    }
+
+    fn compare_checkpoints(&self, a: &[u8], b: &[u8]) -> CheckpointOrder {
+        compare_checkpoints(a, b)
+    }
+}
