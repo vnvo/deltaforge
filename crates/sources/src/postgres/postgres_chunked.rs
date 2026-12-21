@@ -689,7 +689,7 @@ impl Engine for Pg {
         pos: &Lsn,
         seq: u64,
         completed: bool,
-    ) -> Arc<[u8]> {
+    ) -> Option<Arc<[u8]>> {
         let pos = match mark {
             Mark::Generation {
                 chain,
@@ -710,7 +710,9 @@ impl Engine for Pg {
                 done: completed,
             },
         };
-        Arc::from(DurableWatermark::new(lineage.clone(), pos).to_bytes())
+        Some(Arc::from(
+            DurableWatermark::new(lineage.clone(), pos).to_bytes(),
+        ))
     }
 }
 

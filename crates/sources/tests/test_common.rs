@@ -227,17 +227,43 @@ pub fn committing_channel<S>(
 where
     S: deltaforge_core::Source + Clone + 'static,
 {
-    use deltaforge_core::SourceItem;
-    let (tx, mut acked) = acked_channel(source, ckpt, source_id, cap);
+    use deltaforge_core::{BarrierKind, SourceItem};
+    use runner::coordinator::{BarrierCommit, build_barrier_fn};
+    let source: deltaforge_core::ArcDynSource =
+        std::sync::Arc::new(source.clone());
+    source.set_snapshot_cohort(test_cohort());
+    let commit = build_barrier_fn(
+        std::sync::Arc::clone(ckpt),
+        format!("{source_id}::sink::{TEST_SINK}"),
+        std::sync::Arc::clone(&source),
+    );
+    let (tx_in, mut rx_in) = tokio::sync::mpsc::channel(cap);
     let (tx_out, rx_out) = tokio::sync::mpsc::channel(cap);
     let ckpt = std::sync::Arc::clone(ckpt);
     let keys = [
         format!("{source_id}::sink::{TEST_SINK}"),
         source_id.to_string(),
     ];
+    // One task, in the source's order: a barrier is committed after every
+    // boundary before it, as a sink's coordinator does.
     tokio::spawn(async move {
-        while let Some(item) = acked.recv().await {
+        while let Some(item) = rx_in.recv().await {
             let cp = match &item {
+                SourceItem::Barrier { barrier } => {
+                    let c = match &barrier.kind {
+                        BarrierKind::GenerationStart(s) => {
+                            BarrierCommit::Start(s.clone())
+                        }
+                        BarrierKind::Terminal => BarrierCommit::Checkpoint(
+                            barrier.boundary.checkpoint.clone(),
+                        ),
+                    };
+                    if let Err(e) = commit(c).await {
+                        tracing::error!(error = %e, "test sink refused a barrier");
+                        return;
+                    }
+                    continue;
+                }
                 SourceItem::Event(ev) => {
                     ev.boundary.as_ref().map(|b| b.checkpoint.clone())
                 }
@@ -259,7 +285,7 @@ where
             }
         }
     });
-    (tx, rx_out)
+    (tx_in, rx_out)
 }
 
 /// The stored snapshot control record of `source_id`: `(state, generation)`.

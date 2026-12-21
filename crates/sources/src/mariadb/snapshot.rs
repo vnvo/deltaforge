@@ -54,7 +54,7 @@ fn within(a: &MariadbGtidPosition, b: &MariadbGtidPosition) -> bool {
 }
 
 /// The GTID position of the open consistent snapshot on `conn`.
-async fn snapshot_position(
+pub(crate) async fn snapshot_position(
     conn: &mut Conn,
 ) -> SourceResult<MariadbGtidPosition> {
     let rows: Vec<(String, String)> = conn

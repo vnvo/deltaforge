@@ -1,6 +1,7 @@
 //! A MariaDB source's snapshot generations (docs/specs/mariadb-design.md,
 //! section 11): the start decision, the plan, the point-in-time run and its
-//! completion. The engine-neutral generation layer (queue, driver,
+//! completion, and the online start and resume (the online copy itself is
+//! [`super::online`], driven by the stream). The engine-neutral generation layer (queue, driver,
 //! publisher, permits, completion watch) is the MySQL and PostgreSQL
 //! sources' own; [`super::snapshot`] has the MariaDB parts.
 
@@ -42,6 +43,10 @@ pub(crate) type Inputs = crate::snapshot_driver::GenerationInputs<MariadbOrder>;
 /// connection (plan, anchor), the guard's and one worker.
 const BASE_SNAPSHOT_CONNECTIONS: u32 = 3;
 
+/// The snapshot connections an online generation cannot start without:
+/// its first lane's reader.
+const ONLINE_BASE_CONNECTIONS: u32 = 1;
+
 /// What a start decided for the snapshot (design section 4).
 pub(crate) enum Start {
     /// Stream; `completed_anchor` is the anchor of the completed generation
@@ -54,6 +59,30 @@ pub(crate) enum Start {
         version: u64,
         control: Box<GenerationControl>,
     },
+    /// Resume this online generation (another run's) where its sinks are.
+    Resume {
+        version: u64,
+        control: Box<GenerationControl>,
+    },
+}
+
+/// An online generation, ready for its stream: anchored, sealed, its cohort
+/// entered (or resumed where its sinks are).
+pub(crate) struct OnlinePrep {
+    pub control: GenerationControl,
+    pub run: String,
+    /// The generation's anchor: where its stream started.
+    pub anchor: MariadbCheckpoint,
+    pub cursor: crate::snapshot_position::ChunkCursor,
+    pub seq: u64,
+    /// No chunk is emitted before the stream reaches it.
+    pub hold: MariadbGtidPosition,
+    pub permits: Arc<crate::snapshot_permits::SnapshotPermits>,
+    /// Where the stream starts: the anchor, or the lowest sink's position.
+    pub start: MariadbCheckpoint,
+    /// The DDL reader from the stream's start: the stream's and the
+    /// chunk proofs'.
+    pub reader: Arc<DdlReader>,
 }
 
 /// A generation this start ran.
@@ -172,15 +201,11 @@ impl MariadbSource {
                 version,
                 control: Box::new(control),
             },
-            crate::snapshot_driver::Decided::Resume { control, .. } => {
-                return Err(SourceError::Incompatible {
-                    details: format!(
-                        "source {}: snapshot generation {} is an online one; \
-                         online snapshots of MariaDB are not supported yet",
-                        self.id, control.generation
-                    )
-                    .into(),
-                });
+            crate::snapshot_driver::Decided::Resume { version, control } => {
+                Start::Resume {
+                    version,
+                    control: Box::new(control),
+                }
             }
         };
         Ok((start, Some(inputs)))
@@ -708,6 +733,283 @@ impl MariadbSource {
             generation: control.generation,
             run,
             publisher,
+            reader,
+        })
+    }
+
+    /// The connections an online generation reads with, taken before
+    /// anything else (cancellable while queued).
+    async fn online_permits(
+        &self,
+        cancel: &CancellationToken,
+    ) -> SourceResult<Arc<crate::snapshot_permits::SnapshotPermits>> {
+        use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
+        let cap = self.snapshot_cfg.snapshot_connection_cap();
+        let most = u32::try_from(self.snapshot_cfg.max_parallel_tables.max(1))
+            .unwrap_or(u32::MAX);
+        validate(global_cap(), cap, ONLINE_BASE_CONNECTIONS, most).map_err(
+            |e| SourceError::Incompatible {
+                details: format!("source {}: {e}", self.id).into(),
+            },
+        )?;
+        Ok(Arc::new(
+            SnapshotPermits::acquire(
+                &self.pipeline,
+                cap,
+                ONLINE_BASE_CONNECTIONS,
+                cancel,
+            )
+            .await
+            .map_err(|_| SourceError::Cancelled)?,
+        ))
+    }
+
+    /// Where generation `control` (allocated at `version`) starts its
+    /// stream on a server now at `now`: its sinks' floor when it holds one
+    /// (of this lineage, not after now, not purged), else now.
+    async fn stream_start(
+        &self,
+        conn: &mut Conn,
+        version: u64,
+        control: &GenerationControl,
+        lineage: &str,
+        now: MariadbGtidPosition,
+    ) -> SourceResult<MariadbGtidPosition> {
+        let Some(f) = control.floor.as_ref() else {
+            return Ok(now);
+        };
+        let floor = match anchor_of(f).filter(|f| f.lineage == lineage) {
+            Some(f)
+                if matches!(
+                    f.position.compare(&now),
+                    deltaforge_core::CheckpointOrder::Before
+                        | deltaforge_core::CheckpointOrder::Equal
+                ) =>
+            {
+                f.position
+            }
+            _ => {
+                return Err(self
+                    .block_floor(
+                        version,
+                        control,
+                        "sinks_position_incomparable",
+                    )
+                    .await);
+            }
+        };
+        if purged(&floor, &purged_through(conn).await?) {
+            return Err(self
+                .block_floor(version, control, "sinks_position_purged")
+                .await);
+        }
+        info!(source_id = %self.id, generation = control.generation, floor = %floor, "the snapshot's stream starts at the position its sinks hold");
+        Ok(floor)
+    }
+
+    /// Start online generation `control` (design section 11, online): the
+    /// connections, the anchor (the server's position now, read without
+    /// any lock, or the sinks' floor), the DDL reader from it, the plan
+    /// (after the anchor: a table created before it is planned), the seal
+    /// and the start barrier. No read view is held: the rows are read in
+    /// chunks while the stream runs from the anchor.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_online_generation(
+        &self,
+        version: u64,
+        control: GenerationControl,
+        inputs: &Inputs,
+        lineage: &str,
+        lower_case_table_names: u8,
+        tx: &deltaforge_core::SourceTx,
+        cancel: &CancellationToken,
+    ) -> SourceResult<OnlinePrep> {
+        let queue = &inputs.queue;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let permits = self.online_permits(cancel).await?;
+        let opts = crate::mysql::connect_opts(&self.dsn)
+            .map_err(|e| SourceError::Connect { details: e.into() })?;
+        let mut conn = Conn::new(opts).await.map_err(sql)?;
+        let now = binlog_position(&mut conn).await?;
+        let start = self
+            .stream_start(&mut conn, version, &control, lineage, now)
+            .await?;
+        let reader = Arc::new(DdlReader::spawn(
+            ReaderTarget {
+                url: self.dsn.clone(),
+                server_id: self.server_id + 1,
+            },
+            start.clone(),
+            lower_case_table_names,
+        ));
+        let plan = self.plan_generation(&mut conn, version, &control).await?;
+        let anchor = MariadbCheckpoint::new(lineage.to_string(), start);
+        let (_, control) = queue
+            .seal_and_run_as(
+                version,
+                &control,
+                plan,
+                EngineAnchor::Mariadb {
+                    gtid: anchor.position.to_string(),
+                    lineage: lineage.to_string(),
+                },
+                &run,
+                chrono::Utc::now().timestamp_millis(),
+                crate::snapshot_queue::GenerationStrategy::Online,
+            )
+            .await
+            .map_err(|e| {
+                other(anyhow::anyhow!("seal the snapshot plan: {e}"))
+            })?;
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            anchor = %anchor.position,
+            tables = control.plan.items,
+            "online snapshot generation running"
+        );
+        // The start barrier: no row before the whole cohort entered it.
+        let publisher = GenerationPublisher::new(
+            queue.clone(),
+            tx.clone(),
+            control.clone(),
+            &run,
+            Vec::new(),
+        );
+        if let Err(e) = publisher.start().await {
+            return Err(self
+                .concurrent_owner(control.generation, &run)
+                .await
+                .unwrap_or_else(|| other(e)));
+        }
+        if let Err(e) =
+            crate::snapshot_driver::await_adoption(&inputs.input(), cancel)
+                .await
+        {
+            if cancel.is_cancelled() {
+                return Err(SourceError::Cancelled);
+            }
+            return Err(self
+                .concurrent_owner(control.generation, &run)
+                .await
+                .unwrap_or_else(|| {
+                    other(anyhow::anyhow!("snapshot start barrier: {e}"))
+                }));
+        }
+        Ok(OnlinePrep {
+            control,
+            run,
+            start: anchor.clone(),
+            hold: anchor.position.clone(),
+            anchor,
+            cursor: Default::default(),
+            seq: 0,
+            permits,
+            reader,
+        })
+    }
+
+    /// Take over online generation `control` (another run's, interrupted)
+    /// under a new run, where its sinks stand: the stream from the lowest
+    /// sink's position (the anchor while a sink is at the start), the copy
+    /// at its cursor, no chunk before the highest sink's position.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn resume_online_generation(
+        &self,
+        version: u64,
+        control: GenerationControl,
+        inputs: &Inputs,
+        lineage: &str,
+        lower_case_table_names: u8,
+        cancel: &CancellationToken,
+    ) -> SourceResult<OnlinePrep> {
+        let resume =
+            crate::snapshot_driver::chunked_resume(&inputs.input(), &control)
+                .await
+                .map_err(|e| {
+                    crate::snapshot_driver::source_error(&self.id, e)
+                })?;
+        let permits = self.online_permits(cancel).await?;
+        let run = format!("{:032x}", rand::random::<u128>());
+        let (_, control) = inputs
+            .queue
+            .resume_run(version, &control, &run)
+            .await
+            .map_err(|e| SourceError::Incompatible {
+                details: format!(
+                    "source {}: resume snapshot generation {}: {e}",
+                    self.id, control.generation
+                )
+                .into(),
+            })?;
+        let anchor = control
+            .anchor
+            .as_ref()
+            .and_then(anchor_of)
+            .filter(|a| a.lineage == lineage)
+            .ok_or_else(|| SourceError::Checkpoint {
+                details: "an online generation records no MariaDB anchor of \
+                          this lineage"
+                    .into(),
+            })?;
+        let position = |raw: &[u8]| {
+            MariadbCheckpoint::parse(raw)
+                .ok()
+                .filter(|c| c.lineage == lineage)
+                .map(|c| c.position)
+                .ok_or_else(|| SourceError::Checkpoint {
+                    details: "a sink's snapshot progress is not a position of \
+                              this lineage"
+                        .into(),
+                })
+        };
+        let start = match &resume.from {
+            Some(raw) => position(raw)?,
+            None => anchor.position.clone(),
+        };
+        let hold = match &resume.hold {
+            Some(raw) => position(raw)?,
+            None => anchor.position.clone(),
+        };
+        let opts = crate::mysql::connect_opts(&self.dsn)
+            .map_err(|e| SourceError::Connect { details: e.into() })?;
+        let mut conn = Conn::new(opts).await.map_err(sql)?;
+        if purged(&start, &purged_through(&mut conn).await?) {
+            return Err(SourceError::Incompatible {
+                details: format!(
+                    "source {}: online snapshot generation {} cannot resume: \
+                     the server purged transactions after its sinks' \
+                     position {start}",
+                    self.id, control.generation
+                )
+                .into(),
+            });
+        }
+        let reader = Arc::new(DdlReader::spawn(
+            ReaderTarget {
+                url: self.dsn.clone(),
+                server_id: self.server_id + 1,
+            },
+            start.clone(),
+            lower_case_table_names,
+        ));
+        info!(
+            source_id = %self.id,
+            generation = control.generation,
+            cursor = ?resume.cursor,
+            seq = resume.seq,
+            hold = %hold,
+            "online snapshot generation resumed"
+        );
+        Ok(OnlinePrep {
+            control,
+            run,
+            start: MariadbCheckpoint::new(lineage.to_string(), start),
+            anchor,
+            cursor: resume.cursor,
+            seq: resume.seq,
+            hold,
+            permits,
             reader,
         })
     }
