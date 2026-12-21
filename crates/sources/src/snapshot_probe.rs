@@ -377,10 +377,17 @@ pub fn run_after_anchor_position(
 }
 
 async fn run_armed(slot: &Mutex<AnchorStatements>) {
+    run_armed_on(slot, None).await
+}
+
+/// [`run_armed`] only for an anchor on `on` (`None`: any).
+async fn run_armed_on(slot: &Mutex<AnchorStatements>, on: Option<&str>) {
     let armed = {
         let mut g = slot.lock().expect("anchor statements");
         match g.as_mut() {
-            Some((dsn, statements, times)) if *times > 0 => {
+            Some((dsn, statements, times))
+                if *times > 0 && on.is_none_or(|on| on == dsn.as_str()) =>
+            {
                 *times -= 1;
                 Some((dsn.clone(), statements.clone()))
             }
@@ -404,6 +411,13 @@ async fn run_armed(slot: &Mutex<AnchorStatements>) {
 /// The point after the anchor's plan verification; a no-op unless armed.
 pub(crate) async fn after_plan_verified() {
     run_armed(&AFTER_PLAN_VERIFIED).await;
+}
+
+/// [`after_plan_verified`] for a MariaDB anchor on `dsn`: armed statements
+/// run only when armed for that DSN, so tests of other servers in the same
+/// process do not take them.
+pub(crate) async fn after_plan_verified_on(dsn: &str) {
+    run_armed_on(&AFTER_PLAN_VERIFIED, Some(dsn)).await;
 }
 
 /// The point after the anchor's position E0; a no-op unless armed.

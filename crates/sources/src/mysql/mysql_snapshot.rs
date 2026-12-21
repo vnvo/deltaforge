@@ -49,7 +49,7 @@ use tracing::{debug, error, info, warn};
 use super::mysql_health as health;
 use super::{MySqlCheckpoint, MySqlSchemaLoader};
 
-const POSITION_GUARD_INTERVAL: std::time::Duration =
+pub(crate) const POSITION_GUARD_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 
 // ============================================================================
@@ -401,9 +401,56 @@ fn planned(key: &str, item: &PlanItem) -> Result<super::MyPlannedTable> {
         identity,
         cursor_kind: item.cursor_kind,
         signature: item.signature.clone(),
+        schema_version: item.schema_version,
         plan_key: key.to_string(),
         carried: item.carried,
     })
+}
+
+/// Where a point-in-time copy gets each planned table's schema version, and
+/// what it checks once the table is copied.
+#[async_trait::async_trait]
+pub(crate) trait CopySchemas: Send + Sync {
+    /// The connector name on every event.
+    fn connector(&self) -> &'static str;
+
+    /// The schema version the table's rows are read and decoded with.
+    async fn load(
+        &self,
+        table: &super::MyPlannedTable,
+    ) -> Result<Arc<super::mysql_schema_loader::LoadedSchema>>;
+
+    /// After the table's last row: an error when its rows may not have the
+    /// loaded shape (the generation is then lost).
+    async fn copied(&self, _table: &super::MyPlannedTable) -> Result<()> {
+        Ok(())
+    }
+
+    /// Catalog fetches so far (a probe counter).
+    fn live_fetches(&self) -> u64 {
+        0
+    }
+}
+
+/// MySQL: the loader's cached plan schemas. A DDL of a table after the
+/// anchor fails its worker's read (error 1412), and the anchor baselines
+/// prove every table after the anchor.
+#[async_trait::async_trait]
+impl CopySchemas for MySqlSchemaLoader {
+    fn connector(&self) -> &'static str {
+        "mysql"
+    }
+
+    async fn load(
+        &self,
+        table: &super::MyPlannedTable,
+    ) -> Result<Arc<super::mysql_schema_loader::LoadedSchema>> {
+        Ok(self.load_schema(&table.qualifier, &table.table).await?)
+    }
+
+    fn live_fetches(&self) -> u64 {
+        self.live_fetch_count()
+    }
 }
 
 /// What one generation's copy needs (`docs/design/snapshot-durable-queue.md`,
@@ -413,7 +460,8 @@ pub(crate) struct MyCopyCtx<'a> {
     pub pipeline: &'a str,
     pub tenant: &'a str,
     pub cfg: &'a SnapshotCfg,
-    pub schema_loader: &'a MySqlSchemaLoader,
+    /// Each table's schema version, and the check after its copy.
+    pub schemas: Arc<dyn CopySchemas>,
     pub cancel: CancellationToken,
     pub plan: PlanPages,
     /// The workers' consistent-snapshot connections, all opened after the
@@ -437,7 +485,7 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
     let plan = Arc::new(tokio::sync::Mutex::new(ctx.plan));
     let stop = ctx.cancel.child_token();
     let _stop = scopeguard::guard(stop.clone(), |s| s.cancel());
-    let fetches_before = ctx.schema_loader.live_fetch_count();
+    let fetches_before = ctx.schemas.live_fetches();
     let mut running = tokio::task::JoinSet::new();
     for conn in ctx.workers {
         let (plan, stop) = (Arc::clone(&plan), stop.clone());
@@ -453,10 +501,11 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
             identity: Vec::new(),
             loaded: None,
             type_mapping: ctx.type_mapping,
+            connector: ctx.schemas.connector(),
         };
-        let (cfg, schema_loader, publisher, source_id) = (
+        let (cfg, schemas, publisher, source_id) = (
             ctx.cfg.clone(),
-            ctx.schema_loader.clone(),
+            Arc::clone(&ctx.schemas),
             Arc::clone(&ctx.publisher),
             ctx.source_id.to_string(),
         );
@@ -503,11 +552,18 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
                     cfg: cfg.clone(),
                     cursor_kind: planned.cursor_kind,
                     publisher: Arc::clone(&publisher),
-                    schema_loader: schema_loader.clone(),
+                    schemas: Arc::clone(&schemas),
+                    planned: planned.clone(),
                     cancel: stop.clone(),
                     op: Default::default(),
                 };
-                match worker.run().await {
+                let copied = match worker.run().await {
+                    Ok((rows, back)) => {
+                        schemas.copied(&planned).await.map(|()| (rows, back))
+                    }
+                    Err(e) => Err(e),
+                };
+                match copied {
                     Ok((rows, back)) => {
                         conn = back;
                         publisher.finish(&planned.plan_key).await;
@@ -540,7 +596,7 @@ pub(crate) async fn copy_generation(ctx: MyCopyCtx<'_>) -> Result<()> {
         }
     }
     crate::snapshot_probe::record_worker_live_fetches(
-        ctx.schema_loader.live_fetch_count() - fetches_before,
+        ctx.schemas.live_fetches() - fetches_before,
     );
     match first {
         Some(e) => Err(e),
@@ -706,8 +762,8 @@ impl std::ops::DerefMut for CopyConn {
 
 /// Anchor attempts refused by a plan-moving statement are retried at least
 /// this many times, and for at least [`ANCHOR_REFUSED_FOR`].
-const ANCHOR_ATTEMPTS: u32 = 3;
-const ANCHOR_REFUSED_FOR: Duration = Duration::from_secs(30);
+pub(crate) const ANCHOR_ATTEMPTS: u32 = 3;
+pub(crate) const ANCHOR_REFUSED_FOR: Duration = Duration::from_secs(30);
 
 /// Test-only: the attempts the last anchor took.
 #[cfg(test)]
@@ -964,18 +1020,27 @@ pub(crate) fn moves_plan(
     allow: &common::AllowList,
     lctn: u8,
 ) -> Option<String> {
+    effect_moves_plan(&st.effect, allow, lctn)
+}
+
+/// [`moves_plan`] of a statement's effect.
+pub(crate) fn effect_moves_plan(
+    effect: &super::mysql_ddl_attribution::DdlEffect,
+    allow: &common::AllowList,
+    lctn: u8,
+) -> Option<String> {
     use super::mysql_ddl_attribution::{BarrierScopeOf, DdlEffect};
     let matches = |db: &str, table: &str| {
         allow.matches(db, table)
             || (lctn != 0
                 && allow.matches(&db.to_lowercase(), &table.to_lowercase()))
     };
-    match &st.effect {
+    match effect {
         DdlEffect::None | DdlEffect::SameShape(_) => None,
         DdlEffect::Barrier(BarrierScopeOf::Lineage) => {
             Some("a statement no table can be attributed to".into())
         }
-        _ if lctn == 2 => Some(format!("{:?}", st.effect)),
+        _ if lctn == 2 => Some(format!("{effect:?}")),
         DdlEffect::Barrier(BarrierScopeOf::Database(d)) => (allow
             .may_match_qualifier(d)
             || (lctn != 0 && allow.may_match_qualifier(&d.to_lowercase())))
@@ -1001,7 +1066,9 @@ struct TableWorker {
     /// Cursor kind for this table (signed or unsigned PK, or a full scan).
     cursor_kind: CursorKind,
     publisher: Arc<GenerationPublisher>,
-    schema_loader: MySqlSchemaLoader,
+    schemas: Arc<dyn CopySchemas>,
+    /// The table, as planned.
+    planned: super::MyPlannedTable,
     cancel: CancellationToken,
     /// The table's trace (set in `run`).
     op: LongOp,
@@ -1030,6 +1097,8 @@ pub(crate) struct RowShape {
     /// Its registered version (fingerprint, registry sequence), stamped on
     /// every snapshot event.
     pub(crate) version: Option<(String, u64)>,
+    /// The connector name on every event (`mysql`, `mariadb`).
+    pub(crate) connector: &'static str,
 }
 
 impl TableWorker {
@@ -1040,7 +1109,7 @@ impl TableWorker {
     async fn run(mut self) -> Result<(u64, mysql_async::Conn)> {
         self.op = crate::op_traces::snapshot_table(
             &self.shape.pipeline,
-            "mysql",
+            self.shape.connector,
             &fqn(&self.shape.db, &self.shape.table),
             crate::op_traces::POINT_IN_TIME,
         );
@@ -1059,8 +1128,8 @@ impl TableWorker {
         let t0 = Instant::now();
 
         let loaded = self
-            .schema_loader
-            .load_schema(&self.shape.db, &self.shape.table)
+            .schemas
+            .load(&self.planned)
             .await
             .with_context(|| format!("load schema for {table_fqn}"))?;
         // Retain the schema version: its decoder reads the rows, and its
@@ -1318,7 +1387,7 @@ impl RowShape {
             SourceInfo {
                 version: concat!("deltaforge-", env!("CARGO_PKG_VERSION"))
                     .to_string(),
-                connector: "mysql".to_string(),
+                connector: self.connector.to_string(),
                 name: self.pipeline.clone(),
                 ts_ms: now,
                 db: self.db.clone(),

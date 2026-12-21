@@ -34,6 +34,8 @@ pub enum PersistedLineage {
     MysqlGtid { source_uuid: [u8; 16] },
     /// MySQL non-GTID fallback — server id + the binlog file at creation time.
     MysqlServer { server_id: u32, file: String },
+    /// MariaDB topology: the id the source minted at its first start.
+    Mariadb { topology: [u8; 16] },
 }
 
 impl PersistedLineage {
@@ -56,6 +58,9 @@ impl PersistedLineage {
                     file,
                 }
             }
+            PersistedLineage::Mariadb { topology } => SourceLineage::Mariadb {
+                topology: *topology,
+            },
         }
     }
 
@@ -81,6 +86,7 @@ impl PersistedLineage {
                 MysqlServer { server_id: a, .. },
                 MysqlServer { server_id: b, .. },
             ) => a == b,
+            (Mariadb { topology: a }, Mariadb { topology: b }) => a == b,
             _ => false,
         }
     }

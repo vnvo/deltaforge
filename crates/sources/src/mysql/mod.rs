@@ -511,7 +511,8 @@ fn my_anchor_of(
             snapshot_completed: None,
             snapshot_chain: None,
         }),
-        crate::snapshot_queue::EngineAnchor::Postgres { .. } => None,
+        crate::snapshot_queue::EngineAnchor::Postgres { .. }
+        | crate::snapshot_queue::EngineAnchor::Mariadb { .. } => None,
     }
 }
 
@@ -1305,7 +1306,7 @@ impl MySqlSource {
                 pipeline: &self.pipeline,
                 tenant: &self.tenant,
                 cfg,
-                schema_loader: loader,
+                schemas: Arc::new(loader.clone()),
                 cancel: gen_cancel.clone(),
                 plan: mysql_snapshot::PlanPages::new(
                     queue.clone(),

@@ -238,6 +238,7 @@ fn planned(key: &str, item: &PlanItem) -> Result<super::PgPlannedTable> {
         identity,
         cursor_kind: item.cursor_kind,
         signature: item.signature.clone(),
+        schema_version: item.schema_version,
         plan_key: key.to_string(),
         carried: item.carried,
     })

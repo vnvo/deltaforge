@@ -503,6 +503,7 @@ impl Reader {
                 )),
                 loaded: Some(loaded),
                 type_mapping: self.type_mapping,
+                connector: "mysql",
             },
             keys,
         };
