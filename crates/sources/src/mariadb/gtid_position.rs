@@ -49,6 +49,13 @@ impl MariadbGtidPosition {
         self.0.values().copied()
     }
 
+    /// Whether the transaction `gtid` is in this position's history.
+    pub fn holds(&self, gtid: &MariadbGtid) -> bool {
+        self.0
+            .get(&gtid.domain_id)
+            .is_some_and(|last| last.sequence >= gtid.sequence)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

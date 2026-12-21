@@ -37,6 +37,11 @@ struct Wire {
     snapshot_completed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_chain: Option<String>,
+    /// A running online generation's progress mark: the generation layer
+    /// reads it ([`crate::snapshot_position::classify`]); as a stream
+    /// position the checkpoint is the same without it.
+    #[serde(default, rename = "snapshot_progress", skip_serializing)]
+    _snapshot_progress: Option<serde::de::IgnoredAny>,
 }
 
 impl From<MariadbCheckpoint> for Wire {
@@ -47,6 +52,7 @@ impl From<MariadbCheckpoint> for Wire {
             gtid: c.position.to_string(),
             snapshot_completed: c.snapshot_completed,
             snapshot_chain: c.snapshot_chain,
+            _snapshot_progress: None,
         }
     }
 }

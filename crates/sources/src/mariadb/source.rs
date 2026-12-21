@@ -38,8 +38,9 @@ use tracing::{info, warn};
 
 use super::checkpoint::{MariadbCheckpoint, compare_checkpoints};
 use super::ddl_reader::{DdlReader, ReaderTarget};
-use super::generation::{Start, completed_start};
+use super::generation::{OnlinePrep, Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
+use super::online;
 use super::prover::{Proof, ProofLimits, prove};
 use crate::mysql::LoadedSchema;
 use crate::mysql::mysql_ddl_attribution::{
@@ -120,6 +121,10 @@ struct Run<'a> {
     server_version: Option<u32>,
     reader: Arc<DdlReader>,
     catalog: Conn,
+    /// The running online copy, if any.
+    chunked: Option<Box<online::ChunkDriver>>,
+    /// The progress members every checkpoint carries while it runs.
+    progress: Arc<str>,
 }
 
 impl MariadbSource {
@@ -276,6 +281,7 @@ impl MariadbSource {
             .decide_snapshot(&chkpt, PersistedLineage::Mariadb { topology })
             .await?;
         let mut generation_run = None;
+        let mut online_prep: Option<OnlinePrep> = None;
         let (position, origin) = match start {
             Start::Stream { completed_anchor } => {
                 match (stream_resume, completed_anchor, &stored) {
@@ -306,16 +312,42 @@ impl MariadbSource {
                     }
                 }
             }
-            Start::Generation { version, control } => {
+            Start::Resume { version, control } => {
+                let prep = self
+                    .resume_online_generation(
+                        version,
+                        *control,
+                        inputs.as_ref().expect("a generation has its inputs"),
+                        &lineage,
+                        lower_case_table_names,
+                        &cancel,
+                    )
+                    .await?;
+                let start = prep.start.position.clone();
+                online_prep = Some(prep);
+                (start, CaptureOrigin::Snapshot)
+            }
+            Start::Generation { version, control }
                 if self.snapshot_cfg.strategy
-                    == deltaforge_config::SnapshotStrategy::Online
-                {
-                    return Err(incompatible(format!(
-                        "source {}: online snapshots of MariaDB are not \
-                         supported yet; use snapshot.strategy: point_in_time",
-                        self.id
-                    )));
-                }
+                    == deltaforge_config::SnapshotStrategy::Online =>
+            {
+                info!(source_id = %self.id, generation = control.generation, "starting the online snapshot generation");
+                let prep = self
+                    .start_online_generation(
+                        version,
+                        *control,
+                        inputs.as_ref().expect("a generation has its inputs"),
+                        &lineage,
+                        lower_case_table_names,
+                        &tx,
+                        &cancel,
+                    )
+                    .await?;
+                let start = prep.start.position.clone();
+                online_prep = Some(prep);
+                (start, CaptureOrigin::Snapshot)
+            }
+            Start::Generation { version, control } => {
                 info!(source_id = %self.id, generation = control.generation, "starting the snapshot generation");
                 let ran = self
                     .run_generation(
@@ -346,9 +378,10 @@ impl MariadbSource {
         check_position(&mut catalog, &position).await?;
 
         let dump = self.dsn.clone();
-        let reader = match &generation_run {
-            Some(ran) => Arc::clone(&ran.reader),
-            None => Arc::new(DdlReader::spawn(
+        let reader = match (&generation_run, &online_prep) {
+            (Some(ran), _) => Arc::clone(&ran.reader),
+            (None, Some(prep)) => Arc::clone(&prep.reader),
+            (None, None) => Arc::new(DdlReader::spawn(
                 ReaderTarget {
                     url: dump.clone(),
                     server_id: self.server_id + 1,
@@ -376,8 +409,63 @@ impl MariadbSource {
                 (boundary.clone(), capture_start.clone()),
             );
         }
+        // An online copy starts once its stream is open; its capture
+        // boundary is published when it completes.
+        let mut chunk_rx = None;
+        let mut chunked = None;
+        let online = online_prep.is_some();
+        if let Some(prep) = online_prep.take() {
+            let watch = (
+                inputs.clone().expect("a generation has its inputs"),
+                self.incidents(),
+                Arc::clone(&self.snapshot_cohort),
+                cancel.clone(),
+                (boundary.clone(), capture_start.clone()),
+            );
+            let (driver, rx) =
+                online::ChunkDriver::start(online::ChunkedStart {
+                    owner: online::Owner::Generation {
+                        queue: self.queue(),
+                        chain: prep.control.snapshot_chain.clone(),
+                        generation: prep.control.generation,
+                        anchor: prep.anchor,
+                        on_terminal: Box::new(move || {
+                            crate::snapshot_driver::spawn_completion_watch(
+                                watch.0, watch.1, watch.2, watch.3, watch.4,
+                            )
+                        }),
+                    },
+                    run: prep.run,
+                    lineage: prep.control.lineage.clone(),
+                    cursor: prep.cursor,
+                    seq: prep.seq,
+                    hold: prep.hold,
+                    chunk_size: self.snapshot_cfg.chunk_size,
+                    max_window_keys: self.snapshot_cfg.max_window_keys,
+                    page_size: self.snapshot_cfg.discovery_page_size,
+                    lanes: self.snapshot_cfg.max_parallel_tables,
+                    reader: online::Reader {
+                        opts: self.connect_opts()?,
+                        source_id: self.id.clone(),
+                        pipeline: self.pipeline.clone(),
+                        tenant: self.tenant.clone(),
+                        generation: prep.control.generation,
+                        lineage: prep.control.lineage.clone(),
+                        type_mapping: self.type_mapping,
+                        registry: Arc::clone(&self.registry),
+                        scope: self.registry_scope.clone(),
+                        ddl: Arc::clone(&reader),
+                        limits: self.limits,
+                        visible_wait: self.limits.reader_wait,
+                    },
+                    permits: prep.permits,
+                })
+                .map_err(SourceError::Other)?;
+            chunked = Some(Box::new(driver));
+            chunk_rx = Some(rx);
+        }
         ready.mark();
-        if generation_run.is_none() {
+        if generation_run.is_none() && !online {
             boundary.publish(capture_start);
         }
 
@@ -395,7 +483,12 @@ impl MariadbSource {
             server_version: None,
             reader,
             catalog,
+            progress: chunked
+                .as_ref()
+                .map_or_else(|| Arc::from(""), |d| d.members()),
+            chunked,
         };
+        run.step().await?;
         let mut reconnects = 0u32;
         loop {
             while paused.load(Ordering::SeqCst) && !cancel.is_cancelled() {
@@ -410,6 +503,13 @@ impl MariadbSource {
             }
             let read = tokio::select! {
                 r = stream.read() => r,
+                Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => {
+                    run.on_result(r).await?;
+                    if run.chunked.is_none() {
+                        chunk_rx = None;
+                    }
+                    continue;
+                }
                 _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
             };
             match read {
@@ -417,6 +517,10 @@ impl MariadbSource {
                     run.event(&header, data).await?;
                     if run.group.is_none() {
                         reconnects = 0;
+                        run.step().await?;
+                        if run.chunked.is_none() {
+                            chunk_rx = None;
+                        }
                     }
                 }
                 Err(e) => {
@@ -506,11 +610,45 @@ fn ts_ms(header: &EventHeader) -> i64 {
 }
 
 impl Run<'_> {
+    /// The checkpoint after the last whole transaction (with a running
+    /// online copy's progress).
     fn checkpoint(&self) -> CheckpointMeta {
-        CheckpointMeta::from_vec(
-            MariadbCheckpoint::new(self.lineage.clone(), self.position.clone())
-                .to_bytes(),
+        self.checkpoint_at(&self.position)
+    }
+
+    fn checkpoint_at(&self, pos: &MariadbGtidPosition) -> CheckpointMeta {
+        crate::mysql::mysql_helpers::with_members(
+            CheckpointMeta::from_vec(
+                MariadbCheckpoint::new(self.lineage.clone(), pos.clone())
+                    .to_bytes(),
+            ),
+            &self.progress,
         )
+    }
+
+    /// A reader result, then a step of the online copy.
+    async fn on_result(
+        &mut self,
+        result: online::ChunkResult,
+    ) -> SourceResult<()> {
+        if let Some(d) = self.chunked.as_mut() {
+            crate::online_snapshot::accept(d, &self.src.id, result)?;
+        }
+        self.step().await
+    }
+
+    /// Drive the online copy ([`crate::online_snapshot::drive`]).
+    async fn step(&mut self) -> SourceResult<()> {
+        let Some(mut d) = self.chunked.take() else {
+            return Ok(());
+        };
+        let r = crate::online_snapshot::drive(&mut d, self).await;
+        if d.is_done() {
+            self.progress = Arc::from("");
+        } else {
+            self.chunked = Some(d);
+        }
+        r
     }
 
     /// A clean stop. A store that does not keep per-sink checkpoints gets
@@ -544,6 +682,10 @@ impl Run<'_> {
                 .await;
         }
         self.table_maps.clear();
+        // Every open chunk is read again.
+        if let Some(d) = self.chunked.as_mut() {
+            d.discard();
+        }
     }
 
     async fn event(
@@ -621,9 +763,19 @@ impl Run<'_> {
                 let ends = group.standalone
                     || upper == "COMMIT"
                     || upper == "ROLLBACK";
+                let tx = group.gtid;
                 let effect =
                     classify(&q.query, Some(&q.schema), self.server_version);
                 self.invalidate(&effect);
+                if let Some(d) = self.chunked.as_mut() {
+                    crate::mysql::mysql_online::note_statement_in(
+                        d.windows(),
+                        &effect,
+                        self.lower_case_table_names,
+                        Some(tx),
+                        &self.src.id,
+                    );
+                }
                 if ends {
                     self.commit().await?;
                 }
@@ -670,8 +822,11 @@ impl Run<'_> {
         self.position
             .apply(group.gtid)
             .map_err(|e| SourceError::Lineage { details: e.into() })?;
-        // Verdicts are asked for rows at this position or later.
-        self.reader.trim(&self.position);
+        // Verdicts are asked for rows at this position or later; a running
+        // online copy proves its chunks from earlier positions.
+        if self.chunked.is_none() {
+            self.reader.trim(&self.position);
+        }
         let boundary = SourceBoundary::checkpoint_only(self.checkpoint());
         self.send(SourceItem::TxCommit {
             tx_id: group.gtid.to_string(),
@@ -732,7 +887,13 @@ impl Run<'_> {
                 &scope.key(db, table),
                 &fingerprint,
                 &json,
-                Some(self.checkpoint().as_bytes()),
+                Some(
+                    &MariadbCheckpoint::new(
+                        self.lineage.clone(),
+                        self.position.clone(),
+                    )
+                    .to_bytes(),
+                ),
             )
             .await
             .map_err(SourceError::Other)?;
@@ -782,6 +943,7 @@ impl Run<'_> {
         let event_len = header.event_length as usize;
         let n = images.rows().max(1);
         let group = self.group.as_mut().expect("checked above");
+        let transaction_gtid = group.gtid;
         let transaction = Transaction {
             id: group.gtid.to_string(),
             total_order: None,
@@ -834,6 +996,18 @@ impl Run<'_> {
             ev.schema_sequence = Some(loaded.sequence);
             shells.push(ev);
         }
+        if let Some(window) = self
+            .chunked
+            .as_mut()
+            .and_then(|d| d.window_on(&tm.database_name, &tm.table_name))
+        {
+            crate::mysql::mysql_online::note_images(
+                window,
+                Some(transaction_gtid),
+                &loaded.decoder,
+                &images,
+            );
+        }
         let job = RowsJob {
             decoder: Arc::clone(&loaded.decoder),
             source_id: self.src.id.clone(),
@@ -845,6 +1019,66 @@ impl Run<'_> {
             self.send(SourceItem::event(ev)).await?;
         }
         Ok(())
+    }
+}
+
+impl crate::online_snapshot::Stream<online::Mdb> for Run<'_> {
+    fn source_id(&self) -> &str {
+        &self.src.id
+    }
+
+    fn pipeline(&self) -> &str {
+        &self.src.pipeline
+    }
+
+    fn at_tx_boundary(&self) -> bool {
+        self.group.is_none()
+    }
+
+    fn position(&self) -> MariadbGtidPosition {
+        self.position.clone()
+    }
+
+    fn seen(&self) -> MariadbGtidPosition {
+        let mut seen = self.position.clone();
+        if let Some(g) = &self.group {
+            // The open transaction was received too (in strict mode its
+            // GTID follows the position).
+            let _ = seen.apply(g.gtid);
+        }
+        seen
+    }
+
+    fn received(&mut self, _pos: &MariadbGtidPosition) {
+        // The stream's position is what it handed over: nothing to move.
+    }
+
+    fn set_progress(&mut self, members: Option<Arc<str>>) {
+        self.progress = members.unwrap_or_else(|| Arc::from(""));
+    }
+
+    fn checkpoint_at(&self, pos: &MariadbGtidPosition) -> CheckpointMeta {
+        Run::checkpoint_at(self, pos)
+    }
+
+    fn completing(
+        &self,
+        pos: &MariadbGtidPosition,
+        generation: u64,
+        chain: &str,
+    ) -> CheckpointMeta {
+        CheckpointMeta::from_vec(
+            MariadbCheckpoint {
+                snapshot_completed: Some(generation),
+                snapshot_chain: Some(chain.to_string()),
+                ..MariadbCheckpoint::new(self.lineage.clone(), pos.clone())
+            }
+            .to_bytes(),
+        )
+    }
+
+    async fn send(&mut self, item: SourceItem) -> Result<(), ()> {
+        self.tx.send(item).await.map_err(|_| ())
     }
 }
 

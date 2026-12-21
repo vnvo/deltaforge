@@ -3,7 +3,9 @@
 //! after it lose no row under concurrent writes; a completed snapshot is
 //! not taken again; a DDL of a planned table during the copy loses the
 //! generation, and the next start replaces it; a resnapshot streams from
-//! the sinks' position, and is blocked when the server purged it.
+//! the sinks' position, and is blocked when the server purged it. The
+//! online copy loses no row and keeps no old value under writes, reads an
+//! instant ALTER in its new shape and resumes where its sinks are.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -11,9 +13,7 @@ use std::time::Duration;
 
 use checkpoints::{CheckpointStore, MemCheckpointStore};
 use deltaforge_config::{SnapshotCfg, SnapshotMode, SnapshotStrategy};
-use deltaforge_core::{
-    Event, Op, Source, SourceError, SourceHandle, SourceItem,
-};
+use deltaforge_core::{Event, Op, Source, SourceHandle, SourceItem};
 use gate_ownership::GateOwned;
 use mysql_async::prelude::Queryable;
 use sources::mariadb::source::MariadbSource;
@@ -215,10 +215,13 @@ async fn collect_until(
     events
 }
 
+/// Whether the last event is of `table`'s key `id` ([`collect_until`] asks
+/// after each event, so this is whether any is; the last alone keeps the
+/// check cheap on long runs).
 fn has(table: &'static str, id: i64) -> impl Fn(&[Event]) -> bool {
     move |e| {
-        e.iter()
-            .any(|x| x.source.table == table && row_id(x) == Some(id))
+        e.last()
+            .is_some_and(|x| x.source.table == table && row_id(x) == Some(id))
     }
 }
 
@@ -546,31 +549,265 @@ async fn a_plan_moving_statement_refuses_the_anchor_attempt() {
     assert_eq!(attempts, Some(2), "two refused attempts, then the anchor");
 }
 
-/// Online snapshots of MariaDB are not supported yet: refused before any
-/// row.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+fn online() -> SnapshotCfg {
+    SnapshotCfg {
+        mode: SnapshotMode::Initial,
+        strategy: SnapshotStrategy::Online,
+        chunk_size: 20,
+        max_parallel_tables: 2,
+        ..Default::default()
+    }
+}
+
+/// Keep reading the items (a source blocks on a full channel) until the
+/// generation completes, then a little more.
+async fn until_completed(
+    f: &Fixture,
+    rx: &mut Receiver<SourceItem>,
+    events: &mut Vec<Event>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        events.extend(
+            collect_until(rx, Duration::from_millis(200), |_| false).await,
+        );
+        if f.state().await.is_some_and(|(s, _)| s == "completed") {
+            events.extend(
+                collect_until(rx, Duration::from_secs(1), |_| false).await,
+            );
+            return;
+        }
+        if Instant::now() >= deadline {
+            let sink = f
+                .ckpt
+                .get_raw(&format!("maria::sink::{}", test_common::TEST_SINK))
+                .await
+                .unwrap()
+                .map(|b| String::from_utf8_lossy(&b).into_owned());
+            panic!("state {:?}; the sink holds {sink:?}", f.state().await);
+        }
+    }
+}
+
+fn text(e: &Event, col: &str) -> Option<String> {
+    e.after
+        .as_ref()
+        .map(test_common::row_view)
+        .and_then(|v| v.get(col).cloned())
+        .and_then(|v| v.as_str().map(str::to_string))
+}
+
+/// Apply `events` in order: per key of `table`, the `s` value a sink holds.
+fn apply_values(
+    held: &mut BTreeMap<i64, Option<String>>,
+    events: &[Event],
+    table: &str,
+) {
+    for e in events.iter().filter(|e| e.source.table == table) {
+        let Some(id) = row_id(e) else { continue };
+        match e.op {
+            Op::Delete => {
+                held.remove(&id);
+            }
+            _ => {
+                held.insert(id, text(e, "s"));
+            }
+        }
+    }
+}
+
+async fn values(s: &Server, table: &str) -> BTreeMap<i64, Option<String>> {
+    let mut c = s.conn().await;
+    let rows: Vec<(i64, Option<String>)> = c
+        .query(format!("SELECT id, s FROM db.{table}"))
+        .await
+        .unwrap();
+    rows.into_iter().collect()
+}
+
+/// An online copy runs while the stream does: under concurrent inserts,
+/// updates and deletes of the table being copied, the sink ends with
+/// exactly the source's rows and values (a chunk row older than an event
+/// already sent would leave an old value). The generation completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn an_online_snapshot_is_refused() {
+async fn an_online_copy_loses_no_row_and_keeps_no_old_value_under_writes() {
     let s = Server::start().await;
-    s.table("t", 3).await;
+    s.table("t", 2_000).await;
+    s.table("u", 300).await;
+    let f = Fixture::new(&["t", "u"]);
+    let cfg = SnapshotCfg {
+        chunk_size: 10,
+        ..online()
+    };
+    let (handle, mut rx) = f.start(&s, cfg, 64).await;
+    // The writes start with the copy.
+    let mut events = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        !reads(e, "t").is_empty()
+    })
+    .await;
+    let mut writer = s.conn().await;
+    // Each update gives a tenth of the keys a higher version (`v<i>`).
+    let writes = tokio::spawn(async move {
+        for i in 1..300i64 {
+            writer
+                .query_drop(format!(
+                    "UPDATE db.t SET s = 'v{i}' WHERE id % 10 = {}",
+                    i % 10
+                ))
+                .await
+                .unwrap();
+            writer
+                .query_drop(format!(
+                    "INSERT INTO db.t VALUES ({}, 'n')",
+                    5_000 + i
+                ))
+                .await
+                .unwrap();
+            if i % 20 == 0 {
+                writer
+                    .query_drop(format!(
+                        "DELETE FROM db.t WHERE id = {}",
+                        (i * 53) % 2_000 + 1
+                    ))
+                    .await
+                    .unwrap();
+            }
+        }
+        writer
+            .query_drop("INSERT INTO db.t VALUES (9999, 'end')")
+            .await
+            .unwrap();
+    });
+    events.extend(
+        collect_until(&mut rx, Duration::from_secs(180), has("t", 9999)).await,
+    );
+    writes.await.unwrap();
+    until_completed(&f, &mut rx, &mut events).await;
+
+    // No key goes back: a snapshot row is never older than an event the
+    // sink already holds for its key, nor after the key's delete.
+    let version = |e: &Event| {
+        text(e, "s")
+            .and_then(|v| v.strip_prefix('v').and_then(|n| n.parse().ok()))
+            .unwrap_or(0i64)
+    };
+    let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut deleted = BTreeSet::new();
+    for e in events.iter().filter(|e| e.source.table == "t") {
+        let Some(id) = row_id(e) else { continue };
+        match e.op {
+            Op::Delete => {
+                deleted.insert(id);
+            }
+            Op::Read => {
+                assert!(
+                    !deleted.contains(&id),
+                    "key {id} read after its delete"
+                );
+                let v = version(e);
+                let last = seen.entry(id).or_default();
+                assert!(v >= *last, "key {id} went back from v{last} to v{v}");
+                *last = v;
+            }
+            _ => {
+                let last = seen.entry(id).or_default();
+                *last = (*last).max(version(e));
+            }
+        }
+    }
+    let mut held = BTreeMap::new();
+    apply_values(&mut held, &events, "t");
+    assert_eq!(held, values(&s, "t").await, "the sink holds t as it is");
+    let mut held_u = BTreeMap::new();
+    apply_values(&mut held_u, &events, "u");
+    assert_eq!(held_u, values(&s, "u").await);
+    assert!(reads(&events, "t").len() >= 1_500);
+    for e in events.iter().filter(|e| e.op == Op::Read) {
+        assert_eq!(e.source.connector, "mariadb");
+        assert_eq!(e.source.snapshot.as_deref(), Some("true"));
+    }
+    stop(handle).await;
+}
+
+/// An `ALTER ... ALGORITHM=INSTANT` of the table during its online copy:
+/// the chunks after it are proven in the new shape (registered, read
+/// again), and no row is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn an_instant_alter_during_the_online_copy_is_read_in_its_new_shape() {
+    let s = Server::start().await;
+    s.table("t", 4_000).await;
     let f = Fixture::new(&["t"]);
     let cfg = SnapshotCfg {
-        strategy: SnapshotStrategy::Online,
-        ..point_in_time(SnapshotMode::Initial)
+        chunk_size: 10,
+        ..online()
     };
-    let (handle, rx) = f.start(&s, cfg, 64).await;
-    let ended = timeout(Duration::from_secs(60), handle.join)
-        .await
-        .expect("the source stops")
-        .expect("the task ends");
+    let (handle, mut rx) = f.start(&s, cfg, 64).await;
+    let mut events = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        !reads(e, "t").is_empty()
+    })
+    .await;
+    s.run(&[
+        "ALTER TABLE db.t ADD COLUMN c INT NOT NULL DEFAULT 7, ALGORITHM=INSTANT",
+        "INSERT INTO db.t VALUES (9999, 'end', 8)",
+    ])
+    .await;
+    until_completed(&f, &mut rx, &mut events).await;
+    let mut held = BTreeMap::new();
+    apply(&mut held, &events);
+    assert_eq!(held["t"], s.ids("t").await, "no lost or extra row");
+    let reshaped = reads(&events, "t")
+        .into_iter()
+        .filter(|e| {
+            e.after
+                .as_ref()
+                .map(test_common::row_view)
+                .and_then(|v| v.get("c").cloned())
+                .and_then(|v| v.as_i64())
+                == Some(7)
+        })
+        .count();
+    assert!(reshaped > 0, "chunks after the ALTER carry its column");
+    stop(handle).await;
+}
+
+/// An online copy stopped half way resumes where its sinks are: the same
+/// generation, the copy at their cursor (not from the start), and the
+/// sink ends with exactly the source's rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn an_interrupted_online_copy_resumes_where_its_sinks_are() {
+    let s = Server::start().await;
+    s.table("t", 3_000).await;
+    let f = Fixture::new(&["t"]);
+    let (handle, mut rx) = f.start(&s, online(), 64).await;
+    let first = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        reads(e, "t").len() >= 400
+    })
+    .await;
+    stop(handle).await;
     drop(rx);
-    match ended {
-        Err(SourceError::Incompatible { details }) => {
-            assert!(
-                details.contains("online snapshots of MariaDB"),
-                "{details}"
-            );
-        }
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    let generation = f.state().await.map(|(_, g)| g);
+    s.run(&[
+        "DELETE FROM db.t WHERE id = 1",
+        "UPDATE db.t SET s = 'late' WHERE id = 2999",
+        "INSERT INTO db.t VALUES (9999, 'end')",
+    ])
+    .await;
+
+    let (handle, mut rx) = f.start(&s, online(), 64).await;
+    let mut second = Vec::new();
+    until_completed(&f, &mut rx, &mut second).await;
+    assert_eq!(f.state().await.map(|(_, g)| g), generation);
+    let again = reads(&second, "t").len();
+    assert!(
+        again < 3_000 - 300,
+        "the copy resumed at the sinks' cursor ({again} rows read again)"
+    );
+    let mut held = BTreeMap::new();
+    apply_values(&mut held, &first, "t");
+    apply_values(&mut held, &second, "t");
+    assert_eq!(held, values(&s, "t").await, "the sink holds t as it is");
+    stop(handle).await;
 }
