@@ -46,9 +46,34 @@ pub(super) async fn on_rows(
             return;
         }
     };
-    let mut columns: Vec<&super::MySqlColumn> =
-        loaded.schema.columns.iter().collect();
+    for (id, kind, data) in
+        signal_rows(&ctx.source_id, &loaded.schema.columns, included, rows)
+    {
+        crate::snapshot_jobs::on_signal(
+            &signals.jobs,
+            &ctx.source_id,
+            JobOrigin::SignalTable,
+            id,
+            &kind,
+            data,
+        )
+        .await;
+    }
+}
+
+/// The signals of inserted signal-table rows (`included`, `rows` of an
+/// insert image; `columns` the table's): each row's text `id` and `kind`
+/// and its `data` (JSON; null when absent). Rows without them are skipped
+/// with a warning.
+pub(crate) fn signal_rows(
+    source_id: &str,
+    columns: &[super::MySqlColumn],
+    included: &[bool],
+    rows: &[Vec<ColumnValue>],
+) -> Vec<(String, String, serde_json::Value)> {
+    let mut columns: Vec<&super::MySqlColumn> = columns.iter().collect();
     columns.sort_by_key(|c| c.ordinal_position);
+    let mut out = Vec::new();
     for row in rows {
         // The row's values are its included columns, in column order.
         let mut values = row.iter();
@@ -69,29 +94,22 @@ pub(super) async fn on_rows(
                 .and_then(|(_, v)| value_text(v))
         };
         let (Some(id), Some(kind)) = (text("id"), text("kind")) else {
-            warn!(source_id = %ctx.source_id, "signal row without text id and kind; ignored");
+            warn!(source_id = %source_id, "signal row without text id and kind; ignored");
             continue;
         };
         let data = match text("data") {
             Some(d) => match serde_json::from_str(&d) {
                 Ok(v) => v,
                 Err(e) => {
-                    warn!(source_id = %ctx.source_id, id = %id, error = %e, "signal data is not JSON; ignored");
+                    warn!(source_id = %source_id, id = %id, error = %e, "signal data is not JSON; ignored");
                     continue;
                 }
             },
             None => serde_json::Value::Null,
         };
-        crate::snapshot_jobs::on_signal(
-            &signals.jobs,
-            &ctx.source_id,
-            JobOrigin::SignalTable,
-            id,
-            &kind,
-            data,
-        )
-        .await;
+        out.push((id, kind, data));
     }
+    out
 }
 
 /// A text, binary or JSON value as text.

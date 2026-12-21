@@ -52,7 +52,7 @@ mod mysql_proven_index;
 mod mysql_read_ahead;
 mod mysql_selection;
 mod mysql_session;
-mod mysql_signal;
+pub(crate) mod mysql_signal;
 mod mysql_signature;
 pub(crate) mod mysql_tls;
 
