@@ -35,7 +35,8 @@ fn mysql_position_schema() -> serde_json::Value {
         "namespace": "deltaforge.cdc.mysql",
         "doc": "MySQL binlog position.",
         "fields": [
-            {"name": "server_id", "type": ["null", "int"], "default": null},
+            // A MySQL server_id is unsigned 32-bit: wider than an Avro int.
+            {"name": "server_id", "type": ["null", "long"], "default": null},
             {"name": "file", "type": ["null", "string"], "default": null},
             {"name": "pos", "type": ["null", "long"], "default": null},
             {"name": "gtid", "type": ["null", "string"], "default": null},
@@ -94,6 +95,32 @@ fn position_schema_for(connector: &str) -> serde_json::Value {
                 ]
             })
         }
+    }
+}
+
+/// The `source.position` value of an event of `connector`: the fields of
+/// [`position_schema_for`] by their schema names, from the event's source
+/// position. The JSON rendering flattens the position into `source` (and
+/// names PostgreSQL's transaction id `txId`); the Avro `Source` record holds
+/// it as its own record.
+pub(crate) fn position_value(
+    connector: &str,
+    p: &crate::SourcePosition,
+) -> serde_json::Value {
+    match connector {
+        "mysql" | "mariadb" => json!({
+            "server_id": p.server_id,
+            "file": p.file,
+            "pos": p.pos,
+            "gtid": p.gtid,
+            "row": p.row,
+        }),
+        "postgresql" | "postgres" => json!({
+            "lsn": p.lsn,
+            "tx_id": p.tx_id,
+            "xmin": p.xmin,
+        }),
+        _ => json!({ "sequence": p.sequence }),
     }
 }
 
