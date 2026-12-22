@@ -107,6 +107,34 @@ source:
 - `db.%` or `db.*` - all tables in database
 - `table` (no qualifier) - that table in every database/schema
 
+### <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/mariadb/mariadb-original.svg" width="24" height="24" style="vertical-align: middle;"> MariaDB (not yet supported)
+
+Captures row-level changes from the MariaDB binlog with MariaDB GTIDs. It is not yet part of the supported envelope. See [MariaDB source documentation](sources/mariadb.md) for prerequisites, what is not available yet, and detailed configuration.
+
+```yaml
+source:
+  type: mariadb
+  config:
+    id: orders-mariadb
+    dsn: ${MARIADB_DSN}
+    tables:
+      - shop.orders
+    snapshot:
+      mode: initial
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | string | Source id (checkpoint key). |
+| `dsn` | string | `mysql://user:password@host:port/` with the MySQL DSN options. Exactly one of `dsn` or `dsn_secret`. |
+| `dsn_secret` | secret reference | A secret that holds the whole DSN. |
+| `credentials` | object | `username` and `password` secret references for a `dsn` without credentials. |
+| `tables` | list | Table patterns, as for MySQL. |
+| `table_options` | map | Per table: `identity_columns`, `assume_unique`. |
+| `snapshot` | object | Initial load settings, as for MySQL. |
+
+Other MySQL options are refused as unknown fields.
+
 ### <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/postgresql/postgresql-original.svg" width="24" height="24" style="vertical-align: middle;"> PostgreSQL
 
 Captures row-level changes via logical replication. See [PostgreSQL source documentation](sources/postgres.md) for prerequisites and detailed configuration.

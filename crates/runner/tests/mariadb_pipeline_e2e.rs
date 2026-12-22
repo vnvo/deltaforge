@@ -13,6 +13,7 @@
 //! - The schema API serves the recorded version and refuses a reload.
 //! - A REST table job copies a table again.
 //! - Preflight passes, and warns when `binlog_row_metadata` is not FULL.
+//! - An exactly-once Kafka sink is refused at start.
 //!
 //! ```bash
 //! cargo test -p runner --test mariadb_pipeline_e2e -- --include-ignored --test-threads=1
@@ -583,5 +584,33 @@ async fn preflight_passes_and_warns_without_full_row_metadata() {
             .iter()
             .any(|w| w.contains("binlog_row_metadata is MINIMAL")),
         "{check:?}"
+    );
+}
+
+/// Exactly-once Kafka needs durable source positions, which the MariaDB
+/// source does not have yet: the pipeline is refused when it starts, before
+/// its source runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "docker: MariaDB, Kafka and Schema Registry"]
+async fn an_exactly_once_sink_is_refused_at_start() {
+    let i = INFRA.get_or_init(start).await;
+    let mgr = manager().await;
+    let mut s = spec(i, "mp-eos", "mp_eos").await;
+    for sink in &mut s.spec.sinks {
+        if let deltaforge_config::SinkCfg::Kafka(k) = sink {
+            k.exactly_once = Some(true);
+        }
+    }
+    let e = match mgr.start_pipeline(s).await {
+        Ok(_) => panic!("an exactly-once sink with a mariadb source started"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(e.contains("not available with a mariadb source"), "{e}");
+    assert!(
+        mgr.get("mp-eos")
+            .await
+            .map(|p| p.status != "running")
+            .unwrap_or(true),
+        "not running"
     );
 }

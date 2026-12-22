@@ -7,6 +7,7 @@ DeltaForge captures database changes through pluggable source connectors. Each s
 | Source | Status | Description |
 |--------|--------|-------------|
 | <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/mysql/mysql-original.svg" width="20" height="20"> [`mysql`](mysql.md) | ✅ Production | MySQL binlog CDC with GTID support |
+| <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/mariadb/mariadb-original.svg" width="20" height="20"> [`mariadb`](mariadb.md) | 🚧 Not yet supported | MariaDB binlog CDC with MariaDB GTIDs (feature parity pending) |
 | <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/postgresql/postgresql-original.svg" width="20" height="20"> [`postgres`](postgres.md) | ✅ Production | PostgreSQL logical replication via pgoutput |
 
 ## Common Behavior

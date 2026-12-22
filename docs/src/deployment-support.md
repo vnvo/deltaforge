@@ -66,7 +66,7 @@ recorded field is refused before anything is claimed or written. See
 
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
-- Source versions other than PostgreSQL 17 and MySQL 8.4 (MySQL 8.0.19 or later is accepted by the code; MariaDB is refused), and managed database services.
+- Source versions other than PostgreSQL 17 and MySQL 8.4 (MySQL 8.0.19 or later is accepted by the code; the `mysql` source refuses MariaDB), and managed database services.
 - MySQL catalogs, active sets and fleets larger than the MySQL qualification run (one server, 40,000 tables, one pipeline); more than a few pipelines per instance.
 - The PostgreSQL state store (beta). Its qualification is deferred: the release's qualification runs use the SQLite state store and do not cover it.
 - Live credential rotation and dynamic Vault database credentials.
@@ -83,7 +83,8 @@ Not validated for this release. They may work, but they are outside the supporte
 | Component | Validated version | Notes |
 |-----------|------------------------|-------|
 | PostgreSQL (source) | **17** | Logical replication (`wal_level = logical`). There is no hard server-version gate in code; other recent majors likely work but are not part of the validated envelope. Validate before relying on a different major. |
-| MySQL (source) | **8.4** | Native binlog CDC. **Minimum MySQL 8.0.19**: the source refuses an older server, and MariaDB, before it reads anything (its schema capture uses `VALUES ROW`, added in 8.0.19). The minimum is what the source's statements need; only 8.4 is validated. **MariaDB is not supported.** |
+| MySQL (source) | **8.4** | Native binlog CDC. **Minimum MySQL 8.0.19**: the source refuses an older server, and MariaDB (use the `mariadb` source type), before it reads anything (its schema capture uses `VALUES ROW`, added in 8.0.19). The minimum is what the source's statements need; only 8.4 is validated. |
+| MariaDB (source) | **Not yet supported** | A separate `mariadb` source type (GTID binlog CDC, MariaDB 10.11 or later). It is not part of the supported envelope until it has feature parity with the MySQL source: exactly-once Kafka and `durable_v2` S3 are refused with it, live credential rotation, the recovery resnapshot API and outbox are not available, and only MariaDB 11.4 is tested so far. See [MariaDB](sources/mariadb.md). |
 | Kafka (sink) | Tested on **Confluent Platform 7.5 and 7.7** (`cp-kafka`) | The transactional producer (`exactly_once: true`) needs a broker with transaction support (the Kafka 2.5+ protocol floor). Other broker versions and distributions are untested - validate during onboarding. |
 
 Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasticsearch) are supported as documented on their per-sink pages; run your target versions through a disposable pipeline during onboarding.

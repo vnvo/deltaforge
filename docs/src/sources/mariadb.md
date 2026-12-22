@@ -1,0 +1,187 @@
+# MariaDB source
+
+> **Not yet supported.** The `mariadb` source type is available, but it is
+> not part of the supported envelope until it has feature parity with the
+> MySQL source (see [Not available yet](#not-available-yet) and
+> [Deployment support](../deployment-support.md)). Validate it in a
+> disposable environment only.
+
+The `mariadb` source captures row changes from the MariaDB binlog with
+MariaDB GTIDs. It is a separate source type: the `mysql` source refuses a
+MariaDB server, and the `mariadb` source refuses a MySQL server.
+
+## Prerequisites
+
+### Server version
+
+**MariaDB 10.11 or later is required.** The source refuses an older server,
+and a server that is not MariaDB, with an `Incompatible` error that names
+the reported version. Only MariaDB 11.4 is tested so far. Preflight gives a
+warning for a version that is not on a tested release line.
+
+### Server configuration
+
+```ini
+# Required (the source refuses the server without them)
+log_bin            = mysql-bin
+binlog_format      = ROW
+binlog_row_image   = FULL
+log_slave_updates  = ON
+
+# Recommended
+binlog_row_metadata = FULL
+```
+
+- **`binlog_row_image = FULL` is required.** The source needs complete
+  before and after images.
+- **`log_slave_updates = ON` is required on every server, primary or
+  replica.** The MariaDB default is OFF. With it OFF, transactions that the
+  server applies through replication (from a channel configured now or at
+  any later time) change its tables and its schema without reaching its
+  binlog, so changes and schema changes would be missed. Changing the
+  setting needs a server restart.
+- **`binlog_row_metadata = FULL` is recommended.** When the source reads a
+  backlog (after a restart or a pause) that holds a DDL of a captured
+  table, FULL table maps let it select the recorded table version and
+  continue. Without FULL, the source stops at such a DDL (fail closed).
+  Preflight gives a warning when it is not FULL.
+
+MariaDB always writes GTIDs; there is no setting to turn on.
+
+The source checks the version and these settings at startup, and again
+before every reconnect of its binlog stream and of its DDL reader, before
+it reads an event. A reconnect can reach another server (a failover behind
+the same address), so the new server must pass the same checks. A check
+that fails stops the source. Preflight reports the same settings.
+
+### User privileges
+
+```sql
+CREATE USER 'deltaforge'@'%' IDENTIFIED BY 'your_password';
+
+-- The binlog stream and the server's binlog state
+GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'deltaforge'@'%';
+
+-- Table reads (snapshot) and schema capture
+GRANT SELECT ON your_database.* TO 'deltaforge'@'%';
+```
+
+These grants are enough for both snapshot strategies and the stream (a live
+test runs with only these grants). No lock is taken on the server and no
+`RELOAD` is needed.
+
+## Configuration
+
+```yaml
+source:
+  type: mariadb
+  config:
+    id: orders-mariadb
+    dsn: ${MARIADB_DSN}       # mysql://user:password@host:3306/
+    tables:
+      - shop.orders
+      - shop.order_items
+    table_options:
+      shop.events:
+        identity_columns: [tenant_id, event_id]
+        assume_unique: true
+    snapshot:
+      mode: initial
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `id` | string | Source id. The checkpoint key. |
+| `dsn` | string | `mysql://user:password@host:port/` with the MySQL DSN options. Exactly one of `dsn` or `dsn_secret`. |
+| `dsn_secret` | secret reference | A secret that holds the whole DSN. See [Secrets](../secrets.md). |
+| `credentials` | object | `username` and `password` secret references for a `dsn` without credentials. |
+| `tables` | list | Table patterns, as for the [MySQL source](mysql.md#table-patterns). |
+| `table_options` | map | Per table (`db.table`): `identity_columns` and `assume_unique`, as for the MySQL source. A keyless table is copied by its identity columns. |
+| `snapshot` | object | The initial load. See [Snapshots](../snapshots.md). |
+
+The MySQL-only options (`outbox`, `type_mapping`, `proofs`,
+`decode_workers`, `selection_cache_bytes`, `on_schema_drift`) are refused
+as unknown fields. The type mapping is fixed at v2.
+
+**TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
+`VERIFY_IDENTITY` by default). Every connection uses it, the binlog
+connections too.
+
+## Positions and resume
+
+A checkpoint holds the MariaDB GTID position of the last whole transaction:
+one `domain-server-sequence` GTID per replication domain (for example
+`0-7-1204,5-7-33`). More than one domain (multi-source replication) is
+supported. Positions inside a transaction are never checkpointed.
+
+A restart resumes after the committed position. Before the stream opens,
+the source makes sure that every domain of the position is in the server's
+GTID state: MariaDB accepts a domain it never had and would send it from
+its start, so a position of another server is refused (a `Lineage` error).
+A GTID of a known domain that is not in the server's binlog is refused by
+the server.
+
+The checkpoint is bound to the pipeline's topology id, recorded when the
+source first runs. A checkpoint of another topology is refused, never
+adopted.
+
+## Failover
+
+A position is valid on every server of the replication topology that has
+the same GTID history (`log_slave_updates = ON` on each). The source
+continues on a replica:
+
+- after a restart with the replica's DSN, or
+- after a failover behind the same address (a VIP or a DNS change): the
+  stream and the DDL reader reconnect, and the new server is checked first.
+
+Nothing is missed and nothing is sent again, and each row keeps its event
+id: the id is made from the transaction's GTID and the row's ordinal, not
+from a binlog file position.
+
+## Snapshot
+
+Both strategies of the MySQL source are available, without locks:
+
+- **Online** (the default): chunked copy while the stream runs.
+- **Point in time**: the copy workers open consistent snapshots; the anchor
+  is their lowest binlog position. A statement in the binlog between the
+  position read before the plan check and the anchor that can change the
+  plan refuses the attempt. After three attempts and 30 s the source stops
+  with a [`mariadb_snapshot_anchor_refused`](../apireference.md) incident.
+
+On-demand table jobs (REST) are available, as for the MySQL source.
+
+## Schema tracking
+
+The source records each table's schema versions from the binlog and a
+catalog read proven against it. The schema API serves the recorded
+versions. A schema reload is refused (`400`): the stream records versions
+itself.
+
+## Types
+
+| MariaDB type | Event value | Avro / Arrow |
+|--------------|-------------|--------------|
+| `uuid` | text (`123e4567-...`) | string / Utf8 |
+| `inet4`, `inet6` | text (`192.0.2.1`, `2001:db8::1`) | string / Utf8 |
+| JSON (`longtext` with a `json_valid` check) | the JSON document | json |
+
+Other types are as for the [MySQL source](mysql.md).
+
+## Event format
+
+`source.connector` is `mariadb`. `source.position` holds `server_id`,
+`file`, `pos` (of the transaction's GTID event), `gtid` and `row`.
+
+## Not available yet
+
+- Exactly-once Kafka (`exactly_once: true`) and `durable_v2` S3 sinks. The
+  source has no durable positions yet, so a pipeline with such a sink is
+  refused when it starts. `durable_v2` is the S3 default: set
+  `durability: legacy_rolling` for an S3 sink.
+- Live credential rotation and dynamic Vault database credentials.
+- The recovery resnapshot API (it returns "not applicable").
+- Outbox.
+- Galera clusters and the `ed25519` authentication plugin.
+- MariaDB 10.11 and 11.8 are accepted but not tested yet.

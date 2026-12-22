@@ -597,6 +597,30 @@ fn check_exactly_once_batching(spec: &PipelineSpec) -> Result<()> {
     Ok(())
 }
 
+/// Exactly-once Kafka and `durable_v2` S3 commit each batch at the source's
+/// durable position. The MariaDB source has no durable positions yet: such
+/// a sink would fail at its first barrier. Refused at start, before the
+/// source or any sink is built.
+fn check_durable_positions(spec: &PipelineSpec) -> Result<()> {
+    use deltaforge_config::{S3Durability, SinkCfg, SourceCfg};
+    if !matches!(spec.spec.source, SourceCfg::Mariadb(_)) {
+        return Ok(());
+    }
+    if let Some(sink) = spec.spec.sinks.iter().find(|s| match s {
+        SinkCfg::Kafka(k) => k.exactly_once == Some(true),
+        SinkCfg::S3(c) => c.durability == S3Durability::DurableV2,
+        _ => false,
+    }) {
+        anyhow::bail!(
+            "sink {}: exactly-once Kafka and durable_v2 S3 are not available \
+             with a mariadb source yet (it has no durable source positions); \
+             use exactly_once: false or durability: legacy_rolling",
+            sink.sink_id()
+        );
+    }
+    Ok(())
+}
+
 /// A `transaction` processor groups whole source transactions, so batches
 /// must hold whole transactions; its grouped events are documents, not rows
 /// of a table, so no typed sink (needing complete rows) may receive them.
@@ -1419,6 +1443,7 @@ impl PipelineManager {
         let registry_scope = sources::registry_scope::SharedRegistryScope::new(
             spec.spec.source.source_id(),
         );
+        check_durable_positions(&spec)?;
         let source = build_source(
             &spec,
             source_dsn.clone(),
@@ -3953,6 +3978,42 @@ pub(crate) mod tests {
             .to_string();
         assert!(e.contains("allow_duplicates"), "{e}");
         assert!(check_exactly_once_replay(&eos, &sel(&["k"]), true).is_ok());
+    }
+
+    #[test]
+    fn a_mariadb_source_refuses_sinks_that_need_durable_positions() {
+        let spec = |source: &str, sink: &str| -> PipelineSpec {
+            serde_yaml::from_str(&format!(
+                r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: {source}
+    config: {{id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}}
+  processors: []
+  sinks:
+    - {sink}
+"#
+            ))
+            .unwrap()
+        };
+        let eos = r#"{type: kafka, config: {id: k, brokers: "b:9092", topic: t, exactly_once: true}}"#;
+        let durable = "{type: s3, config: {id: s, bucket: b, prefix: p}}";
+        for sink in [eos, durable] {
+            let e = check_durable_positions(&spec("mariadb", sink))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not available with a mariadb source"), "{e}");
+            assert!(check_durable_positions(&spec("mysql", sink)).is_ok());
+        }
+        for sink in [
+            r#"{type: kafka, config: {id: k, brokers: "b:9092", topic: t}}"#,
+            "{type: s3, config: {id: s, bucket: b, prefix: p, durability: legacy_rolling}}",
+        ] {
+            assert!(check_durable_positions(&spec("mariadb", sink)).is_ok());
+        }
     }
 
     #[test]
