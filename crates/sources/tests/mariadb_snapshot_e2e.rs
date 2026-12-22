@@ -115,6 +115,8 @@ struct Fixture {
     ckpt: Arc<dyn CheckpointStore>,
     tables: Vec<String>,
     table_options: BTreeMap<String, deltaforge_config::TableOptions>,
+    /// The DSN the source connects with, when not the server's root DSN.
+    dsn: Option<String>,
 }
 
 fn point_in_time(mode: SnapshotMode) -> SnapshotCfg {
@@ -135,13 +137,14 @@ impl Fixture {
             ckpt: Arc::new(MemCheckpointStore::new().unwrap()),
             tables: tables.iter().map(|t| format!("db.{t}")).collect(),
             table_options: BTreeMap::new(),
+            dsn: None,
         }
     }
 
     async fn source(&self, s: &Server, cfg: SnapshotCfg) -> MariadbSource {
         MariadbSource {
             id: "maria".into(),
-            dsn: s.dsn(),
+            dsn: self.dsn.clone().unwrap_or_else(|| s.dsn()),
             tables: self.tables.clone(),
             tenant: "acme".into(),
             pipeline: "test".into(),
@@ -319,6 +322,56 @@ async fn the_snapshot_and_the_stream_lose_no_row_under_writes() {
     }
     assert_eq!(f.wait_state("completed").await, 1);
     stop(handle).await;
+}
+
+/// The grants the MariaDB source page documents are enough: a snapshot of
+/// each strategy and the stream after it, as a user with only those grants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn the_documented_grants_are_enough_to_snapshot_and_stream() {
+    let s = Server::start().await;
+    s.table("t", 100).await;
+    s.run(&[
+        "CREATE USER 'deltaforge'@'%' IDENTIFIED BY 'dfpw'",
+        "GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'deltaforge'@'%'",
+        "GRANT SELECT ON db.* TO 'deltaforge'@'%'",
+    ])
+    .await;
+    let online = SnapshotCfg {
+        mode: SnapshotMode::Initial,
+        strategy: SnapshotStrategy::Online,
+        chunk_size: 25,
+        max_parallel_tables: 2,
+        ..Default::default()
+    };
+    for (n, cfg) in [online, point_in_time(SnapshotMode::Initial)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f = Fixture::new(&["t"]);
+        f.dsn = Some(format!(
+            "mysql://deltaforge:dfpw@127.0.0.1:{}/?ssl-mode=DISABLED",
+            s.port
+        ));
+        let (handle, mut rx) = f.start(&s, cfg.clone(), 64).await;
+        let snap = collect_until(&mut rx, Duration::from_secs(60), |e| {
+            reads(e, "t").len() == 100
+        })
+        .await;
+        assert_eq!(reads(&snap, "t").len(), 100, "{:?}", cfg.strategy);
+        let id = 1_000 + n as i64;
+        s.run(&[&format!("INSERT INTO db.t VALUES ({id}, 'streamed')")])
+            .await;
+        let events =
+            collect_until(&mut rx, Duration::from_secs(60), has("t", id)).await;
+        assert!(
+            has("t", id)(&events),
+            "{:?}: the streamed row",
+            cfg.strategy
+        );
+        assert_eq!(f.wait_state("completed").await, 1);
+        stop(handle).await;
+    }
 }
 
 /// A completed snapshot is not taken again: a restart streams from the
