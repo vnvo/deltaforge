@@ -8,7 +8,8 @@
 //!   text: `uuid`, `inet4`, `inet6`, and JSON (a `longtext` with its
 //!   `json_valid` check) as its JSON text.
 //! - `source.connector` is `mariadb`, and a streamed record's JSON source
-//!   block carries its GTID (`domain-server-seq`; a JSON mirror sink).
+//!   block carries its GTID (`domain-server-seq`; a JSON mirror sink), the
+//!   same GTID its Avro `source.position` record holds.
 //! - The schema API serves the recorded version and refuses a reload.
 //! - A REST table job copies a table again.
 //! - Preflight passes, and warns when `binlog_row_metadata` is not FULL.
@@ -463,8 +464,32 @@ async fn a_mariadb_pipeline_snapshots_and_streams_its_types_through_avro() {
     for r in &streamed {
         assert_eq!(r.source["connector"], s("mariadb"));
     }
+    // The Avro source carries the position as its own record.
+    let avro_gtids: Vec<String> = streamed
+        .iter()
+        .map(|r| {
+            let Avro::Record(fields) = &r.source["position"] else {
+                panic!("source.position: {:?}", r.source["position"]);
+            };
+            match fields.iter().find(|(n, _)| n == "gtid") {
+                Some((_, Avro::Union(_, g))) => match g.as_ref() {
+                    Avro::String(g) => g.clone(),
+                    other => panic!("gtid: {other:?}"),
+                },
+                other => panic!("gtid: {other:?}"),
+            }
+        })
+        .collect();
     let json = consume_raw(&format!("{db}_json"), 1, 3).await;
     assert_eq!(json.len(), 3);
+    let json_gtids: Vec<String> = json
+        .iter()
+        .map(|b| {
+            let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+            v["source"]["gtid"].as_str().unwrap_or_default().to_string()
+        })
+        .collect();
+    assert_eq!(avro_gtids, json_gtids);
     for bytes in &json {
         let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         assert_eq!(v["source"]["connector"], "mariadb", "{v}");

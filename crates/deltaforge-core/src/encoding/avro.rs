@@ -1073,9 +1073,53 @@ impl AvroEncoder {
                     .unwrap_or(serde_json::Value::Null);
                 o.insert(key.to_string(), ext);
             }
+            // The Avro `Source` record holds the position as a record of its
+            // own, where the JSON rendering flattens it into `source`.
+            if let Some(serde_json::Value::Object(source)) = o.get_mut("source")
+            {
+                source.insert(
+                    "position".to_string(),
+                    super::avro_schema::position_value(
+                        &event.source.connector,
+                        &event.source.position,
+                    ),
+                );
+            }
         }
 
         Ok(json_value)
+    }
+
+    /// The JSON an inferred (Path C) schema is built from and encoded with,
+    /// from the envelope value of [`Self::envelope_value`].
+    fn inferred_value(
+        mut json_value: serde_json::Value,
+        event: &crate::Event,
+    ) -> Result<serde_json::Value, EncodingError> {
+        if let serde_json::Value::Object(o) = &mut json_value {
+            // An inferred schema carries extensions as row fields, and the
+            // position fields where the JSON rendering has them (flat in
+            // `source`).
+            o.remove("before_extensions");
+            o.remove("after_extensions");
+            if let Some(serde_json::Value::Object(source)) = o.get_mut("source")
+            {
+                source.remove("position");
+            }
+            // The Avro schemas have no `transaction.split` (a DDL schema's
+            // Transaction record has none either): an inferred schema must
+            // not change when a transaction is delivered in pieces.
+            if let Some(serde_json::Value::Object(t)) = o.get_mut("transaction")
+            {
+                t.remove("split");
+            }
+            if let Some(serde_json::Value::Object(t)) =
+                o.get_mut("payload").and_then(|p| p.get_mut("transaction"))
+            {
+                t.remove("split");
+            }
+        }
+        inference_json(json_value, event)
     }
 
     /// An encoder of events whose DDL-derived schema (Path A) is already
@@ -1117,7 +1161,7 @@ impl AvroEncoder {
         // The row images are converted from their canonical values (Path A)
         // or rebuilt from them (Path C): the envelope holds `{}` in their
         // places, never a rendering to discard.
-        let mut json_value = Self::envelope_value(event, envelope)?;
+        let json_value = Self::envelope_value(event, envelope)?;
         let connector = event.source.connector.as_str();
         let rows = row_paths(event);
         if let (Some(provider), Some(fingerprint)) = (
@@ -1157,24 +1201,7 @@ impl AvroEncoder {
             .increment(1);
         let record_name =
             format!("deltaforge.{connector}.{avro_ns}.{avro_table}.Value");
-        if let serde_json::Value::Object(o) = &mut json_value {
-            // An inferred schema carries extensions as row fields.
-            o.remove("before_extensions");
-            o.remove("after_extensions");
-            // The Avro schemas have no `transaction.split` (a DDL schema's
-            // Transaction record has none either): an inferred schema must
-            // not change when a transaction is delivered in pieces.
-            if let Some(serde_json::Value::Object(t)) = o.get_mut("transaction")
-            {
-                t.remove("split");
-            }
-            if let Some(serde_json::Value::Object(t)) =
-                o.get_mut("payload").and_then(|p| p.get_mut("transaction"))
-            {
-                t.remove("split");
-            }
-        }
-        let json_value = inference_json(json_value, event)?;
+        let json_value = Self::inferred_value(json_value, event)?;
         self.encode_inferred(
             &self.subject(topic, &record_name, mapping),
             &record_name,
@@ -2578,6 +2605,224 @@ mod tests {
             err.into_sink_error(),
             crate::SinkError::Backpressure { .. }
         ));
+    }
+
+    /// The `source.position` record an event of `connector` converts to
+    /// under a DDL-derived schema (Path A), through the envelope the
+    /// encoder builds.
+    fn path_a_position(
+        connector: &str,
+        position: crate::SourcePosition,
+    ) -> AvroValue {
+        let event = crate::Event::new_row(
+            crate::EventId::mysql_row_server(1, "t", 1, 0),
+            crate::SourceInfo {
+                version: "t".into(),
+                connector: connector.into(),
+                name: "p".into(),
+                ts_ms: 1,
+                db: "shop".into(),
+                schema: None,
+                table: "orders".into(),
+                snapshot: None,
+                position,
+            },
+            crate::Op::Create,
+            None,
+            Some(crate::canonical::fixture::row(json!({"id": 1}))),
+            crate::TypeMapping::V2,
+            1,
+            1,
+        );
+        let native = crate::envelope::EnvelopeType::Native.build();
+        let envelope =
+            native.wrap(&event, crate::NativeOpts::default()).unwrap();
+        let value = AvroEncoder::envelope_value(&event, &envelope).unwrap();
+        let (_, schema) = super::super::avro_schema::build_envelope_schema(
+            connector,
+            "shop",
+            "orders",
+            json!({
+                "type": "record",
+                "name": "Value",
+                "namespace": format!("deltaforge.{connector}.shop.orders"),
+                "fields": [{
+                    "name": "id",
+                    "type": "long",
+                    "deltaforge.source_type": "bigint"
+                }]
+            }),
+        )
+        .unwrap();
+        let AvroValue::Record(fields) =
+            json_to_avro_rows(&value, &schema, &row_paths(&event)).unwrap()
+        else {
+            panic!("an envelope record")
+        };
+        let source = fields.into_iter().find(|(n, _)| n == "source").unwrap().1;
+        let AvroValue::Record(source) = source else {
+            panic!("a source record")
+        };
+        source.into_iter().find(|(n, _)| n == "position").unwrap().1
+    }
+
+    fn present(position: AvroValue) -> Vec<(String, AvroValue)> {
+        let AvroValue::Union(_, inner) = position else {
+            panic!("a nullable position: {position:?}")
+        };
+        let AvroValue::Record(fields) = *inner else {
+            panic!("a position record, not {inner:?}")
+        };
+        fields
+    }
+
+    #[test]
+    fn a_mysql_position_is_encoded_under_a_ddl_schema() {
+        // A server id above i32::MAX is a valid MySQL server_id.
+        let fields = present(path_a_position(
+            "mysql",
+            crate::SourcePosition::mysql(
+                3_000_000_000,
+                Some("u:7".into()),
+                Some("bin.000004".into()),
+                Some(1234),
+                Some(2),
+            ),
+        ));
+        let n = |v: &str| {
+            AvroValue::Union(1, Box::new(AvroValue::String(v.into())))
+        };
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    "server_id".into(),
+                    AvroValue::Union(
+                        1,
+                        Box::new(AvroValue::Long(3_000_000_000))
+                    )
+                ),
+                ("file".into(), n("bin.000004")),
+                (
+                    "pos".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Long(1234)))
+                ),
+                ("gtid".into(), n("u:7")),
+                (
+                    "row".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Int(2)))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mariadb_position_is_encoded_under_a_ddl_schema() {
+        let fields = present(path_a_position(
+            "mariadb",
+            crate::SourcePosition::mysql(
+                7,
+                Some("0-7-12".into()),
+                Some("mariadb-bin.000002".into()),
+                Some(890),
+                Some(0),
+            ),
+        ));
+        let n = |v: &str| {
+            AvroValue::Union(1, Box::new(AvroValue::String(v.into())))
+        };
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    "server_id".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Long(7)))
+                ),
+                ("file".into(), n("mariadb-bin.000002")),
+                (
+                    "pos".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Long(890)))
+                ),
+                ("gtid".into(), n("0-7-12")),
+                (
+                    "row".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Int(0)))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_postgres_position_is_encoded_under_a_ddl_schema() {
+        let position = crate::SourcePosition {
+            lsn: Some("0/16B3748".into()),
+            tx_id: Some(771),
+            ..Default::default()
+        };
+        let fields = present(path_a_position("postgresql", position));
+        assert_eq!(
+            fields,
+            vec![
+                (
+                    "lsn".into(),
+                    AvroValue::Union(
+                        1,
+                        Box::new(AvroValue::String("0/16B3748".into()))
+                    )
+                ),
+                (
+                    "tx_id".into(),
+                    AvroValue::Union(1, Box::new(AvroValue::Long(771)))
+                ),
+                (
+                    "xmin".into(),
+                    AvroValue::Union(0, Box::new(AvroValue::Null))
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inferred_schema_keeps_the_position_flat_in_source() {
+        let event = crate::Event::new_row(
+            crate::EventId::mysql_row_server(1, "t", 1, 0),
+            crate::SourceInfo {
+                version: "t".into(),
+                connector: "mysql".into(),
+                name: "p".into(),
+                ts_ms: 1,
+                db: "shop".into(),
+                schema: None,
+                table: "orders".into(),
+                snapshot: None,
+                position: crate::SourcePosition::mysql(
+                    7,
+                    None,
+                    Some("bin.000004".into()),
+                    Some(1234),
+                    None,
+                ),
+            },
+            crate::Op::Create,
+            None,
+            Some(crate::canonical::fixture::row(json!({"id": 1}))),
+            crate::TypeMapping::V2,
+            1,
+            1,
+        );
+        let native = crate::envelope::EnvelopeType::Native.build();
+        let envelope =
+            native.wrap(&event, crate::NativeOpts::default()).unwrap();
+        let value = AvroEncoder::inferred_value(
+            AvroEncoder::envelope_value(&event, &envelope).unwrap(),
+            &event,
+        )
+        .unwrap();
+        let source = value["source"].as_object().unwrap();
+        assert!(!source.contains_key("position"), "{source:?}");
+        assert_eq!(source["server_id"], json!(7));
+        assert_eq!(source["file"], json!("bin.000004"));
+        assert_eq!(source["pos"], json!(1234));
     }
 
     #[test]
