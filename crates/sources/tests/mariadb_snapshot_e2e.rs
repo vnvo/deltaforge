@@ -8,6 +8,9 @@
 //! instant ALTER in its new shape and resumes where its sinks are. Table
 //! jobs (asked for in the job store or by a signal row) copy a table while
 //! the source streams, keep no old value and resume at their progress.
+//! MariaDB types (uuid, inet4, inet6, JSON) read alike in the snapshot and
+//! the stream, as the server's text; a JSON value that is not JSON stops
+//! the source; an online copy keyed by a UUID reads every row once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1032,5 +1035,132 @@ async fn an_interrupted_table_job_resumes_at_its_progress() {
     apply_values(&mut held, &first, "t");
     apply_values(&mut held, &second, "t");
     assert_eq!(held, values(&s, "t").await, "the sink holds t as it is");
+    stop(handle).await;
+}
+
+/// The MariaDB types' edge values: uuid, inet4, inet6, JSON (the type and
+/// a user's `json_valid` check) and plain longtext.
+const TYPED_VALUES: &[&str] = &[
+    "'6ccd780c-baba-1026-9564-5b8c656024db', '192.168.0.1', '2001:db8::ff00:42:8329', '{\"a\": 1}', '[1,2]', 'x'",
+    "'01890a5d-ac96-774b-bcce-b302099a8057', '10.0.0.0', '::ffff:1.2.3.4', 'null', '{}', NULL",
+    "'00000000-0000-0000-0000-000000000000', '0.0.0.0', '::', NULL, NULL, ''",
+    "'123e4567-e89b-12d3-a456-426614170000', '255.255.255.255', '::1.2.3.4', '\"s\"', '1', '{oops'",
+    "'ffffffff-ffff-ffff-ffff-ffffffffffff', '1.0.0.0', '1::2:3:4:5:6:7', '[]', 'true', 't'",
+    "NULL, NULL, '::0.1.0.0', NULL, NULL, NULL",
+    "NULL, NULL, '1:2:3:4:5:6:7::', NULL, NULL, NULL",
+    "NULL, NULL, '::ffff:0.0.0.1', NULL, NULL, NULL",
+];
+
+async fn insert_typed(s: &Server, first_id: usize) {
+    let rows: Vec<String> = TYPED_VALUES
+        .iter()
+        .enumerate()
+        .map(|(i, v)| format!("({}, {v})", first_id + i))
+        .collect();
+    s.run(&[&format!("INSERT INTO db.ty VALUES {}", rows.join(","))])
+        .await;
+}
+
+fn without_id(e: &Event) -> serde_json::Value {
+    let mut v = e.after.as_ref().map(test_common::row_view).unwrap();
+    v.as_object_mut().unwrap().remove("id");
+    v
+}
+
+/// Every MariaDB type decodes to the same value from a snapshot read and
+/// from the binlog, as the server's own text (uuid, inet). A JSON column
+/// holding text that is not JSON (written with checks disabled) stops the
+/// source: it is never sent as JSON or as text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn mariadb_types_read_alike_in_the_snapshot_and_the_stream() {
+    let s = Server::start().await;
+    s.run(&["CREATE TABLE db.ty(id INT PRIMARY KEY, u UUID, i4 INET4, \
+             i6 INET6, j JSON, j2 LONGTEXT CHECK (json_valid(j2)), t LONGTEXT)"])
+        .await;
+    insert_typed(&s, 1).await;
+    let f = Fixture::new(&["ty"]);
+    let (handle, mut rx) =
+        f.start(&s, point_in_time(SnapshotMode::Initial), 64).await;
+    let n = TYPED_VALUES.len();
+    let snap = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        reads(e, "ty").len() == n
+    })
+    .await;
+    insert_typed(&s, 101).await;
+    let last = 100 + n as i64;
+    let stream =
+        collect_until(&mut rx, Duration::from_secs(60), has("ty", last)).await;
+
+    let mut c = s.conn().await;
+    type Texts = (i64, Option<String>, Option<String>, Option<String>);
+    let server: Vec<Texts> = c
+        .query(
+            "SELECT id, CAST(u AS CHAR), CAST(i4 AS CHAR), CAST(i6 AS CHAR) \
+             FROM db.ty WHERE id < 100 ORDER BY id",
+        )
+        .await
+        .unwrap();
+    for (id, u, i4, i6) in server {
+        let read = snap.iter().find(|e| row_id(e) == Some(id)).unwrap();
+        let streamed = stream.iter().find(|e| row_id(e) == Some(id + 100));
+        let streamed = streamed.unwrap_or_else(|| panic!("row {}", id + 100));
+        assert_eq!(without_id(read), without_id(streamed), "row {id}");
+        let v = without_id(read);
+        let text = |c: &str| v[c].as_str().map(str::to_string);
+        assert_eq!((text("u"), text("i4"), text("i6")), (u, i4, i6), "{id}");
+    }
+    let first = without_id(snap.iter().find(|e| row_id(e) == Some(1)).unwrap());
+    // JSON values, not text.
+    assert_eq!(first["j"], serde_json::json!({"a": 1}));
+    assert_eq!(first["j2"], serde_json::json!([1, 2]));
+    assert_eq!(first["t"], serde_json::json!("x"));
+
+    s.run(&[
+        "SET SESSION check_constraint_checks = 0",
+        "INSERT INTO db.ty(id, j) VALUES (500, '{oops')",
+    ])
+    .await;
+    let stopped = timeout(Duration::from_secs(30), handle.join)
+        .await
+        .expect("the source stops");
+    let err = match stopped {
+        Ok(Err(e)) => e.to_string(),
+        other => panic!("expected a source error, got {other:?}"),
+    };
+    assert!(
+        err.contains("column j (longtext)")
+            && err.contains("value_not_decodable"),
+        "{err}"
+    );
+}
+
+/// An online copy keyed by a UUID reads in the server's UUID order
+/// (version 1 UUIDs sort by their swapped segments, not their text):
+/// every row once, and the copy completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_online_copy_keyed_by_a_uuid_reads_every_row_once() {
+    let s = Server::start().await;
+    s.run(&["CREATE TABLE db.k(id INT NOT NULL UNIQUE, u UUID PRIMARY KEY)"])
+        .await;
+    let rows: Vec<String> =
+        (1..=150).map(|i| format!("({i}, UUID())")).collect();
+    s.run(&[&format!(
+        "INSERT INTO db.k(id, u) VALUES {}",
+        rows.join(",")
+    )])
+    .await;
+    let f = Fixture::new(&["k"]);
+    let (handle, mut rx) = f.start(&s, online(), 64).await;
+    let mut events = Vec::new();
+    until_completed(&f, &mut rx, &mut events).await;
+    let read: Vec<i64> = reads(&events, "k")
+        .iter()
+        .filter_map(|e| row_id(e))
+        .collect();
+    let once: BTreeSet<i64> = read.iter().copied().collect();
+    assert_eq!(read.len(), 150, "every row once");
+    assert_eq!(once, s.ids("k").await);
     stop(handle).await;
 }

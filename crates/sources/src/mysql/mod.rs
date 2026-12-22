@@ -50,10 +50,10 @@ pub(crate) mod mysql_online;
 mod mysql_proof_scanner;
 mod mysql_proven_index;
 mod mysql_read_ahead;
-mod mysql_selection;
+pub(crate) mod mysql_selection;
 mod mysql_session;
 pub(crate) mod mysql_signal;
-mod mysql_signature;
+pub(crate) mod mysql_signature;
 pub(crate) mod mysql_tls;
 
 /// The `mysql_async` options for a MySQL DSN with its TLS settings

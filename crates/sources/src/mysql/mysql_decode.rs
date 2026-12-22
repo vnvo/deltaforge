@@ -12,8 +12,8 @@
 
 use deltaforge_core::canonical::{
     Bits, CanonicalRow, CanonicalValue, CivilDate, DateTimeValue, DateValue,
-    DbValue, Decimal, DistinctNames, EnumValue, IntWidth, JsonText, Precision,
-    SetValue, TimeValue, TimestampValue,
+    DbValue, Decimal, DistinctNames, Engine, EnumValue, IntWidth, JsonText,
+    OpaqueText, Precision, SetValue, SourceType, TimeValue, TimestampValue,
 };
 use mysql_binlog_connector_rust::column::column_value::ColumnValue;
 
@@ -133,6 +133,12 @@ pub enum ColumnKind {
         labels: Vec<String>,
     },
     Json,
+    /// MariaDB UUID: 16 bytes in text order.
+    Uuid,
+    /// MariaDB INET4 (4 bytes) or INET6 (16 bytes): source text.
+    Inet {
+        v6: bool,
+    },
     Date,
     Time {
         precision: Precision,
@@ -199,6 +205,13 @@ impl ColumnKind {
                     _ => Err(format!("BIT length {len}")),
                 }
             }
+            // MariaDB JSON: a character column with a `json_valid` check.
+            "char" | "varchar" | "tinytext" | "text" | "mediumtext"
+            | "longtext"
+                if col.json_check =>
+            {
+                Ok(ColumnKind::Json)
+            }
             "char" => Ok(ColumnKind::Text {
                 charset: charset()?,
                 trim: true,
@@ -234,6 +247,9 @@ impl ColumnKind {
                     .ok_or("unreadable SET definition")?,
             }),
             "json" => Ok(ColumnKind::Json),
+            "uuid" => Ok(ColumnKind::Uuid),
+            "inet4" => Ok(ColumnKind::Inet { v6: false }),
+            "inet6" => Ok(ColumnKind::Inet { v6: true }),
             "date" => Ok(ColumnKind::Date),
             "time" => Ok(ColumnKind::Time {
                 precision: precision()?,
@@ -256,6 +272,98 @@ impl ColumnKind {
     pub fn snapshot_selects_number(&self) -> bool {
         matches!(self, ColumnKind::Enum { .. } | ColumnKind::Set { .. })
     }
+
+    /// The byte length the snapshot selects the column as
+    /// (`CAST(col AS BINARY(n))`): MariaDB returns UUID and INET values as
+    /// text, and a short text (`::`) cannot be told from the binlog's bytes.
+    pub fn snapshot_selects_bytes(&self) -> Option<usize> {
+        match self {
+            ColumnKind::Uuid | ColumnKind::Inet { v6: true } => Some(16),
+            ColumnKind::Inet { v6: false } => Some(4),
+            _ => None,
+        }
+    }
+}
+
+/// A fixed-length MariaDB value from the binlog (trailing zero bytes
+/// dropped) or a snapshot `CAST(.. AS BINARY(n))` (whole).
+fn fixed_bytes<const N: usize>(
+    b: &[u8],
+    what: &str,
+) -> Result<[u8; N], String> {
+    if b.len() > N {
+        return Err(format!("{} bytes in a {what}", b.len()));
+    }
+    let mut out = [0u8; N];
+    out[..b.len()].copy_from_slice(b);
+    Ok(out)
+}
+
+/// MariaDB's INET6 text (MySQL's INET6_NTOA rules, not RFC 5952): the first
+/// longest run of zero groups is `::`, also a run of one group; a run of 6
+/// at the start, or of 5 then `ffff`, prints the last 4 bytes dotted.
+fn inet6_text(b: &[u8; 16]) -> String {
+    let w: [u16; 8] =
+        std::array::from_fn(|i| u16::from_be_bytes([b[2 * i], b[2 * i + 1]]));
+    let (mut gap_pos, mut gap_len) = (usize::MAX, 0);
+    let mut i = 0;
+    while i < 8 {
+        if w[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < 8 && w[i] == 0 {
+            i += 1;
+        }
+        if i - start > gap_len {
+            (gap_pos, gap_len) = (start, i - start);
+        }
+    }
+    if gap_pos == 0 && (gap_len == 6 || (gap_len == 5 && w[5] == 0xffff)) {
+        let prefix = if gap_len == 6 { "::" } else { "::ffff:" };
+        return format!("{prefix}{}.{}.{}.{}", b[12], b[13], b[14], b[15]);
+    }
+    let mut out = String::with_capacity(39);
+    let mut i = 0;
+    while i < 8 {
+        if i == gap_pos {
+            if i == 0 {
+                out.push(':');
+            }
+            out.push(':');
+            i += gap_len;
+        } else {
+            out.push_str(&format!("{:x}", w[i]));
+            if i < 7 {
+                out.push(':');
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A MariaDB INET4/INET6 value as the source's text.
+fn inet_value(v6: bool, raw: Raw<'_>) -> Result<CanonicalValue, String> {
+    let Raw::Bytes(b) = raw else {
+        return Err(mismatch(&ColumnKind::Inet { v6 }, &raw));
+    };
+    let (name, text) = if v6 {
+        ("inet6", inet6_text(&fixed_bytes::<16>(b, "INET6")?))
+    } else {
+        let a = fixed_bytes::<4>(b, "INET4")?;
+        ("inet4", format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+    };
+    Ok(CanonicalValue::Opaque(OpaqueText {
+        source_type: SourceType {
+            engine: Engine::Mysql,
+            name: name.into(),
+            oid: None,
+            typmod: None,
+        },
+        text,
+    }))
 }
 
 /// The fractional-seconds precision of a temporal column: recorded, or the
@@ -453,6 +561,9 @@ impl ColumnDecoder {
             return Ok(CanonicalValue::Null);
         }
         let kind = self.kind.as_ref().map_err(|e| self.fail(e.clone()))?;
+        if let ColumnKind::Inet { v6 } = kind {
+            return inet_value(*v6, raw).map_err(|reason| self.fail(reason));
+        }
         decode_kind(kind, raw)
             .map(CanonicalValue::Db)
             .map_err(|reason| self.fail(reason))
@@ -481,6 +592,9 @@ fn kind_name(kind: &ColumnKind) -> &'static str {
         ColumnKind::Enum { .. } => "ENUM",
         ColumnKind::Set { .. } => "SET",
         ColumnKind::Json => "JSON",
+        ColumnKind::Uuid => "UUID",
+        ColumnKind::Inet { v6: false } => "INET4",
+        ColumnKind::Inet { v6: true } => "INET6",
         ColumnKind::Date => "DATE",
         ColumnKind::Time { .. } => "TIME",
         ColumnKind::DateTime { .. } => "DATETIME",
@@ -610,6 +724,9 @@ fn decode_kind(kind: &ColumnKind, raw: Raw<'_>) -> Result<DbValue, String> {
             let text = std::str::from_utf8(b)
                 .map_err(|_| "JSON text is not UTF-8".to_string())?;
             Ok(DbValue::Json(JsonText::new(text.to_string()).map_err(e)?))
+        }
+        (ColumnKind::Uuid, Raw::Bytes(b)) => {
+            Ok(DbValue::Uuid(fixed_bytes::<16>(b, "UUID")?))
         }
         (ColumnKind::Date, Raw::Date { year, month, day }) => {
             Ok(DbValue::Date(DateValue::Civil(
@@ -885,6 +1002,10 @@ impl TableDecoder {
                     Ok(k) if k.snapshot_selects_number() => {
                         format!("CAST({q} AS UNSIGNED) AS {q}")
                     }
+                    Ok(k) => match k.snapshot_selects_bytes() {
+                        Some(n) => format!("CAST({q} AS BINARY({n})) AS {q}"),
+                        None => q,
+                    },
                     _ => q,
                 }
             })

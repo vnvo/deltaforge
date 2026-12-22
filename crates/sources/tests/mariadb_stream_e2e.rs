@@ -1,7 +1,11 @@
 //! The MariaDB stream source on a live MariaDB 11.4
 //! (docs/specs/mariadb-design.md, section 10): rows with their transactions,
 //! GTID positions and event ids; restart from the committed position; the
-//! schema after a DDL; fail-closed starts.
+//! schema after a DDL; fail-closed starts. Section 12: MariaDB executable
+//! comments attributed to their tables; under `binlog_row_metadata=FULL`
+//! every type matches its table map, and rows before a backlog DDL decode
+//! with the one recorded (or live) version their table map matches, else
+//! the source stops.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,11 +32,23 @@ struct Server {
 
 impl Server {
     async fn start(compressed: bool) -> Self {
+        Self::start_with(compressed, false).await
+    }
+
+    /// A server whose table maps carry `binlog_row_metadata=FULL`.
+    async fn start_full() -> Self {
+        Self::start_with(false, true).await
+    }
+
+    async fn start_with(compressed: bool, full: bool) -> Self {
         let mut cmd = vec![
             "--log-bin=mysql-bin".to_string(),
             "--binlog-format=ROW".into(),
             "--server-id=7".into(),
         ];
+        if full {
+            cmd.push("--binlog-row-metadata=FULL".into());
+        }
         if compressed {
             cmd.push("--log-bin-compress=ON".into());
             cmd.push("--log-bin-compress-min-len=10".into());
@@ -365,11 +381,83 @@ async fn compressed_rows_stream_as_plain_rows_do() {
 async fn a_ddl_in_the_backlog_stops_the_source() {
     let s = Server::start(false).await;
     let f = Fixture::new();
-    let (handle, _rx) = f.start(&s).await;
+    let (handle, mut rx) = f.start(&s).await;
+    // The old shape is recorded, but without FULL metadata the table map
+    // cannot prove it is the rows' shape (column types only).
+    s.run(&["INSERT INTO db.t VALUES (1, 'records the shape')"])
+        .await;
+    read(&mut rx, 1).await;
     handle.cancel.cancel();
     let _ = handle.join.await;
     // Rows of db.t, then a DDL of db.t, before the source reads them: the
     // catalog has only the later shape.
+    s.run(&[
+        "INSERT INTO db.t VALUES (2, 'old shape')",
+        "ALTER TABLE db.t ADD COLUMN n INT",
+    ])
+    .await;
+    match f.stopped(&s).await {
+        Err(SourceError::Schema { details }) => {
+            assert!(
+                details.contains("db.t") && details.contains("DDL 0-7-6"),
+                "{details}"
+            );
+        }
+        other => panic!("expected a schema refusal, got {other:?}"),
+    }
+}
+
+fn rows_of(seen: Vec<Seen>) -> Vec<serde_json::Value> {
+    seen.into_iter()
+        .filter_map(|x| match x {
+            Seen::Row { after, .. } => Some(after),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Under `binlog_row_metadata=FULL`, rows read before a DDL of their table
+/// in the backlog decode with the recorded version their table map
+/// matches; the rows after the DDL with the new shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_ddl_in_the_backlog_selects_the_recorded_version_under_full_metadata()
+{
+    let s = Server::start_full().await;
+    let f = Fixture::new();
+    let (handle, mut rx) = f.start(&s).await;
+    s.run(&["INSERT INTO db.t VALUES (1, 'records the shape')"])
+        .await;
+    read(&mut rx, 1).await;
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+    s.run(&[
+        "INSERT INTO db.t VALUES (2, 'old shape')",
+        "ALTER TABLE db.t ADD COLUMN n INT",
+        "INSERT INTO db.t VALUES (3, 'new shape', 7)",
+    ])
+    .await;
+    let (handle, mut rx) = f.start(&s).await;
+    assert_eq!(
+        rows_of(read(&mut rx, 3).await),
+        [
+            serde_json::json!({"id": 2, "s": "old shape"}),
+            serde_json::json!({"id": 3, "s": "new shape", "n": 7}),
+        ]
+    );
+    handle.cancel.cancel();
+}
+
+/// Under FULL metadata, a backlog DDL whose earlier shape was never
+/// recorded leaves no version to select: the source stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_ddl_in_the_backlog_without_a_matching_version_stops_the_source() {
+    let s = Server::start_full().await;
+    let f = Fixture::new();
+    let (handle, _rx) = f.start(&s).await;
+    handle.cancel.cancel();
+    let _ = handle.join.await;
     s.run(&[
         "INSERT INTO db.t VALUES (1, 'old shape')",
         "ALTER TABLE db.t ADD COLUMN n INT",
@@ -378,12 +466,98 @@ async fn a_ddl_in_the_backlog_stops_the_source() {
     match f.stopped(&s).await {
         Err(SourceError::Schema { details }) => {
             assert!(
-                details.contains("db.t") && details.contains("0-7-5"),
+                details.contains("db.t")
+                    && details.contains("no recorded or live shape matches"),
                 "{details}"
             );
         }
         other => panic!("expected a schema refusal, got {other:?}"),
     }
+}
+
+/// Under FULL metadata, a backlog DDL that keeps the table map (a column
+/// comment) leaves the captured shape as the one match: the rows decode
+/// with it, though no earlier shape was recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_ddl_in_the_backlog_that_keeps_the_table_map_selects_the_live_shape()
+{
+    let s = Server::start_full().await;
+    let f = Fixture::new();
+    let (handle, _rx) = f.start(&s).await;
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+    s.run(&[
+        "INSERT INTO db.t VALUES (1, 'before the comment')",
+        "ALTER TABLE db.t MODIFY s VARCHAR(40) COMMENT 'a note'",
+    ])
+    .await;
+    let (handle, mut rx) = f.start(&s).await;
+    assert_eq!(
+        rows_of(read(&mut rx, 1).await),
+        [serde_json::json!({"id": 1, "s": "before the comment"})]
+    );
+    handle.cancel.cancel();
+}
+
+/// Every MariaDB column type, collation, the primary key prefix and an
+/// invisible column match the table map's FULL metadata: no false
+/// mismatch stops the source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn every_type_matches_its_table_map_under_full_metadata() {
+    let s = Server::start_full().await;
+    s.run(&[
+        "DROP TABLE db.t",
+        "CREATE TABLE db.t(id INT UNSIGNED NOT NULL, s VARCHAR(40) NOT NULL, \
+         c CHAR(3) CHARACTER SET latin1, g VARCHAR(8) COLLATE utf8mb4_general_ci, \
+         d DECIMAL(10,2), e ENUM('a','b'), st SET('x','y'), dt DATETIME(3), \
+         ts TIMESTAMP(6) NULL, y YEAR, b BIT(5), bl BLOB, j JSON, u UUID, \
+         i4 INET4, i6 INET6, f DOUBLE, h INT INVISIBLE, \
+         PRIMARY KEY (id, s(4)))",
+    ])
+    .await;
+    let f = Fixture::new();
+    let (handle, mut rx) = f.start(&s).await;
+    s.run(&[
+        "INSERT INTO db.t(id, s, c, g, d, e, st, dt, ts, y, b, bl, j, u, \
+             i4, i6, f, h) VALUES (1, 'abcdef', 'xyz', 'g', 1.50, 'b', 'x,y', \
+             '2024-01-02 03:04:05.678', '2024-01-02 03:04:05.123456', 2024, \
+             b'10101', 'blob', '{\"k\": [1]}', \
+             '6ccd780c-baba-1026-9564-5b8c656024db', '1.2.3.4', '::1', 1.5, 9)",
+    ])
+    .await;
+    let rows = rows_of(read(&mut rx, 1).await);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["u"], "6ccd780c-baba-1026-9564-5b8c656024db");
+    assert_eq!(rows[0]["i6"], "::1");
+    assert_eq!(rows[0]["h"], 9);
+    handle.cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn mariadb_executable_comments_are_attributed_to_their_tables() {
+    let s = Server::start(false).await;
+    let f = Fixture::new();
+    let (handle, _rx) = f.start(&s).await;
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+    // DDL of another table, in MariaDB executable comments, after rows of
+    // db.t in the backlog: no DDL of db.t, so its shape is proven.
+    s.run(&[
+        "INSERT INTO db.t VALUES (1, 'kept')",
+        "ALTER TABLE db.other ADD COLUMN a INT /*M!100100 , ADD b INT */",
+        "ALTER TABLE db.other ADD COLUMN c INT /*!100100 , ADD d INT */",
+    ])
+    .await;
+    let (handle, mut rx) = f.start(&s).await;
+    let seen = read(&mut rx, 1).await;
+    assert_eq!(
+        seen[1],
+        row("c", 0, 4, 0, serde_json::json!({"id": 1, "s": "kept"}))
+    );
+    handle.cancel.cancel();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

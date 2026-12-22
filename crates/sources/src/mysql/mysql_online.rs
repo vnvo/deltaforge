@@ -81,6 +81,8 @@ pub(crate) fn key_text(v: &CanonicalValue) -> Result<Option<String>, String> {
     let db = match v {
         CanonicalValue::Null => return Ok(None),
         CanonicalValue::Db(db) => db,
+        // MariaDB INET4/INET6: the server's own text, which it reads back.
+        CanonicalValue::Opaque(o) => return Ok(Some(o.text.clone())),
         _ => return Err("not a database value".into()),
     };
     Ok(Some(match db {
@@ -92,6 +94,7 @@ pub(crate) fn key_text(v: &CanonicalValue) -> Result<Option<String>, String> {
         DbValue::Float64(f) => float_text(*f),
         DbValue::Text(s) => s.clone(),
         DbValue::Binary(b) => hex::encode(b),
+        DbValue::Uuid(u) => deltaforge_core::canonical::render::uuid_text(u),
         DbValue::Enum(e) => e.index.to_string(),
         DbValue::Date(DateValue::Civil(d)) => {
             format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day())
@@ -179,6 +182,11 @@ fn bind(col: &KeyCol, text: &str) -> anyhow::Result<(String, Value)> {
         }
         ColumnKind::Binary { .. } => {
             plain(Value::Bytes(hex::decode(text).map_err(|_| bad())?))
+        }
+        // MariaDB UUID and INET: the text, which the server converts to the
+        // column's type (its order, as `ORDER BY` uses).
+        ColumnKind::Uuid | ColumnKind::Inet { .. } => {
+            plain(Value::Bytes(text.as_bytes().to_vec()))
         }
         ColumnKind::Enum { .. } => {
             plain(Value::UInt(text.parse().map_err(|_| bad())?))
@@ -1366,6 +1374,7 @@ mod tests {
             datetime_precision: None,
             primary_key_prefix: None,
             charset_name: None,
+            json_check: false,
         };
         let decoder =
             TableDecoder::new(&super::super::MySqlTableSchema::new(vec![

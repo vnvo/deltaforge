@@ -42,11 +42,16 @@ use super::generation::{OnlinePrep, Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
-use crate::mysql::LoadedSchema;
 use crate::mysql::mysql_ddl_attribution::{
-    BarrierScopeOf, DdlEffect, classify, parse_server_version, same_name,
+    BarrierScopeOf, DdlEffect, classify_mariadb, parse_server_version,
+    same_name,
 };
 use crate::mysql::mysql_decode_pool::{Images, RowsJob};
+use crate::mysql::mysql_selection::{
+    evaluate_candidates, loaded_of, unique_match,
+};
+use crate::mysql::mysql_signature::{Signature, Verdict, compare, is_full};
+use crate::mysql::{LoadedSchema, MySqlTableSchema};
 use crate::registry_scope::{SharedRegistryScope, establish_scope};
 use crate::snapshot_generation::PersistedLineage;
 
@@ -701,11 +706,11 @@ impl Run<'_> {
 
     /// Rows of the signal table: inserted rows ask for (or cancel) table
     /// jobs; nothing of them is delivered.
-    async fn signal(&mut self, db: &str, table: &str, images: &Images) {
+    async fn signal(&mut self, tm: &TableMapEvent, images: &Images) {
         let Images::Insert { included, rows } = images else {
             return;
         };
-        let loaded = match self.schema(db, table).await {
+        let loaded = match self.schema(tm).await {
             Ok(l) => l,
             Err(e) => {
                 warn!(source_id = %self.src.id, error = %e, "signal table schema not loaded; signal ignored");
@@ -858,8 +863,11 @@ impl Run<'_> {
                     || upper == "COMMIT"
                     || upper == "ROLLBACK";
                 let tx = group.gtid;
-                let effect =
-                    classify(&q.query, Some(&q.schema), self.server_version);
+                let effect = classify_mariadb(
+                    &q.query,
+                    Some(&q.schema),
+                    self.server_version,
+                );
                 self.invalidate(&effect);
                 if let Some(d) = self.chunked.as_mut() {
                     crate::mysql::mysql_online::note_statement_in(
@@ -929,12 +937,12 @@ impl Run<'_> {
         .await
     }
 
-    /// The schema of `db`.`table` for rows at the current position.
+    /// The schema of the table of `tm` for rows at the current position.
     async fn schema(
         &mut self,
-        db: &str,
-        table: &str,
+        tm: &TableMapEvent,
     ) -> SourceResult<Arc<LoadedSchema>> {
+        let (db, table) = (tm.database_name.as_str(), tm.table_name.as_str());
         let key = (db.to_string(), table.to_string());
         if let Some(s) = self.schemas.get(&key) {
             return Ok(Arc::clone(s));
@@ -949,28 +957,46 @@ impl Run<'_> {
             src.limits,
         )
         .await?;
-        let captured = match proof {
-            Proof::Proven(c) => c,
-            Proof::Changed { ddl, .. } => {
-                return Err(SourceError::Schema {
-                    details: format!(
-                        "the schema of {db}.{table} at {} cannot be proven: DDL {ddl} \
-                         changed it before the catalog could be read",
-                        self.position
-                    )
-                    .into(),
-                });
+        let loaded = match proof {
+            Proof::Proven(captured) => {
+                let Some(schema) = captured.schema else {
+                    return Err(SourceError::Schema {
+                        details: format!(
+                            "{db}.{table} has rows at {} but no catalog entry",
+                            self.position
+                        )
+                        .into(),
+                    });
+                };
+                self.register(db, table, schema).await?
+            }
+            Proof::Changed { ddl, captured } => {
+                let unproven = format!(
+                    "the schema of {db}.{table} at {} cannot be proven: DDL {ddl} \
+                     changed it before the catalog could be read",
+                    self.position
+                );
+                if !is_full(tm) {
+                    return Err(SourceError::Schema {
+                        details: unproven.into(),
+                    });
+                }
+                self.select_by_signature(tm, captured.schema, &unproven)
+                    .await?
             }
         };
-        let Some(schema) = captured.schema else {
-            return Err(SourceError::Schema {
-                details: format!(
-                    "{db}.{table} has rows at {} but no catalog entry",
-                    self.position
-                )
-                .into(),
-            });
-        };
+        self.schemas.insert(key, Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    /// Register a captured shape of `db`.`table` at the current position.
+    async fn register(
+        &self,
+        db: &str,
+        table: &str,
+        schema: MySqlTableSchema,
+    ) -> SourceResult<Arc<LoadedSchema>> {
+        let src = self.src;
         let scope = src.registry_scope.current()?;
         let fingerprint = schema_registry::SourceSchema::fingerprint(&schema);
         let json = serde_json::to_value(&schema)
@@ -991,14 +1017,62 @@ impl Run<'_> {
             )
             .await
             .map_err(SourceError::Other)?;
-        let loaded = Arc::new(LoadedSchema::new(
+        Ok(Arc::new(LoadedSchema::new(
             schema,
             registered.version,
             fingerprint.into(),
             registered.sequence,
-        ));
-        self.schemas.insert(key, Arc::clone(&loaded));
-        Ok(loaded)
+        )))
+    }
+
+    /// Rows whose shape a DDL changed before the catalog read, under FULL
+    /// metadata: the one recorded version the table map's signature
+    /// matches (as the MySQL source selects). The captured, later shape is
+    /// recorded first, so it is a candidate too. Not durable: a restart
+    /// selects again, and recorded versions only add, so a later run can
+    /// refuse but never select another version.
+    async fn select_by_signature(
+        &self,
+        tm: &TableMapEvent,
+        captured: Option<MySqlTableSchema>,
+        unproven: &str,
+    ) -> SourceResult<Arc<LoadedSchema>> {
+        let (db, table) = (tm.database_name.as_str(), tm.table_name.as_str());
+        if let Some(schema) = captured {
+            self.register(db, table, schema).await?;
+        }
+        let src = self.src;
+        let key = src.registry_scope.current()?.key(db, table);
+        let registry: &DurableSchemaRegistry = &src.registry;
+        let high_water = registry
+            .get_latest(&key)
+            .await
+            .map_err(SourceError::Other)?
+            .map_or(0, |v| v.version);
+        let (candidates, _) =
+            evaluate_candidates(registry, &key, high_water, &Signature::of(tm))
+                .await
+                .map_err(SourceError::Other)?;
+        let (version, _) =
+            unique_match(&candidates).map_err(|why| SourceError::Schema {
+                details: format!(
+                    "{unproven}, and its table map selects no recorded \
+                     version: {why}"
+                )
+                .into(),
+            })?;
+        let v = registry
+            .get_version(&key, version)
+            .await
+            .map_err(SourceError::Other)?
+            .ok_or_else(|| {
+                SourceError::Other(anyhow::anyhow!(
+                    "version {version} of {db}.{table} is missing"
+                ))
+            })?;
+        let loaded = loaded_of(&v).map_err(SourceError::Other)?;
+        warn!(source_id = %src.id, %db, %table, version, "schema version selected by its FULL table map signature");
+        Ok(Arc::new(loaded))
     }
 
     async fn rows(
@@ -1021,22 +1095,19 @@ impl Run<'_> {
             .as_ref()
             .is_some_and(|(d, t)| *d == tm.database_name && *t == tm.table_name)
         {
-            self.signal(&tm.database_name, &tm.table_name, &images)
-                .await;
+            self.signal(&tm, &images).await;
             return Ok(());
         }
         if !self.allow.matches(&tm.database_name, &tm.table_name) {
             return Ok(());
         }
-        let loaded = self.schema(&tm.database_name, &tm.table_name).await?;
-        if tm.column_types.len() != loaded.schema.columns.len() {
+        let loaded = self.schema(&tm).await?;
+        // Every field the table map carries must agree with the shape.
+        if let Verdict::Mismatch(why) = compare(&loaded.schema, &tm) {
             return Err(SourceError::Schema {
                 details: format!(
-                    "{}.{}: the binlog has {} columns, the proven schema {}",
-                    tm.database_name,
-                    tm.table_name,
-                    tm.column_types.len(),
-                    loaded.schema.columns.len()
+                    "{}.{}: schema version {} contradicts the binlog rows ({why})",
+                    tm.database_name, tm.table_name, loaded.registry_version
                 )
                 .into(),
             });

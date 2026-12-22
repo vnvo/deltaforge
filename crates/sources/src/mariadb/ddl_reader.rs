@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use super::ddl_index::{DdlIndex, Verdict};
 use super::gtid_position::MariadbGtidPosition;
 use crate::mysql::mysql_ddl_attribution::{
-    DdlEffect, classify, parse_server_version,
+    DdlEffect, classify_mariadb, parse_server_version,
 };
 use deltaforge_core::CheckpointOrder;
 
@@ -83,7 +83,7 @@ impl Framer {
                 let upper = q.query.trim().to_ascii_uppercase();
                 let ends =
                     open.standalone || upper == "COMMIT" || upper == "ROLLBACK";
-                open.effects.push(classify(
+                open.effects.push(classify_mariadb(
                     &q.query,
                     Some(&q.schema),
                     self.server_version,

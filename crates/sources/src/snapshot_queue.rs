@@ -2051,8 +2051,12 @@ mod tests {
         let path = dir.path().join("q.db");
         let saved = dir.path().join("saved");
         std::fs::create_dir(&saved).unwrap();
+        // A dropped store can keep its connections (and their map of
+        // `q.db-shm`) open for a while, so the test never writes over the
+        // live files: it saves the database and its WAL, and later opens the
+        // saved copy at its own path. SQLite rebuilds the WAL index there.
         let files = |from: &std::path::Path, to: &std::path::Path| {
-            for ext in ["", "-wal", "-shm"] {
+            for ext in ["", "-wal"] {
                 let name = format!("q.db{ext}");
                 if from.join(&name).exists() {
                     std::fs::copy(from.join(&name), to.join(&name)).unwrap();
@@ -2086,9 +2090,8 @@ mod tests {
             .unwrap();
         }
         // The later commit is lost: back to the saved files.
-        files(&saved, dir.path());
         let q = QueueStore::new(
-            storage::SqliteStorageBackend::open(&path).unwrap(),
+            storage::SqliteStorageBackend::open(saved.join("q.db")).unwrap(),
             "src",
         );
         let stored = q.read().await.unwrap().unwrap();

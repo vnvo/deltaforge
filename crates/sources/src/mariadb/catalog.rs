@@ -89,6 +89,33 @@ const TABLE_METADATA: &str = r#"
     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
 "#;
 
+/// Every check of the table (column and table level), as the server prints
+/// them.
+const CHECKS: &str = r#"
+    SELECT CHECK_CLAUSE
+    FROM INFORMATION_SCHEMA.CHECK_CONSTRAINTS
+    WHERE CONSTRAINT_SCHEMA = ? AND TABLE_NAME = ?
+"#;
+
+/// The column a check makes MariaDB JSON: exactly `json_valid(`col`)` (the
+/// server's form of the JSON type's check and of a user's equal check).
+/// Any other clause (`json_valid(c) OR c IS NULL`) proves nothing.
+fn json_checked(clause: &str) -> Option<String> {
+    let quoted = clause.strip_prefix("json_valid(`")?.strip_suffix("`)")?;
+    let mut name = String::with_capacity(quoted.len());
+    let mut chars = quoted.chars();
+    while let Some(c) = chars.next() {
+        if c == '`' {
+            // Inside the quotes a backtick is doubled.
+            if chars.next() != Some('`') {
+                return None;
+            }
+        }
+        name.push(c);
+    }
+    Some(name)
+}
+
 /// Run one catalog query and the warning count of it.
 async fn read(
     conn: &mut Conn,
@@ -106,7 +133,7 @@ async fn read(
 }
 
 /// The catalog state of `db`.`table`, by name (each query looks the table
-/// up by its names; no catalog scan). Four queries: a DDL between two of
+/// up by its names; no catalog scan). Five queries: a DDL between two of
 /// them is caught by the capture's interval (see [`capture`]).
 pub async fn read_table(
     conn: &mut Conn,
@@ -167,6 +194,19 @@ pub async fn read_table(
     if let Some(mut r) = rows.into_iter().next() {
         schema.engine = r.take("ENGINE").unwrap_or_default();
         schema.collation = r.take("TABLE_COLLATION").unwrap_or_default();
+    }
+
+    let (rows, w) = read(conn, CHECKS, db, table).await?;
+    if w > 0 {
+        return Ok(TableRead::Invalid { warnings: w });
+    }
+    for mut r in rows {
+        let clause: String = r.take("CHECK_CLAUSE").unwrap_or_default();
+        if let Some(name) = json_checked(&clause)
+            && let Some(c) = schema.columns.iter_mut().find(|c| c.name == name)
+        {
+            c.json_check = true;
+        }
     }
     Ok(TableRead::Found(schema))
 }
@@ -232,4 +272,24 @@ pub async fn capture(
         "the catalog read of {db}.{table} returned {last} warning(s) on each \
          of {attempts} attempts"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::json_checked;
+
+    #[test]
+    fn only_the_exact_json_valid_check_names_a_column() {
+        assert_eq!(json_checked("json_valid(`j`)"), Some("j".into()));
+        assert_eq!(json_checked("json_valid(`a``b`)"), Some("a`b".into()));
+        for other in [
+            "json_valid(`j`) or `j` is null",
+            "json_valid(`a`b`)",
+            "json_valid(j)",
+            "`j` > 0",
+            "",
+        ] {
+            assert_eq!(json_checked(other), None, "{other}");
+        }
+    }
 }

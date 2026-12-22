@@ -411,6 +411,15 @@ fn expect(c: &MySqlColumn) -> Result<Expect, String> {
             real: code(T::String),
             length: c.char_max_length.ok_or("binary length unknown")? as u16,
         },
+        // MariaDB: fixed binary strings in the table map.
+        "uuid" | "inet6" => Expect::Str {
+            real: code(T::String),
+            length: 16,
+        },
+        "inet4" => Expect::Str {
+            real: code(T::String),
+            length: 4,
+        },
         "enum" => {
             let n = quoted_values(&c.column_type)
                 .ok_or("enum values unparseable")?
@@ -687,6 +696,21 @@ mod tests {
         ] {
             assert!(matches!(compare(&schema, &bad), Verdict::Mismatch(_)));
         }
+    }
+
+    /// MariaDB UUID and INET6 are String(16) in the table map, INET4
+    /// String(4) (live probe: meta 0xFE10 and 0xFE04).
+    #[test]
+    fn mariadb_binary_types_have_their_string_signature() {
+        let schema = MySqlTableSchema::new(vec![
+            col("u", "uuid", "uuid"),
+            col("i6", "inet6", "inet6"),
+            col("i4", "inet4", "inet4"),
+        ]);
+        let ok = tm(&[(254, 0xFE10), (254, 0xFE10), (254, 0xFE04)]);
+        assert_eq!(compare(&schema, &ok), Verdict::Match);
+        let short = tm(&[(254, 0xFE10), (254, 0xFE04), (254, 0xFE04)]);
+        assert!(matches!(compare(&schema, &short), Verdict::Mismatch(_)));
     }
 
     #[test]
