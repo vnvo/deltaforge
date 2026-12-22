@@ -961,11 +961,52 @@ impl std::fmt::Debug for MysqlSrcCfg {
     }
 }
 
+/// A MariaDB source (10.11, 11.4 or 11.8). Only these options: a MySQL
+/// option the MariaDB source does not support (`outbox`, `rotation`,
+/// `proofs`, ...) is a configuration error, never ignored.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MariadbSrcCfg {
+    pub id: String,
+    /// Inline connection string (`mysql://...`, may embed credentials).
+    /// Exactly one of `dsn` or `dsn_secret` must be set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn: Option<String>,
+    /// Reference to a secret holding the entire DSN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn_secret: Option<secrets::SecretReference>,
+    /// Referenced username/password that augment a `dsn` without
+    /// credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<SourceCredentialsCfg>,
+    pub tables: Vec<String>,
+    /// Options for concrete (fully-qualified) tables selected by `tables`.
+    #[serde(default)]
+    pub table_options: BTreeMap<String, TableOptions>,
+    #[serde(default)]
+    pub snapshot: SnapshotCfg,
+}
+
+impl std::fmt::Debug for MariadbSrcCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MariadbSrcCfg")
+            .field("id", &self.id)
+            .field("dsn", &debug_dsn(&self.dsn))
+            .field("dsn_secret", &self.dsn_secret)
+            .field("credentials", &self.credentials)
+            .field("tables", &self.tables)
+            .field("table_options", &self.table_options)
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config", rename_all = "lowercase")]
 pub enum SourceCfg {
     Postgres(PostgresSrcCfg),
     Mysql(MysqlSrcCfg),
+    Mariadb(MariadbSrcCfg),
 }
 
 impl SourceCfg {
@@ -973,6 +1014,16 @@ impl SourceCfg {
         match self {
             SourceCfg::Postgres(c) => &c.id,
             SourceCfg::Mysql(c) => &c.id,
+            SourceCfg::Mariadb(c) => &c.id,
+        }
+    }
+
+    /// The configured table patterns.
+    pub fn tables(&self) -> &[String] {
+        match self {
+            SourceCfg::Postgres(c) => &c.tables,
+            SourceCfg::Mysql(c) => &c.tables,
+            SourceCfg::Mariadb(c) => &c.tables,
         }
     }
 }
@@ -1494,5 +1545,69 @@ tables:
         let opts: TableOptions =
             serde_yaml::from_str("identity_columns: [id]").unwrap();
         assert!(!opts.assume_unique);
+    }
+}
+
+#[cfg(test)]
+mod mariadb_cfg_tests {
+    use super::*;
+
+    fn spec(config: &str) -> Result<PipelineSpec, serde_yaml::Error> {
+        serde_yaml::from_str(&format!(
+            r#"
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: mariadb
+    config:
+{config}
+  processors: []
+  sinks: []
+"#
+        ))
+    }
+
+    #[test]
+    fn a_mariadb_source_takes_its_options_and_refuses_mysql_only_ones() {
+        let s = spec(
+            r#"      id: m
+      dsn: "mysql://df:PLANTED-MDB-PW@db:3306/"
+      tables: [shop.orders]
+      table_options: {shop.orders: {identity_columns: [id]}}
+      snapshot: {mode: initial}"#,
+        )
+        .unwrap();
+        let SourceCfg::Mariadb(c) = &s.spec.source else {
+            panic!("not a MariaDB source");
+        };
+        assert_eq!(s.spec.source.source_id(), "m");
+        assert_eq!(s.spec.source.tables(), ["shop.orders"]);
+        assert_eq!(
+            c.table_options["shop.orders"].identity_columns.as_deref(),
+            Some(&["id".to_string()][..])
+        );
+        // Neither Debug nor the sanitized view shows the password.
+        assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
+        let shown = sanitized_spec_value(&s).to_string();
+        assert!(!shown.contains("PLANTED-MDB-PW"), "{shown}");
+        assert!(shown.contains("\"mariadb\""), "{shown}");
+
+        for option in [
+            "outbox: {tables: [shop.outbox]}",
+            "type_mapping: v2",
+            "proofs: {max_seek_ms: 10}",
+            "decode_workers: 2",
+            "on_schema_drift: halt",
+        ] {
+            let err = spec(&format!(
+                "      id: m\n      dsn: \"mysql://db/\"\n      tables: []\n      {option}"
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("{option} must be refused"));
+            assert!(
+                err.to_string().contains("unknown field"),
+                "{option}: {err}"
+            );
+        }
     }
 }

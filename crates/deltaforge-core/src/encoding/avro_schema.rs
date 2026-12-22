@@ -44,6 +44,23 @@ fn mysql_position_schema() -> serde_json::Value {
     })
 }
 
+/// MariaDB binlog position schema JSON (`gtid` is `domain-server-seq`).
+fn mariadb_position_schema() -> serde_json::Value {
+    json!({
+        "type": "record",
+        "name": "Position",
+        "namespace": "deltaforge.cdc.mariadb",
+        "doc": "MariaDB binlog position.",
+        "fields": [
+            {"name": "server_id", "type": ["null", "long"], "default": null},
+            {"name": "file", "type": ["null", "string"], "default": null},
+            {"name": "pos", "type": ["null", "long"], "default": null},
+            {"name": "gtid", "type": ["null", "string"], "default": null},
+            {"name": "row", "type": ["null", "int"], "default": null}
+        ]
+    })
+}
+
 /// PostgreSQL WAL position schema JSON.
 fn postgres_position_schema() -> serde_json::Value {
     json!({
@@ -63,6 +80,7 @@ fn postgres_position_schema() -> serde_json::Value {
 fn position_schema_for(connector: &str) -> serde_json::Value {
     match connector {
         "mysql" => mysql_position_schema(),
+        "mariadb" => mariadb_position_schema(),
         "postgresql" | "postgres" => postgres_position_schema(),
         _ => {
             // Generic fallback: just a sequence string

@@ -1,6 +1,6 @@
-//! The MariaDB source (in progress; refused at startup until it is
-//! complete). MariaDB shares the MySQL binlog format but not its GTIDs,
-//! server identity or catalog, so it has its own position type and stream.
+//! The MariaDB source (`type: mariadb`). MariaDB shares the MySQL binlog
+//! format but not its GTIDs, server identity or catalog, so it has its own
+//! position type and stream.
 
 pub mod catalog;
 pub mod checkpoint;
@@ -8,9 +8,11 @@ pub mod ddl_index;
 pub mod ddl_reader;
 pub(crate) mod generation;
 pub mod gtid_position;
+pub mod health;
 mod jobs;
 pub(crate) mod online;
 pub mod prover;
+pub mod schema_loader;
 pub(crate) mod session;
 pub(crate) mod snapshot;
 pub mod source;

@@ -2,6 +2,29 @@ use super::*;
 
 /// A MySQL pipeline with every sink type and every field set, carrying a
 /// planted credential in every credential position.
+const MARIADB: &str = r#"
+metadata:
+  name: orders
+  tenant: acme
+spec:
+  source:
+    type: mariadb
+    config:
+      id: src-orders
+      dsn: "mysql://df:PLANTED-SRC-PW@db.example:3306/shop"
+      tables: ["shop.orders"]
+      table_options:
+        shop.orders: {identity_columns: [id], assume_unique: true}
+      snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
+  processors: []
+  sinks:
+    - type: kafka
+      config:
+        id: k
+        brokers: "kafka-1:9092"
+        topic: orders
+"#;
+
 const MYSQL: &str = r#"
 metadata:
   name: orders
@@ -192,12 +215,13 @@ fn every_field_of_the_fixtures_is_classified() {
             _ => out.push(path.to_string()),
         }
     }
-    for yaml in [MYSQL, POSTGRES] {
+    for yaml in [MYSQL, POSTGRES, MARIADB] {
         let s = spec(yaml);
         let mut paths = Vec::new();
         let (engine, src) = match &s.spec.source {
             SourceCfg::Postgres(c) => ("postgres", to_value(c)),
             SourceCfg::Mysql(c) => ("mysql", to_value(c)),
+            SourceCfg::Mariadb(c) => ("mariadb", to_value(c)),
         };
         leaves(
             &format!("source.{engine}"),
@@ -224,7 +248,7 @@ fn every_field_of_the_fixtures_is_classified() {
 
 #[test]
 fn the_same_spec_binds_identically() {
-    for yaml in [MYSQL, POSTGRES] {
+    for yaml in [MYSQL, POSTGRES, MARIADB] {
         let (a, b) = (bind(yaml), bind(yaml));
         assert_eq!(a, b);
         assert!(diff(&a, &b).is_empty());
@@ -239,6 +263,7 @@ fn credentials_never_enter_the_binding_or_a_refusal() {
     let a = bind(MYSQL);
     assert_no_planted(&serde_json::to_string(&a).unwrap());
     assert_no_planted(&serde_json::to_string(&bind(POSTGRES)).unwrap());
+    assert_no_planted(&serde_json::to_string(&bind(MARIADB)).unwrap());
     // A refusal shows canonical values only, also next to a credential
     // change.
     let other = edited(MYSQL, |v| {

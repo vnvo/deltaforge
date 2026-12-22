@@ -113,6 +113,7 @@ struct Fixture {
     backend: ArcStorageBackend,
     ckpt: Arc<dyn CheckpointStore>,
     tables: Vec<String>,
+    table_options: BTreeMap<String, deltaforge_config::TableOptions>,
 }
 
 fn point_in_time(mode: SnapshotMode) -> SnapshotCfg {
@@ -132,6 +133,7 @@ impl Fixture {
             backend: Arc::new(MemoryStorageBackend::new()),
             ckpt: Arc::new(MemCheckpointStore::new().unwrap()),
             tables: tables.iter().map(|t| format!("db.{t}")).collect(),
+            table_options: BTreeMap::new(),
         }
     }
 
@@ -150,6 +152,7 @@ impl Fixture {
             limits: Default::default(),
             snapshot_cfg: cfg,
             snapshot_cohort: Default::default(),
+            table_options: self.table_options.clone(),
         }
     }
 
@@ -1162,5 +1165,53 @@ async fn an_online_copy_keyed_by_a_uuid_reads_every_row_once() {
     let once: BTreeSet<i64> = read.iter().copied().collect();
     assert_eq!(read.len(), 150, "every row once");
     assert_eq!(once, s.ids("k").await);
+    stop(handle).await;
+}
+
+/// A table without a primary key is copied by the identity columns its
+/// `table_options` name (with `assume_unique`); without them its plan
+/// fails before any row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_keyless_table_is_copied_by_its_configured_identity_columns() {
+    let s = Server::start().await;
+    s.run(&["CREATE TABLE db.nk(id INT NOT NULL, v INT)"]).await;
+    let rows: Vec<String> = (1..=60).map(|i| format!("({i}, {i})")).collect();
+    s.run(&[&format!("INSERT INTO db.nk VALUES {}", rows.join(","))])
+        .await;
+
+    let f = Fixture::new(&["nk"]);
+    let (handle, rx) = f.start(&s, online(), 64).await;
+    let ended = timeout(Duration::from_secs(60), handle.join)
+        .await
+        .expect("the source stops")
+        .expect("the task ends");
+    drop(rx);
+    let msg = match ended {
+        Err(e) => format!("{e:#}"),
+        Ok(()) => panic!("a keyless table without identity must fail"),
+    };
+    assert!(msg.contains("db.nk"), "{msg}");
+
+    let mut f = Fixture::new(&["nk"]);
+    f.table_options.insert(
+        "db.nk".into(),
+        deltaforge_config::TableOptions {
+            identity_columns: Some(vec!["id".into()]),
+            assume_unique: true,
+        },
+    );
+    let (handle, mut rx) = f.start(&s, online(), 64).await;
+    let mut events = Vec::new();
+    until_completed(&f, &mut rx, &mut events).await;
+    let read: Vec<i64> = reads(&events, "nk")
+        .iter()
+        .filter_map(|e| row_id(e))
+        .collect();
+    assert_eq!(read.len(), 60, "every row once");
+    assert_eq!(
+        read.iter().copied().collect::<BTreeSet<_>>(),
+        s.ids("nk").await
+    );
     stop(handle).await;
 }

@@ -21,6 +21,7 @@ use crate::snapshot_position::{
 pub enum Engine {
     Postgres,
     Mysql,
+    Mariadb,
 }
 
 impl Engine {
@@ -28,6 +29,7 @@ impl Engine {
         match self {
             Engine::Postgres => "postgres",
             Engine::Mysql => "mysql",
+            Engine::Mariadb => "mariadb",
         }
     }
 }
@@ -63,6 +65,7 @@ pub fn classify_checkpoint(engine: Engine, raw: &[u8]) -> CheckpointKind {
     match engine {
         Engine::Postgres => kind(&crate::postgres::PgOrder, raw),
         Engine::Mysql => kind(&crate::mysql::MyOrder, raw),
+        Engine::Mariadb => kind(&crate::mariadb::checkpoint::MariadbOrder, raw),
     }
 }
 
@@ -91,6 +94,12 @@ pub async fn stream_checkpoint_foreign(
                         .into(),
                 ),
             })
+        }
+        Engine::Mariadb => {
+            let cp = crate::mariadb::checkpoint::MariadbCheckpoint::parse(raw)
+                .map_err(anyhow::Error::msg)?;
+            Ok((cp.lineage != lineage_hash)
+                .then(|| "it belongs to another server topology".into()))
         }
         Engine::Postgres => {
             let cp: crate::postgres::PostgresCheckpoint =
@@ -461,7 +470,7 @@ mod tests {
         let snapshot =
             br#"{"snapshot":{"format":1,"generation":2,"anchor":{}}}"#;
         let future = br#"{"snapshot_adopted":{"format":99}}"#;
-        for engine in [Engine::Postgres, Engine::Mysql] {
+        for engine in [Engine::Postgres, Engine::Mysql, Engine::Mariadb] {
             assert_eq!(
                 classify_checkpoint(engine, future),
                 CheckpointKind::Malformed,

@@ -106,8 +106,8 @@ pub use schema_loader::{
 
 pub use credentials::{
     CredentialError, MysqlCredentials, PostgresCredentials, ProtectedDsn,
-    default_secret_resolver, resolve_mysql_credentials,
-    resolve_postgres_credentials,
+    default_secret_resolver, resolve_mariadb_credentials,
+    resolve_mysql_credentials, resolve_postgres_credentials,
 };
 pub use mysql::{MySqlCheckpoint, MySqlSchemaLoader, MySqlSource};
 pub use postgres::{PostgresCheckpoint, PostgresSource};
@@ -135,6 +135,7 @@ fn effective_secret_providers(
     let rotation = match &pipeline.spec.source {
         SourceCfg::Postgres(c) => c.rotation.as_ref(),
         SourceCfg::Mysql(c) => c.rotation.as_ref(),
+        SourceCfg::Mariadb(_) => None,
     };
 
     // Projected-volume file root: pipeline-level first, else a source File trigger's
@@ -337,6 +338,9 @@ pub async fn resolve_source_dsn(
         SourceCfg::Mysql(c) => resolve_mysql_credentials(c, resolver)
             .await
             .and_then(|spec| spec.build_dsn()),
+        SourceCfg::Mariadb(c) => resolve_mariadb_credentials(c, resolver)
+            .await
+            .and_then(|spec| spec.build_dsn()),
     }
     .context("resolve source credentials")?;
     Ok(dsn)
@@ -434,6 +438,23 @@ pub async fn build_source(
                 selection_cache_bytes: c.selection_cache_bytes,
             }))
         }
+
+        SourceCfg::Mariadb(c) => Ok(Arc::new(mariadb::source::MariadbSource {
+            id: c.id.clone(),
+            dsn: dsn.expose().to_string(),
+            tables: c.tables.clone(),
+            tenant: pipeline.metadata.tenant.clone(),
+            pipeline: pipeline.metadata.name.clone(),
+            registry,
+            registry_scope,
+            backend: Arc::clone(&backend),
+            type_mapping: deltaforge_core::TypeMapping::V2,
+            server_id: mysql::mysql_helpers::derive_server_id(&c.id),
+            limits: Default::default(),
+            snapshot_cfg: c.snapshot.clone(),
+            snapshot_cohort: Default::default(),
+            table_options: c.table_options.clone(),
+        })),
     }
 }
 
@@ -468,6 +489,13 @@ pub fn build_schema_loader(
             &pipeline.metadata.name,
             registry_scope,
         ))),
+
+        SourceCfg::Mariadb(_) => {
+            Some(Arc::new(mariadb::schema_loader::MariadbSchemaLoader::new(
+                registry,
+                registry_scope,
+            )))
+        }
     }
 }
 

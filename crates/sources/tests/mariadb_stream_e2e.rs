@@ -122,6 +122,7 @@ impl Fixture {
             // Stream only: no snapshot.
             snapshot_cfg: Default::default(),
             snapshot_cohort: Default::default(),
+            table_options: Default::default(),
         }
     }
 

@@ -382,6 +382,7 @@ fn build_avro_provider(
 
     let connector = match &spec.spec.source {
         SourceCfg::Mysql(_) => "mysql",
+        SourceCfg::Mariadb(_) => "mariadb",
         SourceCfg::Postgres(_) => "postgresql",
     };
 
@@ -429,6 +430,7 @@ fn build_arrow_resolver(
     let loader = schema_loader.as_ref()?;
     let connector = match &spec.spec.source {
         SourceCfg::Mysql(_) => "mysql",
+        SourceCfg::Mariadb(_) => "mariadb",
         SourceCfg::Postgres(_) => "postgresql",
     };
 
@@ -1532,6 +1534,7 @@ impl PipelineManager {
 
         let table_patterns = match &spec.spec.source {
             SourceCfg::Mysql(c) => c.tables.clone(),
+            SourceCfg::Mariadb(c) => c.tables.clone(),
             SourceCfg::Postgres(_) => vec![],
         };
 
@@ -2494,6 +2497,7 @@ impl PipelineManager {
         let (id, tables) = match &runtime.spec.spec.source {
             deltaforge_config::SourceCfg::Postgres(c) => (&c.id, &c.tables),
             deltaforge_config::SourceCfg::Mysql(c) => (&c.id, &c.tables),
+            deltaforge_config::SourceCfg::Mariadb(c) => (&c.id, &c.tables),
         };
         if id != source {
             return Err(PipelineAPIError::NotFound(format!(

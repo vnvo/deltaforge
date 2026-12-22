@@ -109,6 +109,17 @@ pub trait SourceSchemaLoader: Send + Sync {
     }
 }
 
+/// A schema reload asked of a source whose schemas come from its stream
+/// only (MariaDB): there is nothing to reload from.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "a {source_type} source records its table schemas from the stream; a \
+     schema reload is not supported"
+)]
+pub struct SchemaReloadUnsupported {
+    pub source_type: &'static str,
+}
+
 /// A registered fingerprint whose registry sequence differs from the one an
 /// event was stamped with: the event's schema cannot be identified.
 #[derive(Debug, thiserror::Error)]
@@ -147,6 +158,15 @@ pub(crate) async fn load_registered_version(
         }
         .into());
     }
+    Ok(Some(registered_schema(db, table, &v)))
+}
+
+/// A registered version as the API's [`LoadedSchema`].
+pub(crate) fn registered_schema(
+    db: &str,
+    table: &str,
+    v: &schema_registry::SchemaVersion,
+) -> LoadedSchema {
     let names = |field: &str| -> Vec<String> {
         v.schema_json[field]
             .as_array()
@@ -161,7 +181,7 @@ pub(crate) async fn load_registered_version(
             })
             .unwrap_or_default()
     };
-    Ok(Some(LoadedSchema {
+    LoadedSchema {
         database: db.to_string(),
         table: table.to_string(),
         columns: names("columns"),
@@ -170,7 +190,7 @@ pub(crate) async fn load_registered_version(
         fingerprint: v.hash.clone(),
         registry_version: v.version,
         loaded_at: Utc::now(),
-    }))
+    }
 }
 
 /// Arc-wrapped schema loader.

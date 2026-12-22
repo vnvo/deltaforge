@@ -206,6 +206,9 @@ fn mysql_type_to_avro(
         // JSON
         "json" => json!("string"),
 
+        // MariaDB: rendered as their text.
+        "uuid" | "inet4" | "inet6" => json!("string"),
+
         // ENUM
         "enum" => match opts.enum_mode {
             EnumMode::String => json!("string"),

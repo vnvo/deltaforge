@@ -843,6 +843,9 @@ pub async fn adopt_plan(
             SourceCfg::Mysql(c) => {
                 (sources::snapshot_recovery::Engine::Mysql, &c.tables)
             }
+            SourceCfg::Mariadb(c) => {
+                (sources::snapshot_recovery::Engine::Mariadb, &c.tables)
+            }
         };
         let expected =
             sources::snapshot_recovery::config_fingerprint(engine, tables);

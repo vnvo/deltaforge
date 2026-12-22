@@ -21,7 +21,9 @@
 use std::sync::Arc;
 
 use common::dsn::DsnComponents;
-use deltaforge_config::{MysqlSrcCfg, PostgresSrcCfg, SourceCredentialsCfg};
+use deltaforge_config::{
+    MariadbSrcCfg, MysqlSrcCfg, PostgresSrcCfg, SourceCredentialsCfg,
+};
 use secrets::{
     CompositeResolver, CredentialFieldRequest, CredentialSet, EnvResolver,
     FilePolicy, FileResolver, SecretError, SecretReference, SecretResolver,
@@ -290,19 +292,44 @@ pub async fn resolve_mysql_credentials(
     cfg: &MysqlSrcCfg,
     resolver: &dyn SecretResolver,
 ) -> Result<MysqlCredentials, CredentialError> {
-    validate_dsn_shape(
+    resolve_mysql_protocol_credentials(
         cfg.dsn.as_deref(),
         cfg.dsn_secret.as_ref(),
         cfg.credentials.as_ref(),
-    )?;
+        resolver,
+    )
+    .await
+}
 
-    if let Some(reference) = &cfg.dsn_secret {
+/// [`resolve_mysql_credentials`] for a MariaDB source (the same DSN forms).
+pub async fn resolve_mariadb_credentials(
+    cfg: &MariadbSrcCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<MysqlCredentials, CredentialError> {
+    resolve_mysql_protocol_credentials(
+        cfg.dsn.as_deref(),
+        cfg.dsn_secret.as_ref(),
+        cfg.credentials.as_ref(),
+        resolver,
+    )
+    .await
+}
+
+async fn resolve_mysql_protocol_credentials(
+    dsn: Option<&str>,
+    dsn_secret: Option<&secrets::SecretReference>,
+    credentials: Option<&SourceCredentialsCfg>,
+    resolver: &dyn SecretResolver,
+) -> Result<MysqlCredentials, CredentialError> {
+    validate_dsn_shape(dsn, dsn_secret, credentials)?;
+
+    if let Some(reference) = dsn_secret {
         let dsn = resolve_whole_dsn(reference, resolver).await?;
         return Ok(MysqlCredentials::Dsn(dsn));
     }
 
-    let base = cfg.dsn.as_deref().expect("validated: dsn present");
-    if let Some(creds) = &cfg.credentials {
+    let base = dsn.expect("validated: dsn present");
+    if let Some(creds) = credentials {
         let credentials = resolve_username_password(creds, resolver).await?;
         return Ok(MysqlCredentials::UsernamePassword {
             base_dsn: base.to_string(),

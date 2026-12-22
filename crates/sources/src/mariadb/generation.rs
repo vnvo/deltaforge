@@ -231,8 +231,15 @@ impl MariadbSource {
             primary_key: &schema.primary_key,
             unique_constraints: &[],
         };
-        let resolved = resolve_identity(&db, &table, &view, None, false)
-            .map_err(|e| other(anyhow::anyhow!(e)))?;
+        let opts = self.table_options.get(&format!("{db}.{table}"));
+        let resolved = resolve_identity(
+            &db,
+            &table,
+            &view,
+            opts.and_then(|o| o.identity_columns.as_deref()),
+            opts.is_some_and(|o| o.assume_unique),
+        )
+        .map_err(|e| other(anyhow::anyhow!(e)))?;
         for name in &resolved.columns {
             let col = schema.column(name).ok_or_else(|| {
                 other(anyhow::anyhow!("identity column {name:?} vanished"))

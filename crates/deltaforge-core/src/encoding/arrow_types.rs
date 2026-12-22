@@ -119,6 +119,8 @@ fn mysql_type_to_arrow(
 
         // JSON
         "json" => DataType::Utf8,
+        // MariaDB: rendered as their text.
+        "uuid" | "inet4" | "inet6" => DataType::Utf8,
 
         // ENUM
         "enum" => match opts.enum_mode {
