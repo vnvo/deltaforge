@@ -89,6 +89,9 @@ pub struct MariadbSource {
     pub snapshot_cfg: deltaforge_config::SnapshotCfg,
     /// The pipeline's frozen sink cohort, set before the run.
     pub snapshot_cohort: crate::SnapshotCohortSlot,
+    /// Identity options of concrete tables (`db.table`).
+    pub table_options:
+        std::collections::BTreeMap<String, deltaforge_config::TableOptions>,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {

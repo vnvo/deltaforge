@@ -278,11 +278,17 @@ fn extract_column_infos(
     cols.iter()
         .filter_map(|c| {
             let name = c.get("name")?.as_str()?.to_string();
-            let data_type = c
-                .get("data_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            // MariaDB JSON: a text column with its json_valid check.
+            let json_check =
+                c.get("json_check").and_then(|v| v.as_bool()) == Some(true);
+            let data_type = if json_check {
+                "json".to_string()
+            } else {
+                c.get("data_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
             let full_type = c
                 .get("column_type")
                 .or(c.get("declared_type"))
@@ -435,7 +441,9 @@ impl AvroSchemaProviderImpl {
             .map(|col| {
                 let col_desc = column_info_to_desc(col);
                 match self.connector.as_str() {
-                    "mysql" => mysql_column_to_avro(&col_desc, &self.opts),
+                    "mysql" | "mariadb" => {
+                        mysql_column_to_avro(&col_desc, &self.opts)
+                    }
                     "postgresql" | "postgres" => {
                         postgres_column_to_avro(&col_desc, &self.opts)
                     }
@@ -609,6 +617,7 @@ pub fn build_arrow_schema_resolver(
 
     let arrow_connector = match connector {
         "mysql" => ArrowConnector::Mysql,
+        "mariadb" => ArrowConnector::Mariadb,
         "postgresql" | "postgres" => ArrowConnector::Postgres,
         _ => ArrowConnector::Mysql, // generic fallback
     };
@@ -816,6 +825,107 @@ mod tests {
         }
         async fn list_schemas(&self) -> Vec<TableSchemaInfo> {
             self.tables.values().cloned().collect()
+        }
+    }
+
+    /// A MariaDB table as the source records it: `uuid`, `inet4`, `inet6`
+    /// and a `longtext` JSON column (its `json_valid` check).
+    fn mariadb_table() -> TableSchemaInfo {
+        let recorded = serde_json::json!({
+            "columns": [
+                {"name": "id", "data_type": "int", "column_type": "int(11)",
+                 "nullable": false},
+                {"name": "u", "data_type": "uuid", "column_type": "uuid"},
+                {"name": "a", "data_type": "inet4", "column_type": "inet4"},
+                {"name": "b", "data_type": "inet6", "column_type": "inet6"},
+                {"name": "j", "data_type": "longtext",
+                 "column_type": "longtext", "json_check": true},
+                {"name": "t", "data_type": "longtext",
+                 "column_type": "longtext"},
+            ],
+            "primary_key": ["id"],
+        });
+        TableSchemaInfo {
+            database: "shop".into(),
+            table: "t".into(),
+            columns: extract_column_infos(&recorded),
+            primary_key: vec!["id".into()],
+        }
+    }
+
+    #[test]
+    fn a_mariadb_json_check_makes_a_json_column() {
+        let t = mariadb_table();
+        assert!(t.is_json_column("j"));
+        assert_eq!(t.column("j").unwrap().data_type, "json");
+        // A text column without the check stays text.
+        assert_eq!(t.column("t").unwrap().data_type, "longtext");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mariadb_types_map_to_text_with_the_mariadb_connector() {
+        let mut tables = HashMap::new();
+        tables.insert("shop.t".to_string(), mariadb_table());
+        let provider: ArcSchemaProvider = Arc::new(FakeProvider { tables });
+
+        let resolver = build_arrow_schema_resolver(
+            Arc::clone(&provider),
+            "mariadb",
+            deltaforge_core::encoding::avro_types::TypeConversionOpts::default(
+            ),
+        );
+        let key = PartitionKey {
+            database: String::new(),
+            namespace: "shop".into(),
+            table: "t".into(),
+            year: 2026,
+            month: 12,
+            day: 22,
+            type_mapping: deltaforge_core::TypeMapping::V2,
+        };
+        let schema = resolver(&key).unwrap();
+        for col in ["after_u", "after_a", "after_b", "after_j"] {
+            let f = schema.field_with_name(col).unwrap();
+            assert_eq!(f.data_type(), &arrow_schema::DataType::Utf8, "{col}");
+            assert_eq!(
+                f.metadata().get("deltaforge.connector").map(String::as_str),
+                Some("mariadb"),
+                "{col}"
+            );
+        }
+
+        let avro = AvroSchemaProviderImpl::new(
+            provider,
+            "mariadb",
+            deltaforge_core::encoding::avro_types::TypeConversionOpts::default(
+            ),
+        );
+        let (json, _) = avro
+            .build_for_table("shop", "t", &mariadb_table())
+            .expect("an envelope schema");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let text = v.to_string();
+        assert!(text.contains("deltaforge.cdc.mariadb"), "{text}");
+        assert!(!text.contains("deltaforge.cdc.generic"), "{text}");
+        let value = v["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "after")
+            .unwrap()["type"][1]
+            .clone();
+        for col in ["u", "a", "b", "j"] {
+            let f = value["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["name"] == col)
+                .unwrap_or_else(|| panic!("{col} in {value}"));
+            assert!(
+                f["type"] == "string"
+                    || f["type"] == serde_json::json!(["null", "string"]),
+                "{col}: {f}"
+            );
         }
     }
 

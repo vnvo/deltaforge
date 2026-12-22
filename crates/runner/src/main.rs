@@ -1367,6 +1367,7 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
 
     let source_type = match &ps.spec.source {
         SourceCfg::Mysql(_) => "mysql",
+        SourceCfg::Mariadb(_) => "mariadb",
         SourceCfg::Postgres(_) => "postgres",
     };
     let source_id = ps.spec.source.source_id();

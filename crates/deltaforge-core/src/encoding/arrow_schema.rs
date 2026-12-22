@@ -56,6 +56,8 @@ fn envelope_meta_fields() -> Vec<Field> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connector {
     Mysql,
+    /// MariaDB: the MySQL type mapping, its own connector name.
+    Mariadb,
     Postgres,
 }
 
@@ -65,7 +67,9 @@ fn column_to_arrow_field(
     opts: &TypeConversionOpts,
 ) -> Field {
     match connector {
-        Connector::Mysql => mysql_column_to_arrow(col, opts),
+        Connector::Mysql | Connector::Mariadb => {
+            mysql_column_to_arrow(col, opts)
+        }
         Connector::Postgres => postgres_column_to_arrow(col, opts),
     }
 }
@@ -142,6 +146,7 @@ fn field_metadata(
         "deltaforge.connector".to_string(),
         match connector {
             Connector::Mysql => "mysql".to_string(),
+            Connector::Mariadb => "mariadb".to_string(),
             Connector::Postgres => "postgres".to_string(),
         },
     );

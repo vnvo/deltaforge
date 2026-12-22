@@ -259,8 +259,8 @@ fn sanitized_sink(sink: &SinkCfg) -> serde_json::Value {
 }
 
 use crate::{
-    BatchConfig, CommitPolicy, ConnectionPolicy, JournalConfig, Metadata,
-    MysqlSrcCfg, PipelineSpec, PostgresSrcCfg, ProcessorCfg,
+    BatchConfig, CommitPolicy, ConnectionPolicy, JournalConfig, MariadbSrcCfg,
+    Metadata, MysqlSrcCfg, PipelineSpec, PostgresSrcCfg, ProcessorCfg,
     SchemaSensingConfig, Sharding, SinkCfg, SourceCfg, Spec,
 };
 
@@ -346,6 +346,10 @@ impl Serialize for SanitizedSourceCfg<'_> {
                 st.serialize_field("type", "mysql")?;
                 st.serialize_field("config", &SanitizedMyCfg(c))?;
             }
+            SourceCfg::Mariadb(c) => {
+                st.serialize_field("type", "mariadb")?;
+                st.serialize_field("config", &SanitizedMariadbCfg(c))?;
+            }
         }
         st.end()
     }
@@ -394,6 +398,35 @@ impl Serialize for SanitizedPgCfg<'_> {
             &c.activation_capture_concurrency,
         )?;
         st.serialize_field("idle_checkpoint_secs", &c.idle_checkpoint_secs)?;
+        st.end()
+    }
+}
+
+struct SanitizedMariadbCfg<'a>(&'a MariadbSrcCfg);
+
+impl Serialize for SanitizedMariadbCfg<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let c = self.0;
+        let mut st = serializer.serialize_struct("MariadbSrcCfg", 7)?;
+        st.serialize_field("id", &c.id)?;
+        match redacted(&c.dsn) {
+            Some(d) => st.serialize_field("dsn", &d)?,
+            None => st.skip_field("dsn")?,
+        }
+        match &c.dsn_secret {
+            Some(r) => st.serialize_field("dsn_secret", r)?,
+            None => st.skip_field("dsn_secret")?,
+        }
+        match &c.credentials {
+            Some(cr) => st.serialize_field("credentials", cr)?,
+            None => st.skip_field("credentials")?,
+        }
+        st.serialize_field("tables", &c.tables)?;
+        st.serialize_field("table_options", &c.table_options)?;
+        st.serialize_field("snapshot", &c.snapshot)?;
         st.end()
     }
 }

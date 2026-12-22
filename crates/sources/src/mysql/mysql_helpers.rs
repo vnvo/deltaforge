@@ -248,7 +248,7 @@ async fn connect_binlog(
 
 // ----------------------------- private helpers / utilities -----------------------------
 
-pub(super) fn derive_server_id(id: &str) -> u64 {
+pub(crate) fn derive_server_id(id: &str) -> u64 {
     let mut h = Hasher::new();
     h.update(id.as_bytes());
     1 + ((h.finalize() as u64) % 4_000_000_000u64)

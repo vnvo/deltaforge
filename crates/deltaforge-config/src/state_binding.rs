@@ -444,6 +444,7 @@ pub fn binding(
     let (engine, source_cfg) = match &spec.spec.source {
         SourceCfg::Postgres(c) => ("postgres", to_value(c)),
         SourceCfg::Mysql(c) => ("mysql", to_value(c)),
+        SourceCfg::Mariadb(c) => ("mariadb", to_value(c)),
     };
     let source_id = spec.spec.source.source_id().to_string();
 

@@ -28,6 +28,11 @@ fn lineage_not_established(pipeline: &str) -> PipelineAPIError {
 fn loader_error(pipeline: &str, err: anyhow::Error) -> PipelineAPIError {
     if sources::registry_scope::is_lineage_unavailable(&err) {
         lineage_not_established(pipeline)
+    } else if err
+        .downcast_ref::<sources::schema_loader::SchemaReloadUnsupported>()
+        .is_some()
+    {
+        PipelineAPIError::BadRequest(format!("{err}"))
     } else {
         PipelineAPIError::Failed(err)
     }

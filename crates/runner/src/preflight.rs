@@ -170,6 +170,7 @@ async fn check_pipeline(
     let source_label = match &spec.spec.source {
         SourceCfg::Postgres(c) => format!("postgres:{}", c.id),
         SourceCfg::Mysql(c) => format!("mysql:{}", c.id),
+        SourceCfg::Mariadb(c) => format!("mariadb:{}", c.id),
     };
 
     // Local, pure checks first (no connection needed).
@@ -333,6 +334,28 @@ async fn check_source_live(
                     warn.extend(report.warnings);
                 }
                 Err(e) => hard.push(format!("mysql preflight: {e:#}")),
+            }
+        }
+        SourceCfg::Mariadb(c) => {
+            let (tables, skipped) = parse_concrete_tables(&c.tables);
+            if !skipped.is_empty() {
+                warn.push(format!(
+                    "wildcard table patterns are not validated per-table: {}",
+                    skipped.join(", ")
+                ));
+            }
+            match sources::mariadb::health::run_preflight(
+                dsn,
+                &tables,
+                c.snapshot.max_parallel_tables,
+            )
+            .await
+            {
+                Ok(report) => {
+                    hard.extend(report.hard_errors);
+                    warn.extend(report.warnings);
+                }
+                Err(e) => hard.push(format!("mariadb preflight: {e:#}")),
             }
         }
     }

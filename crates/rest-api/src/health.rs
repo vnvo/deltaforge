@@ -130,9 +130,8 @@ async fn validate_config(
             let name = &spec.metadata.name;
             let source_type = match &spec.spec.source {
                 deltaforge_config::SourceCfg::Mysql(_) => "mysql",
+                deltaforge_config::SourceCfg::Mariadb(_) => "mariadb",
                 deltaforge_config::SourceCfg::Postgres(_) => "postgres",
-                #[allow(unreachable_patterns)]
-                _ => "other",
             };
             let sink_count = spec.spec.sinks.len();
 

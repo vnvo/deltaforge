@@ -234,7 +234,7 @@ async fn run_preflight_on<S: AsRef<str>>(
 /// The server's binlog retention in seconds (MySQL 8.0+:
 /// `binlog_expire_logs_seconds`, 0 = never expire; 5.7: `expire_logs_days`).
 /// `None`: no expiry, or unknown.
-async fn retention_on(conn: &mut mysql_async::Conn) -> Option<u64> {
+pub(crate) async fn retention_on(conn: &mut mysql_async::Conn) -> Option<u64> {
     let secs: Option<u64> = conn
         .query_first("SELECT @@GLOBAL.binlog_expire_logs_seconds")
         .await
