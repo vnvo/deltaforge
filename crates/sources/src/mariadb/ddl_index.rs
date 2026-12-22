@@ -69,6 +69,11 @@ impl DdlIndex {
     }
 
     /// The position read up to.
+    /// The server's `lower_case_table_names` the index matches names by.
+    pub fn lower_case_table_names(&self) -> u8 {
+        self.lower_case_table_names
+    }
+
     pub fn frontier(&self) -> &MariadbGtidPosition {
         &self.frontier
     }

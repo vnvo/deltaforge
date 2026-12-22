@@ -10,7 +10,7 @@
 //! its end; a table's schema is proven at its first rows (and after each
 //! DDL that may change it) by [`prove`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -42,6 +42,7 @@ use super::generation::{OnlinePrep, Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
+use super::server::{check_position, check_server, connect_checked};
 use crate::mysql::mysql_ddl_attribution::{
     BarrierScopeOf, DdlEffect, classify_mariadb, parse_server_version,
     same_name,
@@ -54,9 +55,6 @@ use crate::mysql::mysql_signature::{Signature, Verdict, compare, is_full};
 use crate::mysql::{LoadedSchema, MySqlTableSchema};
 use crate::registry_scope::{SharedRegistryScope, establish_scope};
 use crate::snapshot_generation::PersistedLineage;
-
-/// The oldest MariaDB release line the source supports (10.11 LTS).
-const MIN_VERSION: u32 = 10_11_00;
 
 /// Event types with no effect on the stream: STOP, INTVAR, RAND, USER_VAR.
 const HARMLESS_UNPARSED: [u8; 4] = [3, 5, 13, 14];
@@ -152,43 +150,6 @@ impl MariadbSource {
         Conn::new(self.connect_opts()?).await.map_err(sql_error)
     }
 
-    /// MariaDB 10.11 or later, with a row-based full-image binlog.
-    async fn check_server(&self, conn: &mut Conn) -> SourceResult<()> {
-        let version: String = conn
-            .query_first("SELECT VERSION()")
-            .await
-            .map_err(sql_error)?
-            .unwrap_or_default();
-        if !version.contains("MariaDB") {
-            return Err(incompatible(format!(
-                "the MariaDB source needs a MariaDB server, not {version}"
-            )));
-        }
-        match parse_server_version(&version) {
-            Some(v) if v >= MIN_VERSION => {}
-            _ => {
-                return Err(incompatible(format!(
-                    "MariaDB {version} is older than 10.11"
-                )));
-            }
-        }
-        let row: Option<(i64, String, String)> = conn
-            .query_first(
-                "SELECT @@log_bin, @@binlog_format, @@binlog_row_image",
-            )
-            .await
-            .map_err(sql_error)?;
-        match row {
-            Some((1, format, image)) if format == "ROW" && image == "FULL" => {
-                Ok(())
-            }
-            other => Err(incompatible(format!(
-                "the MariaDB source needs log_bin=ON, binlog_format=ROW and \
-                 binlog_row_image=FULL; the server has {other:?}"
-            ))),
-        }
-    }
-
     /// The topology lineage (its registry hash and topology id): the
     /// recorded one, else a new one. A lineage of another engine under this
     /// source id is refused.
@@ -255,7 +216,7 @@ impl MariadbSource {
         boundary: CaptureBoundary,
     ) -> SourceResult<()> {
         let mut catalog = self.conn().await?;
-        self.check_server(&mut catalog).await?;
+        check_server(&mut catalog).await?;
         let (lineage, topology) = self.lineage().await?;
         let lower_case_table_names: u8 = catalog
             .query_first("SELECT @@lower_case_table_names")
@@ -570,7 +531,22 @@ impl MariadbSource {
                         _ = tokio::time::sleep(Duration::from_millis(200 << reconnects)) => {}
                         _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
                     }
-                    check_position(&mut run.catalog, &run.position).await?;
+                    // The reconnect may reach another server: a new catalog
+                    // connection, checked before any event is read.
+                    match connect_checked(
+                        self.connect_opts()?,
+                        &run.position,
+                        run.lower_case_table_names,
+                    )
+                    .await
+                    {
+                        Ok(conn) => run.catalog = conn,
+                        Err(SourceError::Connect { details }) => {
+                            warn!(source_id = %self.id, error = %details, "reconnect failed");
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     stream = match open_stream(
                         &dump,
                         self.server_id,
@@ -587,42 +563,6 @@ impl MariadbSource {
                 }
             }
         }
-    }
-}
-
-/// Every domain of `position` must be in the server's GTID state: the
-/// server accepts a domain it never had (and would send it from its start),
-/// so another server's position would pass unseen. A GTID of a known domain
-/// that is not in the binlog is refused by the server when the dump opens.
-async fn check_position(
-    conn: &mut Conn,
-    position: &MariadbGtidPosition,
-) -> SourceResult<()> {
-    let state: Option<String> = conn
-        .query_first("SELECT @@gtid_binlog_state")
-        .await
-        .map_err(sql_error)?;
-    let domains: HashSet<u32> = state
-        .unwrap_or_default()
-        .split(',')
-        .filter_map(|g| g.trim().split('-').next()?.parse().ok())
-        .collect();
-    let missing: Vec<String> = position
-        .gtids()
-        .filter(|g| !domains.contains(&g.domain_id))
-        .map(|g| g.to_string())
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(SourceError::Lineage {
-            details: format!(
-                "the resume position {position} has domains the server has never had \
-                 ({}): another server's history",
-                missing.join(", ")
-            )
-            .into(),
-        })
     }
 }
 

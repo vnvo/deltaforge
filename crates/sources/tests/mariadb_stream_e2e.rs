@@ -44,6 +44,7 @@ impl Server {
         let mut cmd = vec![
             "--log-bin=mysql-bin".to_string(),
             "--binlog-format=ROW".into(),
+            "--log-slave-updates".into(),
             "--server-id=7".into(),
         ];
         if full {

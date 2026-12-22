@@ -31,6 +31,7 @@ async fn mariadb() -> (ContainerAsync<GenericImage>, u16) {
         .with_cmd([
             "--log-bin=mysql-bin",
             "--binlog-format=ROW",
+            "--log-slave-updates",
             "--server-id=7",
             "--log-bin-compress=ON",
             "--log-bin-compress-min-len=10",
