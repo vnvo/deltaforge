@@ -108,6 +108,44 @@ fn start(args: &[&str], log: &Path) -> Server {
     )
 }
 
+/// Start the server with the ports `args_for(api_port, metrics_port)`
+/// names, and wait until both listeners are bound. A free port can be taken
+/// by another process (a parallel test, an outgoing connection) before the
+/// server binds it: then the server is started again on new ports.
+fn start_listening(
+    args_for: impl Fn(u16, u16) -> Vec<String>,
+    log: &Path,
+) -> (Server, u16, u16) {
+    for _ in 0..5 {
+        let (api, metrics) = (free_port(), free_port());
+        let args = args_for(api, metrics);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut server = start(&args, log);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            if text.contains("api listening")
+                && text.contains("metrics listener bound")
+            {
+                return (server, api, metrics);
+            }
+            if server.0.try_wait().unwrap().is_some() {
+                assert!(
+                    text.contains("Address already in use"),
+                    "the server stopped:\n{text}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the listeners were not bound within 60 s:\n{text}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    panic!("the ports were taken on 5 attempts");
+}
+
 /// A client that trusts the test CA, with or without the client
 /// certificate (the production client TLS config).
 fn client(pki: &Pki, with_cert: bool) -> reqwest::Client {
@@ -165,29 +203,30 @@ async fn tokens_roles_and_tls_on_both_listeners() {
     let pki = pki(&files);
     let tokens =
         files.write("tokens", &format!("admin {ADMIN}\nread {READ}\n"), 0o600);
-    let (api_port, metrics_port) = (free_port(), free_port());
     let log = files.dir.path().join("server.log");
     let s = |p: &Path| p.display().to_string();
-    let _server = start(
-        &[
-            "--api-addr",
-            &format!("127.0.0.1:{api_port}"),
-            "--metrics-addr",
-            &format!("127.0.0.1:{metrics_port}"),
-            "--api-token-file",
-            &s(&tokens),
-            "--api-tls-cert",
-            &s(&pki.server),
-            "--api-tls-key",
-            &s(&pki.server_key),
-            "--api-tls-client-ca",
-            &s(&pki.ca),
-            "--metrics-tls-cert",
-            &s(&pki.server),
-            "--metrics-tls-key",
-            &s(&pki.server_key),
-            "--metrics-require-token",
-        ],
+    let (_server, api_port, metrics_port) = start_listening(
+        |api_port, metrics_port| {
+            vec![
+                "--api-addr".into(),
+                format!("127.0.0.1:{api_port}"),
+                "--metrics-addr".into(),
+                format!("127.0.0.1:{metrics_port}"),
+                "--api-token-file".into(),
+                s(&tokens),
+                "--api-tls-cert".into(),
+                s(&pki.server),
+                "--api-tls-key".into(),
+                s(&pki.server_key),
+                "--api-tls-client-ca".into(),
+                s(&pki.ca),
+                "--metrics-tls-cert".into(),
+                s(&pki.server),
+                "--metrics-tls-key".into(),
+                s(&pki.server_key),
+                "--metrics-require-token".into(),
+            ]
+        },
         &log,
     );
     let operator = client(&pki, true);
@@ -270,17 +309,18 @@ async fn tokens_roles_and_tls_on_both_listeners() {
 async fn a_token_added_to_the_file_is_accepted_without_a_restart() {
     let files = Files::new();
     let tokens = files.write("tokens", &format!("read {READ}\n"), 0o600);
-    let port = free_port();
     let log = files.dir.path().join("server.log");
-    let _server = start(
-        &[
-            "--api-addr",
-            &format!("127.0.0.1:{port}"),
-            "--metrics-addr",
-            &format!("127.0.0.1:{}", free_port()),
-            "--api-token-file",
-            &tokens.display().to_string(),
-        ],
+    let (_server, port, _) = start_listening(
+        |api, metrics| {
+            vec![
+                "--api-addr".into(),
+                format!("127.0.0.1:{api}"),
+                "--metrics-addr".into(),
+                format!("127.0.0.1:{metrics}"),
+                "--api-token-file".into(),
+                tokens.display().to_string(),
+            ]
+        },
         &log,
     );
     let http = reqwest::Client::new();
@@ -324,16 +364,17 @@ fn a_public_address_without_a_token_file_fails_startup() {
 #[tokio::test]
 async fn api_insecure_serves_a_public_address_without_a_token() {
     let files = Files::new();
-    let port = free_port();
     let log = files.dir.path().join("server.log");
-    let _server = start(
-        &[
-            "--api-addr",
-            &format!("0.0.0.0:{port}"),
-            "--api-insecure",
-            "--metrics-addr",
-            &format!("127.0.0.1:{}", free_port()),
-        ],
+    let (_server, port, _) = start_listening(
+        |api, metrics| {
+            vec![
+                "--api-addr".into(),
+                format!("0.0.0.0:{api}"),
+                "--api-insecure".into(),
+                "--metrics-addr".into(),
+                format!("127.0.0.1:{metrics}"),
+            ]
+        },
         &log,
     );
     let http = reqwest::Client::new();
