@@ -138,6 +138,7 @@ async fn start() -> Infra {
         .with_cmd([
             "--log-bin=mysql-bin",
             "--binlog-format=ROW",
+            "--log-slave-updates",
             "--binlog-row-metadata=FULL",
             "--server-id=7",
         ])

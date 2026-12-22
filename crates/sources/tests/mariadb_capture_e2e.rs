@@ -33,6 +33,7 @@ impl Server {
             .with_cmd([
                 "--log-bin=mysql-bin",
                 "--binlog-format=ROW",
+                "--log-slave-updates",
                 "--server-id=7",
             ])
             .gate_owned()

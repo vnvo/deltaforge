@@ -13,6 +13,7 @@ mod jobs;
 pub(crate) mod online;
 pub mod prover;
 pub mod schema_loader;
+pub(crate) mod server;
 pub(crate) mod session;
 pub(crate) mod snapshot;
 pub mod source;

@@ -274,7 +274,29 @@ async fn read_loop(
             }
         }
         // A reconnect resumes after the last whole transaction read.
-        let start = shared.index.lock().unwrap().frontier().clone();
+        let (start, lower_case) = {
+            let index = shared.index.lock().unwrap();
+            (index.frontier().clone(), index.lower_case_table_names())
+        };
+        // Every dump may reach another server (a failover behind the same
+        // address): the server is checked before any event is read. A
+        // refusal stops the reader; a connection failure is retried.
+        let opts = crate::mysql::connect_opts(&target.url)?;
+        let checked = tokio::select! {
+            r = super::server::connect_checked(opts, &start, lower_case) => r,
+            _ = cancel.cancelled() => return Ok(()),
+        };
+        match checked {
+            Ok(conn) => {
+                let _ = conn.disconnect().await;
+            }
+            Err(deltaforge_core::SourceError::Connect { details }) => {
+                failures += 1;
+                last_error = details.to_string();
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
         let mut stream = tokio::select! {
             r = super::session::open_dump(
                 &target.url,

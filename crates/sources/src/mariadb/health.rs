@@ -10,7 +10,7 @@ use crate::mysql::mysql_health::{
 };
 
 /// The oldest supported MariaDB (as `parse_server_version` reads it).
-const MIN_VERSION: u32 = 10_11_00;
+use super::server::MIN_VERSION;
 
 /// The release lines the source is tested on (major * 100 + minor).
 const TESTED_LINES: [u32; 3] = [10_11, 11_04, 11_08];
@@ -56,20 +56,30 @@ async fn run_preflight_on<S: AsRef<str>>(
         return Ok(report);
     }
 
-    let settings: Option<(i64, String, String, String)> = conn
+    let settings: Option<(i64, String, String, String, i64)> = conn
         .query_first(
             "SELECT @@log_bin, @@binlog_format, @@binlog_row_image, \
-             @@binlog_row_metadata",
+             @@binlog_row_metadata, @@GLOBAL.log_slave_updates",
         )
         .await
         .context("read the binlog settings")?;
-    let Some((log_bin, format, image, metadata)) = settings else {
+    let Some((log_bin, format, image, metadata, slave_updates)) = settings
+    else {
         report
             .hard_errors
             .push("the server returned no binlog settings".into());
         return Ok(report);
     };
-    settings_check(log_bin, &format, &image, &metadata, &mut report);
+    settings_check(
+        Binlog {
+            log_bin,
+            format: &format,
+            image: &image,
+            metadata: &metadata,
+            slave_updates,
+        },
+        &mut report,
+    );
     if !report.hard_errors.is_empty() {
         return Ok(report);
     }
@@ -104,15 +114,25 @@ fn version_check(version: &str, warnings: &mut Vec<String>) -> Option<String> {
     None
 }
 
+/// The server's binlog settings.
+struct Binlog<'a> {
+    log_bin: i64,
+    format: &'a str,
+    image: &'a str,
+    metadata: &'a str,
+    slave_updates: i64,
+}
+
 /// The binlog settings the source needs (hard errors) and recommends
 /// (warnings).
-fn settings_check(
-    log_bin: i64,
-    format: &str,
-    image: &str,
-    metadata: &str,
-    report: &mut PreflightReport,
-) {
+fn settings_check(b: Binlog<'_>, report: &mut PreflightReport) {
+    let Binlog {
+        log_bin,
+        format,
+        image,
+        metadata,
+        slave_updates,
+    } = b;
     if log_bin != 1 {
         report.hard_errors.push(
             "binary logging is disabled (log_bin=OFF); start the server with \
@@ -130,6 +150,15 @@ fn settings_check(
         report
             .hard_errors
             .push(format!("binlog_row_image is {image}, it must be FULL"));
+    }
+    if slave_updates != 1 {
+        report.hard_errors.push(
+            "log_slave_updates is OFF: transactions this server applies \
+             through replication (a channel configured now or later) would \
+             not be in its binlog, so changes and schema changes would be \
+             missed; start the server with --log-slave-updates"
+                .into(),
+        );
     }
     if metadata != "FULL" {
         report.warnings.push(format!(
@@ -172,23 +201,44 @@ mod tests {
         assert!(w[0].contains("not a tested release line"), "{w:?}");
     }
 
+    fn binlog<'a>(
+        log_bin: i64,
+        format: &'a str,
+        image: &'a str,
+        metadata: &'a str,
+        slave_updates: i64,
+    ) -> Binlog<'a> {
+        Binlog {
+            log_bin,
+            format,
+            image,
+            metadata,
+            slave_updates,
+        }
+    }
+
     #[test]
     fn binlog_settings_are_refused_or_warned() {
         let mut r = report();
-        settings_check(1, "ROW", "FULL", "FULL", &mut r);
+        settings_check(binlog(1, "ROW", "FULL", "FULL", 1), &mut r);
         assert!(r.hard_errors.is_empty() && r.warnings.is_empty());
 
         let mut r = report();
-        settings_check(0, "ROW", "FULL", "FULL", &mut r);
+        settings_check(binlog(0, "ROW", "FULL", "FULL", 1), &mut r);
         assert_eq!(r.hard_errors.len(), 1);
         assert!(r.hard_errors[0].contains("log_bin"));
 
         let mut r = report();
-        settings_check(1, "MIXED", "MINIMAL", "FULL", &mut r);
+        settings_check(binlog(1, "MIXED", "MINIMAL", "FULL", 1), &mut r);
         assert_eq!(r.hard_errors.len(), 2, "{:?}", r.hard_errors);
 
         let mut r = report();
-        settings_check(1, "ROW", "FULL", "NO_LOG", &mut r);
+        settings_check(binlog(1, "ROW", "FULL", "FULL", 0), &mut r);
+        assert_eq!(r.hard_errors.len(), 1, "{:?}", r.hard_errors);
+        assert!(r.hard_errors[0].contains("log_slave_updates is OFF"));
+
+        let mut r = report();
+        settings_check(binlog(1, "ROW", "FULL", "NO_LOG", 1), &mut r);
         assert!(r.hard_errors.is_empty());
         assert_eq!(r.warnings.len(), 1);
         assert!(r.warnings[0].contains("binlog_row_metadata is NO_LOG"));
