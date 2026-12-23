@@ -962,7 +962,7 @@ impl std::fmt::Debug for MysqlSrcCfg {
 }
 
 /// A MariaDB source (10.11, 11.4 or 11.8). Only these options: a MySQL
-/// option the MariaDB source does not support (`rotation`, `proofs`, ...)
+/// option the MariaDB source does not support (`rotation`, ...)
 /// is a configuration error, never ignored.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1010,6 +1010,95 @@ pub struct MariadbSrcCfg {
         skip_serializing_if = "Option::is_none"
     )]
     pub selection_cache_bytes: Option<u64>,
+    /// Bounds of the schema proofs: see [`MariadbProofCfg`].
+    #[serde(default)]
+    pub proofs: MariadbProofCfg,
+}
+
+/// Bounds of the MariaDB schema proofs (`docs/src/sources/mariadb.md`,
+/// "Schema proof bounds"). A proof reads the table's catalog entry (no lock,
+/// no open transaction) and waits for the source's DDL reader to pass the
+/// read. Every field is bounded (see the `MARIADB_PROOF_*` ranges); a value
+/// outside its range fails configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "MariadbProofCfgRaw")]
+pub struct MariadbProofCfg {
+    /// How long a proof (and an online copy's read) waits for the DDL
+    /// reader to pass its catalog read. Past it the source stops (fail
+    /// closed).
+    pub capture_wait_secs: u32,
+    /// Catalog reads before one that the server answers with warnings is
+    /// refused.
+    pub capture_attempts: u32,
+    /// The pause between those reads.
+    pub capture_pause_ms: u64,
+}
+
+/// `capture_wait_secs`: 1 s to 300 s (as the MySQL source's).
+pub const MARIADB_PROOF_CAPTURE_WAIT_SECS: std::ops::RangeInclusive<u32> =
+    1..=300;
+/// `capture_attempts`: 1 to 20.
+pub const MARIADB_PROOF_CAPTURE_ATTEMPTS: std::ops::RangeInclusive<u32> =
+    1..=20;
+/// `capture_pause_ms`: 10 ms to 5 s.
+pub const MARIADB_PROOF_CAPTURE_PAUSE_MS: std::ops::RangeInclusive<u64> =
+    10..=5_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MariadbProofCfgRaw {
+    #[serde(default = "MariadbProofCfg::default_capture_wait_secs")]
+    capture_wait_secs: u32,
+    #[serde(default = "MariadbProofCfg::default_capture_attempts")]
+    capture_attempts: u32,
+    #[serde(default = "MariadbProofCfg::default_capture_pause_ms")]
+    capture_pause_ms: u64,
+}
+
+impl TryFrom<MariadbProofCfgRaw> for MariadbProofCfg {
+    type Error = String;
+
+    fn try_from(r: MariadbProofCfgRaw) -> Result<Self, String> {
+        Ok(Self {
+            capture_wait_secs: in_range(
+                "capture_wait_secs",
+                r.capture_wait_secs,
+                &MARIADB_PROOF_CAPTURE_WAIT_SECS,
+            )?,
+            capture_attempts: in_range(
+                "capture_attempts",
+                r.capture_attempts,
+                &MARIADB_PROOF_CAPTURE_ATTEMPTS,
+            )?,
+            capture_pause_ms: in_range(
+                "capture_pause_ms",
+                r.capture_pause_ms,
+                &MARIADB_PROOF_CAPTURE_PAUSE_MS,
+            )?,
+        })
+    }
+}
+
+impl MariadbProofCfg {
+    fn default_capture_wait_secs() -> u32 {
+        60
+    }
+    fn default_capture_attempts() -> u32 {
+        5
+    }
+    fn default_capture_pause_ms() -> u64 {
+        100
+    }
+}
+
+impl Default for MariadbProofCfg {
+    fn default() -> Self {
+        Self {
+            capture_wait_secs: Self::default_capture_wait_secs(),
+            capture_attempts: Self::default_capture_attempts(),
+            capture_pause_ms: Self::default_capture_pause_ms(),
+        }
+    }
 }
 
 impl std::fmt::Debug for MariadbSrcCfg {
@@ -1025,6 +1114,7 @@ impl std::fmt::Debug for MariadbSrcCfg {
             .field("outbox", &self.outbox)
             .field("decode_workers", &self.decode_workers)
             .field("selection_cache_bytes", &self.selection_cache_bytes)
+            .field("proofs", &self.proofs)
             .finish()
     }
 }
@@ -1605,7 +1695,8 @@ spec:
       snapshot: {mode: initial}
       outbox: {tables: ["*.outbox"]}
       decode_workers: 2
-      selection_cache_bytes: 33554432"#,
+      selection_cache_bytes: 33554432
+      proofs: {capture_wait_secs: 120, capture_attempts: 9, capture_pause_ms: 250}"#,
         )
         .unwrap();
         let SourceCfg::Mariadb(c) = &s.spec.source else {
@@ -1626,6 +1717,14 @@ spec:
         );
         assert_eq!(c.decode_workers, Some(2));
         assert_eq!(c.selection_cache_bytes, Some(32 * 1024 * 1024));
+        assert_eq!(
+            c.proofs,
+            MariadbProofCfg {
+                capture_wait_secs: 120,
+                capture_attempts: 9,
+                capture_pause_ms: 250,
+            }
+        );
         // Neither Debug nor the sanitized view shows the password.
         assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
         let shown = sanitized_spec_value(&s).to_string();
@@ -1634,6 +1733,7 @@ spec:
 
         for option in [
             "type_mapping: v2",
+            // A MySQL proof bound has no meaning for MariaDB.
             "proofs: {max_seek_ms: 10}",
             "on_schema_drift: halt",
         ] {
@@ -1651,6 +1751,18 @@ spec:
         for (option, field) in [
             ("decode_workers: 65", "decode_workers"),
             ("selection_cache_bytes: 1024", "selection_cache_bytes"),
+            ("proofs: {capture_wait_secs: 0}", "proofs.capture_wait_secs"),
+            (
+                "proofs: {capture_wait_secs: 301}",
+                "proofs.capture_wait_secs",
+            ),
+            ("proofs: {capture_attempts: 0}", "proofs.capture_attempts"),
+            ("proofs: {capture_attempts: 21}", "proofs.capture_attempts"),
+            ("proofs: {capture_pause_ms: 9}", "proofs.capture_pause_ms"),
+            (
+                "proofs: {capture_pause_ms: 5001}",
+                "proofs.capture_pause_ms",
+            ),
         ] {
             let err = spec(&format!(
                 "      id: m\n      dsn: \"mysql://db/\"\n      tables: []\n      {option}"
