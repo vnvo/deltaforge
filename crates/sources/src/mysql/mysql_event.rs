@@ -199,7 +199,7 @@ pub(crate) async fn emit(
 
 /// Queue a rows event for the decode workers (only while
 /// [`Outbox::parallel`]), after everything emitted before it.
-pub(super) async fn queue_rows(
+pub(crate) async fn queue_rows(
     tx: &deltaforge_core::SourceTx,
     out: &mut Outbox,
     job: RowsJob,

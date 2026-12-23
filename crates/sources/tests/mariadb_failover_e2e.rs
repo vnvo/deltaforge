@@ -258,6 +258,8 @@ impl Fixture {
             snapshot_cohort: Default::default(),
             table_options: Default::default(),
             outbox_tables: Default::default(),
+            decode_workers: None,
+            selection_cache_bytes: None,
         }
     }
 

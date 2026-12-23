@@ -12,6 +12,7 @@ pub mod health;
 mod jobs;
 pub(crate) mod online;
 pub mod prover;
+pub(crate) mod schema_cache;
 pub mod schema_loader;
 pub(crate) mod server;
 pub(crate) mod session;

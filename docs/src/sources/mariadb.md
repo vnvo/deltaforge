@@ -100,10 +100,11 @@ source:
 | `table_options` | map | Per table (`db.table`): `identity_columns` and `assume_unique`, as for the MySQL source. A keyless table is copied by its identity columns. |
 | `snapshot` | object | The initial load. See [Snapshots](../snapshots.md). |
 | `outbox` | object | `tables`: outbox table patterns, as for the MySQL source. See [Outbox](../outbox.md). |
+| `decode_workers` | integer | Threads that decode row images off the source task, as for the [MySQL source](mysql.md). Absent: the available cores minus two, at most four. `0` decodes on the source task. At most 64. Events leave the source in binlog order whatever the value. |
+| `selection_cache_bytes` | integer | Byte bound of the source's schema cache: the proven schemas of its active tables. Absent: a quarter of the process's memory limit, 256 MiB to 8 GiB, or 1 GiB without a limit. 16 MiB to 10 GiB. When the active tables do not fit, the least recently used schemas leave, and a table's schema is proven again (a catalog read on the server) at its next rows; the source logs a warning, at most every 5 minutes. Metrics: `deltaforge_mariadb_schema_cache_bytes`, `deltaforge_mariadb_schema_cache_limit_bytes` and `deltaforge_mariadb_schema_cache_evictions_total`. |
 
-The MySQL options `type_mapping`, `proofs`, `decode_workers`,
-`selection_cache_bytes` and `on_schema_drift` are refused as unknown
-fields. The type mapping is fixed at v2.
+The MySQL options `type_mapping`, `proofs` and `on_schema_drift` are
+refused as unknown fields. The type mapping is fixed at v2.
 
 **TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
 `VERIFY_IDENTITY` by default). Every connection uses it, the binlog
@@ -205,6 +206,5 @@ hold. Positions of another topology are never ordered.
 ## Not available yet
 
 - Live credential rotation and dynamic Vault database credentials.
-- The tuning options `proofs`, `decode_workers`, `selection_cache_bytes`
-  and `on_schema_drift`.
+- The tuning options `proofs` and `on_schema_drift`.
 - Galera clusters and the `ed25519` authentication plugin.

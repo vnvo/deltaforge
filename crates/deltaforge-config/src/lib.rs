@@ -989,6 +989,27 @@ pub struct MariadbSrcCfg {
     /// for the outbox processor, as for the MySQL source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox: Option<MysqlOutboxCapture>,
+    /// Threads that decode row images off the source task, as for the
+    /// MySQL source: absent derives them from the cores (the cores beyond
+    /// two, at most four); `0` decodes on the source task. At most
+    /// [`MYSQL_DECODE_WORKERS_MAX`].
+    #[serde(
+        default,
+        deserialize_with = "bounded_decode_workers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub decode_workers: Option<usize>,
+    /// The byte bound of the source's schema cache (the proven schemas of
+    /// its active tables; a schema left out is proven again at its table's
+    /// next rows): absent, a quarter of the process's memory limit, 256 MiB
+    /// to 8 GiB (1 GiB with no limit). Within
+    /// [`MYSQL_SELECTION_CACHE_BYTES`].
+    #[serde(
+        default,
+        deserialize_with = "bounded_selection_cache_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub selection_cache_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for MariadbSrcCfg {
@@ -1002,6 +1023,8 @@ impl std::fmt::Debug for MariadbSrcCfg {
             .field("table_options", &self.table_options)
             .field("snapshot", &self.snapshot)
             .field("outbox", &self.outbox)
+            .field("decode_workers", &self.decode_workers)
+            .field("selection_cache_bytes", &self.selection_cache_bytes)
             .finish()
     }
 }
@@ -1580,7 +1603,9 @@ spec:
       tables: [shop.orders]
       table_options: {shop.orders: {identity_columns: [id]}}
       snapshot: {mode: initial}
-      outbox: {tables: ["*.outbox"]}"#,
+      outbox: {tables: ["*.outbox"]}
+      decode_workers: 2
+      selection_cache_bytes: 33554432"#,
         )
         .unwrap();
         let SourceCfg::Mariadb(c) = &s.spec.source else {
@@ -1599,6 +1624,8 @@ spec:
                 .allow_list()
                 .matches("shop", "outbox")
         );
+        assert_eq!(c.decode_workers, Some(2));
+        assert_eq!(c.selection_cache_bytes, Some(32 * 1024 * 1024));
         // Neither Debug nor the sanitized view shows the password.
         assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
         let shown = sanitized_spec_value(&s).to_string();
@@ -1608,7 +1635,6 @@ spec:
         for option in [
             "type_mapping: v2",
             "proofs: {max_seek_ms: 10}",
-            "decode_workers: 2",
             "on_schema_drift: halt",
         ] {
             let err = spec(&format!(
@@ -1620,6 +1646,18 @@ spec:
                 err.to_string().contains("unknown field"),
                 "{option}: {err}"
             );
+        }
+        // The tuning options keep the MySQL source's bounds.
+        for (option, field) in [
+            ("decode_workers: 65", "decode_workers"),
+            ("selection_cache_bytes: 1024", "selection_cache_bytes"),
+        ] {
+            let err = spec(&format!(
+                "      id: m\n      dsn: \"mysql://db/\"\n      tables: []\n      {option}"
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("{option} must be refused"));
+            assert!(err.to_string().contains(field), "{option}: {err}");
         }
     }
 }

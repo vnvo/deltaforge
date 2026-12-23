@@ -42,6 +42,7 @@ use super::generation::{OnlinePrep, Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
+use super::schema_cache::SchemaCache;
 use super::server::{check_position, check_server, connect_checked};
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::mysql::mysql_ddl_attribution::{
@@ -49,6 +50,7 @@ use crate::mysql::mysql_ddl_attribution::{
     same_name,
 };
 use crate::mysql::mysql_decode_pool::{Images, RowsJob};
+use crate::mysql::mysql_event::{self, Outbox};
 use crate::mysql::mysql_selection::{
     evaluate_candidates, loaded_of, unique_match,
 };
@@ -93,6 +95,12 @@ pub struct MariadbSource {
         std::collections::BTreeMap<String, deltaforge_config::TableOptions>,
     /// Outbox tables: their inserts carry `source.schema = "__outbox"`.
     pub outbox_tables: AllowList,
+    /// Row-decoding threads: `None` derives them from the cores, `0`
+    /// decodes on the source task.
+    pub decode_workers: Option<usize>,
+    /// The schema cache's byte bound: `None` derives it from the process's
+    /// memory limit.
+    pub selection_cache_bytes: Option<u64>,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {
@@ -129,7 +137,11 @@ struct Run<'a> {
     file: String,
     group: Option<Group>,
     table_maps: HashMap<u64, Arc<TableMapEvent>>,
-    schemas: HashMap<(String, String), Arc<LoadedSchema>>,
+    schemas: SchemaCache,
+    /// Every item on its way to the coordinator, in order: held while
+    /// events arrive back to back, rows decoded by the decode workers
+    /// ([`mysql_event::Outbox`]).
+    outbox: Outbox,
     server_version: Option<u32>,
     reader: Arc<DdlReader>,
     catalog: Conn,
@@ -458,7 +470,19 @@ impl MariadbSource {
             file: String::new(),
             group: None,
             table_maps: HashMap::new(),
-            schemas: HashMap::new(),
+            schemas: SchemaCache::new(
+                &self.pipeline,
+                &self.id,
+                self.selection_cache_bytes,
+            ),
+            outbox: {
+                let mut out =
+                    Outbox::with_workers(self.decode_workers.unwrap_or_else(
+                        crate::mysql::mysql_decode_pool::default_workers,
+                    ));
+                out.set_hold(true);
+                out
+            },
             server_version: None,
             reader,
             catalog,
@@ -479,94 +503,160 @@ impl MariadbSource {
         let mut job_poll = tokio::time::interval(JOB_POLL);
         job_poll
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            while paused.load(Ordering::SeqCst) && !cancel.is_cancelled() {
-                let woken = pause_notify.notified();
-                if !paused.load(Ordering::SeqCst) {
-                    break;
+        // `Ok` only when cancelled.
+        let loop_result: SourceResult<()> = async {
+            loop {
+                // A rows event a decode worker could not decode ends the
+                // stream where it would have without workers.
+                run.failed()?;
+                if paused.load(Ordering::SeqCst) {
+                    // Nothing held waits on a pause.
+                    run.flush().await?;
                 }
-                tokio::select! {
-                    _ = woken => {}
-                    _ = cancel.cancelled() => {}
-                }
-            }
-            let read = tokio::select! {
-                r = stream.read() => r,
-                Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => {
-                    run.on_result(r).await?;
-                    if run.chunked.is_none() {
-                        chunk_rx = None;
+                while paused.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                    let woken = pause_notify.notified();
+                    if !paused.load(Ordering::SeqCst) {
+                        break;
                     }
-                    continue;
-                }
-                _ = job_poll.tick(), if run.chunked.is_none() && run.group.is_none() => {
-                    if let Some(rx) = run.poll_jobs(&chkpt, &job_run, &cancel).await? {
-                        chunk_rx = Some(rx);
+                    tokio::select! {
+                        _ = woken => {}
+                        _ = cancel.cancelled() => {}
                     }
-                    continue;
                 }
-                _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
-            };
-            match read {
-                Ok((header, data)) => {
-                    run.event(&header, data).await?;
-                    if run.group.is_none() {
-                        reconnects = 0;
-                        run.step().await?;
+                // Held items go out before the loop would wait: what is
+                // already received is taken without waiting (both reads
+                // are cancel-safe: the vendored channel keeps what it
+                // read), so items go out in bursts and decode batches
+                // span transactions.
+                let early = if run.outbox.is_empty() {
+                    None
+                } else {
+                    tokio::select! {
+                        biased;
+                        Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => Some(Next::Chunk(r)),
+                        r = stream.read() => Some(Next::Read(r)),
+                        () = std::future::ready(()) => None,
+                    }
+                };
+                let next = match early {
+                    Some(next) => next,
+                    None => {
+                        run.flush().await?;
+                        tokio::select! {
+                            r = stream.read() => Next::Read(r),
+                            Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => Next::Chunk(r),
+                            _ = job_poll.tick(), if run.chunked.is_none() && run.group.is_none() => Next::Jobs,
+                            _ = cancel.cancelled() => return Ok(()),
+                        }
+                    }
+                };
+                let read = match next {
+                    Next::Read(r) => r,
+                    Next::Chunk(r) => {
+                        run.on_result(r).await?;
                         if run.chunked.is_none() {
                             chunk_rx = None;
                         }
+                        continue;
                     }
-                }
-                Err(e) => {
-                    reconnects += 1;
-                    if reconnects > MAX_RECONNECTS {
-                        return Err(SourceError::Connect {
-                            details: format!(
-                                "the binlog stream failed {MAX_RECONNECTS} times: {e}"
-                            )
-                            .into(),
-                        });
-                    }
-                    warn!(source_id = %self.id, error = %e, "binlog stream lost, reconnecting");
-                    run.abandon().await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(200 << reconnects)) => {}
-                        _ = cancel.cancelled() => return run.stop(chkpt.as_ref()).await,
-                    }
-                    // The reconnect may reach another server: a new catalog
-                    // connection, checked before any event is read.
-                    match connect_checked(
-                        self.connect_opts()?,
-                        &run.position,
-                        run.lower_case_table_names,
-                    )
-                    .await
-                    {
-                        Ok(conn) => run.catalog = conn,
-                        Err(SourceError::Connect { details }) => {
-                            warn!(source_id = %self.id, error = %details, "reconnect failed");
-                            continue;
+                    Next::Jobs => {
+                        if let Some(rx) =
+                            run.poll_jobs(&chkpt, &job_run, &cancel).await?
+                        {
+                            chunk_rx = Some(rx);
                         }
-                        Err(e) => return Err(e),
+                        continue;
                     }
-                    stream = match open_stream(
-                        &dump,
-                        self.server_id,
-                        &run.position,
-                    )
-                    .await
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            warn!(source_id = %self.id, error = %e, "reconnect failed");
-                            continue;
+                };
+                match read {
+                    Ok((header, data)) => {
+                        run.event(&header, data).await?;
+                        if run.group.is_none() {
+                            reconnects = 0;
+                            run.step().await?;
+                            if run.chunked.is_none() {
+                                chunk_rx = None;
+                            }
                         }
-                    };
+                    }
+                    Err(e) => {
+                        reconnects += 1;
+                        if reconnects > MAX_RECONNECTS {
+                            return Err(SourceError::Connect {
+                                details: format!(
+                                    "the binlog stream failed {MAX_RECONNECTS} times: {e}"
+                                )
+                                .into(),
+                            });
+                        }
+                        warn!(source_id = %self.id, error = %e, "binlog stream lost, reconnecting");
+                        run.abandon().await;
+                        // Nothing held waits on a reconnect.
+                        run.flush().await?;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(200 << reconnects)) => {}
+                            _ = cancel.cancelled() => return Ok(()),
+                        }
+                        // The reconnect may reach another server: a new
+                        // catalog connection, checked before any event is
+                        // read.
+                        match connect_checked(
+                            self.connect_opts()?,
+                            &run.position,
+                            run.lower_case_table_names,
+                        )
+                        .await
+                        {
+                            Ok(conn) => run.catalog = conn,
+                            Err(SourceError::Connect { details }) => {
+                                warn!(source_id = %self.id, error = %details, "reconnect failed");
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        stream = match open_stream(
+                            &dump,
+                            self.server_id,
+                            &run.position,
+                        )
+                        .await
+                        {
+                            Ok(s) => s,
+                            Err(e) => {
+                                warn!(source_id = %self.id, error = %e, "reconnect failed");
+                                continue;
+                            }
+                        };
+                    }
                 }
             }
         }
+        .await;
+        // What the loop held goes out on every exit, before the stop
+        // checkpoint: exactly what was sent before a stop or a failure
+        // without holding (a closed channel drops it, as it would have
+        // then). A rows event a decode worker could not decode came before
+        // anything the loop did after it: that failure is the result.
+        run.outbox.set_hold(false);
+        mysql_event::flush(&run.tx, &mut run.outbox).await;
+        if let Some(e) = run.outbox.take_failure() {
+            return Err(e);
+        }
+        loop_result?;
+        run.stop(chkpt.as_ref()).await
     }
+}
+
+/// What the run loop takes next.
+enum Next {
+    Read(
+        Result<
+            (EventHeader, EventData),
+            mysql_binlog_connector_rust::binlog_error::BinlogError,
+        >,
+    ),
+    Chunk(online::ChunkResult),
+    Jobs,
 }
 
 async fn open_stream(
@@ -712,8 +802,30 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn send(&self, item: SourceItem) -> SourceResult<()> {
-        self.tx.send(item).await.map_err(|_| SourceError::Cancelled)
+    /// Emit `item` after everything emitted before it.
+    async fn send(&mut self, item: SourceItem) -> SourceResult<()> {
+        if mysql_event::emit(&self.tx, &mut self.outbox, item).await {
+            Ok(())
+        } else {
+            Err(SourceError::Cancelled)
+        }
+    }
+
+    /// Send everything emitted so far; a decode failure among it is the
+    /// result.
+    async fn flush(&mut self) -> SourceResult<()> {
+        if !mysql_event::flush(&self.tx, &mut self.outbox).await {
+            return Err(SourceError::Cancelled);
+        }
+        self.failed()
+    }
+
+    /// The decode failure a worker found, once.
+    fn failed(&mut self) -> SourceResult<()> {
+        match self.outbox.take_failure() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// The stream was lost inside a transaction: it is sent again in full
@@ -850,13 +962,13 @@ impl Run<'_> {
     fn invalidate(&mut self, effect: &DdlEffect) {
         let lc = self.lower_case_table_names;
         match effect {
-            DdlEffect::Tables(ts) => self.schemas.retain(|(db, table), _| {
+            DdlEffect::Tables(ts) => self.schemas.retain(|db, table| {
                 !ts.iter().any(|t| {
                     same_name(&t.db, db, lc) && same_name(&t.table, table, lc)
                 })
             }),
             DdlEffect::Barrier(BarrierScopeOf::Database(d)) => {
-                self.schemas.retain(|(db, _), _| !same_name(d, db, lc))
+                self.schemas.retain(|db, _| !same_name(d, db, lc))
             }
             DdlEffect::Barrier(BarrierScopeOf::Lineage) => self.schemas.clear(),
             DdlEffect::None | DdlEffect::SameShape(_) => {}
@@ -910,7 +1022,7 @@ impl Run<'_> {
         let (db, table) = (tm.database_name.as_str(), tm.table_name.as_str());
         let key = (db.to_string(), table.to_string());
         if let Some(s) = self.schemas.get(&key) {
-            return Ok(Arc::clone(s));
+            return Ok(s);
         }
         let src = self.src;
         let proof = prove(
@@ -1160,6 +1272,12 @@ impl Run<'_> {
             images,
             shells,
         };
+        if self.outbox.parallel() {
+            if !mysql_event::queue_rows(&self.tx, &mut self.outbox, job).await {
+                return Err(SourceError::Cancelled);
+            }
+            return self.failed();
+        }
         for ev in job.fill()? {
             self.send(SourceItem::event(ev)).await?;
         }
@@ -1223,7 +1341,11 @@ impl crate::online_snapshot::Stream<online::Mdb> for Run<'_> {
     }
 
     async fn send(&mut self, item: SourceItem) -> Result<(), ()> {
-        self.tx.send(item).await.map_err(|_| ())
+        if mysql_event::emit(&self.tx, &mut self.outbox, item).await {
+            Ok(())
+        } else {
+            Err(())
+        }
     }
 }
 
