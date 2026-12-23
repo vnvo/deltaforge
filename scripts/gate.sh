@@ -264,7 +264,7 @@ min_free=${GATE_MIN_FREE_GB:-4}
 free_gb=$(df --output=avail -BG -- "$ROOT" | tail -1 | tr -dc 0-9)
 [ "$free_gb" -ge "$min_free" ] ||
   die "only ${free_gb} GB free on the build disk (need ${min_free}); free space (for example \`cargo clean\`) or set GATE_MIN_FREE_GB, then rerun"
-export min_free ROOT
+export min_free ROOT MANIFEST
 export CARGO_INCREMENTAL=0
 
 if [ -e "$OUT" ]; then
