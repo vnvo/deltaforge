@@ -18,6 +18,7 @@ spec:
       decode_workers: 2
       selection_cache_bytes: 33554432
       snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
+      proofs: {capture_wait_secs: 30, capture_attempts: 3, capture_pause_ms: 200}
   processors: []
   sinks:
     - type: kafka
@@ -364,6 +365,24 @@ fn mariadb_tuning_options_change_nothing() {
         assert!(diff(&base, &b).is_empty(), "{field}: {:?}", diff(&base, &b));
         assert_eq!(base.digest, b.digest, "{field}");
     }
+}
+
+#[test]
+fn mariadb_proof_bounds_change_nothing() {
+    let base = bind(MARIADB);
+    let changed = bind(&edited(MARIADB, |v| {
+        v["spec"]["source"]["config"]["proofs"] = serde_json::json!({
+            "capture_wait_secs": 120,
+            "capture_attempts": 10,
+            "capture_pause_ms": 50
+        });
+    }));
+    assert!(
+        diff(&base, &changed).is_empty(),
+        "{:?}",
+        diff(&base, &changed)
+    );
+    assert_eq!(base.digest, changed.digest);
 }
 
 #[test]

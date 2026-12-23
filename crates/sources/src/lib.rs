@@ -450,7 +450,7 @@ pub async fn build_source(
             backend: Arc::clone(&backend),
             type_mapping: deltaforge_core::TypeMapping::V2,
             server_id: mysql::mysql_helpers::derive_server_id(&c.id),
-            limits: Default::default(),
+            limits: mariadb::prover::ProofLimits::from_cfg(&c.proofs),
             snapshot_cfg: c.snapshot.clone(),
             snapshot_cohort: Default::default(),
             table_options: c.table_options.clone(),

@@ -150,6 +150,7 @@ const RULES: &[(&str, Class)] = &[
     ),
     ("source.postgres.idle_checkpoint_secs", Operational),
     ("source.mysql.proofs", Operational),
+    ("source.mariadb.proofs", Operational),
     // The rest of the spec.
     ("spec.sharding", Recorded),
     ("spec.processors", Recorded),
