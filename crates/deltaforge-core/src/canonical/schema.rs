@@ -111,7 +111,7 @@ impl ColumnTypes {
 pub struct SchemaRef {
     pub connector: String,
     pub database: String,
-    /// See [`crate::SourceInfo::namespace`].
+    /// See [`crate::SourceInfo::schema_namespace`].
     pub namespace: String,
     pub table: String,
     pub fingerprint: String,
@@ -126,7 +126,7 @@ impl SchemaRef {
             && event.schema_sequence == self.sequence
             && event.source.table == self.table
             && event.source.db == self.database
-            && event.source.namespace() == self.namespace
+            && event.source.schema_namespace() == self.namespace
             && event.source.connector == self.connector
     }
 
@@ -135,7 +135,7 @@ impl SchemaRef {
         Some(SchemaRef {
             connector: event.source.connector.clone(),
             database: event.source.db.clone(),
-            namespace: event.source.namespace().to_string(),
+            namespace: event.source.schema_namespace().to_string(),
             table: event.source.table.clone(),
             fingerprint: event.schema_version.clone()?,
             sequence: event.schema_sequence,
@@ -576,6 +576,78 @@ mod tests {
                 .parse(&json!(1), TypeMapping::V2)
                 .is_err()
         );
+    }
+
+    /// Resolves only `shop.outbox` and records what it was asked.
+    struct OneTable(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl SchemaContext for OneTable {
+        async fn resolve(
+            &self,
+            r: &SchemaRef,
+        ) -> Result<Arc<ColumnTypes>, SchemaContextError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}.{}", r.namespace, r.table));
+            if (r.namespace.as_str(), r.table.as_str()) != ("shop", "outbox") {
+                return Err(SchemaContextError::Conflict("unknown".into()));
+            }
+            Ok(Arc::new(ColumnTypes::new(
+                r.fingerprint.as_str().into(),
+                r.sequence,
+                Vec::new(),
+            )))
+        }
+    }
+
+    /// An outbox-tagged row (`source.schema = "__outbox"`) resolves against
+    /// its database's versions, as the same row without the tag.
+    #[tokio::test]
+    async fn an_outbox_tagged_row_resolves_in_its_database() {
+        let row = |schema: Option<&str>| {
+            let mut ev = crate::Event::new_row(
+                crate::EventId::mariadb_row(0, 1, 7, 0),
+                crate::SourceInfo {
+                    version: String::new(),
+                    connector: "mariadb".into(),
+                    name: "p".into(),
+                    ts_ms: 0,
+                    db: "shop".into(),
+                    schema: schema.map(str::to_string),
+                    table: "outbox".into(),
+                    snapshot: None,
+                    position: crate::SourcePosition::mysql(
+                        1, None, None, None, None,
+                    ),
+                },
+                crate::Op::Create,
+                None,
+                None,
+                TypeMapping::V2,
+                0,
+                0,
+            );
+            ev.schema_version = Some("fp".into());
+            ev.schema_sequence = Some(3);
+            ev
+        };
+        let tagged = row(Some(crate::OUTBOX_SCHEMA_SENTINEL));
+        let plain = row(None);
+        let r = SchemaRef::of(&tagged).unwrap();
+        assert_eq!(r.namespace, "shop");
+        assert_eq!(r, SchemaRef::of(&plain).unwrap());
+        assert!(r.is_of(&tagged) && r.is_of(&plain));
+        // Display and routing keep the tag.
+        assert_eq!(tagged.source.namespace(), crate::OUTBOX_SCHEMA_SENTINEL);
+
+        let ctx = OneTable(Default::default());
+        let resolved = ResolvedSchemas::resolve(&ctx, &[tagged, plain])
+            .await
+            .expect("resolves");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(*ctx.0.lock().unwrap(), ["shop.outbox"]);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Sentinel schema value set by the source on outbox-captured events.
-pub const OUTBOX_SCHEMA_SENTINEL: &str = "__outbox";
+pub use deltaforge_core::OUTBOX_SCHEMA_SENTINEL;
 
 /// PostgreSQL outbox capture config.
 ///
