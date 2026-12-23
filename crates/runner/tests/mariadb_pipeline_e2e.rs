@@ -917,3 +917,93 @@ spec:
     assert_eq!(ids, want);
     mgr.stop("mp-s3").await.unwrap();
 }
+
+/// Outbox: an insert into the configured outbox table (BLACKHOLE, as
+/// documented), in the same transaction as a business row, is tagged by the
+/// source and routed by the outbox processor to its own topic with its
+/// payload; the business row reaches the sink's topic as a normal change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "docker: MariaDB, Kafka and Schema Registry"]
+async fn an_outbox_insert_is_routed_by_the_outbox_processor() {
+    let i = INFRA.get_or_init(start).await;
+    let db = "mp_outbox";
+    sql(
+        i,
+        &[
+            // MariaDB ships BLACKHOLE as a plugin that is not loaded.
+            "INSTALL PLUGIN IF NOT EXISTS BLACKHOLE SONAME 'ha_blackhole'".into(),
+            format!("CREATE DATABASE {db}"),
+            format!("CREATE TABLE {db}.orders (id INT PRIMARY KEY, sku VARCHAR(16))"),
+            format!(
+                "CREATE TABLE {db}.outbox (id INT AUTO_INCREMENT PRIMARY KEY, \
+                 aggregate_type VARCHAR(64), aggregate_id VARCHAR(64), \
+                 event_type VARCHAR(64), payload LONGTEXT CHECK (json_valid(payload))) \
+                 ENGINE=BLACKHOLE"
+            ),
+        ],
+    )
+    .await;
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: mp-outbox, tenant: t}}
+spec:
+  source:
+    type: mariadb
+    config:
+      id: src-mp-outbox
+      dsn: "{dsn}"
+      tables: ["{db}.orders", "{db}.outbox"]
+      outbox: {{tables: ["{db}.outbox"]}}
+      snapshot: {{mode: never}}
+  processors:
+    - type: outbox
+      topic: "{db}_${{event_type}}"
+      default_topic: "{db}_unrouted"
+  sinks:
+    - type: kafka
+      config:
+        id: json
+        brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
+        topic: {db}_json
+        envelope: {{type: native}}
+        required: true
+"#,
+        dsn = dsn(i).await,
+        brokers = brokers(),
+    );
+    let mgr = manager().await;
+    mgr.start_pipeline(serde_yaml::from_str(&yaml).expect("spec"))
+        .await
+        .expect("create pipeline");
+    until_status(&mgr, "mp-outbox", "running").await;
+    // The stream starts at the server's position when the source starts.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sql(
+        i,
+        &[
+            "START TRANSACTION".into(),
+            format!("INSERT INTO {db}.orders VALUES (1, 'sku-1')"),
+            format!(
+                "INSERT INTO {db}.outbox (aggregate_type, aggregate_id, \
+                 event_type, payload) VALUES ('Order', '1', 'OrderCreated', \
+                 '{{\"total\": 99.5}}')"
+            ),
+            "COMMIT".into(),
+        ],
+    )
+    .await;
+
+    let routed = consume_raw(&format!("{db}_OrderCreated"), 0, 1).await;
+    assert_eq!(routed.len(), 1);
+    let v: serde_json::Value = serde_json::from_slice(&routed[0]).unwrap();
+    assert_eq!(v["after"]["total"], 99.5, "{v}");
+    let normal = consume_raw(&format!("{db}_json"), 0, 1).await;
+    assert_eq!(normal.len(), 1, "only the business row: {normal:?}");
+    let v: serde_json::Value = serde_json::from_slice(&normal[0]).unwrap();
+    assert_eq!(v["source"]["table"], "orders", "{v}");
+    assert_eq!(v["after"]["sku"], "sku-1", "{v}");
+    mgr.stop_pipeline("mp-outbox").await.ok();
+}

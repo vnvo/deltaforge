@@ -1,6 +1,5 @@
-//! The MariaDB stream source (docs/specs/mariadb-design.md, section 10):
-//! stream only (no snapshot), refused for pipelines until the MariaDB track
-//! is complete (no pipeline config names it yet).
+//! The MariaDB source (docs/specs/mariadb-design.md, section 10): the
+//! binlog stream, snapshots (point in time and online) and table jobs.
 //!
 //! Startup: the server version and binlog settings, the topology lineage
 //! (minted at the first start, then reused), the resume position (the
@@ -17,6 +16,7 @@ use std::time::Duration;
 
 use checkpoints::CheckpointStore;
 use common::AllowList;
+use deltaforge_config::OUTBOX_SCHEMA_SENTINEL;
 use deltaforge_core::{
     CaptureBoundary, CaptureOrigin, CaptureStart, CheckpointMeta,
     CheckpointOrder, Event, Op, Source, SourceBoundary, SourceError,
@@ -91,6 +91,8 @@ pub struct MariadbSource {
     /// Identity options of concrete tables (`db.table`).
     pub table_options:
         std::collections::BTreeMap<String, deltaforge_config::TableOptions>,
+    /// Outbox tables: their inserts carry `source.schema = "__outbox"`.
+    pub outbox_tables: AllowList,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {
@@ -1087,6 +1089,12 @@ impl Run<'_> {
             data_collection_order: None,
             split: false,
         };
+        let is_outbox = op == Op::Create
+            && !self.src.outbox_tables.is_empty()
+            && self
+                .src
+                .outbox_tables
+                .matches(&tm.database_name, &tm.table_name);
         let mut shells = Vec::with_capacity(images.rows());
         for i in 0..images.rows() {
             let ordinal = group.rows;
@@ -1098,7 +1106,7 @@ impl Run<'_> {
                 name: self.src.pipeline.clone(),
                 ts_ms: ts_ms(header),
                 db: tm.database_name.clone(),
-                schema: None,
+                schema: is_outbox.then(|| OUTBOX_SCHEMA_SENTINEL.to_string()),
                 table: tm.table_name.clone(),
                 snapshot: None,
                 position: SourcePosition::mysql(

@@ -126,6 +126,7 @@ impl Fixture {
             snapshot_cfg: Default::default(),
             snapshot_cohort: Default::default(),
             table_options: Default::default(),
+            outbox_tables: Default::default(),
         }
     }
 

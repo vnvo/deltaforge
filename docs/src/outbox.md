@@ -1,6 +1,6 @@
 # Outbox Pattern
 
-The [transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html) guarantees that domain events are published whenever the corresponding database change is committed - no two-phase commit required. DeltaForge supports this natively for both MySQL and PostgreSQL with zero application-side polling.
+The [transactional outbox pattern](https://microservices.io/patterns/data/transactional-outbox.html) guarantees that domain events are published whenever the corresponding database change is committed - no two-phase commit required. DeltaForge supports this natively for MySQL, MariaDB and PostgreSQL with zero application-side polling.
 
 ## How It Works
 
@@ -102,6 +102,13 @@ source:
 | Field | Type | Description |
 |-------|------|-------------|
 | `outbox.tables` | array | Table patterns to tag as outbox events. Supports globs: `shop.outbox` (exact), `*.outbox` (any database), `shop.outbox_%` (prefix). |
+
+### MariaDB - Table Inserts
+
+The same as for MySQL, with `type: mariadb` and the same `outbox.tables` option. Two differences:
+
+- MariaDB includes `BLACKHOLE` as a plugin that is not loaded by default. Load it before you create the table: `INSTALL SONAME 'ha_blackhole'`, or `plugin_load_add = ha_blackhole` in the server configuration.
+- MariaDB stores `JSON` as `LONGTEXT` with a `json_valid` check. The payload column works the same.
 
 > **Note:** The outbox table must be included in the source's `tables` list so DeltaForge subscribes to its binlog events. Only INSERTs are captured - UPDATE and DELETE on the outbox table are ignored.
 

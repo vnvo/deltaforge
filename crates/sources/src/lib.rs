@@ -454,6 +454,11 @@ pub async fn build_source(
             snapshot_cfg: c.snapshot.clone(),
             snapshot_cohort: Default::default(),
             table_options: c.table_options.clone(),
+            outbox_tables: c
+                .outbox
+                .as_ref()
+                .map(|o| o.allow_list())
+                .unwrap_or_default(),
         })),
     }
 }
