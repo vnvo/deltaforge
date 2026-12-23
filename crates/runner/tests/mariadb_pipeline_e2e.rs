@@ -131,25 +131,31 @@ async fn start() -> Infra {
         .start()
         .await
         .expect("start schema registry");
-    let mariadb = GenericImage::new("mariadb", "11.4")
-        // The init script first runs a temporary server without TCP
-        // (`port: 0`) that logs the same readiness line.
-        .with_wait_for(WaitFor::message_on_stderr(
-            "port: 3306  mariadb.org binary distribution",
-        ))
-        .with_exposed_port(3306.tcp())
-        .with_env_var("MARIADB_ROOT_PASSWORD", "pw")
-        .with_cmd([
-            "--log-bin=mysql-bin",
-            "--binlog-format=ROW",
-            "--log-slave-updates",
-            "--binlog-row-metadata=FULL",
-            "--server-id=7",
-        ])
-        .gate_owned()
-        .start()
-        .await
-        .expect("start mariadb");
+    let mariadb = GenericImage::new(
+        "mariadb",
+        // `DF_IMAGE_TAG` (a gate suite `<crate>/<file>@<tag>`), else 11.4.
+        std::env::var("DF_IMAGE_TAG")
+            .map(|t| &*Box::leak(t.into_boxed_str()))
+            .unwrap_or("11.4"),
+    )
+    // The init script first runs a temporary server without TCP
+    // (`port: 0`) that logs the same readiness line.
+    .with_wait_for(WaitFor::message_on_stderr(
+        "port: 3306  mariadb.org binary distribution",
+    ))
+    .with_exposed_port(3306.tcp())
+    .with_env_var("MARIADB_ROOT_PASSWORD", "pw")
+    .with_cmd([
+        "--log-bin=mysql-bin",
+        "--binlog-format=ROW",
+        "--log-slave-updates",
+        "--binlog-row-metadata=FULL",
+        "--server-id=7",
+    ])
+    .gate_owned()
+    .start()
+    .await
+    .expect("start mariadb");
     let infra = Infra {
         _kafka: kafka,
         sr,

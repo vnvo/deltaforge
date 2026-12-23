@@ -5,6 +5,8 @@
 //! not refuse (a domain it never had, sequence numbers out of order) is
 //! recorded here: the source must check it.
 
+mod test_common;
+
 use std::time::Duration;
 
 use gate_ownership::GateOwned;
@@ -20,7 +22,7 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::time::timeout;
 
 async fn mariadb() -> (ContainerAsync<GenericImage>, u16) {
-    let c = GenericImage::new("mariadb", "11.4")
+    let c = GenericImage::new("mariadb", test_common::mariadb_tag())
         // The init script first runs a temporary server without TCP
         // (`port: 0`) that logs the same readiness line.
         .with_wait_for(WaitFor::message_on_stderr(
@@ -220,4 +222,28 @@ async fn an_out_of_order_history_is_sent_and_the_position_refuses_it() {
     position.apply(gtid(&gtids[0])).unwrap();
     let refused = position.apply(gtid(&gtids[1])).unwrap_err();
     assert!(refused.contains("does not follow 0-7-4"), "{refused}");
+}
+
+/// The server runs the release line the suite is configured for
+/// (`DF_IMAGE_TAG`): a gate variant `<file>@<tag>` really tests that line.
+/// The version is printed for the gate log (the gate runs this suite with
+/// `--nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn the_server_runs_the_configured_release_line() {
+    let (_c, port) = mariadb().await;
+    let opts = mysql_async::Opts::from_url(&format!(
+        "mysql://root:pw@127.0.0.1:{port}/"
+    ))
+    .unwrap();
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    let version: String =
+        conn.query_first("SELECT VERSION()").await.unwrap().unwrap();
+    conn.disconnect().await.unwrap();
+    println!("MariaDB server version: {version}");
+    let tag = test_common::mariadb_tag();
+    assert!(
+        version.starts_with(&format!("{tag}.")),
+        "tag {tag}, server {version}"
+    );
 }

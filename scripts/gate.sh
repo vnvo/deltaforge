@@ -79,10 +79,23 @@ die() {
 
 # Every crates/<crate>/tests/<name>.rs listed exactly once; no stale entries;
 # every exclusion gives a reason; a `workspace` suite has no ignored test (the
-# workspace step would silently skip it).
+# workspace step would silently skip it). An image-tag variant
+# `<crate>/<name>@<tag>` (the same file, run with DF_IMAGE_TAG=<tag>) is an
+# extra entry of a listed file, each variant once.
 check_manifest() {
-  local ok=0 f name listed
-  listed=$(grep -Ev '^\s*(#|$)' "$MANIFEST" | awk '{print $2}' | grep -Ev '/lib(-[a-z0-9-]+)?$' | sort)
+  local ok=0 f name listed variants
+  listed=$(grep -Ev '^\s*(#|$)' "$MANIFEST" | awk '{print $2}' | grep -Ev '/lib(-[a-z0-9-]+)?$' | grep -v '@' | sort)
+  variants=$(grep -Ev '^\s*(#|$)' "$MANIFEST" | awk '{print $2}' | grep '@' | sort)
+  for name in $(uniq -d <<<"$variants"); do
+    echo "manifest: $name is listed more than once"
+    ok=1
+  done
+  for name in $variants; do
+    grep -qx "${name%@*}" <<<"$listed" ||
+      { echo "manifest: variant $name has no base entry ${name%@*}"; ok=1; }
+    [[ ${name#*@} =~ ^[A-Za-z0-9._-]+$ ]] ||
+      { echo "manifest: variant $name has a malformed tag"; ok=1; }
+  done
   for f in crates/*/tests/*.rs; do
     name="$(basename "$(dirname "$(dirname "$f")")")/$(basename "$f" .rs)"
     case $(grep -cx "$name" <<<"$listed") in
@@ -383,17 +396,25 @@ suite() {
     *" -- "*) ;;
     *) args+=(-- --include-ignored --test-threads=1) ;;
   esac
-  local log free
+  local log free tag=
   log="$OUT/$(tr / _ <<<"$name").log"
+  # `<crate>/<file>@<tag>`: the same test file on another image tag.
+  case $name in *@*) tag=${name#*@} ;; esac
   free=$(df --output=avail -BG -- "$ROOT" | tail -1 | tr -dc 0-9)
   if [ "$free" -lt "$min_free" ]; then
     echo "$name rc=1 (not started: ${free} GB free, need ${min_free})" >> "$OUT/summary"
     return
   fi
-  run "$name" "$log" cargo test "${args[@]}"
+  if [ -n "$tag" ]; then
+    run "$name" "$log" env DF_IMAGE_TAG="$tag" cargo test "${args[@]}"
+  else
+    run "$name" "$log" cargo test "${args[@]}"
+  fi
   # A passed suite's test binary is not needed again: delete it (only a
-  # file under this tree's target/, named on the log's `Running` line).
-  if grep -q "^$name rc=0 " "$OUT/summary"; then
+  # file under this tree's target/, named on the log's `Running` line),
+  # unless another entry (an image-tag variant) runs the same file.
+  if grep -q "^$name rc=0 " "$OUT/summary" &&
+    [ "$(grep -Ev '^\s*(#|$)' "$MANIFEST" | awk '{print $2}' | grep -cE "^${name%@*}(@|$)")" -eq 1 ]; then
     sed -n 's/^ *Running [^ ]* (\(target\/[^)]*\))$/\1/p' "$log" | sort -u |
       while read -r bin; do
         [ -f "$ROOT/$bin" ] && rm -f -- "$ROOT/$bin"

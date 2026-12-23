@@ -3,6 +3,8 @@
 //! binlog positions, proven by the read-ahead DDL reader to hold no DDL of
 //! the table between the rows' position and the capture's end.
 
+mod test_common;
+
 use std::time::Duration;
 
 use gate_ownership::GateOwned;
@@ -22,7 +24,7 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let c = GenericImage::new("mariadb", "11.4")
+        let c = GenericImage::new("mariadb", test_common::mariadb_tag())
             // The init script first runs a temporary server without TCP
             // (`port: 0`) that logs the same readiness line.
             .with_wait_for(WaitFor::message_on_stderr(
@@ -132,9 +134,36 @@ async fn a_shape_after_the_tables_last_ddl_is_proven() {
     };
     let schema = c.schema.unwrap();
     assert_eq!(schema.primary_key, ["id"]);
-    // MariaDB 11.4's default collation, and its character set by name.
+    // The column's collation as the server reports it (the default differs
+    // by release line: uca1400, id 2304, from 11.x; general_ci, id 45, on
+    // 10.11), and its character set by name.
     let text = &schema.columns[1];
-    assert_eq!(text.collation_id, Some(2304));
+    let mut info = s.conn().await;
+    let column = "(SELECT COLLATION_NAME FROM information_schema.COLUMNS \
+                  WHERE TABLE_SCHEMA = 'db' AND TABLE_NAME = 't' \
+                  AND COLUMN_NAME = 'c')";
+    // 11.x names full collations in the applicability table (its
+    // COLLATIONS table lists charset-free names); 10.11 has no such column.
+    let id: Option<i64> = match info
+        .query_first(format!(
+            "SELECT ID FROM \
+             information_schema.COLLATION_CHARACTER_SET_APPLICABILITY \
+             WHERE FULL_COLLATION_NAME = {column}"
+        ))
+        .await
+    {
+        Ok(id) => id,
+        Err(_) => info
+            .query_first(format!(
+                "SELECT ID FROM information_schema.COLLATIONS \
+                 WHERE COLLATION_NAME = {column}"
+            ))
+            .await
+            .unwrap(),
+    };
+    info.disconnect().await.unwrap();
+    assert!(id.is_some());
+    assert_eq!(text.collation_id, id);
     assert_eq!(text.charset_name.as_deref(), Some("utf8mb4"));
     assert_eq!(schema.columns[0].charset_name, None);
 

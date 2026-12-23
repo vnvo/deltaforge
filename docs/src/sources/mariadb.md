@@ -16,8 +16,9 @@ MariaDB server, and the `mariadb` source refuses a MySQL server.
 
 **MariaDB 10.11 or later is required.** The source refuses an older server,
 and a server that is not MariaDB, with an `Incompatible` error that names
-the reported version. Only MariaDB 11.4 is tested so far. Preflight gives a
-warning for a version that is not on a tested release line.
+the reported version. MariaDB 10.11, 11.4 and 11.8 are tested: every
+MariaDB live suite runs on each of them. Preflight gives a warning for a
+version that is not on a tested release line.
 
 ### Server configuration
 
@@ -189,4 +190,3 @@ hold. Positions of another topology are never ordered.
 - The recovery resnapshot API (it returns "not applicable").
 - Outbox.
 - Galera clusters and the `ed25519` authentication plugin.
-- MariaDB 10.11 and 11.8 are accepted but not tested yet.

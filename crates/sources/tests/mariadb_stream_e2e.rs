@@ -56,7 +56,7 @@ impl Server {
             cmd.push("--log-bin-compress=ON".into());
             cmd.push("--log-bin-compress-min-len=10".into());
         }
-        let c = GenericImage::new("mariadb", "11.4")
+        let c = GenericImage::new("mariadb", test_common::mariadb_tag())
             // The init script first runs a temporary server without TCP
             // (`port: 0`) that logs the same readiness line.
             .with_wait_for(WaitFor::message_on_stderr(
