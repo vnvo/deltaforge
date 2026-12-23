@@ -15,6 +15,8 @@ spec:
       tables: ["shop.orders"]
       table_options:
         shop.orders: {identity_columns: [id], assume_unique: true}
+      decode_workers: 2
+      selection_cache_bytes: 33554432
       snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
   processors: []
   sinks:
@@ -46,6 +48,8 @@ spec:
       snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
       on_schema_drift: halt
       type_mapping: v2
+      decode_workers: 2
+      selection_cache_bytes: 33554432
   processors:
     - {type: javascript, id: p1, inline: "function processBatch(e){return e}"}
     - {type: javascript, id: p2, inline: "function processBatch(e){return e}"}
@@ -307,6 +311,13 @@ fn allowlisted_fields_and_rotated_credentials_change_nothing() {
             v["spec"]["source"]["config"]["dsn"] =
                 "mysql://other:ROTATED@db-moved.example:3307/shop".into()
         }),
+        Box::new(|v| {
+            v["spec"]["source"]["config"]["decode_workers"] = 0.into()
+        }),
+        Box::new(|v| {
+            v["spec"]["source"]["config"]["selection_cache_bytes"] =
+                (64u64 << 20).into()
+        }),
         Box::new(|v| sink(v, "k")["send_timeout_secs"] = 9.into()),
         Box::new(|v| sink(v, "k")["encode_workers"] = 9.into()),
         Box::new(|v| sink(v, "k")["client_conf"]["linger.ms"] = "50".into()),
@@ -337,6 +348,21 @@ fn allowlisted_fields_and_rotated_credentials_change_nothing() {
             diff(&base, &b)
         );
         assert_eq!(base.digest, b.digest, "change {i}");
+    }
+}
+
+#[test]
+fn mariadb_tuning_options_change_nothing() {
+    let base = bind(MARIADB);
+    for (field, value) in [
+        ("decode_workers", serde_json::json!(0)),
+        ("selection_cache_bytes", serde_json::json!(64u64 << 20)),
+    ] {
+        let b = bind(&edited(MARIADB, |v| {
+            v["spec"]["source"]["config"][field] = value.clone();
+        }));
+        assert!(diff(&base, &b).is_empty(), "{field}: {:?}", diff(&base, &b));
+        assert_eq!(base.digest, b.digest, "{field}");
     }
 }
 

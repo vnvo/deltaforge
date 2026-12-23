@@ -136,6 +136,8 @@ const RULES: &[(&str, Class)] = &[
     ("source.*.on_schema_drift", Recorded),
     ("source.*.type_mapping", Recorded),
     ("source.*.snapshot", Operational),
+    ("source.*.decode_workers", Operational),
+    ("source.*.selection_cache_bytes", Operational),
     ("source.postgres.publication", Recorded),
     ("source.postgres.slot", Recorded),
     ("source.postgres.database", Recorded),
