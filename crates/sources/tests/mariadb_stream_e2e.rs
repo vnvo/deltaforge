@@ -14,8 +14,10 @@ use checkpoints::{CheckpointStore, MemCheckpointStore};
 use deltaforge_core::{EventId, Source, SourceError, SourceHandle, SourceItem};
 use gate_ownership::GateOwned;
 use mysql_async::prelude::Queryable;
+use sources::durable_checkpoint::{DurableWatermark, WmPos};
 use sources::mariadb::checkpoint::MariadbCheckpoint;
 use sources::mariadb::source::MariadbSource;
+use sources::snapshot_generation::PersistedLineage;
 use storage::{ArcStorageBackend, MemoryStorageBackend};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -191,6 +193,20 @@ async fn read(rx: &mut Receiver<SourceItem>, commits: usize) -> Vec<Seen> {
                 let cp =
                     MariadbCheckpoint::parse(boundary.checkpoint.as_bytes())
                         .unwrap();
+                // Each commit carries the durable watermark of the same
+                // position.
+                let wm = boundary
+                    .durable_watermark
+                    .as_deref()
+                    .and_then(DurableWatermark::parse)
+                    .expect("a durable watermark");
+                assert_eq!(
+                    wm.pos,
+                    WmPos::MariadbGtid {
+                        position: cp.position.to_string()
+                    }
+                );
+                assert!(matches!(wm.lineage, PersistedLineage::Mariadb { .. }));
                 out.push(Seen::Commit(tx_id, cp.position.to_string()));
                 n += 1;
             }

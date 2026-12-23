@@ -117,6 +117,17 @@ pub const WATERMARK_VERSION_MYSQL_CHUNKED: u16 = 6;
 /// release that does not know them refuses them.
 pub const WATERMARK_VERSION_MYSQL_JOB: u16 = 7;
 
+/// The version of MariaDB stream watermarks ([`WmPos::MariadbGtid`]): a
+/// release that does not know them refuses them.
+pub const WATERMARK_VERSION_MARIADB_GTID: u16 = 8;
+
+/// The version of MariaDB online-snapshot watermarks
+/// ([`WmPos::MariadbSnapshotProgress`]).
+pub const WATERMARK_VERSION_MARIADB_CHUNKED: u16 = 9;
+
+/// The version of MariaDB table-job watermarks ([`WmPos::MariadbJob`]).
+pub const WATERMARK_VERSION_MARIADB_JOB: u16 = 10;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -205,6 +216,30 @@ pub enum WmPos {
     /// emitted while a table job copies tables again, as [`WmPos::PgJob`].
     MysqlJob {
         gtid_set: String,
+        job: u64,
+        seq: u64,
+        done: bool,
+    },
+    /// A MariaDB stream position: the GTID position after a whole
+    /// transaction (one `domain-server-seq` per domain, compared per domain,
+    /// never lexically).
+    MariadbGtid { position: String },
+    /// A position of an online MariaDB snapshot generation, as
+    /// [`WmPos::MysqlSnapshotProgress`] with GTID positions: the stream
+    /// position `position` and `seq`, the order of the chunks emitted at one
+    /// position. `anchor` is the generation's stream start.
+    MariadbSnapshotProgress {
+        snapshot_chain: String,
+        generation: u64,
+        anchor: String,
+        position: String,
+        seq: u64,
+        completed: bool,
+    },
+    /// A MariaDB stream position emitted while a table job copies tables
+    /// again, as [`WmPos::MysqlJob`].
+    MariadbJob {
+        position: String,
         job: u64,
         seq: u64,
         done: bool,
@@ -360,6 +395,11 @@ fn version_of(pos: &WmPos) -> u16 {
         WmPos::PgJob { .. } => WATERMARK_VERSION_PG_JOB,
         WmPos::MysqlSnapshotProgress { .. } => WATERMARK_VERSION_MYSQL_CHUNKED,
         WmPos::MysqlJob { .. } => WATERMARK_VERSION_MYSQL_JOB,
+        WmPos::MariadbGtid { .. } => WATERMARK_VERSION_MARIADB_GTID,
+        WmPos::MariadbSnapshotProgress { .. } => {
+            WATERMARK_VERSION_MARIADB_CHUNKED
+        }
+        WmPos::MariadbJob { .. } => WATERMARK_VERSION_MARIADB_JOB,
         _ => WATERMARK_VERSION,
     }
 }
@@ -630,6 +670,15 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
             parsed_gtid_set(sa).as_deref(),
             parsed_gtid_set(sb).as_deref(),
         ) {
+            CheckpointOrder::Equal => cmp_key(ka, kb),
+            other => other,
+        };
+    }
+    if let (Some((sa, ka)), Some((sb, kb))) = (mdb_job_key(a), mdb_job_key(b))
+        && (matches!(a, WmPos::MariadbJob { .. })
+            || matches!(b, WmPos::MariadbJob { .. }))
+    {
+        return match order_mariadb(sa, sb) {
             CheckpointOrder::Equal => cmp_key(ka, kb),
             other => other,
         };
@@ -1034,6 +1083,133 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
         ) => flip(gtid_progress_vs_job(gtid_set, *completed, x)),
         // A completed chain generation precedes CDC of its lineage; an
         // incomplete one is never ordered against CDC.
+        (
+            WmPos::MariadbGtid { position: pa },
+            WmPos::MariadbGtid { position: pb },
+        ) => order_mariadb(pa, pb),
+        (
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                anchor: aa,
+                position: xa,
+                seq: sa,
+                completed: da,
+            },
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                anchor: ab,
+                position: xb,
+                seq: sb,
+                completed: db,
+            },
+        ) => {
+            if ca != cb {
+                return CheckpointOrder::Incomparable;
+            }
+            match ga.cmp(gb) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+                // One generation has one anchor.
+                std::cmp::Ordering::Equal if aa != ab => {
+                    CheckpointOrder::Incomparable
+                }
+                std::cmp::Ordering::Equal => match order_mariadb(xa, xb) {
+                    CheckpointOrder::Equal => match sa.cmp(sb) {
+                        std::cmp::Ordering::Equal if da == db => {
+                            CheckpointOrder::Equal
+                        }
+                        std::cmp::Ordering::Equal => {
+                            CheckpointOrder::Incomparable
+                        }
+                        std::cmp::Ordering::Less => CheckpointOrder::Before,
+                        std::cmp::Ordering::Greater => CheckpointOrder::After,
+                    },
+                    other => other,
+                },
+            }
+        }
+        (
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: ca,
+                generation: start,
+                ..
+            },
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: g,
+                ..
+            },
+        ) => start_vs_generation(ca, *start, cb, *g),
+        (
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: g,
+                ..
+            },
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: cb,
+                generation: start,
+                ..
+            },
+        ) => flip(start_vs_generation(cb, *start, ca, *g)),
+        (
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::SnapshotSeq {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::SnapshotSeq {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::MariadbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::MariadbSnapshotProgress {
+                position,
+                completed,
+                ..
+            },
+            WmPos::MariadbGtid { position: x },
+        ) => mariadb_progress_vs_cdc(position, *completed, x),
+        (
+            WmPos::MariadbGtid { position: x },
+            WmPos::MariadbSnapshotProgress {
+                position,
+                completed,
+                ..
+            },
+        ) => flip(mariadb_progress_vs_cdc(position, *completed, x)),
+        (
+            WmPos::MariadbSnapshotProgress {
+                position,
+                completed,
+                ..
+            },
+            WmPos::MariadbJob { position: x, .. },
+        ) => mariadb_progress_vs_job(position, *completed, x),
+        (
+            WmPos::MariadbJob { position: x, .. },
+            WmPos::MariadbSnapshotProgress {
+                position,
+                completed,
+                ..
+            },
+        ) => flip(mariadb_progress_vs_job(position, *completed, x)),
         (WmPos::SnapshotSeq { completed, .. }, cdc) if is_cdc(cdc) => {
             if *completed {
                 CheckpointOrder::Before
@@ -1208,6 +1384,11 @@ pub fn generation_start(
             generation: g,
             ..
         }
+        | WmPos::MariadbSnapshotProgress {
+            snapshot_chain,
+            generation: g,
+            ..
+        }
         | WmPos::SnapshotGenerationAdopted {
             snapshot_chain,
             generation: g,
@@ -1277,6 +1458,59 @@ fn gtid_progress_vs_job(
     }
 }
 
+/// Two MariaDB GTID positions, compared per domain
+/// ([`crate::mariadb::gtid_position::MariadbGtidPosition::compare`]); an
+/// unparsable one is `Incomparable`.
+fn order_mariadb(a: &str, b: &str) -> CheckpointOrder {
+    use crate::mariadb::gtid_position::MariadbGtidPosition;
+    match (MariadbGtidPosition::parse(a), MariadbGtidPosition::parse(b)) {
+        (Ok(a), Ok(b)) => a.compare(&b),
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
+/// The position and order key of a MariaDB stream position or of a table
+/// job's (an unmarked position before every job mark at its position).
+fn mdb_job_key(p: &WmPos) -> Option<(&str, (u64, u64, bool))> {
+    match p {
+        WmPos::MariadbGtid { position } => Some((position, (0, 0, false))),
+        WmPos::MariadbJob {
+            position,
+            job,
+            seq,
+            done,
+        } => Some((position, (*job, *seq, *done))),
+        _ => None,
+    }
+}
+
+/// [`gtid_progress_vs_cdc`] for a MariaDB online generation's position.
+fn mariadb_progress_vs_cdc(
+    position: &str,
+    completed: bool,
+    x: &str,
+) -> CheckpointOrder {
+    match order_mariadb(position, x) {
+        CheckpointOrder::Before => CheckpointOrder::Before,
+        CheckpointOrder::After if completed => CheckpointOrder::After,
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
+/// [`gtid_progress_vs_job`] for a MariaDB online generation's position.
+fn mariadb_progress_vs_job(
+    position: &str,
+    completed: bool,
+    x: &str,
+) -> CheckpointOrder {
+    match order_mariadb(position, x) {
+        CheckpointOrder::Before | CheckpointOrder::Equal if completed => {
+            CheckpointOrder::Before
+        }
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
 fn cmp_key<K: Ord>(a: K, b: K) -> CheckpointOrder {
     match a.cmp(&b) {
         std::cmp::Ordering::Less => CheckpointOrder::Before,
@@ -1304,6 +1538,8 @@ fn is_cdc(p: &WmPos) -> bool {
             | WmPos::MysqlJob { .. }
             | WmPos::MysqlGtid { .. }
             | WmPos::MysqlBinlog { .. }
+            | WmPos::MariadbGtid { .. }
+            | WmPos::MariadbJob { .. }
     )
 }
 
@@ -1472,6 +1708,16 @@ pub fn watermark_identity(
         WmPos::MysqlJob { gtid_set, .. } => {
             *gtid_set = GtidSet::parse(gtid_set)?.to_string();
         }
+        WmPos::MariadbGtid { position }
+        | WmPos::MariadbJob { position, .. } => {
+            *position = mariadb_canonical(position)?;
+        }
+        WmPos::MariadbSnapshotProgress {
+            anchor, position, ..
+        } => {
+            *anchor = mariadb_canonical(anchor)?;
+            *position = mariadb_canonical(position)?;
+        }
         _ => {}
     }
     let (kind, summary) = match &w.pos {
@@ -1540,6 +1786,32 @@ pub fn watermark_identity(
             "mysql_job",
             format!("job {job} gtid_set {gtid_set} seq {seq} done {done}"),
         ),
+        WmPos::MariadbGtid { position } => {
+            ("mariadb_gtid", format!("position {position}"))
+        }
+        WmPos::MariadbSnapshotProgress {
+            snapshot_chain,
+            generation,
+            position,
+            seq,
+            completed,
+            ..
+        } => (
+            "mariadb_snapshot_progress",
+            format!(
+                "chain {snapshot_chain} generation {generation} position \
+                 {position} seq {seq} completed {completed}"
+            ),
+        ),
+        WmPos::MariadbJob {
+            position,
+            job,
+            seq,
+            done,
+        } => (
+            "mariadb_job",
+            format!("job {job} position {position} seq {seq} done {done}"),
+        ),
         WmPos::PgJob {
             lsn,
             job,
@@ -1578,6 +1850,13 @@ pub fn watermark_identity(
         canonical,
         summary,
     })
+}
+
+/// A MariaDB GTID position's canonical text (domains in order).
+fn mariadb_canonical(text: &str) -> Option<String> {
+    crate::mariadb::gtid_position::MariadbGtidPosition::parse(text)
+        .ok()
+        .map(|p| p.to_string())
 }
 
 /// [`CheckpointComparator`] over serialized [`DurableWatermark`] bytes. Unparseable
@@ -3107,5 +3386,244 @@ mod parsed_position_tests {
             "the memo kept a:1-5 and must not answer for a:1-3"
         );
         assert_eq!(wide.clone(), GtidMemo::default());
+    }
+}
+
+#[cfg(test)]
+mod mariadb_watermark_tests {
+    use super::*;
+    use CheckpointOrder::*;
+
+    fn lineage() -> PersistedLineage {
+        PersistedLineage::Mariadb {
+            topology: [3u8; 16],
+        }
+    }
+
+    fn o(a: &WmPos, b: &WmPos) -> CheckpointOrder {
+        order(
+            &DurableWatermark::new(lineage(), a.clone()),
+            &DurableWatermark::new(lineage(), b.clone()),
+        )
+    }
+
+    fn cdc(p: &str) -> WmPos {
+        WmPos::MariadbGtid { position: p.into() }
+    }
+
+    fn job(p: &str, job: u64, seq: u64, done: bool) -> WmPos {
+        WmPos::MariadbJob {
+            position: p.into(),
+            job,
+            seq,
+            done,
+        }
+    }
+
+    fn progress(g: u64, p: &str, seq: u64, completed: bool) -> WmPos {
+        WmPos::MariadbSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: g,
+            anchor: "0-7-10".into(),
+            position: p.into(),
+            seq,
+            completed,
+        }
+    }
+
+    fn start(g: u64) -> WmPos {
+        WmPos::SnapshotGenerationAdopted {
+            snapshot_chain: "c".into(),
+            generation: g,
+            replaced_digest: "d".into(),
+            legacy_through: None,
+        }
+    }
+
+    fn seq(g: u64, completed: bool) -> WmPos {
+        WmPos::SnapshotSeq {
+            snapshot_chain: "c".into(),
+            generation: g,
+            seq: 9,
+            completed,
+        }
+    }
+
+    /// Stream positions order per domain: a later sequence or a new domain
+    /// follows; another server's sequence in a domain is another history.
+    #[test]
+    fn stream_positions_order_per_domain() {
+        assert_eq!(o(&cdc("0-7-10"), &cdc("0-7-11")), Before);
+        assert_eq!(o(&cdc("0-7-11"), &cdc("0-7-10")), After);
+        assert_eq!(o(&cdc("0-7-10"), &cdc("0-7-10")), Equal);
+        assert_eq!(o(&cdc("0-7-10"), &cdc("0-7-10,5-7-1")), Before);
+        // After a failover the new primary continues the domain.
+        assert_eq!(o(&cdc("0-7-10"), &cdc("0-8-11")), Before);
+        assert_eq!(o(&cdc("0-7-10"), &cdc("0-8-10")), Incomparable);
+        assert_eq!(o(&cdc("0-7-10,5-7-3"), &cdc("0-7-11,5-7-2")), Incomparable);
+        assert_eq!(o(&cdc("0-7-10"), &cdc("not a position")), Incomparable);
+        // Another lineage never orders.
+        let other = DurableWatermark::new(
+            PersistedLineage::Mariadb {
+                topology: [4u8; 16],
+            },
+            cdc("0-7-11"),
+        );
+        assert_eq!(
+            order(&DurableWatermark::new(lineage(), cdc("0-7-10")), &other),
+            Incomparable
+        );
+        // Another engine's position never orders.
+        assert_eq!(
+            order_positions(
+                &cdc("0-7-10"),
+                &WmPos::MysqlGtid {
+                    gtid_set: "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-10"
+                        .into()
+                }
+            ),
+            Incomparable
+        );
+    }
+
+    #[test]
+    fn job_watermarks_order_at_one_position() {
+        let chain = [
+            cdc("0-7-10"),
+            job("0-7-10", 1, 1, false),
+            job("0-7-10", 1, 2, false),
+            job("0-7-10", 1, 2, true),
+            job("0-7-10", 2, 1, false),
+            cdc("0-7-11"),
+            job("0-7-12", 2, 1, false),
+        ];
+        for w in chain.windows(2) {
+            assert_eq!(o(&w[0], &w[1]), Before, "{:?} {:?}", w[0], w[1]);
+        }
+        assert_eq!(
+            o(&progress(4, "0-7-10", 9, true), &job("0-7-10", 1, 1, false)),
+            Before
+        );
+        assert_eq!(
+            o(
+                &progress(4, "0-7-10", 9, false),
+                &job("0-7-12", 1, 1, false)
+            ),
+            Incomparable
+        );
+    }
+
+    #[test]
+    fn progress_orders_by_position_then_seq() {
+        let x = progress(4, "0-7-20", 3, false);
+        assert_eq!(o(&x, &progress(4, "0-7-20", 3, false)), Equal);
+        assert_eq!(o(&x, &progress(4, "0-7-20", 4, false)), Before);
+        assert_eq!(o(&x, &progress(4, "0-7-21", 0, false)), Before);
+        assert_eq!(o(&x, &progress(4, "0-7-19", 9, false)), After);
+        assert_eq!(o(&x, &progress(4, "0-7-20", 3, true)), Incomparable);
+        assert_eq!(o(&x, &progress(5, "0-7-11", 0, false)), Before);
+        assert_eq!(
+            o(
+                &progress(4, "0-7-20,5-7-3", 9, false),
+                &progress(4, "0-7-21,5-7-2", 0, false)
+            ),
+            Incomparable
+        );
+        let other_anchor = WmPos::MariadbSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: 4,
+            anchor: "0-7-11".into(),
+            position: "0-7-20".into(),
+            seq: 3,
+            completed: false,
+        };
+        assert_eq!(o(&x, &other_anchor), Incomparable);
+    }
+
+    #[test]
+    fn progress_follows_its_start_and_precedes_the_stream_after_it() {
+        let x = progress(4, "0-7-20", 3, false);
+        assert_eq!(o(&start(4), &x), Before);
+        assert_eq!(o(&start(5), &x), After);
+        assert_eq!(o(&seq(3, true), &x), Before);
+        assert_eq!(o(&seq(4, false), &x), Incomparable);
+        assert_eq!(o(&x, &cdc("0-7-21")), Before);
+        assert_eq!(o(&x, &cdc("0-7-20")), Incomparable);
+        assert_eq!(o(&x, &cdc("0-7-5")), Incomparable);
+        let t = progress(4, "0-7-30", 4, true);
+        assert_eq!(o(&t, &cdc("0-7-31")), Before);
+        assert_eq!(o(&t, &cdc("0-7-25")), After);
+        // A completed point-in-time snapshot precedes the stream.
+        assert_eq!(o(&seq(4, true), &cdc("0-7-1")), Before);
+        assert_eq!(o(&seq(4, false), &cdc("0-7-1")), Incomparable);
+    }
+
+    #[test]
+    fn a_generation_starts_over_mariadb_positions() {
+        let w = |pos: WmPos| DurableWatermark::new(lineage(), pos);
+        for (prev, want) in [
+            (cdc("0-7-9"), StartDecision::Move),
+            (job("0-7-9", 1, 1, true), StartDecision::Move),
+            (progress(3, "0-7-9", 1, true), StartDecision::Move),
+            (progress(4, "0-7-9", 1, false), StartDecision::Already),
+            (progress(5, "0-7-9", 1, false), StartDecision::Refuse),
+        ] {
+            assert_eq!(
+                generation_start(
+                    Some(&w(prev.clone())),
+                    &lineage(),
+                    "c",
+                    4,
+                    None
+                ),
+                want,
+                "{prev:?}"
+            );
+        }
+        let other = DurableWatermark::new(
+            PersistedLineage::Mariadb {
+                topology: [4u8; 16],
+            },
+            cdc("0-7-9"),
+        );
+        assert_eq!(
+            generation_start(Some(&other), &lineage(), "c", 4, None),
+            StartDecision::Refuse
+        );
+    }
+
+    #[test]
+    fn each_kind_has_its_version_identity_and_canonical_text() {
+        for (pos, version, kind) in [
+            (
+                cdc("5-7-1,0-7-10"),
+                WATERMARK_VERSION_MARIADB_GTID,
+                "mariadb_gtid",
+            ),
+            (
+                progress(4, "5-7-1,0-7-10", 3, false),
+                WATERMARK_VERSION_MARIADB_CHUNKED,
+                "mariadb_snapshot_progress",
+            ),
+            (
+                job("5-7-1,0-7-10", 1, 1, false),
+                WATERMARK_VERSION_MARIADB_JOB,
+                "mariadb_job",
+            ),
+        ] {
+            let w = DurableWatermark::new(lineage(), pos);
+            assert_eq!(w.version, version);
+            let raw = w.to_bytes();
+            assert_eq!(DurableWatermark::parse(&raw), Some(w.clone()));
+            let mut old = w.clone();
+            old.version = WATERMARK_VERSION;
+            assert_eq!(DurableWatermark::parse(&old.to_bytes()), None);
+            let id = watermark_identity(&raw).unwrap();
+            assert_eq!(id.kind, kind);
+            // The same position in another domain order has one identity.
+            assert!(id.summary.contains("0-7-10,5-7-1"), "{}", id.summary);
+        }
+        let bad = DurableWatermark::new(lineage(), cdc("x"));
+        assert!(watermark_identity(&bad.to_bytes()).is_none());
     }
 }
