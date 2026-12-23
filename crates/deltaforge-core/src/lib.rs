@@ -207,7 +207,21 @@ fn default_version() -> String {
     concat!("deltaforge-", env!("CARGO_PKG_VERSION")).to_string()
 }
 
+/// Sentinel `source.schema` of an outbox-captured event (set by the source,
+/// cleared by the outbox processor).
+pub const OUTBOX_SCHEMA_SENTINEL: &str = "__outbox";
+
 impl SourceInfo {
+    /// The namespace of the table's schema versions: [`Self::namespace`],
+    /// except that the outbox sentinel names no real level, so an
+    /// outbox-tagged row's versions are its database's.
+    pub fn schema_namespace(&self) -> &str {
+        match self.schema.as_deref() {
+            Some(OUTBOX_SCHEMA_SENTINEL) | None => &self.db,
+            Some(s) => s,
+        }
+    }
+
     /// The namespace that holds the table inside its database: the
     /// PostgreSQL schema. MySQL has no level between database and table, so
     /// its namespace is the database. For display, table selection and
