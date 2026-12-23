@@ -38,6 +38,17 @@ pub struct ProofLimits {
     pub reader_wait: Duration,
 }
 
+impl ProofLimits {
+    /// The source's `proofs` settings.
+    pub fn from_cfg(c: &deltaforge_config::MariadbProofCfg) -> Self {
+        Self {
+            capture_attempts: c.capture_attempts,
+            capture_pause: Duration::from_millis(c.capture_pause_ms),
+            reader_wait: Duration::from_secs(u64::from(c.capture_wait_secs)),
+        }
+    }
+}
+
 impl Default for ProofLimits {
     fn default() -> Self {
         Self {
@@ -93,5 +104,29 @@ pub async fn prove(
             "the DDL reader does not cover {q} to {}",
             captured.after
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_proof_settings_are_the_limits_in_force() {
+        let l = ProofLimits::from_cfg(&deltaforge_config::MariadbProofCfg {
+            capture_wait_secs: 7,
+            capture_attempts: 3,
+            capture_pause_ms: 250,
+        });
+        assert_eq!(l.capture_attempts, 3);
+        assert_eq!(l.capture_pause, Duration::from_millis(250));
+        assert_eq!(l.reader_wait, Duration::from_secs(7));
+        // The defaults of both are the same.
+        let d = ProofLimits::from_cfg(&Default::default());
+        let o = ProofLimits::default();
+        assert_eq!(
+            (d.capture_attempts, d.capture_pause, d.reader_wait),
+            (o.capture_attempts, o.capture_pause, o.reader_wait)
+        );
     }
 }

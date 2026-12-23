@@ -103,8 +103,11 @@ source:
 | `decode_workers` | integer | Threads that decode row images off the source task, as for the [MySQL source](mysql.md). Absent: the available cores minus two, at most four. `0` decodes on the source task. At most 64. Events leave the source in binlog order whatever the value. |
 | `selection_cache_bytes` | integer | Byte bound of the source's schema cache: the proven schemas of its active tables. Absent: a quarter of the process's memory limit, 256 MiB to 8 GiB, or 1 GiB without a limit. 16 MiB to 10 GiB. When the active tables do not fit, the least recently used schemas leave, and a table's schema is proven again (a catalog read on the server) at its next rows; the source logs a warning, at most every 5 minutes. Metrics: `deltaforge_mariadb_schema_cache_bytes`, `deltaforge_mariadb_schema_cache_limit_bytes` and `deltaforge_mariadb_schema_cache_evictions_total`. |
 
-The MySQL options `type_mapping`, `proofs` and `on_schema_drift` are
-refused as unknown fields. The type mapping is fixed at v2.
+| `proofs` | object | Bounds of the schema proofs: see [Schema proof bounds](#schema-proof-bounds). |
+
+The MySQL options `type_mapping` and `on_schema_drift`, and the MySQL
+`proofs` fields, are refused as unknown fields. The type mapping is fixed
+at v2.
 
 **TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
 `VERIFY_IDENTITY` by default). Every connection uses it, the binlog
@@ -165,6 +168,20 @@ catalog read proven against it. The schema API serves the recorded
 versions. A schema reload is refused (`400`): the stream records versions
 itself.
 
+### Schema proof bounds
+
+A proof reads the table's catalog entry (no lock, no open transaction) and
+waits for the source's DDL reader to pass that read, so that no DDL between
+the rows and the read can go unseen. `proofs` bounds that work. Every field
+is optional; a value outside its range is refused when the configuration is
+loaded. A change of these values is accepted at the next start.
+
+| Field | Default | Range | Description |
+|-------|---------|-------|-------------|
+| `capture_wait_secs` | `60` | 1 to 300 | How long a proof, and a snapshot's reads, wait for the DDL reader to pass a catalog read. Past it the source stops (fail closed). |
+| `capture_attempts` | `5` | 1 to 20 | Catalog reads before one that the server answers with warnings is refused. |
+| `capture_pause_ms` | `100` | 10 to 5,000 | The pause between those reads. |
+
 ## Types
 
 | MariaDB type | Event value | Avro / Arrow |
@@ -206,5 +223,5 @@ hold. Positions of another topology are never ordered.
 ## Not available yet
 
 - Live credential rotation and dynamic Vault database credentials.
-- The tuning options `proofs` and `on_schema_drift`.
+- The tuning option `on_schema_drift`.
 - Galera clusters and the `ed25519` authentication plugin.

@@ -16,6 +16,7 @@ spec:
       table_options:
         shop.orders: {identity_columns: [id], assume_unique: true}
       snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
+      proofs: {capture_wait_secs: 30, capture_attempts: 3, capture_pause_ms: 200}
   processors: []
   sinks:
     - type: kafka
@@ -338,6 +339,24 @@ fn allowlisted_fields_and_rotated_credentials_change_nothing() {
         );
         assert_eq!(base.digest, b.digest, "change {i}");
     }
+}
+
+#[test]
+fn mariadb_proof_bounds_change_nothing() {
+    let base = bind(MARIADB);
+    let changed = bind(&edited(MARIADB, |v| {
+        v["spec"]["source"]["config"]["proofs"] = serde_json::json!({
+            "capture_wait_secs": 120,
+            "capture_attempts": 10,
+            "capture_pause_ms": 50
+        });
+    }));
+    assert!(
+        diff(&base, &changed).is_empty(),
+        "{:?}",
+        diff(&base, &changed)
+    );
+    assert_eq!(base.digest, changed.digest);
 }
 
 #[test]
