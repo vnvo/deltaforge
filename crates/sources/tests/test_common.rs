@@ -1248,3 +1248,12 @@ pub fn assert_mysql_connection_bounds(
     assert!(peak("snapshot_copy") <= snapshot_copy, "{what}: {peaks:?}");
     assert_eq!(peak("cancellation"), 0, "{what}: {peaks:?}");
 }
+
+/// The MariaDB image tag the MariaDB suites run on: `DF_IMAGE_TAG`
+/// (a gate suite `<crate>/<file>@<tag>` sets it), else 11.4.
+pub fn mariadb_tag() -> &'static str {
+    static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAG.get_or_init(|| {
+        std::env::var("DF_IMAGE_TAG").unwrap_or_else(|_| "11.4".to_string())
+    })
+}
