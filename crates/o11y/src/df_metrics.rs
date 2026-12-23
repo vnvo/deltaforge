@@ -386,6 +386,21 @@ pub fn describe_metrics() {
         "Validated timelines held by a MySQL source's schema selection cache"
     );
     describe_gauge!(
+        "deltaforge_mariadb_schema_cache_bytes",
+        Unit::Bytes,
+        "Estimated bytes held by a MariaDB source's schema cache"
+    );
+    describe_gauge!(
+        "deltaforge_mariadb_schema_cache_limit_bytes",
+        Unit::Bytes,
+        "The byte bound of a MariaDB source's schema cache"
+    );
+    describe_counter!(
+        "deltaforge_mariadb_schema_cache_evictions_total",
+        Unit::Count,
+        "MariaDB schema cache entries evicted by the per-source bound"
+    );
+    describe_gauge!(
         "deltaforge_source_lag_seconds",
         Unit::Seconds,
         "Lag between the latest source event timestamp and wall clock time"

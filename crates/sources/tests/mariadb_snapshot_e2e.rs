@@ -158,6 +158,8 @@ impl Fixture {
             snapshot_cohort: Default::default(),
             table_options: self.table_options.clone(),
             outbox_tables: Default::default(),
+            decode_workers: None,
+            selection_cache_bytes: None,
         }
     }
 

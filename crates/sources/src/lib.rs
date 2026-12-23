@@ -459,6 +459,8 @@ pub async fn build_source(
                 .as_ref()
                 .map(|o| o.allow_list())
                 .unwrap_or_default(),
+            decode_workers: c.decode_workers,
+            selection_cache_bytes: c.selection_cache_bytes,
         })),
     }
 }

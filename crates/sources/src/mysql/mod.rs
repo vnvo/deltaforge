@@ -33,7 +33,7 @@ mod mysql_activation_window;
 mod mysql_baseline;
 mod mysql_behind_wait;
 mod mysql_binlog_scan;
-mod mysql_cache_cost;
+pub(crate) mod mysql_cache_cost;
 mod mysql_cache_index;
 mod mysql_checkpoint_lineage;
 pub mod mysql_connections;
@@ -83,7 +83,7 @@ pub(crate) use mysql_window_budget::Invalid as WindowInvalid;
 
 pub mod mysql_rotation;
 
-mod mysql_event;
+pub(crate) mod mysql_event;
 
 pub mod mysql_event_id;
 use mysql_event::*;
