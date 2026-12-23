@@ -5,8 +5,10 @@
 //! pipeline manager from a live source: Kafka JSON (native envelope), Kafka
 //! Avro (Schema Registry, DDL-derived schemas) and S3 Parquet (RustFS,
 //! durable sink). One pipeline per (sink, table), so a refusal hides nothing
-//! else. MySQL runs under `binlog_row_metadata` MINIMAL and FULL, both
-//! sources under snapshot modes `initial` and `never`. Rows are inserted
+//! else. MySQL and MariaDB run under `binlog_row_metadata` MINIMAL and
+//! FULL, every source under snapshot modes `initial` and `never`. MariaDB
+//! probes the MySQL tables it has and its own types (`UUID`, `INET4`,
+//! `INET6`). Rows are inserted
 //! (ids 1.., read by the snapshot), inserted again by CDC (ids 101..),
 //! updated to the next row's values and deleted. Per sink and table:
 //!
@@ -86,6 +88,10 @@ const MYSQL_IMAGE: (&str, &str) = (
     "mysql",
     "8.4@sha256:c36050afdca850f23cef85703f84c7531a5ae155a11b5ee1c60acb09937c4084",
 );
+const MARIADB_IMAGE: (&str, &str) = (
+    "mariadb",
+    "11.4@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0",
+);
 const POSTGRES_IMAGE: (&str, &str) = (
     "postgres",
     "17@sha256:a426e44bac0b759c95894d68e1a0ac03ecc20b619f498a91aae373bf06d8508d",
@@ -109,6 +115,7 @@ struct Infra {
 static INFRA: OnceCell<Infra> = OnceCell::const_new();
 static MYSQL: OnceCell<ContainerAsync<GenericImage>> = OnceCell::const_new();
 static POSTGRES: OnceCell<ContainerAsync<GenericImage>> = OnceCell::const_new();
+static MARIADB: OnceCell<ContainerAsync<GenericImage>> = OnceCell::const_new();
 
 #[dtor]
 fn cleanup() {
@@ -118,6 +125,7 @@ fn cleanup() {
     }
     ids.extend(MYSQL.get().map(|c| c.id()));
     ids.extend(POSTGRES.get().map(|c| c.id()));
+    ids.extend(MARIADB.get().map(|c| c.id()));
     for id in ids {
         std::process::Command::new("docker")
             .args(["rm", "-f", "-v", id])
@@ -268,6 +276,58 @@ async fn mysql_dsn() -> String {
     format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
 }
 
+async fn mariadb() -> &'static ContainerAsync<GenericImage> {
+    MARIADB
+        .get_or_init(|| async {
+            let c = GenericImage::new(MARIADB_IMAGE.0, MARIADB_IMAGE.1)
+                // The init script first runs a temporary server without
+                // TCP (`port: 0`) that logs the same readiness line.
+                .with_wait_for(WaitFor::message_on_stderr(
+                    "port: 3306  mariadb.org binary distribution",
+                ))
+                .with_exposed_port(3306.tcp())
+                .with_env_var("MARIADB_ROOT_PASSWORD", ROOT_PW)
+                .with_cmd(vec![
+                    "--server-id=51".to_string(),
+                    "--log-bin=mysql-bin".into(),
+                    "--binlog-format=ROW".into(),
+                    "--binlog-row-image=FULL".into(),
+                    "--log-slave-updates".into(),
+                    format!("--default-time-zone={SERVER_TZ}"),
+                    // A MariaDB pipeline holds about three connections (its
+                    // stream, the read-ahead DDL reader and a catalog
+                    // connection); a run starts one pipeline per table and
+                    // sink at once, more than the default 151 allow.
+                    "--max-connections=500".into(),
+                ])
+                .gate_owned()
+                .start()
+                .await
+                .expect("start mariadb");
+            let port = c.get_host_port_ipv4(3306).await.unwrap();
+            let dsn = format!(
+                "mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED"
+            );
+            let deadline = Instant::now() + Duration::from_secs(180);
+            while mysql_async::Conn::new(
+                sources::mysql::connect_opts(dsn.as_str()).unwrap(),
+            )
+            .await
+            .is_err()
+            {
+                assert!(Instant::now() < deadline, "mariadb never ready");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            c
+        })
+        .await
+}
+
+async fn mariadb_dsn() -> String {
+    let port = mariadb().await.get_host_port_ipv4(3306).await.unwrap();
+    format!("mysql://root:{ROOT_PW}@127.0.0.1:{port}/?ssl-mode=DISABLED")
+}
+
 async fn postgres() -> &'static ContainerAsync<GenericImage> {
     POSTGRES
         .get_or_init(|| async {
@@ -335,6 +395,7 @@ async fn pg_client() -> tokio_postgres::Client {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Engine {
     Mysql,
+    Mariadb,
     Postgres,
 }
 
@@ -1149,6 +1210,13 @@ impl Sql {
                 .await
                 .unwrap(),
             ),
+            Engine::Mariadb => Conn::Mysql(
+                mysql_async::Conn::new(
+                    sources::mysql::connect_opts(&mariadb_dsn().await).unwrap(),
+                )
+                .await
+                .unwrap(),
+            ),
             Engine::Postgres => Conn::Postgres(pg_client().await),
         };
         Sql {
@@ -1309,6 +1377,16 @@ impl Run {
     fn initial(&self) -> bool {
         self.snapshot == "initial"
     }
+
+    /// MySQL and MariaDB: the run's `binlog_row_metadata` (a `MINIMAL` or
+    /// `FULL` part of its name).
+    fn row_metadata(&self) -> &'static str {
+        if self.name.split('_').any(|p| p == "MINIMAL") {
+            "MINIMAL"
+        } else {
+            "FULL"
+        }
+    }
 }
 
 fn pipeline_name(meta: &str, sink: Sink, table: &str) -> String {
@@ -1412,6 +1490,17 @@ async fn spec(i: &Infra, run: &Run, sink: Sink, table: &str) -> PipelineSpec {
       tables: ["{db}.{table}"]
       snapshot: {{mode: {snapshot}}}"#,
             dsn = mysql_dsn().await,
+            snapshot = run.snapshot,
+        ),
+        Engine::Mariadb => format!(
+            r#"
+    type: mariadb
+    config:
+      id: {name}
+      dsn: "{dsn}"
+      tables: ["{db}.{table}"]
+      snapshot: {{mode: {snapshot}}}"#,
+            dsn = mariadb_dsn().await,
             snapshot = run.snapshot,
         ),
         Engine::Postgres => format!(
@@ -1771,12 +1860,17 @@ async fn records(i: &Infra, meta: &str, sink: Sink, table: &str) -> Vec<Value> {
 // The environment
 // ---------------------------------------------------------------------------
 
-async fn mysql_env(out: &Path) {
-    let mut c = mysql_async::Conn::new(
-        sources::mysql::connect_opts(&mysql_dsn().await).unwrap(),
-    )
-    .await
-    .unwrap();
+/// The server's settings and the images: `env.json` (MySQL) or
+/// `env-mariadb.json`.
+async fn mysql_env(out: &Path, engine: Engine) {
+    let (dsn, file) = match engine {
+        Engine::Mariadb => (mariadb_dsn().await, "env-mariadb.json"),
+        _ => (mysql_dsn().await, "env.json"),
+    };
+    let mut c =
+        mysql_async::Conn::new(sources::mysql::connect_opts(&dsn).unwrap())
+            .await
+            .unwrap();
     let vars = [
         "version",
         "version_comment",
@@ -1801,6 +1895,8 @@ async fn mysql_env(out: &Path) {
         "lower_case_table_names",
         "gtid_mode",
         "server_uuid",
+        "log_slave_updates",
+        "gtid_binlog_state",
     ];
     let mut m = serde_json::Map::new();
     for v in vars {
@@ -1821,6 +1917,7 @@ async fn mysql_env(out: &Path) {
         "images".into(),
         json!({
             "mysql": format!("{}:{}", MYSQL_IMAGE.0, MYSQL_IMAGE.1),
+            "mariadb": format!("{}:{}", MARIADB_IMAGE.0, MARIADB_IMAGE.1),
             "kafka": format!("{}:{}", KAFKA_IMAGE.0, KAFKA_IMAGE.1),
             "schema_registry": format!("{}:{}", SCHEMA_REGISTRY_IMAGE.0, SCHEMA_REGISTRY_IMAGE.1),
             "postgres": format!("{}:{}", POSTGRES_IMAGE.0, POSTGRES_IMAGE.1),
@@ -1843,11 +1940,8 @@ async fn mysql_env(out: &Path) {
                 .ok()
         ),
     );
-    std::fs::write(
-        out.join("env.json"),
-        serde_json::to_vec_pretty(&m).unwrap(),
-    )
-    .unwrap();
+    std::fs::write(out.join(file), serde_json::to_vec_pretty(&m).unwrap())
+        .unwrap();
 }
 
 async fn pg_env(out: &Path) {
@@ -1887,10 +1981,12 @@ type RunImages = BTreeMap<(Sink, &'static str), Images>;
 fn tables_of(engine: Engine) -> Vec<Table> {
     let mut all = match engine {
         Engine::Mysql => mysql_tables(),
+        Engine::Mariadb => mariadb_tables(),
         Engine::Postgres => pg_tables(),
     };
     all.extend(match engine {
         Engine::Mysql => mysql_edge_tables(),
+        Engine::Mariadb => mariadb_edge_tables(),
         Engine::Postgres => pg_edge_tables(),
     });
     // Probe convenience: TYPE_PROBE_TABLES=t_a,t_b runs only those.
@@ -1917,8 +2013,8 @@ async fn reasons(mgr: &PipelineManager, name: &str) -> Vec<String> {
 async fn create_tables(run: &Run, tables: &[Table], sql: &mut Sql) {
     let db = run.db();
     match run.engine {
-        Engine::Mysql => {
-            let row_metadata = run.name.split('_').next().unwrap();
+        Engine::Mysql | Engine::Mariadb => {
+            let row_metadata = run.row_metadata();
             sql.run(
                 &format!("SET GLOBAL binlog_row_metadata = {row_metadata}"),
                 false,
@@ -2809,7 +2905,7 @@ async fn assert_parity(engine: Engine, names: &[&str]) {
 #[ignore = "live: MySQL, Kafka, Schema Registry and RustFS"]
 async fn mysql_values_keep_parity_across_snapshot_cdc_and_sinks() {
     let out = out_dir();
-    mysql_env(&out).await;
+    mysql_env(&out, Engine::Mysql).await;
     assert_parity(
         Engine::Mysql,
         &[
@@ -2817,6 +2913,24 @@ async fn mysql_values_keep_parity_across_snapshot_cdc_and_sinks() {
             "FULL_initial",
             "MINIMAL_never",
             "FULL_never",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "live: MariaDB, Kafka, Schema Registry and RustFS"]
+async fn mariadb_values_keep_parity_across_snapshot_cdc_and_sinks() {
+    let out = out_dir();
+    mysql_env(&out, Engine::Mariadb).await;
+    // Run names keep MariaDB topics and S3 prefixes apart from MySQL's.
+    assert_parity(
+        Engine::Mariadb,
+        &[
+            "mdb_MINIMAL_initial",
+            "mdb_FULL_initial",
+            "mdb_MINIMAL_never",
+            "mdb_FULL_never",
         ],
     )
     .await;
@@ -3365,6 +3479,88 @@ fn mysql_edge_tables() -> Vec<Table> {
             ..Default::default()
         },
     ]
+}
+
+/// The MySQL value tables (MariaDB stores `JSON` as LONGTEXT with a
+/// `json_valid` check), and the MariaDB-only types.
+fn mariadb_tables() -> Vec<Table> {
+    let mut all = mysql_tables();
+    // The default sql_mode has no NO_ZERO_DATE: MariaDB stores a zero date
+    // (t_time_zero probes zero dates).
+    for t in &mut all {
+        t.refused.retain(|s| !s.contains("'0000-00-00'"));
+    }
+    all.push(Table {
+        name: "t_mariadb",
+        columns: vec![("u", "UUID"), ("i4", "INET4"), ("i6", "INET6")],
+        rows: vec![
+            row(
+                "one",
+                &[
+                    "'123e4567-e89b-12d3-a456-426614174000'",
+                    "'192.0.2.1'",
+                    "'2001:db8::1'",
+                ],
+            ),
+            row(
+                "edges",
+                &[
+                    "'00000000-0000-0000-0000-000000000000'",
+                    "'255.255.255.255'",
+                    "'::ffff:192.0.2.1'",
+                ],
+            ),
+            row(
+                "max",
+                &[
+                    "'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+                    "'0.0.0.0'",
+                    "'ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff'",
+                ],
+            ),
+            nulls(3),
+        ],
+        refused: vec![
+            "INSERT INTO {db}.t_mariadb (id, u) VALUES (900, 'not-a-uuid')"
+                .into(),
+            "INSERT INTO {db}.t_mariadb (id, i4) VALUES (901, '256.0.0.1')"
+                .into(),
+        ],
+        json: vec![
+            ("one", "u", json!("123e4567-e89b-12d3-a456-426614174000")),
+            ("one", "i4", json!("192.0.2.1")),
+            ("one", "i6", json!("2001:db8::1")),
+            ("edges", "i6", json!("::ffff:192.0.2.1")),
+        ],
+        ..Default::default()
+    });
+    all
+}
+
+/// The MySQL edge tables MariaDB has: no partial JSON
+/// (`binlog_row_value_options` is MySQL only); a spatial reference system
+/// is the `REF_SYSTEM_ID` attribute; NOBLOB also leaves out the JSON
+/// column (LONGTEXT) that a statement does not set.
+fn mariadb_edge_tables() -> Vec<Table> {
+    mysql_edge_tables()
+        .into_iter()
+        .filter(|t| !t.name.starts_with("t_json_partial"))
+        .map(|mut t| {
+            if t.name == "t_img_noblob" {
+                t.expect = Expect::PartialImage(Partial {
+                    update_before: &["id", "a", "v"],
+                    update_after: &["id", "a", "v"],
+                    delete_before: &["id", "a", "v"],
+                });
+            }
+            for (_, ty) in &mut t.columns {
+                if *ty == "GEOMETRY SRID 4326" {
+                    *ty = "GEOMETRY REF_SYSTEM_ID=4326";
+                }
+            }
+            t
+        })
+        .collect()
 }
 
 fn pg_edge_tables() -> Vec<Table> {
