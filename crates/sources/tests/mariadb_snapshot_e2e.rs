@@ -157,6 +157,7 @@ impl Fixture {
             snapshot_cfg: cfg,
             snapshot_cohort: Default::default(),
             table_options: self.table_options.clone(),
+            outbox_tables: Default::default(),
         }
     }
 

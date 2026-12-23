@@ -86,9 +86,12 @@ fn source_view(ctx: &OperationContext) -> Result<SourceView, RecoveryApiError> {
             mode: c.snapshot.mode.clone(),
             slot: None,
         }),
-        SourceCfg::Mariadb(_) => Err(not_applicable(
-            "resnapshot applies to PostgreSQL and MySQL sources",
-        )),
+        SourceCfg::Mariadb(c) => Ok(SourceView {
+            engine: Engine::Mariadb,
+            tables: c.tables.clone(),
+            mode: c.snapshot.mode.clone(),
+            slot: None,
+        }),
     }
 }
 

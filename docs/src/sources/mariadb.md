@@ -99,10 +99,11 @@ source:
 | `tables` | list | Table patterns, as for the [MySQL source](mysql.md#table-patterns). |
 | `table_options` | map | Per table (`db.table`): `identity_columns` and `assume_unique`, as for the MySQL source. A keyless table is copied by its identity columns. |
 | `snapshot` | object | The initial load. See [Snapshots](../snapshots.md). |
+| `outbox` | object | `tables`: outbox table patterns, as for the MySQL source. See [Outbox](../outbox.md). |
 
-The MySQL-only options (`outbox`, `type_mapping`, `proofs`,
-`decode_workers`, `selection_cache_bytes`, `on_schema_drift`) are refused
-as unknown fields. The type mapping is fixed at v2.
+The MySQL options `type_mapping`, `proofs`, `decode_workers`,
+`selection_cache_bytes` and `on_schema_drift` are refused as unknown
+fields. The type mapping is fixed at v2.
 
 **TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
 `VERIFY_IDENTITY` by default). Every connection uses it, the binlog
@@ -151,7 +152,10 @@ Both strategies of the MySQL source are available, without locks:
   plan refuses the attempt. After three attempts and 30 s the source stops
   with a [`mariadb_snapshot_anchor_refused`](../apireference.md) incident.
 
-On-demand table jobs (REST) are available, as for the MySQL source.
+On-demand table jobs (REST) are available, as for the MySQL source. The
+[`resnapshot` recovery operation](../recovery.md#resnapshot) replaces a
+blocked generation (for example after the server purged the sinks'
+binlog position), as for the MySQL source.
 
 ## Schema tracking
 
@@ -201,6 +205,6 @@ hold. Positions of another topology are never ordered.
 ## Not available yet
 
 - Live credential rotation and dynamic Vault database credentials.
-- The recovery resnapshot API (it returns "not applicable").
-- Outbox.
+- The tuning options `proofs`, `decode_workers`, `selection_cache_bytes`
+  and `on_schema_drift`.
 - Galera clusters and the `ed25519` authentication plugin.

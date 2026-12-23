@@ -962,8 +962,8 @@ impl std::fmt::Debug for MysqlSrcCfg {
 }
 
 /// A MariaDB source (10.11, 11.4 or 11.8). Only these options: a MySQL
-/// option the MariaDB source does not support (`outbox`, `rotation`,
-/// `proofs`, ...) is a configuration error, never ignored.
+/// option the MariaDB source does not support (`rotation`, `proofs`, ...)
+/// is a configuration error, never ignored.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MariadbSrcCfg {
@@ -985,6 +985,10 @@ pub struct MariadbSrcCfg {
     pub table_options: BTreeMap<String, TableOptions>,
     #[serde(default)]
     pub snapshot: SnapshotCfg,
+    /// Outbox tables: their inserts are tagged `source.schema = "__outbox"`
+    /// for the outbox processor, as for the MySQL source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<MysqlOutboxCapture>,
 }
 
 impl std::fmt::Debug for MariadbSrcCfg {
@@ -997,6 +1001,7 @@ impl std::fmt::Debug for MariadbSrcCfg {
             .field("tables", &self.tables)
             .field("table_options", &self.table_options)
             .field("snapshot", &self.snapshot)
+            .field("outbox", &self.outbox)
             .finish()
     }
 }
@@ -1574,7 +1579,8 @@ spec:
       dsn: "mysql://df:PLANTED-MDB-PW@db:3306/"
       tables: [shop.orders]
       table_options: {shop.orders: {identity_columns: [id]}}
-      snapshot: {mode: initial}"#,
+      snapshot: {mode: initial}
+      outbox: {tables: ["*.outbox"]}"#,
         )
         .unwrap();
         let SourceCfg::Mariadb(c) = &s.spec.source else {
@@ -1586,6 +1592,13 @@ spec:
             c.table_options["shop.orders"].identity_columns.as_deref(),
             Some(&["id".to_string()][..])
         );
+        assert!(
+            c.outbox
+                .as_ref()
+                .expect("outbox")
+                .allow_list()
+                .matches("shop", "outbox")
+        );
         // Neither Debug nor the sanitized view shows the password.
         assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
         let shown = sanitized_spec_value(&s).to_string();
@@ -1593,7 +1606,6 @@ spec:
         assert!(shown.contains("\"mariadb\""), "{shown}");
 
         for option in [
-            "outbox: {tables: [shop.outbox]}",
             "type_mapping: v2",
             "proofs: {max_seek_ms: 10}",
             "decode_workers: 2",

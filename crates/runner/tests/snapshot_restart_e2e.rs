@@ -1712,6 +1712,144 @@ async fn mysql_resnapshot_recovers_a_blocked_generation_and_a_purged_binlog()
     Ok(())
 }
 
+async fn start_mariadb() -> (ContainerAsync<GenericImage>, u16) {
+    let c = GenericImage::new("mariadb", "11.4")
+        // The init script first runs a temporary server without TCP
+        // (`port: 0`) that logs the same readiness line.
+        .with_wait_for(WaitFor::message_on_stderr(
+            "port: 3306  mariadb.org binary distribution",
+        ))
+        .with_exposed_port(testcontainers::core::IntoContainerPort::tcp(3306))
+        .with_env_var("MARIADB_ROOT_PASSWORD", "rootpw")
+        .with_cmd(vec![
+            "--server-id=998",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--log-slave-updates",
+            "--binlog-row-metadata=FULL",
+        ])
+        .gate_owned()
+        .start()
+        .await
+        .expect("start mariadb");
+    let port = c.get_host_port_ipv4(3306).await.expect("mariadb port");
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await
+    .unwrap();
+    for sql in [
+        "CREATE DATABASE shop".to_string(),
+        "CREATE USER 'df'@'%' IDENTIFIED BY 'dfpw'".to_string(),
+        "GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'df'@'%'"
+            .to_string(),
+        "GRANT SELECT ON shop.* TO 'df'@'%'".to_string(),
+        "CREATE TABLE shop.orders (id INT PRIMARY KEY, sku VARCHAR(64))"
+            .to_string(),
+        format!(
+            "INSERT INTO shop.orders \
+             WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < {ROWS}) \
+             SELECT n, CONCAT('sku-', n) FROM g"
+        ),
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    (c, port)
+}
+
+fn mariadb_spec_with(
+    name: &str,
+    port: u16,
+    sinks: &str,
+) -> deltaforge_config::PipelineSpec {
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata:
+  name: {name}
+  tenant: acme
+spec:
+  source:
+    type: mariadb
+    config:
+      id: maria-src
+      dsn: "mysql://df:dfpw@127.0.0.1:{port}/shop?ssl-mode=DISABLED"
+      tables: [shop.orders]
+      snapshot:
+        mode: initial
+        strategy: point_in_time
+        chunk_size: 10
+        max_parallel_tables: 1
+  processors: []
+{sinks}"#
+    );
+    serde_yaml::from_str(&yaml).expect("pipeline spec")
+}
+
+/// MariaDB: a blocked generation whose sinks' binlog was purged recovers
+/// the same way.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn mariadb_resnapshot_recovers_a_blocked_generation_and_a_purged_binlog()
+-> Result<()> {
+    trace();
+    let (_maria, port) = start_mariadb().await;
+    let (_dir, backend) = sqlite();
+    let hook = Hook::start().await;
+    let mgr = Arc::new(manager_over(backend.clone()).await);
+    let sinks = hooks_yaml(&[("hook", &hook.url, true)]);
+    mgr.start_pipeline(mariadb_spec_with("mariarec", port, &sinks))
+        .await?;
+    let blocked = blocked_after_a_completed_snapshot(
+        &mgr,
+        &backend,
+        "mariarec",
+        "maria-src",
+        &hook,
+    )
+    .await;
+    // MariaDB keeps the binlog of its last binlog checkpoint until the
+    // checkpoint moves: purge until only the newest binlog is left.
+    let mut root = mysql_conn(&format!(
+        "mysql://root:rootpw@127.0.0.1:{port}/?ssl-mode=DISABLED"
+    ))
+    .await?;
+    root.query_drop("FLUSH BINARY LOGS").await?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let logs: Vec<mysql_async::Row> =
+            root.query("SHOW BINARY LOGS").await?;
+        if logs.len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the binlogs are not purged");
+        let newest: String = logs.last().cloned().unwrap().take(0).unwrap();
+        root.query_drop(format!("PURGE BINARY LOGS TO '{newest}'"))
+            .await?;
+        sleep(Duration::from_millis(200)).await;
+    }
+    let before = sink_checkpoints(&backend, "maria-src").await;
+    assert!(!before.is_empty());
+    let svc = recovery(&mgr);
+    let incident = resnapshot_incident(&svc, "mariarec").await;
+    let (planned, applied) =
+        plan_and_apply(&svc, "mariarec", Some(incident)).await;
+    assert_eq!(step_names(&planned), ["replace_generation", "reclaim_plan"]);
+    assert_eq!(applied["state"], "completed");
+    recovers_by_resume(
+        &mgr,
+        &backend,
+        "mariarec",
+        "maria-src",
+        &hook,
+        &blocked,
+        &before,
+    )
+    .await;
+    Ok(())
+}
+
 /// The authorization was used and completed by exactly the recovery generation, and
 /// the recovery audit shows both the authorization and the recreation.
 async fn slot_recreation_consumed(
