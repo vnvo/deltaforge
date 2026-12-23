@@ -168,7 +168,21 @@ itself.
 | `inet4`, `inet6` | text (`192.0.2.1`, `2001:db8::1`) | string / Utf8 |
 | JSON (`longtext` with a `json_valid` check) | the JSON document | json |
 
-Other types are as for the [MySQL source](mysql.md).
+Other types are as for the [MySQL source](mysql.md) and
+[Types](../types.md). A live test checks that every type keeps the same
+value in a snapshot and in the stream, in each sink, as for MySQL. These
+differences come from the server:
+
+- **Zero dates.** The MariaDB default `sql_mode` has no `NO_ZERO_DATE`, so
+  the server stores `'0000-00-00'`. As for MySQL zero dates, native JSON
+  carries the value as written, and Avro and Parquet sinks refuse it
+  (`sink_conversion_failed`).
+- **Partial row images.** The global `binlog_row_image` must be `FULL`, but
+  a session can set `MINIMAL` or `NOBLOB`. Such an update or delete is
+  handled as for the [MySQL source](mysql.md) (partial row images). Under
+  `NOBLOB`, MariaDB also leaves out a JSON column that the statement does
+  not set, because MariaDB stores JSON as `longtext`.
+- **Partial JSON updates** do not occur: they are a MySQL feature.
 
 ## Exactly-once and durable sinks
 
