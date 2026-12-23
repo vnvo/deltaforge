@@ -43,6 +43,7 @@ use super::gtid_position::MariadbGtidPosition;
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
 use super::server::{check_position, check_server, connect_checked};
+use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::mysql::mysql_ddl_attribution::{
     BarrierScopeOf, DdlEffect, classify_mariadb, parse_server_version,
     same_name,
@@ -872,7 +873,26 @@ impl Run<'_> {
         if self.chunked.is_none() {
             self.reader.trim(&self.position);
         }
-        let boundary = SourceBoundary::checkpoint_only(self.checkpoint());
+        // Watermark and checkpoint describe the same commit boundary; while
+        // an online copy runs, it is a position of that copy.
+        let durable_watermark = match &self.chunked {
+            Some(d) => d.watermark(&self.position, false),
+            None => Some(Arc::from(
+                DurableWatermark::new(
+                    PersistedLineage::Mariadb {
+                        topology: self.topology,
+                    },
+                    WmPos::MariadbGtid {
+                        position: self.position.to_string(),
+                    },
+                )
+                .to_bytes(),
+            )),
+        };
+        let boundary = SourceBoundary {
+            checkpoint: self.checkpoint(),
+            durable_watermark,
+        };
         self.send(SourceItem::TxCommit {
             tx_id: group.gtid.to_string(),
             boundary,

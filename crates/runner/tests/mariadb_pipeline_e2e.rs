@@ -13,7 +13,9 @@
 //! - The schema API serves the recorded version and refuses a reload.
 //! - A REST table job copies a table again.
 //! - Preflight passes, and warns when `binlog_row_metadata` is not FULL.
-//! - An exactly-once Kafka sink is refused at start.
+//! - Exactly-once Kafka: a replay across a restart reaches the exactly-once
+//!   topic once; `durable_v2` S3 writes every row once across the same
+//!   replay.
 //!
 //! ```bash
 //! cargo test -p runner --test mariadb_pipeline_e2e -- --include-ignored --test-threads=1
@@ -24,6 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use apache_avro::types::Value as Avro;
+use checkpoints::CheckpointStore;
 use ctor::dtor;
 use deltaforge_config::PipelineSpec;
 use gate_ownership::GateOwned;
@@ -587,30 +590,324 @@ async fn preflight_passes_and_warns_without_full_row_metadata() {
     );
 }
 
-/// Exactly-once Kafka needs durable source positions, which the MariaDB
-/// source does not have yet: the pipeline is refused when it starts, before
-/// its source runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "docker: MariaDB, Kafka and Schema Registry"]
-async fn an_exactly_once_sink_is_refused_at_start() {
-    let i = INFRA.get_or_init(start).await;
-    let mgr = manager().await;
-    let mut s = spec(i, "mp-eos", "mp_eos").await;
-    for sink in &mut s.spec.sinks {
-        if let deltaforge_config::SinkCfg::Kafka(k) = sink {
-            k.exactly_once = Some(true);
+/// How many times each row id is in `topic` (native JSON envelope), read
+/// `read_committed`, once at least `want` records arrived and the topic
+/// stayed quiet.
+async fn committed_ids(topic: &str, want: usize) -> BTreeMap<i64, usize> {
+    let c: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set(
+            "group.id",
+            format!(
+                "mp-eos-{topic}-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ),
+        )
+        .set("auto.offset.reset", "earliest")
+        .set("enable.auto.commit", "false")
+        .set("isolation.level", "read_committed")
+        .create()
+        .unwrap();
+    c.subscribe(&[topic]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut seen = BTreeMap::new();
+    let mut total = 0;
+    loop {
+        let quiet = if total >= want {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        match tokio::time::timeout(quiet, c.recv()).await {
+            Ok(Ok(m)) => {
+                let v: serde_json::Value =
+                    serde_json::from_slice(m.payload().unwrap()).unwrap();
+                let id = v["after"]["id"]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("no row id in {v}"));
+                *seen.entry(id).or_insert(0) += 1;
+                total += 1;
+            }
+            Ok(Err(e))
+                if e.rdkafka_error_code()
+                    == Some(RDKafkaErrorCode::UnknownTopicOrPartition) =>
+            {
+                assert!(Instant::now() < deadline, "{topic} never appeared");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Ok(Err(e)) => panic!("consume {topic}: {e}"),
+            Err(_) if total >= want => return seen,
+            Err(_) => assert!(
+                Instant::now() < deadline,
+                "{topic}: {total} of {want} records"
+            ),
         }
     }
-    let e = match mgr.start_pipeline(s).await {
-        Ok(_) => panic!("an exactly-once sink with a mariadb source started"),
-        Err(e) => format!("{e:#}"),
+}
+
+/// Exactly-once Kafka with a MariaDB source: an online snapshot, then the
+/// stream. After a restart whose stored positions are both rolled back (the
+/// exactly-once sink's: the crash window between a Kafka commit and the
+/// store write; the other sink's: a sink that is behind), the source replays
+/// from the older position: the at-least-once topic has the replayed rows
+/// twice, a `read_committed` consumer of the exactly-once topic sees every
+/// row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "docker: MariaDB, Kafka and Schema Registry"]
+async fn a_replay_across_a_restart_reaches_the_exactly_once_topic_once() {
+    let i = INFRA.get_or_init(start).await;
+    let db = "mp_eos";
+    sql(
+        i,
+        &[
+            format!("CREATE DATABASE {db}"),
+            format!("CREATE TABLE {db}.t (id INT PRIMARY KEY, v VARCHAR(16))"),
+            format!("INSERT INTO {db}.t VALUES (1, 's'), (2, 's'), (3, 's')"),
+        ],
+    )
+    .await;
+    let insert = |range: std::ops::RangeInclusive<i64>| {
+        let stmts: Vec<String> = range
+            .map(|n| format!("INSERT INTO {db}.t VALUES ({n}, 'w')"))
+            .collect();
+        async move { sql(i, &stmts).await }
     };
-    assert!(e.contains("not available with a mariadb source"), "{e}");
-    assert!(
-        mgr.get("mp-eos")
-            .await
-            .map(|p| p.status != "running")
-            .unwrap_or(true),
-        "not running"
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let store = storage::BackendCheckpointStore::new(Arc::clone(&backend));
+    let mgr = PipelineManager::with_backend(Arc::clone(&backend))
+        .await
+        .unwrap();
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: mp-eos, tenant: t}}
+spec:
+  source:
+    type: mariadb
+    config:
+      id: src-eos
+      dsn: "{dsn}"
+      tables: ["{db}.t"]
+      snapshot: {{mode: initial}}
+  processors: []
+  sinks:
+    - type: kafka
+      config:
+        id: once
+        brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
+        topic: {db}_once
+        envelope: {{type: native}}
+        exactly_once: true
+        progress_topic: {db}_progress
+    - type: kafka
+      config:
+        id: plain
+        brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
+        topic: {db}_plain
+        envelope: {{type: native}}
+"#,
+        dsn = dsn(i).await,
+        brokers = brokers(),
     );
+    let spec: PipelineSpec = serde_yaml::from_str(&yaml).expect("spec");
+    mgr.start_pipeline(spec).await.expect("create pipeline");
+    until_status(&mgr, "mp-eos", "running").await;
+
+    insert(4..=5).await;
+    assert_eq!(committed_ids(&format!("{db}_plain"), 5).await.len(), 5);
+    let behind = store
+        .get_raw("src-eos::sink::plain")
+        .await
+        .unwrap()
+        .expect("the plain sink's position after row 5");
+
+    insert(6..=10).await;
+    assert_eq!(committed_ids(&format!("{db}_once"), 10).await.len(), 10);
+    assert_eq!(committed_ids(&format!("{db}_plain"), 10).await.len(), 10);
+
+    mgr.stop("mp-eos").await.unwrap();
+    until_status(&mgr, "mp-eos", "stopped").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for key in ["src-eos::sink::once", "src-eos::sink::plain"] {
+        store.put_raw(key, &behind).await.unwrap();
+    }
+
+    mgr.resume("mp-eos").await.unwrap();
+    until_status(&mgr, "mp-eos", "running").await;
+    insert(11..=12).await;
+
+    let plain = committed_ids(&format!("{db}_plain"), 17).await;
+    assert!(
+        (6..=10).all(|n| plain.get(&n) == Some(&2)),
+        "the source replayed rows 6 to 10: {plain:?}"
+    );
+    let once = committed_ids(&format!("{db}_once"), 12).await;
+    let want: BTreeMap<i64, usize> = (1..=12).map(|n| (n, 1)).collect();
+    assert_eq!(once, want);
+    assert_ne!(
+        store.get_raw("src-eos::sink::once").await.unwrap(),
+        Some(behind)
+    );
+    mgr.stop("mp-eos").await.unwrap();
+}
+
+/// How many times each row id is in the JSONL objects under `prefix`.
+async fn s3_ids(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+) -> BTreeMap<i64, usize> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
+    let objects: Vec<object_store::ObjectMeta> = store
+        .list(Some(&object_store::path::Path::from(prefix)))
+        .try_collect()
+        .await
+        .unwrap();
+    let mut seen = BTreeMap::new();
+    for o in objects
+        .iter()
+        .filter(|o| o.location.as_ref().ends_with(".jsonl"))
+    {
+        let body = store.get(&o.location).await.unwrap().bytes().await.unwrap();
+        for line in body.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_slice(line).unwrap();
+            let after = if v.get("after").is_some() {
+                &v["after"]
+            } else {
+                &v["payload"]["after"]
+            };
+            if let Some(id) = after["id"].as_i64() {
+                *seen.entry(id).or_insert(0) += 1;
+            }
+        }
+    }
+    seen
+}
+
+/// `durable_v2` S3 with a MariaDB source: an online snapshot, then the
+/// stream. After a restart whose stored sink position is rolled back, the
+/// source replays from it and the durable sink writes every row once (its
+/// HEAD watermark orders the replayed batches before what it holds).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "docker: MariaDB, Kafka, Schema Registry and an S3 server"]
+async fn a_replay_across_a_restart_reaches_the_durable_s3_sink_once() {
+    let i = INFRA.get_or_init(start).await;
+    let s3 = s3_test_server::shared().await;
+    let bucket = "mp-durable";
+    s3.create_bucket(bucket).await.unwrap();
+    let store = sinks::s3::build_object_store(
+        &sinks::s3::ObjectStoreParams::s3_compatible(
+            bucket,
+            &s3.endpoint,
+            s3_test_server::ACCESS_KEY,
+            s3_test_server::SECRET_KEY,
+        ),
+    )
+    .unwrap();
+    let db = "mp_s3";
+    sql(
+        i,
+        &[
+            format!("CREATE DATABASE {db}"),
+            format!("CREATE TABLE {db}.t (id INT PRIMARY KEY, v VARCHAR(16))"),
+            format!("INSERT INTO {db}.t VALUES (1, 's'), (2, 's'), (3, 's')"),
+        ],
+    )
+    .await;
+    let insert = |range: std::ops::RangeInclusive<i64>| {
+        let stmts: Vec<String> = range
+            .map(|n| format!("INSERT INTO {db}.t VALUES ({n}, 'w')"))
+            .collect();
+        async move { sql(i, &stmts).await }
+    };
+    let until_rows = |want: usize| {
+        let store = Arc::clone(&store);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                let ids = s3_ids(&store, "mp").await;
+                if ids.len() >= want {
+                    return ids;
+                }
+                assert!(Instant::now() < deadline, "{} of {want}", ids.len());
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let ckpt = storage::BackendCheckpointStore::new(Arc::clone(&backend));
+    let mgr = PipelineManager::with_backend(Arc::clone(&backend))
+        .await
+        .unwrap();
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: mp-s3, tenant: t}}
+spec:
+  source:
+    type: mariadb
+    config:
+      id: src-s3
+      dsn: "{dsn}"
+      tables: ["{db}.t"]
+      snapshot: {{mode: initial}}
+  processors: []
+  sinks:
+    - type: s3
+      config:
+        id: s3
+        bucket: {bucket}
+        prefix: mp
+        region: us-east-1
+        endpoint: "{endpoint}"
+        access_key_id: "{key}"
+        secret_access_key: "{secret}"
+        format: jsonl
+        compression: none
+        durability: durable_v2
+        required: true
+"#,
+        dsn = dsn(i).await,
+        endpoint = s3.endpoint,
+        key = s3_test_server::ACCESS_KEY,
+        secret = s3_test_server::SECRET_KEY,
+    );
+    let spec: PipelineSpec = serde_yaml::from_str(&yaml).expect("spec");
+    mgr.start_pipeline(spec).await.expect("create pipeline");
+    until_status(&mgr, "mp-s3", "running").await;
+
+    insert(4..=5).await;
+    until_rows(5).await;
+    let behind = ckpt
+        .get_raw("src-s3::sink::s3")
+        .await
+        .unwrap()
+        .expect("the sink's position after row 5");
+    insert(6..=10).await;
+    until_rows(10).await;
+
+    mgr.stop("mp-s3").await.unwrap();
+    until_status(&mgr, "mp-s3", "stopped").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    ckpt.put_raw("src-s3::sink::s3", &behind).await.unwrap();
+    mgr.resume("mp-s3").await.unwrap();
+    until_status(&mgr, "mp-s3", "running").await;
+    insert(11..=12).await;
+
+    until_rows(12).await;
+    // Quiet a moment: a replayed batch written again would show up now.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let ids = s3_ids(&store, "mp").await;
+    let want: BTreeMap<i64, usize> = (1..=12).map(|n| (n, 1)).collect();
+    assert_eq!(ids, want);
+    mgr.stop("mp-s3").await.unwrap();
 }

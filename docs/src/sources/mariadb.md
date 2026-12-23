@@ -169,6 +169,15 @@ itself.
 
 Other types are as for the [MySQL source](mysql.md).
 
+## Exactly-once and durable sinks
+
+Each commit carries a durable watermark: the topology id and the GTID
+position of the commit (an online copy's and a table job's positions carry
+their own marks). Exactly-once Kafka (`exactly_once: true`) and
+`durable_v2` S3 sinks order batches by it, domain by domain: after a
+restart that replays from an older position, they skip what they already
+hold. Positions of another topology are never ordered.
+
 ## Event format
 
 `source.connector` is `mariadb`. `source.position` holds `server_id`,
@@ -176,10 +185,6 @@ Other types are as for the [MySQL source](mysql.md).
 
 ## Not available yet
 
-- Exactly-once Kafka (`exactly_once: true`) and `durable_v2` S3 sinks. The
-  source has no durable positions yet, so a pipeline with such a sink is
-  refused when it starts. `durable_v2` is the S3 default: set
-  `durability: legacy_rolling` for an S3 sink.
 - Live credential rotation and dynamic Vault database credentials.
 - The recovery resnapshot API (it returns "not applicable").
 - Outbox.

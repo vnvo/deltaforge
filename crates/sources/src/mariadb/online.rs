@@ -37,6 +37,7 @@ use super::ddl_reader::DdlReader;
 use super::gtid_position::MariadbGtidPosition;
 use super::prover::{Proof, ProofLimits, prove};
 use super::snapshot::snapshot_position;
+use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::mysql::MySqlTableSchema;
 use crate::mysql::mysql_online::{KeyCol, chunk_sql, key_cols, row_keys};
 use crate::mysql::mysql_schema_loader::LoadedSchema;
@@ -474,14 +475,35 @@ impl Engine for Mdb {
     }
 
     fn watermark(
-        _lineage: &PersistedLineage,
-        _mark: Mark<'_, Self>,
-        _pos: &MariadbGtidPosition,
-        _seq: u64,
-        _completed: bool,
+        lineage: &PersistedLineage,
+        mark: Mark<'_, Self>,
+        pos: &MariadbGtidPosition,
+        seq: u64,
+        completed: bool,
     ) -> Option<Arc<[u8]>> {
-        // No durable watermarks for MariaDB yet (as its stream).
-        None
+        let pos = match mark {
+            Mark::Generation {
+                chain,
+                generation,
+                anchor,
+            } => WmPos::MariadbSnapshotProgress {
+                snapshot_chain: chain.to_string(),
+                generation,
+                anchor: anchor.position.to_string(),
+                position: pos.to_string(),
+                seq,
+                completed,
+            },
+            Mark::Job { id } => WmPos::MariadbJob {
+                position: pos.to_string(),
+                job: id,
+                seq,
+                done: completed,
+            },
+        };
+        Some(Arc::from(
+            DurableWatermark::new(lineage.clone(), pos).to_bytes(),
+        ))
     }
 }
 
