@@ -459,6 +459,7 @@ from the resume position on.
   written. A difference is refused with `409 RETAINED_STATE_INCOMPATIBLE`,
   naming each differing field with its recorded and new value. Operational
   settings (batching, timeouts, journal limits, metrics, snapshot knobs,
+  source tuning such as proof bounds, decode workers and cache bounds,
   labels) and credentials may change. A source id that holds retained state
   but no binding (written before this release, or a PostgreSQL slot or S3
   durable HEAD left by earlier use) is refused with `409
