@@ -54,12 +54,13 @@ pub enum EnvelopeCfg {
 ///
 /// Supports two YAML forms:
 /// - Simple: `encoding: json`
-/// - Structured: `encoding: { type: avro, schema_registry_url: "..." }`
+/// - Structured: `encoding: { type: avro, schema_registry_url: "..." }` or
+///   `{ type: protobuf, ... }` (the same fields)
 // Parsed once per pipeline at config load, never in a hot path, so the size
-// difference between the unit `Json` variant and the credential-bearing `Avro`
-// variant is not worth a heap indirection.
+// difference between the unit `Json` variant and the credential-bearing
+// registry variants is not worth a heap indirection.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub enum EncodingCfg {
     /// JSON encoding (UTF-8).
     #[default]
@@ -76,52 +77,103 @@ pub enum EncodingCfg {
     ///   schema_registry_url: "http://localhost:8081"
     ///   subject_strategy: topic_name   # default
     /// ```
-    Avro {
-        /// Schema Registry URL (Confluent-compatible API).
-        schema_registry_url: String,
+    Avro(RegistryEncodingCfg),
 
-        /// Subject naming strategy for schema registration.
-        subject_strategy: SubjectStrategy,
+    /// Protobuf encoding with Confluent Schema Registry (schema type
+    /// `PROTOBUF`).
+    ///
+    /// Produces Confluent wire format: `[0x00][4-byte schema ID][message
+    /// indexes][protobuf payload]`. The schema is generated from the same
+    /// envelope and type policy as Avro's; field numbers are kept from the
+    /// subject's registered versions.
+    Protobuf(RegistryEncodingCfg),
+}
 
-        /// Basic auth username for Schema Registry. **Deprecated** as an inline secret;
-        /// prefer `username_ref`.
-        username: Option<String>,
+/// The encodings that register their schemas with a Schema Registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryFormat {
+    Avro,
+    Protobuf,
+}
 
-        /// Basic auth password for Schema Registry. **Deprecated** as an inline secret;
-        /// prefer `password_ref`.
-        password: Option<String>,
+/// The settings of a Schema Registry encoding (`avro` or `protobuf`).
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RegistryEncodingCfg {
+    /// Schema Registry URL (Confluent-compatible API).
+    pub schema_registry_url: String,
 
-        /// Reference resolving the Schema Registry username (mutually exclusive with
-        /// `username`).
-        username_ref: Option<secrets::SecretReference>,
+    /// Subject naming strategy for schema registration.
+    #[serde(default)]
+    pub subject_strategy: SubjectStrategy,
 
-        /// Reference resolving the Schema Registry password (mutually exclusive with
-        /// `password`).
-        password_ref: Option<secrets::SecretReference>,
+    /// Basic auth username for Schema Registry. **Deprecated** as an inline secret;
+    /// prefer `username_ref`.
+    #[serde(default)]
+    pub username: Option<String>,
 
-        /// How to map MySQL BIGINT UNSIGNED. Default: "string" (safe).
-        /// "long" risks overflow for values >= 2^63.
-        unsigned_bigint_mode: Option<String>,
+    /// Basic auth password for Schema Registry. **Deprecated** as an inline secret;
+    /// prefer `password_ref`.
+    #[serde(default)]
+    pub password: Option<String>,
 
-        /// How to map MySQL/PostgreSQL ENUM types. Default: "string" (safe).
-        /// "enum" uses Avro enum (compatibility risk on symbol changes).
-        enum_mode: Option<String>,
+    /// Reference resolving the Schema Registry username (mutually exclusive with
+    /// `username`).
+    #[serde(default)]
+    pub username_ref: Option<secrets::SecretReference>,
 
-        /// How to map naive (timezone-unaware) timestamps. Default: "string" (ISO-8601).
-        /// "timestamp" uses Avro timestamp logical types (semantically misleading for non-UTC).
-        naive_timestamp_mode: Option<String>,
+    /// Reference resolving the Schema Registry password (mutually exclusive with
+    /// `password`).
+    #[serde(default)]
+    pub password_ref: Option<secrets::SecretReference>,
 
-        /// The byte bound of the sink's Avro schema cache (prepared table
-        /// schemas and registered IDs, a few hundred KB per table): past it
-        /// the schemas used least recently are evicted and resolved again.
-        /// Absent: a sixth of the process's memory limit, 64 MiB to 4 GiB
-        /// (1 GiB without a limit). Within [`AVRO_SCHEMA_CACHE_BYTES`].
-        schema_cache_bytes: Option<u64>,
+    /// How to map MySQL BIGINT UNSIGNED. Default: "string" (safe; Protobuf
+    /// writes it as `uint64`, exact).
+    /// "long" risks overflow for values >= 2^63.
+    #[serde(default)]
+    pub unsigned_bigint_mode: Option<String>,
 
-        /// TLS settings of the Schema Registry connection. The URL scheme
-        /// selects TLS (`https://`).
-        schema_registry_tls: Option<df_tls::TlsCfg>,
-    },
+    /// How to map MySQL/PostgreSQL ENUM types. Default: "string" (safe).
+    /// "enum" uses an Avro or Protobuf enum (compatibility risk on symbol
+    /// changes).
+    #[serde(default)]
+    pub enum_mode: Option<String>,
+
+    /// How to map naive (timezone-unaware) timestamps. Default: "string" (ISO-8601).
+    /// "timestamp" uses timestamp types (semantically misleading for non-UTC).
+    #[serde(default)]
+    pub naive_timestamp_mode: Option<String>,
+
+    /// The byte bound of the sink's schema cache (prepared table schemas
+    /// and registered IDs, a few hundred KB per table): past it the schemas
+    /// used least recently are evicted and resolved again. Absent: a sixth
+    /// of the process's memory limit, 64 MiB to 4 GiB (1 GiB without a
+    /// limit). Within [`AVRO_SCHEMA_CACHE_BYTES`].
+    #[serde(default, deserialize_with = "bounded_schema_cache_bytes")]
+    pub schema_cache_bytes: Option<u64>,
+
+    /// TLS settings of the Schema Registry connection. The URL scheme
+    /// selects TLS (`https://`).
+    #[serde(default)]
+    pub schema_registry_tls: Option<df_tls::TlsCfg>,
+}
+
+impl EncodingCfg {
+    /// The Schema Registry settings and format of a registry encoding.
+    pub fn registry(&self) -> Option<(&RegistryEncodingCfg, RegistryFormat)> {
+        match self {
+            EncodingCfg::Json => None,
+            EncodingCfg::Avro(c) => Some((c, RegistryFormat::Avro)),
+            EncodingCfg::Protobuf(c) => Some((c, RegistryFormat::Protobuf)),
+        }
+    }
+
+    /// The Schema Registry settings of a registry encoding, mutably.
+    pub fn registry_mut(&mut self) -> Option<&mut RegistryEncodingCfg> {
+        match self {
+            EncodingCfg::Json => None,
+            EncodingCfg::Avro(c) | EncodingCfg::Protobuf(c) => Some(c),
+        }
+    }
 }
 
 /// The bounds an Avro sink's `schema_cache_bytes` may take: 16 MiB to
@@ -145,37 +197,21 @@ fn bounded_schema_cache_bytes<'de, D: serde::Deserializer<'de>>(
     Ok(v)
 }
 
-impl std::fmt::Debug for EncodingCfg {
+impl std::fmt::Debug for RegistryEncodingCfg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EncodingCfg::Json => f.write_str("Json"),
-            EncodingCfg::Avro {
-                schema_registry_url,
-                subject_strategy,
-                username,
-                password,
-                username_ref,
-                password_ref,
-                unsigned_bigint_mode,
-                enum_mode,
-                naive_timestamp_mode,
-                schema_cache_bytes,
-                schema_registry_tls,
-            } => f
-                .debug_struct("Avro")
-                .field("schema_registry_url", schema_registry_url)
-                .field("subject_strategy", subject_strategy)
-                .field("username", &redact_opt(username))
-                .field("password", &redact_opt(password))
-                .field("username_ref", username_ref)
-                .field("password_ref", password_ref)
-                .field("unsigned_bigint_mode", unsigned_bigint_mode)
-                .field("enum_mode", enum_mode)
-                .field("naive_timestamp_mode", naive_timestamp_mode)
-                .field("schema_cache_bytes", schema_cache_bytes)
-                .field("schema_registry_tls", schema_registry_tls)
-                .finish(),
-        }
+        f.debug_struct("RegistryEncodingCfg")
+            .field("schema_registry_url", &self.schema_registry_url)
+            .field("subject_strategy", &self.subject_strategy)
+            .field("username", &redact_opt(&self.username))
+            .field("password", &redact_opt(&self.password))
+            .field("username_ref", &self.username_ref)
+            .field("password_ref", &self.password_ref)
+            .field("unsigned_bigint_mode", &self.unsigned_bigint_mode)
+            .field("enum_mode", &self.enum_mode)
+            .field("naive_timestamp_mode", &self.naive_timestamp_mode)
+            .field("schema_cache_bytes", &self.schema_cache_bytes)
+            .field("schema_registry_tls", &self.schema_registry_tls)
+            .finish()
     }
 }
 
@@ -184,59 +220,49 @@ impl Serialize for EncodingCfg {
     where
         S: serde::Serializer,
     {
-        match self {
-            EncodingCfg::Json => serializer.serialize_str("json"),
-            EncodingCfg::Avro {
-                schema_registry_url,
-                subject_strategy,
-                username,
-                password,
-                username_ref,
-                password_ref,
-                unsigned_bigint_mode,
-                enum_mode,
-                naive_timestamp_mode,
-                schema_cache_bytes,
-                schema_registry_tls,
-            } => {
-                use serde::ser::SerializeMap;
-                let mut map = serializer.serialize_map(None)?;
-                map.serialize_entry("type", "avro")?;
-                map.serialize_entry(
-                    "schema_registry_url",
-                    schema_registry_url,
-                )?;
-                map.serialize_entry("subject_strategy", subject_strategy)?;
-                if let Some(u) = username {
-                    map.serialize_entry("username", u)?;
-                }
-                if let Some(p) = password {
-                    map.serialize_entry("password", p)?;
-                }
-                if let Some(r) = username_ref {
-                    map.serialize_entry("username_ref", r)?;
-                }
-                if let Some(r) = password_ref {
-                    map.serialize_entry("password_ref", r)?;
-                }
-                if let Some(v) = unsigned_bigint_mode {
-                    map.serialize_entry("unsigned_bigint_mode", v)?;
-                }
-                if let Some(v) = enum_mode {
-                    map.serialize_entry("enum_mode", v)?;
-                }
-                if let Some(v) = naive_timestamp_mode {
-                    map.serialize_entry("naive_timestamp_mode", v)?;
-                }
-                if let Some(v) = schema_cache_bytes {
-                    map.serialize_entry("schema_cache_bytes", v)?;
-                }
-                if let Some(v) = schema_registry_tls {
-                    map.serialize_entry("schema_registry_tls", v)?;
-                }
-                map.end()
-            }
+        let (c, format) = match self.registry() {
+            None => return serializer.serialize_str("json"),
+            Some(r) => r,
+        };
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry(
+            "type",
+            match format {
+                RegistryFormat::Avro => "avro",
+                RegistryFormat::Protobuf => "protobuf",
+            },
+        )?;
+        map.serialize_entry("schema_registry_url", &c.schema_registry_url)?;
+        map.serialize_entry("subject_strategy", &c.subject_strategy)?;
+        if let Some(u) = &c.username {
+            map.serialize_entry("username", u)?;
         }
+        if let Some(p) = &c.password {
+            map.serialize_entry("password", p)?;
+        }
+        if let Some(r) = &c.username_ref {
+            map.serialize_entry("username_ref", r)?;
+        }
+        if let Some(r) = &c.password_ref {
+            map.serialize_entry("password_ref", r)?;
+        }
+        if let Some(v) = &c.unsigned_bigint_mode {
+            map.serialize_entry("unsigned_bigint_mode", v)?;
+        }
+        if let Some(v) = &c.enum_mode {
+            map.serialize_entry("enum_mode", v)?;
+        }
+        if let Some(v) = &c.naive_timestamp_mode {
+            map.serialize_entry("naive_timestamp_mode", v)?;
+        }
+        if let Some(v) = &c.schema_cache_bytes {
+            map.serialize_entry("schema_cache_bytes", v)?;
+        }
+        if let Some(v) = &c.schema_registry_tls {
+            map.serialize_entry("schema_registry_tls", v)?;
+        }
+        map.end()
     }
 }
 
@@ -258,7 +284,7 @@ impl<'de> Deserialize<'de> for EncodingCfg {
                 formatter: &mut std::fmt::Formatter<'_>,
             ) -> std::fmt::Result {
                 formatter.write_str(
-                    r#""json" or { type: "avro", schema_registry_url: "..." }"#,
+                    r#""json" or { type: "avro" | "protobuf", schema_registry_url: "..." }"#,
                 )
             }
 
@@ -268,12 +294,12 @@ impl<'de> Deserialize<'de> for EncodingCfg {
             ) -> Result<Self::Value, E> {
                 match v {
                     "json" => Ok(EncodingCfg::Json),
-                    "avro" => Err(de::Error::custom(
-                        "avro encoding requires schema_registry_url; use { type: avro, schema_registry_url: \"...\" }",
-                    )),
+                    "avro" | "protobuf" => Err(de::Error::custom(format!(
+                        "{v} encoding requires schema_registry_url; use {{ type: {v}, schema_registry_url: \"...\" }}",
+                    ))),
                     other => Err(de::Error::unknown_variant(
                         other,
-                        &["json", "avro"],
+                        &["json", "avro", "protobuf"],
                     )),
                 }
             }
@@ -287,63 +313,16 @@ impl<'de> Deserialize<'de> for EncodingCfg {
                 #[serde(tag = "type", rename_all = "lowercase")]
                 enum Tagged {
                     Json,
-                    Avro {
-                        schema_registry_url: String,
-                        #[serde(default)]
-                        subject_strategy: SubjectStrategy,
-                        #[serde(default)]
-                        username: Option<String>,
-                        #[serde(default)]
-                        password: Option<String>,
-                        #[serde(default)]
-                        username_ref: Option<secrets::SecretReference>,
-                        #[serde(default)]
-                        password_ref: Option<secrets::SecretReference>,
-                        #[serde(default)]
-                        unsigned_bigint_mode: Option<String>,
-                        #[serde(default)]
-                        enum_mode: Option<String>,
-                        #[serde(default)]
-                        naive_timestamp_mode: Option<String>,
-                        #[serde(
-                            default,
-                            deserialize_with = "bounded_schema_cache_bytes"
-                        )]
-                        schema_cache_bytes: Option<u64>,
-                        #[serde(default)]
-                        schema_registry_tls: Option<df_tls::TlsCfg>,
-                    },
+                    Avro(RegistryEncodingCfg),
+                    Protobuf(RegistryEncodingCfg),
                 }
                 let tagged = Tagged::deserialize(
                     de::value::MapAccessDeserializer::new(map),
                 )?;
                 Ok(match tagged {
                     Tagged::Json => EncodingCfg::Json,
-                    Tagged::Avro {
-                        schema_registry_url,
-                        subject_strategy,
-                        username,
-                        password,
-                        username_ref,
-                        password_ref,
-                        unsigned_bigint_mode,
-                        enum_mode,
-                        naive_timestamp_mode,
-                        schema_cache_bytes,
-                        schema_registry_tls,
-                    } => EncodingCfg::Avro {
-                        schema_registry_url,
-                        subject_strategy,
-                        username,
-                        password,
-                        username_ref,
-                        password_ref,
-                        unsigned_bigint_mode,
-                        enum_mode,
-                        naive_timestamp_mode,
-                        schema_cache_bytes,
-                        schema_registry_tls,
-                    },
+                    Tagged::Avro(c) => EncodingCfg::Avro(c),
+                    Tagged::Protobuf(c) => EncodingCfg::Protobuf(c),
                 })
             }
         }
@@ -413,11 +392,12 @@ impl SinkCfg {
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
-    /// rows of a known table (Avro encoding, Parquet files, ClickHouse): the
+    /// rows of a known table (Avro or Protobuf encoding, Parquet files,
+    /// ClickHouse): the
     /// configuration side of `Sink::requires_complete_rows`, for checks that
     /// run before any sink is built.
     pub fn needs_complete_rows(&self) -> bool {
-        let avro = |e: &EncodingCfg| matches!(e, EncodingCfg::Avro { .. });
+        let avro = |e: &EncodingCfg| e.registry().is_some();
         match self {
             Self::Kafka(c) => avro(&c.encoding),
             Self::Redis(c) => avro(&c.encoding),
@@ -1456,10 +1436,14 @@ impl EncodingCfg {
     pub fn to_encoding_type(&self) -> deltaforge_core::encoding::EncodingType {
         match self {
             EncodingCfg::Json => deltaforge_core::encoding::EncodingType::Json,
-            EncodingCfg::Avro { .. } => {
-                // Avro encoding is handled at the sink level (needs async Schema Registry).
-                // The EncodingType returned here is only used for content_type/name.
+            // Registry encodings are handled at the sink level (they need
+            // async Schema Registry access). The EncodingType returned here
+            // is only used for content_type/name.
+            EncodingCfg::Avro(_) => {
                 deltaforge_core::encoding::EncodingType::Avro
+            }
+            EncodingCfg::Protobuf(_) => {
+                deltaforge_core::encoding::EncodingType::Protobuf
             }
         }
     }
@@ -1692,16 +1676,11 @@ mod tests {
               schema_registry_url: "http://localhost:8081"
         "#;
         let cfg: KafkaSinkCfg = serde_yaml::from_str(yaml).unwrap();
-        assert!(matches!(cfg.encoding, EncodingCfg::Avro { .. }));
-        if let EncodingCfg::Avro {
-            schema_registry_url,
-            subject_strategy,
-            ..
-        } = &cfg.encoding
-        {
-            assert_eq!(schema_registry_url, "http://localhost:8081");
-            assert_eq!(*subject_strategy, SubjectStrategy::TopicName);
-        }
+        let EncodingCfg::Avro(c) = &cfg.encoding else {
+            panic!("expected Avro encoding");
+        };
+        assert_eq!(c.schema_registry_url, "http://localhost:8081");
+        assert_eq!(c.subject_strategy, SubjectStrategy::TopicName);
     }
 
     #[test]
@@ -1718,19 +1697,12 @@ mod tests {
               password: pass
         "#;
         let cfg: KafkaSinkCfg = serde_yaml::from_str(yaml).unwrap();
-        if let EncodingCfg::Avro {
-            subject_strategy,
-            username,
-            password,
-            ..
-        } = &cfg.encoding
-        {
-            assert_eq!(*subject_strategy, SubjectStrategy::RecordName);
-            assert_eq!(username.as_deref(), Some("user"));
-            assert_eq!(password.as_deref(), Some("pass"));
-        } else {
+        let EncodingCfg::Avro(c) = &cfg.encoding else {
             panic!("expected Avro encoding");
-        }
+        };
+        assert_eq!(c.subject_strategy, SubjectStrategy::RecordName);
+        assert_eq!(c.username.as_deref(), Some("user"));
+        assert_eq!(c.password.as_deref(), Some("pass"));
     }
 
     #[test]
@@ -1749,9 +1721,7 @@ mod tests {
             ))
         };
         let bound = |c: &KafkaSinkCfg| match &c.encoding {
-            EncodingCfg::Avro {
-                schema_cache_bytes, ..
-            } => *schema_cache_bytes,
+            EncodingCfg::Avro(c) => c.schema_cache_bytes,
             _ => panic!("expected Avro encoding"),
         };
         assert_eq!(bound(&cfg("").unwrap()), None);
@@ -1768,6 +1738,32 @@ mod tests {
             let e = cfg(&format!("schema_cache_bytes: {out}")).unwrap_err();
             assert!(e.to_string().contains("schema_cache_bytes"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_protobuf_encoding_takes_the_registry_fields_and_round_trips() {
+        let yaml = r#"
+            id: k
+            brokers: b:9092
+            topic: t
+            encoding:
+              type: protobuf
+              schema_registry_url: "http://sr:8081"
+              subject_strategy: topic_record_name
+        "#;
+        let cfg: KafkaSinkCfg = serde_yaml::from_str(yaml).unwrap();
+        let EncodingCfg::Protobuf(c) = &cfg.encoding else {
+            panic!("expected Protobuf encoding: {:?}", cfg.encoding);
+        };
+        assert_eq!(c.schema_registry_url, "http://sr:8081");
+        assert_eq!(c.subject_strategy, SubjectStrategy::TopicRecordName);
+        assert!(cfg.encoding.registry().is_some());
+        let again: KafkaSinkCfg =
+            serde_yaml::from_str(&serde_yaml::to_string(&cfg).unwrap())
+                .unwrap();
+        assert_eq!(again.encoding, cfg.encoding);
+        let e = serde_yaml::from_str::<EncodingCfg>("protobuf").unwrap_err();
+        assert!(e.to_string().contains("schema_registry_url"), "{e}");
     }
 
     #[test]

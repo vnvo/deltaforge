@@ -7,6 +7,8 @@
 //!
 //! - [`Json`] — Standard JSON serialization (default)
 //! - Avro — With Confluent Schema Registry support (see [`avro`] module)
+//! - Protobuf — With Confluent Schema Registry support, by the same encoder
+//!   (the Protobuf [`avro::Format`])
 
 pub mod arrow_schema;
 pub mod arrow_types;
@@ -17,6 +19,8 @@ mod avro_plan;
 pub mod avro_schema;
 pub mod avro_types;
 mod json;
+mod proto_out;
+mod proto_schema;
 
 pub use json::Json;
 
@@ -260,6 +264,9 @@ pub enum EncodingType {
     /// which needs async Schema Registry access. This variant is used for
     /// content_type/name identification only.
     Avro,
+    /// Protobuf encoding with a Schema Registry, by the same encoder as
+    /// Avro (the Protobuf format of [`avro::AvroEncoder`]).
+    Protobuf,
 }
 
 impl EncodingType {
@@ -268,6 +275,7 @@ impl EncodingType {
         match self {
             EncodingType::Json => "json",
             EncodingType::Avro => "avro",
+            EncodingType::Protobuf => "protobuf",
         }
     }
 
@@ -276,6 +284,7 @@ impl EncodingType {
         match self {
             EncodingType::Json => "application/json",
             EncodingType::Avro => "application/avro",
+            EncodingType::Protobuf => "application/x-protobuf",
         }
     }
 
@@ -290,9 +299,11 @@ impl EncodingType {
     ) -> Result<Bytes, EncodingError> {
         match self {
             EncodingType::Json => Json.encode(value),
-            EncodingType::Avro => Err(EncodingError::Other(
-                "use AvroEncoder for Avro serialization".into(),
-            )),
+            EncodingType::Avro | EncodingType::Protobuf => {
+                Err(EncodingError::Other(
+                    "use AvroEncoder for Schema Registry encodings".into(),
+                ))
+            }
         }
     }
 }
