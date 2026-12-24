@@ -66,7 +66,8 @@ recorded field is refused before anything is claimed or written. See
 
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
-- Source versions other than PostgreSQL 17 and MySQL 8.4 (MySQL 8.0.19 or later is accepted by the code; the `mysql` source refuses MariaDB), and managed database services.
+- Source versions other than PostgreSQL 17, MySQL 8.4 and MariaDB 10.11, 11.4 and 11.8 (MySQL 8.0.19 or later is accepted by the code; the `mysql` source refuses MariaDB), and managed database services.
+- MariaDB Galera clusters and the `ed25519` authentication plugin (not available), and MariaDB catalogs larger than the MariaDB test suites use (the MySQL qualification run does not apply to MariaDB).
 - MySQL catalogs, active sets and fleets larger than the MySQL qualification run (one server, 40,000 tables, one pipeline); more than a few pipelines per instance.
 - The PostgreSQL state store (beta). Its qualification is deferred: the release's qualification runs use the SQLite state store and do not cover it.
 - Live credential rotation and dynamic Vault database credentials.
@@ -84,7 +85,7 @@ Not validated for this release. They may work, but they are outside the supporte
 |-----------|------------------------|-------|
 | PostgreSQL (source) | **17** | Logical replication (`wal_level = logical`). There is no hard server-version gate in code; other recent majors likely work but are not part of the validated envelope. Validate before relying on a different major. |
 | MySQL (source) | **8.4** | Native binlog CDC. **Minimum MySQL 8.0.19**: the source refuses an older server, and MariaDB (use the `mariadb` source type), before it reads anything (its schema capture uses `VALUES ROW`, added in 8.0.19). The minimum is what the source's statements need; only 8.4 is validated. |
-| MariaDB (source) | **Not yet supported** | A separate `mariadb` source type (GTID binlog CDC, MariaDB 10.11 or later). It is not part of the supported envelope until it has feature parity with the MySQL source. MariaDB 10.11, 11.4 and 11.8 are tested. See [MariaDB](sources/mariadb.md). |
+| MariaDB (source) | **10.11, 11.4, 11.8** | A separate `mariadb` source type: binlog CDC with MariaDB GTIDs. **Minimum MariaDB 10.11**: the source refuses an older server, and MySQL, before it reads anything. Every MariaDB live suite runs on each of the three versions. See [MariaDB](sources/mariadb.md). |
 | Kafka (sink) | Tested on **Confluent Platform 7.5 and 7.7** (`cp-kafka`) | The transactional producer (`exactly_once: true`) needs a broker with transaction support (the Kafka 2.5+ protocol floor). Other broker versions and distributions are untested - validate during onboarding. |
 
 Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasticsearch) are supported as documented on their per-sink pages; run your target versions through a disposable pipeline during onboarding.
@@ -121,6 +122,7 @@ Wildcard table patterns are reported as not validated per-table (server-level ch
 
 - MySQL version 8.0.19 or later, and not MariaDB.
 - MySQL `log_replica_updates = ON` (or `log_slave_updates`), on every MySQL source, primary or replica.
+- MariaDB 10.11 or later, `log_bin` on, `binlog_format = ROW`, `binlog_row_image = FULL` and `log_slave_updates = ON`, on every MariaDB source, primary or replica (checked again on every reconnect).
 - PostgreSQL publication registration (`deltaforge pg-publication register`; see [Required privileges](#postgresql)).
 
 ## Store gate
@@ -258,6 +260,10 @@ Schema history written by earlier releases is kept but not used automatically: a
 - `binlog_row_metadata = FULL` is recommended: under `MINIMAL`, more DDL situations stop the source fail-closed (see [Known limitations](#known-limitations)).
 - GTID mode is required on every MySQL source, with or without a snapshot: DeltaForge reads table definitions without locking them and needs the executed GTID set to know what such a read could see. A server with GTIDs off is refused at start, before anything is read or written.
 - Managed MySQL (for example RDS/Aurora) needs nothing extra for a snapshot: its anchor takes no lock and needs no `RELOAD`.
+
+### MariaDB
+
+- `REPLICATION SLAVE, BINLOG MONITOR ON *.*` and `SELECT` on the captured database(s). These are enough for both snapshot strategies and the stream; no lock is taken and no `RELOAD` is needed. See [MariaDB](sources/mariadb.md#user-privileges).
 
 ### Sinks
 

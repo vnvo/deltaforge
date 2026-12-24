@@ -107,9 +107,9 @@ source:
 - `db.%` or `db.*` - all tables in database
 - `table` (no qualifier) - that table in every database/schema
 
-### <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/mariadb/mariadb-original.svg" width="24" height="24" style="vertical-align: middle;"> MariaDB (not yet supported)
+### <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/mariadb/mariadb-original.svg" width="24" height="24" style="vertical-align: middle;"> MariaDB
 
-Captures row-level changes from the MariaDB binlog with MariaDB GTIDs. It is not yet part of the supported envelope. See [MariaDB source documentation](sources/mariadb.md) for prerequisites, what is not available yet, and detailed configuration.
+Captures row-level changes from the MariaDB binlog with MariaDB GTIDs. See [MariaDB source documentation](sources/mariadb.md) for prerequisites, what is not available yet, and detailed configuration.
 
 ```yaml
 source:

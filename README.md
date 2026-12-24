@@ -118,14 +118,15 @@ Output: `{"schema":null,"payload":{...}}`
 
 | Built with | Sources | Processors | Sinks | Encodings | Output Formats |
 |:---:|:---:|:---:|:---:|:---:|:---:|
-| Rust | MySQL · PostgreSQL | JavaScript · Outbox · Flatten · Filter | Kafka · Redis · NATS · HTTP · S3 · ClickHouse · Elasticsearch | JSON · Avro | Native · Debezium · CloudEvents |
+| Rust | MySQL · MariaDB · PostgreSQL | JavaScript · Outbox · Flatten · Filter | Kafka · Redis · NATS · HTTP · S3 · ClickHouse · Elasticsearch | JSON · Avro | Native · Debezium · CloudEvents |
 
 ## Features
 
 - **Sources**
   - MySQL binlog CDC with GTID support
+  - MariaDB binlog CDC with MariaDB GTIDs (10.11, 11.4, 11.8)
   - PostgreSQL logical replication via pgoutput
-  - Initial snapshot/backfill for existing tables (MySQL and PostgreSQL)
+  - Initial snapshot/backfill for existing tables (MySQL, MariaDB and PostgreSQL)
     - resumes at table granularity after interruption, with binlog/WAL retention validation and background guards
   - Automatic failover handling: server identity detection, checkpoint reachability verification, schema drift reconciliation, and configurable halt-on-drift policy
 - **Schema Registry**
