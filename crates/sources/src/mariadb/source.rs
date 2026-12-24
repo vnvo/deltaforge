@@ -74,8 +74,10 @@ pub struct MariadbSource {
     pub id: String,
     /// `mysql://user:password@host:port/` with the MySQL DSN options
     /// (`ssl-mode`, VERIFY_IDENTITY by default): every connection, the
-    /// binlog dumps included, uses its TLS settings.
-    pub dsn: String,
+    /// binlog dumps included, uses its TLS settings. Shared by every
+    /// connection of the source: each one takes the value now when it
+    /// connects, and a credential rotation replaces it once applied.
+    pub dsn: crate::credentials::SharedDsn,
     pub tables: Vec<String>,
     pub tenant: String,
     pub pipeline: String,
@@ -101,6 +103,8 @@ pub struct MariadbSource {
     /// The schema cache's byte bound: `None` derives it from the process's
     /// memory limit.
     pub selection_cache_bytes: Option<u64>,
+    /// Controlled credential rotation, if configured.
+    pub rotation: Option<Arc<crate::rotation_manager::RotationSpec>>,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {
@@ -157,7 +161,7 @@ struct Run<'a> {
 
 impl MariadbSource {
     pub(super) fn connect_opts(&self) -> SourceResult<mysql_async::Opts> {
-        crate::mysql::connect_opts(&self.dsn)
+        super::opts_now(&self.dsn)
             .map_err(|e| SourceError::Connect { details: e.into() })
     }
 
@@ -381,7 +385,9 @@ impl MariadbSource {
                 lower_case_table_names,
             )),
         };
-        let mut stream = open_stream(&dump, self.server_id, &position).await?;
+        let mut stream =
+            open_stream(dump.current().expose(), self.server_id, &position)
+                .await?;
         info!(source_id = %self.id, position = %position, "mariadb stream open");
         let capture_start = CaptureStart::Mariadb {
             origin,
@@ -436,7 +442,7 @@ impl MariadbSource {
                     page_size: self.snapshot_cfg.discovery_page_size,
                     lanes: self.snapshot_cfg.max_parallel_tables,
                     reader: online::Reader {
-                        opts: self.connect_opts()?,
+                        dsn: self.dsn.clone(),
                         source_id: self.id.clone(),
                         pipeline: self.pipeline.clone(),
                         tenant: self.tenant.clone(),
@@ -503,6 +509,20 @@ impl MariadbSource {
         let mut job_poll = tokio::time::interval(JOB_POLL);
         job_poll
             .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Controlled credential rotation, if configured.
+        let mut rotation = match &self.rotation {
+            Some(spec) => Some(super::rotation::MariadbRotation::spawn(
+                spec,
+                self.dsn.current(),
+                self.id.clone(),
+                self.pipeline.clone(),
+                self.server_id,
+                &cancel,
+            )?),
+            None => None,
+        };
+        // A rotated stream's first event, read next.
+        let mut handed: Option<(EventHeader, EventData)> = None;
         // `Ok` only when cancelled.
         let loop_result: SourceResult<()> = async {
             loop {
@@ -523,17 +543,55 @@ impl MariadbSource {
                         _ = cancel.cancelled() => {}
                     }
                 }
+                // Rotation: Stage A beside the stream; Stage B between
+                // transactions, with nothing held, so the new stream
+                // resumes exactly after what was sent.
+                if let Some(rt) = rotation.as_mut() {
+                    rt.drive_preflight(&run.position, run.lower_case_table_names);
+                    if run.group.is_none() && handed.is_none() && rt.has_ready() {
+                        run.flush().await?;
+                        let applied = rt
+                            .apply(
+                                &self.dsn,
+                                stream,
+                                &run.position,
+                                run.lower_case_table_names,
+                            )
+                            .await?;
+                        stream = applied.stream;
+                        if let Some(conn) = applied.catalog {
+                            let old = std::mem::replace(&mut run.catalog, conn);
+                            let _ = old.disconnect().await;
+                        }
+                        if applied.first.is_some() {
+                            // No connection of the old credentials stays in
+                            // use: the DDL reader reopens its dump too.
+                            run.reader.renew();
+                            handed = applied.first;
+                        }
+                    }
+                }
                 // Held items go out before the loop would wait: what is
                 // already received is taken without waiting (both reads
                 // are cancel-safe: the vendored channel keeps what it
                 // read), so items go out in bursts and decode batches
                 // span transactions.
-                let early = if run.outbox.is_empty() {
+                let early = if let Some(first) = handed.take() {
+                    Some(Next::Read(Ok(first)))
+                } else if run.outbox.is_empty() {
                     None
                 } else {
                     tokio::select! {
                         biased;
                         Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => Some(Next::Chunk(r)),
+                        // Under a stream that never pauses, a candidate or a
+                        // finished preflight is still taken.
+                        _ = async {
+                            match rotation.as_mut() {
+                                Some(rt) => rt.wait_activity().await,
+                                None => std::future::pending().await,
+                            }
+                        } => Some(Next::Rotation),
                         r = stream.read() => Some(Next::Read(r)),
                         () = std::future::ready(()) => None,
                     }
@@ -546,6 +604,12 @@ impl MariadbSource {
                             r = stream.read() => Next::Read(r),
                             Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => Next::Chunk(r),
                             _ = job_poll.tick(), if run.chunked.is_none() && run.group.is_none() => Next::Jobs,
+                            _ = async {
+                                match rotation.as_mut() {
+                                    Some(rt) => rt.wait_activity().await,
+                                    None => std::future::pending().await,
+                                }
+                            } => Next::Rotation,
                             _ = cancel.cancelled() => return Ok(()),
                         }
                     }
@@ -559,6 +623,7 @@ impl MariadbSource {
                         }
                         continue;
                     }
+                    Next::Rotation => continue,
                     Next::Jobs => {
                         if let Some(rx) =
                             run.poll_jobs(&chkpt, &job_run, &cancel).await?
@@ -615,7 +680,7 @@ impl MariadbSource {
                             Err(e) => return Err(e),
                         }
                         stream = match open_stream(
-                            &dump,
+                            dump.current().expose(),
                             self.server_id,
                             &run.position,
                         )
@@ -637,6 +702,9 @@ impl MariadbSource {
         // without holding (a closed channel drops it, as it would have
         // then). A rows event a decode worker could not decode came before
         // anything the loop did after it: that failure is the result.
+        if let Some(rt) = rotation.take() {
+            rt.shutdown().await;
+        }
         run.outbox.set_hold(false);
         mysql_event::flush(&run.tx, &mut run.outbox).await;
         if let Some(e) = run.outbox.take_failure() {
@@ -657,6 +725,8 @@ enum Next {
     ),
     Chunk(online::ChunkResult),
     Jobs,
+    /// A rotation candidate or a finished preflight.
+    Rotation,
 }
 
 async fn open_stream(

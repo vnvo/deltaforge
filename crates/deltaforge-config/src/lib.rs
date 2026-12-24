@@ -962,7 +962,7 @@ impl std::fmt::Debug for MysqlSrcCfg {
 }
 
 /// A MariaDB source (10.11, 11.4 or 11.8). Only these options: a MySQL
-/// option the MariaDB source does not support (`rotation`, ...)
+/// option the MariaDB source does not support (`type_mapping`, ...)
 /// is a configuration error, never ignored.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1013,6 +1013,10 @@ pub struct MariadbSrcCfg {
     /// Bounds of the schema proofs: see [`MariadbProofCfg`].
     #[serde(default)]
     pub proofs: MariadbProofCfg,
+    /// Opt-in controlled credential rotation, as for the MySQL source
+    /// (file-backed or Vault-backed credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<CredentialRotationCfg>,
 }
 
 /// Bounds of the MariaDB schema proofs (`docs/src/sources/mariadb.md`,
@@ -1115,6 +1119,7 @@ impl std::fmt::Debug for MariadbSrcCfg {
             .field("decode_workers", &self.decode_workers)
             .field("selection_cache_bytes", &self.selection_cache_bytes)
             .field("proofs", &self.proofs)
+            .field("rotation", &self.rotation)
             .finish()
     }
 }
@@ -1696,7 +1701,8 @@ spec:
       outbox: {tables: ["*.outbox"]}
       decode_workers: 2
       selection_cache_bytes: 33554432
-      proofs: {capture_wait_secs: 120, capture_attempts: 9, capture_pause_ms: 250}"#,
+      proofs: {capture_wait_secs: 120, capture_attempts: 9, capture_pause_ms: 250}
+      rotation: {trigger: {type: file, trusted_root: /run/secrets/db}}"#,
         )
         .unwrap();
         let SourceCfg::Mariadb(c) = &s.spec.source else {
@@ -1725,6 +1731,11 @@ spec:
                 capture_pause_ms: 250,
             }
         );
+        assert!(matches!(
+            c.rotation.as_ref().map(|r| &r.trigger),
+            Some(RotationTriggerCfg::File { trusted_root })
+                if trusted_root == std::path::Path::new("/run/secrets/db")
+        ));
         // Neither Debug nor the sanitized view shows the password.
         assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
         let shown = sanitized_spec_value(&s).to_string();

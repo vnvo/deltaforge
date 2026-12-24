@@ -85,6 +85,9 @@ parallel   sources/mariadb_stream_e2e@11.8  -p sources --test mariadb_stream_e2e
 parallel   sources/mariadb_decode_pool_e2e       -p sources --test mariadb_decode_pool_e2e
 parallel   sources/mariadb_decode_pool_e2e@10.11 -p sources --test mariadb_decode_pool_e2e
 parallel   sources/mariadb_decode_pool_e2e@11.8  -p sources --test mariadb_decode_pool_e2e
+parallel   sources/mariadb_rotation_e2e       -p sources --test mariadb_rotation_e2e
+parallel   sources/mariadb_rotation_e2e@10.11 -p sources --test mariadb_rotation_e2e
+parallel   sources/mariadb_rotation_e2e@11.8  -p sources --test mariadb_rotation_e2e
 parallel   sources/mariadb_snapshot_e2e     -p sources --test mariadb_snapshot_e2e
 parallel   sources/mariadb_snapshot_e2e@10.11 -p sources --test mariadb_snapshot_e2e
 parallel   sources/mariadb_snapshot_e2e@11.8 -p sources --test mariadb_snapshot_e2e

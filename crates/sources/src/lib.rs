@@ -135,7 +135,7 @@ fn effective_secret_providers(
     let rotation = match &pipeline.spec.source {
         SourceCfg::Postgres(c) => c.rotation.as_ref(),
         SourceCfg::Mysql(c) => c.rotation.as_ref(),
-        SourceCfg::Mariadb(_) => None,
+        SourceCfg::Mariadb(c) => c.rotation.as_ref(),
     };
 
     // Projected-volume file root: pipeline-level first, else a source File trigger's
@@ -441,7 +441,9 @@ pub async fn build_source(
 
         SourceCfg::Mariadb(c) => Ok(Arc::new(mariadb::source::MariadbSource {
             id: c.id.clone(),
-            dsn: dsn.expose().to_string(),
+            rotation: mariadb::rotation::build_spec(c, Arc::clone(&resolver))
+                .await?,
+            dsn: dsn.into(),
             tables: c.tables.clone(),
             tenant: pipeline.metadata.tenant.clone(),
             pipeline: pipeline.metadata.name.clone(),

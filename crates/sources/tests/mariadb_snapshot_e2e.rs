@@ -144,7 +144,7 @@ impl Fixture {
     async fn source(&self, s: &Server, cfg: SnapshotCfg) -> MariadbSource {
         MariadbSource {
             id: "maria".into(),
-            dsn: self.dsn.clone().unwrap_or_else(|| s.dsn()),
+            dsn: self.dsn.clone().unwrap_or_else(|| s.dsn()).into(),
             tables: self.tables.clone(),
             tenant: "acme".into(),
             pipeline: "test".into(),
@@ -160,6 +160,7 @@ impl Fixture {
             outbox_tables: Default::default(),
             decode_workers: None,
             selection_cache_bytes: None,
+            rotation: None,
         }
     }
 

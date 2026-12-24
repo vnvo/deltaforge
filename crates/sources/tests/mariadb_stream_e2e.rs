@@ -112,7 +112,7 @@ impl Fixture {
     async fn source(&self, s: &Server) -> MariadbSource {
         MariadbSource {
             id: "maria".into(),
-            dsn: s.dsn(),
+            dsn: s.dsn().into(),
             tables: vec!["db.t".into()],
             tenant: "acme".into(),
             pipeline: "test".into(),
@@ -129,6 +129,7 @@ impl Fixture {
             outbox_tables: Default::default(),
             decode_workers: None,
             selection_cache_bytes: None,
+            rotation: None,
         }
     }
 

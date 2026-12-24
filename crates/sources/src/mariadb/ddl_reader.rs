@@ -119,7 +119,7 @@ impl Framer {
 pub struct ReaderTarget {
     /// The source's DSN (`mysql://user:password@host:port/?ssl-mode=...`):
     /// the dump uses its TLS settings.
-    pub url: String,
+    pub url: crate::credentials::SharedDsn,
     /// The replica server id of the dump (unique on the server).
     pub server_id: u64,
 }
@@ -130,6 +130,8 @@ const MAX_FAILURES: u32 = 5;
 struct Shared {
     index: Mutex<DdlIndex>,
     stopped: Mutex<Option<String>>,
+    /// Asked to reopen its dump with the DSN now (a credential rotation).
+    renew: tokio::sync::Notify,
 }
 
 /// A running DDL reader and its index. Dropping it stops the reader.
@@ -162,6 +164,7 @@ impl DdlReader {
         let shared = Arc::new(Shared {
             index: Mutex::new(DdlIndex::new(start, lower_case_table_names)),
             stopped: Mutex::new(None),
+            renew: tokio::sync::Notify::new(),
         });
         let (tx, progress) = watch::channel(0);
         let cancel = CancellationToken::new();
@@ -181,6 +184,14 @@ impl DdlReader {
             progress,
             cancel,
         }
+    }
+
+    /// Reopen the dump with the DSN now: it resumes after the last whole
+    /// transaction read, so nothing is lost or read twice. A credential
+    /// rotation asks for it once the new credentials are applied, so no
+    /// connection of the old ones stays in use.
+    pub fn renew(&self) {
+        self.shared.renew.notify_one();
     }
 
     /// The position read up to.
@@ -281,7 +292,8 @@ async fn read_loop(
         // Every dump may reach another server (a failover behind the same
         // address): the server is checked before any event is read. A
         // refusal stops the reader; a connection failure is retried.
-        let opts = crate::mysql::connect_opts(&target.url)?;
+        let dsn = target.url.current();
+        let opts = crate::mysql::connect_opts(dsn.expose())?;
         let checked = tokio::select! {
             r = super::server::connect_checked(opts, &start, lower_case) => r,
             _ = cancel.cancelled() => return Ok(()),
@@ -299,7 +311,7 @@ async fn read_loop(
         }
         let mut stream = tokio::select! {
             r = super::session::open_dump(
-                &target.url,
+                dsn.expose(),
                 target.server_id,
                 &start,
                 Duration::from_secs(10),
@@ -318,6 +330,11 @@ async fn read_loop(
         loop {
             let read = tokio::select! {
                 r = stream.read() => r,
+                _ = shared.renew.notified() => {
+                    // Not a failure: the next dump opens at once.
+                    let _ = stream.close().await;
+                    break;
+                }
                 _ = cancel.cancelled() => return Ok(()),
             };
             match read {

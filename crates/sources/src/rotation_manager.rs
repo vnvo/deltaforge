@@ -814,6 +814,11 @@ impl RotationManager {
         }
     }
 
+    /// Whether a completed preflight waits to be applied.
+    pub(crate) fn has_ready(&self) -> bool {
+        matches!(&self.preflight, Some(pf) if pf.done.is_some())
+    }
+
     /// Harvest a completed preflight, if one is ready to apply. Returns `None` while
     /// no preflight has resolved.
     pub(crate) fn take_ready(&mut self) -> Option<ReadyPreflight> {

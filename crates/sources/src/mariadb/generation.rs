@@ -467,8 +467,7 @@ impl MariadbSource {
         .map_err(|_| SourceError::Cancelled)?;
 
         // 2. The plan, page by page.
-        let opts = crate::mysql::connect_opts(&self.dsn)
-            .map_err(|e| SourceError::Connect { details: e.into() })?;
+        let opts = self.connect_opts()?;
         let mut conn = Conn::new(opts.clone()).await.map_err(sql)?;
         let plan = self.plan_generation(&mut conn, version, &control).await?;
         let retention: Option<u64> = conn
@@ -531,10 +530,11 @@ impl MariadbSource {
         ));
 
         // 4. The anchor, without any lock.
+        let dsn_now = self.dsn.current();
         let anchored = acquire_anchor(
             AnchorCtx {
                 source: &self.id,
-                dsn: &self.dsn,
+                dsn: dsn_now.expose(),
                 opts: &opts,
                 conn: &mut conn,
                 reader: &reader,
@@ -612,7 +612,7 @@ impl MariadbSource {
         let gen_cancel = cancel.child_token();
         let stopped: Arc<std::sync::Mutex<Option<String>>> = Default::default();
         let guard = spawn_guard(Guard {
-            opts: opts.clone(),
+            dsn: self.dsn.clone(),
             start: start.position.clone(),
             source_id: self.id.clone(),
             generation: control.generation,
@@ -688,7 +688,7 @@ impl MariadbSource {
                 registry: Arc::clone(&self.registry),
                 scope: self.registry_scope.clone(),
                 reader: Arc::clone(&reader),
-                opts: opts.clone(),
+                dsn: self.dsn.clone(),
                 d0: anchored.d0,
                 reader_wait: self.limits.reader_wait,
                 conn: Default::default(),
@@ -834,8 +834,7 @@ impl MariadbSource {
         let queue = &inputs.queue;
         let run = format!("{:032x}", rand::random::<u128>());
         let permits = self.online_permits(cancel).await?;
-        let opts = crate::mysql::connect_opts(&self.dsn)
-            .map_err(|e| SourceError::Connect { details: e.into() })?;
+        let opts = self.connect_opts()?;
         let mut conn = Conn::new(opts).await.map_err(sql)?;
         let now = binlog_position(&mut conn).await?;
         let start = self
@@ -978,8 +977,7 @@ impl MariadbSource {
             Some(raw) => position(raw)?,
             None => anchor.position.clone(),
         };
-        let opts = crate::mysql::connect_opts(&self.dsn)
-            .map_err(|e| SourceError::Connect { details: e.into() })?;
+        let opts = self.connect_opts()?;
         let mut conn = Conn::new(opts).await.map_err(sql)?;
         if purged(&start, &purged_through(&mut conn).await?) {
             return Err(SourceError::Incompatible {

@@ -125,7 +125,7 @@ async fn source(
 ) -> MariadbSource {
     MariadbSource {
         id: ID.into(),
-        dsn: s.dsn(),
+        dsn: s.dsn().into(),
         tables: TABLES.iter().map(|t| format!("db.{t}")).collect(),
         tenant: "acme".into(),
         pipeline: "decode".into(),
@@ -142,6 +142,7 @@ async fn source(
         outbox_tables: Default::default(),
         decode_workers: Some(mode.workers),
         selection_cache_bytes: mode.cache_bytes,
+        rotation: None,
     }
 }
 

@@ -338,12 +338,16 @@ pub(crate) struct MariadbCopySchemas {
     pub registry: Arc<DurableSchemaRegistry>,
     pub scope: SharedRegistryScope,
     pub reader: Arc<DdlReader>,
-    pub opts: Opts,
+    /// The source's DSN: a connection opened before a credential rotation
+    /// is replaced at its next use.
+    pub dsn: crate::credentials::SharedDsn,
     /// The anchor attempt's start: the plan was verified after it.
     pub d0: MariadbGtidPosition,
     pub reader_wait: Duration,
-    /// For the position reads after each table.
-    pub conn: tokio::sync::Mutex<Option<Conn>>,
+    /// For the position reads after each table, with the DSN it was opened
+    /// with.
+    pub conn:
+        tokio::sync::Mutex<Option<(crate::credentials::ProtectedDsn, Conn)>>,
 }
 
 #[async_trait::async_trait]
@@ -383,10 +387,13 @@ impl CopySchemas for MariadbCopySchemas {
     async fn copied(&self, table: &MyPlannedTable) -> anyhow::Result<()> {
         let end = {
             let mut conn = self.conn.lock().await;
-            if conn.is_none() {
-                *conn = Some(Conn::new(self.opts.clone()).await?);
+            let now = self.dsn.current();
+            if !conn.as_ref().is_some_and(|(with, _)| with.same_dsn(&now)) {
+                let opts = crate::mysql::connect_opts(now.expose())
+                    .map_err(|e| anyhow!(e))?;
+                *conn = Some((now, Conn::new(opts).await?));
             }
-            binlog_position(conn.as_mut().expect("opened above")).await?
+            binlog_position(&mut conn.as_mut().expect("opened above").1).await?
         };
         self.reader
             .wait_covering(&end, self.reader_wait)
@@ -474,7 +481,8 @@ pub(crate) fn floor_refusal(
 /// in the binlog. Approaching a limit raises a warning; reaching one blocks
 /// the generation (`snapshot_anchor_unavailable`) and stops the copy.
 pub(crate) struct Guard {
-    pub opts: Opts,
+    /// The source's DSN, taken at each check.
+    pub dsn: crate::credentials::SharedDsn,
     pub start: MariadbGtidPosition,
     pub source_id: String,
     pub generation: u64,
@@ -517,7 +525,14 @@ pub(crate) fn spawn_guard(g: Guard) -> tokio::task::JoinHandle<()> {
                 .unwrap_or(0),
             );
             // A failed check is retried: only a read proves a purge.
-            let binlog = match Conn::new(g.opts.clone()).await {
+            let opts = match super::opts_now(&g.dsn) {
+                Ok(o) => o,
+                Err(e) => {
+                    warn!(error = %e, "snapshot guard: the DSN does not parse, retrying");
+                    continue;
+                }
+            };
+            let binlog = match Conn::new(opts).await {
                 Ok(mut c) => match purged_through(&mut c).await {
                     Ok(p) if purged(&g.start, &p) => {
                         GuardFinding::Block("binlog_purged")

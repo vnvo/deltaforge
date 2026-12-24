@@ -24,8 +24,8 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use deltaforge_core::CheckpointOrder;
+use mysql_async::Conn;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Opts};
 use mysql_binlog_connector_rust::event::mariadb_event::MariadbGtid;
 use storage::DurableSchemaRegistry;
 use tokio::sync::mpsc;
@@ -99,7 +99,9 @@ enum Shape {
 /// What a lane's reader task needs.
 #[derive(Clone)]
 pub(crate) struct Reader {
-    pub opts: Opts,
+    /// The source's DSN: a connection opened before a credential rotation
+    /// is replaced at the next chunk.
+    pub dsn: crate::credentials::SharedDsn,
     pub source_id: String,
     pub pipeline: String,
     pub tenant: String,
@@ -123,9 +125,17 @@ impl Reader {
         results: mpsc::Sender<ChunkResult>,
     ) {
         let mut conn: Option<Conn> = None;
+        let mut opened: Option<crate::credentials::ProtectedDsn> = None;
         let mut table: Option<TableRead> = None;
         while let Some(req) = requests.recv().await {
-            let outcome = self.read(&mut conn, &mut table, &req).await;
+            let now = self.dsn.current();
+            if !opened.as_ref().is_some_and(|o| o.same_dsn(&now)) {
+                // Opened with credentials a rotation replaced: a new one.
+                conn = None;
+                table = None;
+            }
+            let outcome = self.read(&mut conn, &mut table, &req, &now).await;
+            opened = conn.is_some().then(|| now.clone());
             if outcome.is_err() {
                 // A fresh connection (and table state) next time.
                 conn = None;
@@ -144,10 +154,14 @@ impl Reader {
         }
     }
 
-    async fn connect(&self) -> anyhow::Result<Conn> {
-        let mut c = Conn::new(self.opts.clone())
-            .await
-            .context("connect the chunk reader")?;
+    async fn connect(
+        &self,
+        dsn: &crate::credentials::ProtectedDsn,
+    ) -> anyhow::Result<Conn> {
+        let opts =
+            crate::mysql::connect_opts(dsn.expose()).map_err(|e| anyhow!(e))?;
+        let mut c =
+            Conn::new(opts).await.context("connect the chunk reader")?;
         // Values are read as stored (TIMESTAMP in UTC, text as the column's
         // bytes), as the binlog carries them.
         for q in [
@@ -324,9 +338,10 @@ impl Reader {
         conn: &mut Option<Conn>,
         table: &mut Option<TableRead>,
         req: &ChunkRequest,
+        dsn: &crate::credentials::ProtectedDsn,
     ) -> anyhow::Result<ChunkRead> {
         if conn.is_none() {
-            *conn = Some(self.connect().await?);
+            *conn = Some(self.connect(dsn).await?);
         }
         let c = conn.as_mut().expect("connected");
         let (db, name) = (&req.item.qualifier, &req.item.table);
