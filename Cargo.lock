@@ -5202,6 +5202,8 @@ dependencies = [
  "parking_lot",
  "parquet",
  "processors",
+ "prost-reflect",
+ "protox",
  "rcgen",
  "rdkafka",
  "reqwest 0.12.28",

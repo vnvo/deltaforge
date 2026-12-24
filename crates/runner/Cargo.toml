@@ -64,6 +64,9 @@ gate-ownership = { path = "../gate-ownership" }
 # Fault-injecting backend for the process-level store-gate tests.
 storage = { path = "../storage", features = ["testing"] }
 tempfile = "3"
+# Decoding the Protobuf sink's records (type parity).
+protox = "0.10"
+prost-reflect = "0.16"
 rcgen = "0.13"
 rdkafka.workspace = true
 tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }

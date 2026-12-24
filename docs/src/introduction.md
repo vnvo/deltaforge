@@ -10,7 +10,7 @@
 
 # Introduction
 
-DeltaForge is a versatile, high-performance [Change Data Capture](cdc.md) (CDC) engine built in Rust. It streams database changes into downstream systems like Kafka, Redis, NATS, HTTP endpoints, and S3 object storage - giving you full control over how events are routed, transformed, and delivered. Supports JSON and Avro encoding (with Confluent Schema Registry), transactional atomic-batch delivery via Kafka transactions (at-least-once across restart; consumers dedup on event `id` for exactly-once end to end), and built-in schema discovery that automatically infers and tracks the shape of your data as it flows through.
+DeltaForge is a versatile, high-performance [Change Data Capture](cdc.md) (CDC) engine built in Rust. It streams database changes into downstream systems like Kafka, Redis, NATS, HTTP endpoints, and S3 object storage - giving you full control over how events are routed, transformed, and delivered. Supports JSON, Avro and Protobuf encoding (with Confluent Schema Registry), transactional atomic-batch delivery via Kafka transactions (at-least-once across restart; consumers dedup on event `id` for exactly-once end to end), and built-in schema discovery that automatically infers and tracks the shape of your data as it flows through.
 
 Pipelines are defined declaratively in YAML, making it straightforward to onboard new use cases without custom code.
 
@@ -72,6 +72,7 @@ Pipelines are defined declaratively in YAML, making it straightforward to onboar
 - 🧩 **Declarative pipelines** : Define sources, transforms, sinks, and commit policies in version-controlled YAML with environment variable expansion for secrets.
 - 📦 **Reliable checkpointing** : Per-sink independent checkpoints. Kafka with `exactly_once: true` is exactly-once end to end (its position commits in each Kafka transaction); the other sinks are at-least-once. At-least-once with dedup for NATS and Redis.
 - 🔁 **Avro encoding** : Confluent wire format with Schema Registry. DDL-derived schemas with exact types and nullability. Safe defaults for unsigned integers, enums, and timestamps.
+- 🔁 **Protobuf encoding** : Confluent Protobuf wire format with Schema Registry, generated from the same schemas. A column keeps its field number in every schema version.
 - 🪦 **Dead letter queue** : Poison events routed to DLQ instead of blocking the pipeline. REST API for inspection, filtering, and replay.
 - 🔀 **Dynamic routing** : Route events to per-table topics, streams, or subjects using templates or JavaScript logic.
 - 📤 **Transactional outbox** : Publish domain events atomically with database writes. Per-aggregate routing, raw payload delivery, zero polling.

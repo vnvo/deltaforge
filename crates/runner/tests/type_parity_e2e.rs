@@ -3,8 +3,8 @@
 //!
 //! Each probed table runs through three real pipelines per run, built by the
 //! pipeline manager from a live source: Kafka JSON (native envelope), Kafka
-//! Avro (Schema Registry, DDL-derived schemas) and S3 Parquet (RustFS,
-//! durable sink). One pipeline per (sink, table), so a refusal hides nothing
+//! Avro and Kafka Protobuf (Schema Registry, DDL-derived schemas) and S3
+//! Parquet (RustFS, durable sink). One pipeline per (sink, table), so a refusal hides nothing
 //! else. MySQL and MariaDB run under `binlog_row_metadata` MINIMAL and
 //! FULL, every source under snapshot modes `initial` and `never`. MariaDB
 //! probes the MySQL tables it has and its own types (`UUID`, `INET4`,
@@ -25,7 +25,7 @@
 //! - a MySQL ENUM index 0 and a PostgreSQL array whose lower bound is not 1
 //!   stop the source (`source_decode_failed`) with no event for the row;
 //! - MySQL zero dates, PostgreSQL infinities and `24:00:00` keep parity in
-//!   native JSON and are refused by Avro and Parquet
+//!   native JSON and are refused by Avro, Protobuf and Parquet
 //!   (`sink_conversion_failed`);
 //! - a PostgreSQL update that leaves a TOASTed value unchanged omits it from
 //!   native JSON (listed in `unchanged_columns`) and is refused by Avro and
@@ -1320,6 +1320,7 @@ fn update(db: &str, t: &Table, id: i64, r: &Row) -> String {
 enum Sink {
     Json,
     Avro,
+    Protobuf,
     /// The durable S3 sink (`durable_v2`).
     Parquet,
     /// The legacy rolling S3 sink: its own per-row failure path.
@@ -1331,6 +1332,7 @@ impl Sink {
         match self {
             Sink::Json => "json",
             Sink::Avro => "avro",
+            Sink::Protobuf => "protobuf",
             Sink::Parquet => "parquet",
             Sink::ParquetLegacy => "pqlegacy",
         }
@@ -1357,8 +1359,13 @@ impl Sink {
     }
 }
 
-const SINKS: [Sink; 4] =
-    [Sink::Json, Sink::Avro, Sink::Parquet, Sink::ParquetLegacy];
+const SINKS: [Sink; 5] = [
+    Sink::Json,
+    Sink::Avro,
+    Sink::Protobuf,
+    Sink::Parquet,
+    Sink::ParquetLegacy,
+];
 
 /// One run: a source configuration and snapshot mode.
 struct Run {
@@ -1426,7 +1433,7 @@ async fn sink_yaml(i: &Infra, sink: Sink, topic: &str, prefix: &str) -> String {
         required: true"#,
             brokers = brokers(),
         ),
-        Sink::Avro => format!(
+        Sink::Avro | Sink::Protobuf => format!(
             r#"
     - type: kafka
       config:
@@ -1437,8 +1444,9 @@ async fn sink_yaml(i: &Infra, sink: Sink, topic: &str, prefix: &str) -> String {
         envelope: {{type: native}}
         required: true
         encoding:
-          type: avro
+          type: {kind}
           schema_registry_url: "{sr}""#,
+            kind = sink.name(),
             brokers = brokers(),
             sr = sr_url(i).await,
         ),
@@ -1662,6 +1670,119 @@ async fn decode_avro(i: &Infra, bytes: &[u8]) -> Value {
     json!({"op": op, "images": images, "schema_id": id, "schema": serde_json::from_str::<Value>(&schema_text).unwrap()})
 }
 
+/// A Protobuf value tagged with its type (absent fields are tagged by the
+/// caller): a timestamp as seconds and nanoseconds, another message as its
+/// fields.
+fn tag_proto(v: &prost_reflect::Value) -> Value {
+    use prost_reflect::ReflectMessage;
+    use prost_reflect::Value as P;
+    match v {
+        P::Bool(b) => json!({"type": "bool", "value": b}),
+        P::I32(x) => json!({"type": "int32", "value": x}),
+        P::I64(x) => json!({"type": "int64", "value": x}),
+        P::U32(x) => json!({"type": "uint32", "value": x}),
+        P::U64(x) => json!({"type": "uint64", "value": x}),
+        P::F32(x) => json!({"type": "float", "value": x}),
+        P::F64(x) => json!({"type": "double", "value": x}),
+        P::String(s) => json!({"type": "string", "value": s}),
+        P::Bytes(b) => json!({"type": "bytes", "hex": hex(b)}),
+        P::EnumNumber(n) => json!({"type": "enum", "value": n}),
+        P::List(items) => {
+            json!({"type": "list", "items": items.iter().map(tag_proto).collect::<Vec<_>>()})
+        }
+        P::Map(entries) => {
+            let tagged: BTreeMap<String, Value> = entries
+                .iter()
+                .map(|(k, v)| (format!("{k:?}"), tag_proto(v)))
+                .collect();
+            json!({"type": "map", "entries": tagged})
+        }
+        P::Message(m) => {
+            let d = m.descriptor();
+            if d.full_name() == "google.protobuf.Timestamp" {
+                let get =
+                    |n: &str| m.get_field_by_name(n).map(|v| v.into_owned());
+                return json!({
+                    "type": "timestamp",
+                    "seconds": get("seconds").and_then(|v| v.as_i64()),
+                    "nanos": get("nanos").and_then(|v| v.as_i32()),
+                });
+            }
+            // Not the message's name: the before and after images have
+            // wrapper messages of their own names with the same values.
+            json!({"type": "message", "fields": proto_fields(m)})
+        }
+    }
+}
+
+/// Every field of `m` (a oneof by its set member), tagged; an absent field
+/// with presence (a proto3 `optional` or message field) is null.
+fn proto_fields(
+    m: &prost_reflect::DynamicMessage,
+) -> serde_json::Map<String, Value> {
+    use prost_reflect::ReflectMessage;
+    let mut out = serde_json::Map::new();
+    for f in m.descriptor().fields() {
+        let set = m.has_field(&f);
+        // A proto3 `optional` field's oneof is synthetic: the field is
+        // read as itself.
+        if let Some(o) = f.containing_oneof().filter(|o| !o.is_synthetic()) {
+            if set {
+                out.insert(o.name().to_string(), json!({"member": f.name(), "value": tag_proto(&m.get_field(&f))}));
+            }
+            continue;
+        }
+        let v = if !set && f.supports_presence() {
+            json!({"type": "null", "value": null})
+        } else {
+            tag_proto(&m.get_field(&f))
+        };
+        out.insert(f.name().to_string(), v);
+    }
+    out
+}
+
+async fn decode_proto(i: &Infra, bytes: &[u8]) -> Value {
+    use prost_reflect::ReflectMessage;
+    assert_eq!(bytes[0], 0, "magic byte");
+    let id = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+    assert_eq!(bytes[5], 0, "message indexes [0]");
+    let body: Value =
+        reqwest::get(format!("{}/schemas/ids/{id}", sr_url(i).await))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(body["schemaType"], "PROTOBUF", "{body}");
+    let text = body["schema"].as_str().unwrap().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s.proto"), &text).unwrap();
+    let fds = protox::compile(["s.proto"], [dir.path()])
+        .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+    let pool =
+        prost_reflect::DescriptorPool::from_file_descriptor_set(fds).unwrap();
+    let file = pool.get_file_by_name("s.proto").unwrap();
+    let desc = file.messages().next().unwrap();
+    let m = prost_reflect::DynamicMessage::decode(desc, &bytes[6..]).unwrap();
+    let op = m
+        .get_field_by_name("op")
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let mut images = Vec::new();
+    for k in ["before", "after"] {
+        let Some(f) = m.descriptor().get_field_by_name(k) else {
+            continue;
+        };
+        if m.has_field(&f)
+            && let Some(row) = m.get_field(&f).as_message()
+        {
+            images.push((k.to_string(), Value::Object(proto_fields(row))));
+        }
+    }
+    json!({"op": op, "images": images, "schema_id": id, "schema": {"package": file.package_name(), "text": text}})
+}
+
 async fn kafka_records(i: &Infra, topic: &str, sink: Sink) -> Vec<Value> {
     let c: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", brokers())
@@ -1698,6 +1819,7 @@ async fn kafka_records(i: &Infra, topic: &str, sink: Sink) -> Vec<Value> {
                             serde_json::from_slice(payload).unwrap();
                         json!({"op": env["op"], "images": images_json(&env), "raw": env})
                     }
+                    Sink::Protobuf => decode_proto(i, payload).await,
                     _ => decode_avro(i, payload).await,
                 };
                 out.push(rec);
@@ -3030,7 +3152,7 @@ spec:
     // Snapshot rows (id 1) first, then CDC rows (id 2).
     let records_of = async |sink: Sink, schema: &str| -> Vec<Value> {
         match sink {
-            Sink::Json | Sink::Avro => {
+            Sink::Json | Sink::Avro | Sink::Protobuf => {
                 kafka_records(i, &topic_of(sink, schema), sink).await
             }
             _ => parquet_records(i, &prefix_of(sink))
@@ -3119,6 +3241,21 @@ spec:
                         if !ns.ends_with(&want) {
                             failures.push(format!(
                                 "{ctx}: Avro namespace {ns} does not end with {want}"
+                            ));
+                        }
+                    }
+                    Sink::Protobuf => {
+                        // The Avro namespace is the Protobuf package.
+                        let (path, table) =
+                            deltaforge_core::relation::avro_path(
+                                "postgres", schema, "t",
+                            );
+                        let want = format!(".{path}.{table}");
+                        let package =
+                            r["schema"]["package"].as_str().unwrap_or("");
+                        if !package.ends_with(&want) {
+                            failures.push(format!(
+                                "{ctx}: Protobuf package {package} does not end with {want}"
                             ));
                         }
                     }

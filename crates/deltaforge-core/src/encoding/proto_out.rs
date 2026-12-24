@@ -42,7 +42,8 @@ pub(super) struct ProtoOut<'w> {
     stack: Vec<Frame<'w>>,
     /// The target of the next value.
     pending: Option<(u32, &'w Wire)>,
-    errors: Vec<String>,
+    /// What did not fit (`a date`), first first.
+    errors: Vec<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -68,21 +69,17 @@ impl<'w> ProtoOut<'w> {
         }
     }
 
-    /// The bytes, or the first mismatch recorded.
-    pub(super) fn finish(self) -> Result<Vec<u8>, String> {
+    /// The bytes, or what first did not fit the generated schema.
+    pub(super) fn finish(self) -> Result<Vec<u8>, &'static str> {
         match self.errors.into_iter().next() {
             Some(e) => Err(e),
-            None if !self.stack.is_empty() => {
-                Err("an unterminated message".into())
-            }
+            None if !self.stack.is_empty() => Err("an unterminated message"),
             None => Ok(self.buf),
         }
     }
 
-    fn fail(&mut self, what: &str) {
-        self.errors.push(format!(
-            "protobuf: {what} does not fit the generated schema"
-        ));
+    fn fail(&mut self, what: &'static str) {
+        self.errors.push(what);
     }
 
     fn varint(&mut self, mut v: u64) {
@@ -165,7 +162,7 @@ impl<'w> ProtoOut<'w> {
     /// is recorded as a mismatch.
     fn scalar(
         &mut self,
-        what: &str,
+        what: &'static str,
         write: impl FnOnce(&mut Self, u32, Scalar) -> bool,
     ) {
         match self.target() {
@@ -201,10 +198,18 @@ fn split(v: i64, per_second: i64, nanos_per_unit: i64) -> (i64, i32) {
     (s, n as i32)
 }
 
+/// A day count since the epoch as native JSON writes a date (any year: one
+/// outside 0..=9999 with a sign and at least five digits).
 fn date_text(days: i32) -> Option<String> {
-    let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?;
-    let d = epoch.checked_add_signed(chrono::Duration::days(days as i64))?;
-    Some(d.format("%Y-%m-%d").to_string())
+    Some(crate::canonical::render::civil_date_text(&civil(
+        days as i64,
+    )?))
+}
+
+fn civil(days: i64) -> Option<crate::canonical::CivilDate> {
+    let (y, m, d) = crate::canonical::civil_from_days(days);
+    crate::canonical::CivilDate::new(i32::try_from(y).ok()?, m as u8, d as u8)
+        .ok()
 }
 
 fn time_text(micros: i64) -> Option<String> {
@@ -214,9 +219,16 @@ fn time_text(micros: i64) -> Option<String> {
     Some(t.format("%H:%M:%S%.6f").to_string())
 }
 
+/// A naive date-time in microseconds as native JSON writes one, with six
+/// fractional digits.
 fn local_text(micros: i64) -> Option<String> {
-    let t = chrono::DateTime::from_timestamp_micros(micros)?.naive_utc();
-    Some(t.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
+    use crate::canonical::{DateTimeValue, MICROS_PER_DAY, Precision};
+    let value = DateTimeValue::Civil {
+        date: civil(micros.div_euclid(MICROS_PER_DAY))?,
+        micros_of_day: micros.rem_euclid(MICROS_PER_DAY),
+        precision: Precision::Fixed(6),
+    };
+    Some(crate::canonical::render::datetime_text(&value))
 }
 
 impl<'w> Out for ProtoOut<'w> {
@@ -512,5 +524,32 @@ impl<'w> Out for ProtoOut<'w> {
             }
             _ => self.fail("the end of a map"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dates and naive date-times over PostgreSQL's whole range, as native
+    /// JSON writes them (a year outside 0..=9999 with a sign and at least
+    /// five digits).
+    #[test]
+    fn dates_and_local_times_cover_the_whole_range() {
+        assert_eq!(date_text(0).as_deref(), Some("1970-01-01"));
+        assert_eq!(date_text(2_145_042_905).as_deref(), Some("+5874897-12-31"));
+        assert_eq!(date_text(-2_440_588).as_deref(), Some("-04713-11-24"));
+        assert_eq!(
+            local_text(i64::MAX).as_deref(),
+            Some("+294247-01-10T04:00:54.775807")
+        );
+        assert_eq!(
+            local_text(-210_866_803_200_000_000).as_deref(),
+            Some("-04713-11-24T00:00:00.000000")
+        );
+        assert_eq!(
+            local_text(1).as_deref(),
+            Some("1970-01-01T00:00:00.000001")
+        );
     }
 }

@@ -1877,6 +1877,17 @@ fn encode_with(
 }
 
 /// [`encode_with`] with writer `slot` (any free writer when `None`).
+/// A value that does not fit its generated Protobuf field (`what`: `a
+/// date`): a conversion failure, as an Avro value that does not fit.
+fn proto_mismatch(what: &'static str) -> EncodingError {
+    EncodingError::Conversion(super::ConversionFailure {
+        column: String::new(),
+        source_type: what.to_string(),
+        target_type: "Protobuf".to_string(),
+        reason: "the value does not fit the generated Protobuf field",
+    })
+}
+
 fn encode_in(
     prepared: &Prepared,
     json_value: &serde_json::Value,
@@ -1902,7 +1913,7 @@ fn encode_in(
         return out
             .finish()
             .map(Bytes::from)
-            .map_err(|e| mismatch(EncodingError::Avro(e)));
+            .map_err(|what| mismatch(proto_mismatch(what)));
     }
     let Some(writers) = &prepared.writers else {
         // Written directly: the wire-format header, then the datum.
@@ -4959,6 +4970,16 @@ mod protobuf {
         let mut out = ProtoOut::with_prefix(&[], &generated.wire);
         // Text that is not a decimal u64 for a uint64 field.
         convert(&json!({"u": "abc"}), &plan, &Cx::root(&[]), &mut out).unwrap();
-        assert!(out.finish().is_err());
+        let what = out.finish().unwrap_err();
+        assert_eq!(what, "a string");
+        // A conversion failure (`sink_conversion_failed`), never an
+        // unclassified one.
+        assert!(matches!(
+            proto_mismatch(what),
+            EncodingError::Conversion(super::super::ConversionFailure {
+                target_type,
+                ..
+            }) if target_type == "Protobuf"
+        ));
     }
 }

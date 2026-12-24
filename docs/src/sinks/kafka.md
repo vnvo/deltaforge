@@ -63,7 +63,7 @@ sinks:
 | `required` | bool | `true` | Gates checkpoints |
 | `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (see below) |
 | `progress_topic` | string | `deltaforge.progress` | Compacted topic holding each exactly-once sink's committed position |
-| `encode_workers` | int | `1` | Threads that encode an Avro batch, 1 to 64 (see [Avro encoding threads](#avro-encoding-threads)) |
+| `encode_workers` | int | `1` | Threads that encode an Avro or Protobuf batch, 1 to 64 (see [Avro encoding threads](#avro-encoding-threads)) |
 | `client_conf` | map | `{}` | librdkafka settings. The default is TLS with verification (see [TLS and authentication](#tls-and-authentication)) |
 
 </td>
@@ -181,7 +181,7 @@ Transactions add ~1-3ms overhead per batch for the two-phase commit. With proper
 
 ## Avro encoding threads
 
-An Avro sink encodes each batch in full before it enqueues any record, so a
+An Avro sink (and a Protobuf sink) encodes each batch in full before it enqueues any record, so a
 batch whose schema cannot be resolved publishes nothing. With
 `encode_workers: N` (N > 1) the batch is split into N contiguous slices,
 encoded on N threads, and enqueued in its original order: the records, their
@@ -213,7 +213,7 @@ request stay the same (about 970-980 narrow, 660 wide).
 
 | Encoding | Default `linger.ms` | Why |
 |---|---|---|
-| Avro | 1 | A batch is encoded in full before any record is enqueued, so linger gathers nothing more: records per request are unchanged at 1 ms (about 980 per request for narrow rows at 1, 2, 3 and 5 ms), and a longer linger only delays the batch's last request, which the batch's acknowledgement waits for. |
+| Avro, Protobuf | 1 | A batch is encoded in full before any record is enqueued, so linger gathers nothing more: records per request are unchanged at 1 ms (about 980 per request for narrow rows at 1, 2, 3 and 5 ms), and a longer linger only delays the batch's last request, which the batch's acknowledgement waits for. |
 | JSON | 5 | Records are enqueued as they are encoded; linger gathers them into full requests (about 975 records per request at 5 ms, 310 at 1 ms). |
 
 `client_conf` overrides both.
