@@ -50,7 +50,7 @@ sinks:
 | `url` | string | — | Target URL (supports `${path}` templates) |
 | `method` | string | `POST` | HTTP method (`POST` or `PUT`) |
 | `headers` | map | `{}` | Static headers (values support `${ENV_VAR}` expansion) |
-| `batch_mode` | bool | `false` | Send JSON array instead of per-event requests |
+| `batch_mode` | bool | `false` | Send JSON array instead of per-event requests (needs `encoding: json`) |
 | `required` | bool | `true` | Gates checkpoints |
 | `send_timeout_secs` | int | `10` | Per-request timeout |
 | `batch_timeout_secs` | int | `30` | Batch timeout |
@@ -114,7 +114,7 @@ batch_mode: true
 # Body: [{"id": "...", "op": "c", ...}, {"id": "...", "op": "u", ...}]
 ```
 
-Batch mode reduces HTTP overhead but means the consumer must handle arrays.
+Batch mode reduces HTTP overhead but means the consumer must handle arrays. Each event's JSON is put into the array as it is. Batch mode needs `encoding: json`: with `avro` or `protobuf` the sink does not start.
 
 ## Retry behavior
 
@@ -177,6 +177,6 @@ http.HandleFunc("/webhook", func(w http.ResponseWriter, r *http.Request) {
 ## Notes
 
 - Connection pooling is automatic — `reqwest` reuses TCP connections to the same host
-- The `Content-Type` header is set to `application/json` by default
+- The `Content-Type` header follows the encoding: `application/json`, `application/avro` or `application/x-protobuf`. A `Content-Type` in `headers` replaces it.
 - At-least-once delivery: on crash, events may be re-sent. Consumers should be idempotent.
 - For per-event dedup, use the `id` field in the event payload (UUID v7, stable across replays)

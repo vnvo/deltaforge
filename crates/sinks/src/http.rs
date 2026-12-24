@@ -12,11 +12,11 @@ use async_trait::async_trait;
 use common::retry::{RetryOutcome, RetryPolicy, retry_async};
 use common::routing::CompiledTemplate;
 use deltaforge_config::HttpSinkCfg;
+use deltaforge_core::encoding::EncodingType;
 use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
 use deltaforge_core::envelope::Envelope;
 use deltaforge_core::{BatchResult, Event, Sink, SinkError, SinkResult};
 use metrics::counter;
-use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, instrument, warn};
 
@@ -40,7 +40,7 @@ pub struct HttpSink {
     /// Native-JSON rendering settings (`json_wide_integers`).
     json_opts: deltaforge_core::NativeOpts,
     avro_encoder: Option<AvroEncoder>,
-    /// Protobuf: a column the source did not send would read as null.
+    /// Avro or Protobuf: a column the source did not send has no value.
     complete_rows: bool,
     required: bool,
     send_timeout: Duration,
@@ -104,11 +104,25 @@ impl HttpSink {
             anyhow::anyhow!("invalid HTTP method '{}': {e}", cfg.method)
         })?;
 
-        // Build static headers with env var expansion.
+        let envelope_type = cfg.envelope.to_envelope_type();
+        let encoding_type = cfg.encoding.to_encoding_type();
+        if cfg.batch_mode && encoding_type != EncodingType::Json {
+            anyhow::bail!(
+                "HTTP sink '{}': batch_mode sends one JSON array and needs \
+                 `encoding: json` ({} records are not JSON)",
+                cfg.id,
+                encoding_type.name()
+            );
+        }
+
+        // Build static headers with env var expansion: the encoding's
+        // content type unless the headers set one.
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
+            reqwest::header::HeaderValue::from_static(
+                encoding_type.content_type(),
+            ),
         );
         for (key, value) in &cfg.headers {
             // Expand ${ENV_VAR} in header values.
@@ -138,9 +152,6 @@ impl HttpSink {
                 })?;
             headers.insert(header_name, header_value);
         }
-
-        let envelope_type = cfg.envelope.to_envelope_type();
-        let encoding_type = cfg.encoding.to_encoding_type();
 
         let avro_encoder = if let Some((registry, format)) =
             cfg.encoding.registry()
@@ -210,8 +221,7 @@ impl HttpSink {
                 wide_integers: cfg.json_wide_integers,
             },
             avro_encoder,
-            complete_rows: encoding_type
-                == deltaforge_core::encoding::EncodingType::Protobuf,
+            complete_rows: encoding_type != EncodingType::Json,
             required: cfg.required.unwrap_or(true),
             send_timeout,
             batch_timeout,
@@ -355,9 +365,26 @@ impl HttpSink {
     }
 }
 
+/// The batch-mode body: the events' JSON payloads as one JSON array, each
+/// payload's bytes as they are (never parsed and written again, which would
+/// change numbers beyond 64 bits and drop a payload that does not parse).
+fn json_array<'p>(payloads: impl Iterator<Item = &'p [u8]>) -> Vec<u8> {
+    let mut body = Vec::with_capacity(256);
+    body.push(b'[');
+    for (i, payload) in payloads.enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(payload);
+    }
+    body.push(b']');
+    body
+}
+
 #[async_trait]
 impl Sink for HttpSink {
-    /// Protobuf carries no value for a column the source did not send.
+    /// Avro and Protobuf carry no value for a column the source did not
+    /// send.
     fn requires_complete_rows(&self) -> bool {
         self.complete_rows
     }
@@ -492,15 +519,8 @@ impl Sink for HttpSink {
         if self.batch_mode {
             // Batch mode: combine all payloads into a JSON array.
             let url = &serialized[0].0;
-            let array_body = {
-                let items: Vec<Value> = serialized
-                    .iter()
-                    .filter_map(|(_, payload)| {
-                        serde_json::from_slice(payload).ok()
-                    })
-                    .collect();
-                serde_json::to_vec(&items).unwrap_or_default()
-            };
+            let array_body =
+                json_array(serialized.iter().map(|(_, p)| p.as_slice()));
 
             let policy = RetryPolicy::new(
                 Duration::from_millis(200),
@@ -713,5 +733,87 @@ mod tests {
             .await
             .unwrap();
         crate::test_registry::assert_protobuf(&seen, &bytes);
+    }
+
+    fn sink_of(cfg: serde_json::Value) -> anyhow::Result<HttpSink> {
+        let cfg: HttpSinkCfg = serde_json::from_value(cfg).unwrap();
+        HttpSink::new(
+            &cfg,
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+    }
+
+    /// The `Content-Type` follows the encoding; a configured one wins.
+    /// Avro, as Protobuf, needs complete rows.
+    #[test]
+    fn the_content_type_follows_the_encoding() {
+        use deltaforge_core::Sink as _;
+        let content_type = |encoding: serde_json::Value, headers| {
+            let sink = sink_of(serde_json::json!({
+                "id": "h", "url": "http://127.0.0.1:1/orders",
+                "encoding": encoding, "headers": headers
+            }))
+            .unwrap();
+            let ct = sink.headers[reqwest::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_string();
+            (ct, sink.requires_complete_rows())
+        };
+        let registry = |kind: &str| serde_json::json!({"type": kind, "schema_registry_url": "http://127.0.0.1:1"});
+        let none = serde_json::json!({});
+        assert_eq!(
+            content_type(serde_json::json!({"type": "json"}), none.clone()),
+            ("application/json".into(), false)
+        );
+        assert_eq!(
+            content_type(registry("avro"), none.clone()),
+            ("application/avro".into(), true)
+        );
+        assert_eq!(
+            content_type(registry("protobuf"), none),
+            ("application/x-protobuf".into(), true)
+        );
+        assert_eq!(
+            content_type(
+                registry("avro"),
+                serde_json::json!({"content-type": "application/vnd.x+avro"})
+            ),
+            ("application/vnd.x+avro".into(), true)
+        );
+    }
+
+    /// Batch mode sends one JSON array: a binary encoding is refused at
+    /// start (its records are not JSON).
+    #[test]
+    fn batch_mode_needs_the_json_encoding() {
+        for kind in ["avro", "protobuf"] {
+            let err = sink_of(serde_json::json!({
+                "id": "h", "url": "http://127.0.0.1:1/orders",
+                "batch_mode": true,
+                "encoding": {"type": kind, "schema_registry_url": "http://127.0.0.1:1"}
+            }))
+            .err()
+            .unwrap_or_else(|| panic!("{kind} with batch_mode built"));
+            assert!(err.to_string().contains("batch_mode"), "{err}");
+        }
+    }
+
+    /// The batch body holds every payload's bytes as they are: a number
+    /// beyond 64 bits and a number's form are kept exactly.
+    #[test]
+    fn the_batch_body_keeps_every_payload_exactly() {
+        let payloads: [&[u8]; 2] = [
+            br#"{"d":123456789012345678901234567890,"f":1.50}"#,
+            br#"{"x":"y"}"#,
+        ];
+        assert_eq!(
+            json_array(payloads.iter().copied()),
+            br#"[{"d":123456789012345678901234567890,"f":1.50},{"x":"y"}]"#
+        );
+        assert_eq!(json_array(std::iter::empty()), b"[]");
     }
 }
