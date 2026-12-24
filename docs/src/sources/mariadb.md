@@ -1,11 +1,5 @@
 # MariaDB source
 
-> **Not yet supported.** The `mariadb` source type is available, but it is
-> not part of the supported envelope until it has feature parity with the
-> MySQL source (see [Not available yet](#not-available-yet) and
-> [Deployment support](../deployment-support.md)). Validate it in a
-> disposable environment only.
-
 The `mariadb` source captures row changes from the MariaDB binlog with
 MariaDB GTIDs. It is a separate source type: the `mysql` source refuses a
 MariaDB server, and the `mariadb` source refuses a MySQL server.
@@ -70,6 +64,18 @@ GRANT SELECT ON your_database.* TO 'deltaforge'@'%';
 These grants are enough for both snapshot strategies and the stream (a live
 test runs with only these grants). No lock is taken on the server and no
 `RELOAD` is needed.
+
+### Connections
+
+While it streams, each MariaDB source holds three connections to the
+server: one SQL connection for catalog reads and two binlog dumps. One dump
+is the binlog stream. The other is the DDL reader, which reads the same
+binlog for schema changes. The MySQL source holds one binlog dump. The two
+dumps use two replica server ids, derived from the source id: the stream
+uses the first and the DDL reader the next one. Include both dumps in
+`max_connections` and in replication monitoring (`SHOW PROCESSLIST` shows
+both as `Binlog Dump`). A snapshot or a table job opens more connections
+for its reads while it runs.
 
 ## Configuration
 
