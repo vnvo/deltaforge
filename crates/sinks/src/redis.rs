@@ -159,16 +159,24 @@ impl RedisSink {
         let encoding_type = cfg.encoding.to_encoding_type();
 
         // Build Avro encoder if configured
-        let avro_encoder = if let EncodingCfg::Avro {
-            ref schema_registry_url,
-            ref subject_strategy,
-            ref username,
-            ref password,
-            schema_cache_bytes,
-            ref schema_registry_tls,
-            ..
-        } = cfg.encoding
+        if matches!(cfg.encoding, EncodingCfg::Protobuf(_)) {
+            anyhow::bail!(
+                "Redis sink '{}': protobuf encoding is not available on \
+                 this sink yet (it is on the Kafka sink)",
+                cfg.id
+            );
+        }
+        let avro_encoder = if let EncodingCfg::Avro(ref registry) = cfg.encoding
         {
+            let deltaforge_config::RegistryEncodingCfg {
+                schema_registry_url,
+                subject_strategy,
+                username,
+                password,
+                schema_cache_bytes,
+                schema_registry_tls,
+                ..
+            } = registry;
             use deltaforge_config::SubjectStrategy as CfgStrategy;
             use deltaforge_core::encoding::avro::SubjectStrategy as CoreStrategy;
 

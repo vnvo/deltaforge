@@ -58,6 +58,10 @@ chrono.workspace = true
 uuid.workspace = true
 testcontainers = "0.25"
 tempfile = "3"
+# The Protobuf encoding's live tests compile the registered schemas and
+# decode the records against them.
+protox = "0.10"
+prost-reflect = "0.16"
 rcgen = "0.13"
 serde_yaml = "0.9"
 metrics-util = "0.19"

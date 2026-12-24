@@ -258,8 +258,10 @@ fn security_defaults(
 /// The producer's `linger.ms` unless `client_conf` sets it.
 fn default_linger_ms(encoding: &EncodingCfg) -> &'static str {
     match encoding {
-        EncodingCfg::Avro { .. } => DEFAULT_AVRO_LINGER_MS,
-        _ => DEFAULT_LINGER_MS,
+        EncodingCfg::Avro(_) | EncodingCfg::Protobuf(_) => {
+            DEFAULT_AVRO_LINGER_MS
+        }
+        EncodingCfg::Json => DEFAULT_LINGER_MS,
     }
 }
 const DEFAULT_BATCH_SIZE: &str = "1048576"; // 1 MB — rdkafka default (16 KB) is too small for high throughput
@@ -511,16 +513,18 @@ impl KafkaSink {
         let encoding_type = cfg.encoding.to_encoding_type();
 
         // Build Avro encoder if configured
-        let avro_encoder = if let EncodingCfg::Avro {
-            ref schema_registry_url,
-            ref subject_strategy,
-            ref username,
-            ref password,
-            schema_cache_bytes,
-            ref schema_registry_tls,
-            ..
-        } = cfg.encoding
+        let avro_encoder = if let Some((registry, format)) =
+            cfg.encoding.registry()
         {
+            let deltaforge_config::RegistryEncodingCfg {
+                schema_registry_url,
+                subject_strategy,
+                username,
+                password,
+                schema_cache_bytes,
+                schema_registry_tls,
+                ..
+            } = registry;
             use deltaforge_config::SubjectStrategy as CfgStrategy;
             use deltaforge_core::encoding::avro::SubjectStrategy as CoreStrategy;
 
@@ -540,6 +544,14 @@ impl KafkaSink {
                     schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
+                .with_format(match format {
+                    deltaforge_config::RegistryFormat::Avro => {
+                        deltaforge_core::encoding::avro::Format::Avro
+                    }
+                    deltaforge_config::RegistryFormat::Protobuf => {
+                        deltaforge_core::encoding::avro::Format::Protobuf
+                    }
+                })
                 .with_schema_cache(
                     Some(schema_cache_bytes.unwrap_or_else(
                         deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
@@ -1143,7 +1155,7 @@ impl KafkaSink {
 impl Sink for KafkaSink {
     /// Avro carries no value for a column the source did not send.
     fn requires_complete_rows(&self) -> bool {
-        self.encoding == EncodingType::Avro
+        matches!(self.encoding, EncodingType::Avro | EncodingType::Protobuf)
     }
 
     /// Nothing is buffered after an acknowledged batch: every record of an acknowledged batch had its delivery report (`acks=all`) before `send_batch` returned (and its transaction committed, in transactional mode), and a
@@ -2577,6 +2589,66 @@ mod tests {
                         assert_eq!(i, 157);
                         assert_eq!(got.to_string(), want.to_string());
                     }
+                    (got, want) => panic!(
+                        "record {i}: {:?} vs {:?}",
+                        got.map(|_| ()),
+                        want.map(|_| ())
+                    ),
+                }
+            }
+        }
+
+        /// A `protobuf` sink: the Confluent Protobuf wire format (magic,
+        /// schema id, message indexes `[0]`), the same bytes from several
+        /// threads as from the delivery task, a value its column type cannot
+        /// hold failing at its index, and complete rows required.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_protobuf_sink_writes_the_protobuf_wire_format() {
+            let url = registry().await;
+            let proto = |workers: Option<usize>| {
+                let cfg: KafkaSinkCfg = serde_json::from_value(json!({
+                    "id": "k",
+                    "brokers": "127.0.0.1:1",
+                    "topic": "orders",
+                    "encoding": {"type": "protobuf", "schema_registry_url": url},
+                    "encode_workers": workers,
+                }))
+                .unwrap();
+                KafkaSink::new(
+                    &cfg,
+                    CancellationToken::new(),
+                    "p",
+                    Some(Arc::new(Orders::new())),
+                    &crate::ResolvedSinkCreds::default(),
+                )
+                .unwrap()
+            };
+            let (one, four) = (proto(None), proto(Some(4)));
+            assert!(one.requires_complete_rows());
+            let events = batch(41, 17);
+            let first = one.encode_event(&events[0], "orders").await.unwrap();
+            assert_eq!(first[0], 0, "magic byte");
+            assert_eq!(&first[1..5], 1u32.to_be_bytes(), "the schema id");
+            assert_eq!(first[5], 0, "message indexes [0]");
+            // The Avro sink of the same table writes other bytes.
+            let avro = sink(&url, None)
+                .unwrap()
+                .encode_event(&events[0], "orders")
+                .await
+                .unwrap();
+            assert_ne!(avro[5..], first[5..]);
+            four.encode_event(&events[0], "orders").await.unwrap();
+            for (i, (e, got)) in events
+                .iter()
+                .zip(four.prepare_parallel(&events))
+                .enumerate()
+            {
+                let got = got.expect("a registered schema is prepared ahead");
+                match (got, one.encode_event(e, "orders").await) {
+                    (Ok((payload, ..)), Ok(bytes)) => {
+                        assert_eq!(payload, bytes, "record {i}")
+                    }
+                    (Err(_), Err(_)) => assert_eq!(i, 17),
                     (got, want) => panic!(
                         "record {i}: {:?} vs {:?}",
                         got.map(|_| ()),

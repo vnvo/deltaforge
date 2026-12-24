@@ -340,7 +340,7 @@ fn build_avro_provider(
     spec: &PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
 ) -> Option<Arc<dyn SourceSchemaProvider>> {
-    use deltaforge_config::{EncodingCfg, SinkCfg};
+    use deltaforge_config::SinkCfg;
 
     use deltaforge_core::encoding::avro_types::{
         EnumMode, NaiveTimestampMode, UnsignedBigintMode,
@@ -360,21 +360,14 @@ fn build_avro_provider(
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
             SinkCfg::ClickHouse(_) => return None,
         };
-        match encoding {
-            EncodingCfg::Avro {
-                unsigned_bigint_mode,
-                enum_mode,
-                naive_timestamp_mode,
-                schema_cache_bytes,
-                ..
-            } => Some((
-                unsigned_bigint_mode.clone(),
-                enum_mode.clone(),
-                naive_timestamp_mode.clone(),
-                *schema_cache_bytes,
-            )),
-            _ => None,
-        }
+        encoding.registry().map(|(c, _)| {
+            (
+                c.unsigned_bigint_mode.clone(),
+                c.enum_mode.clone(),
+                c.naive_timestamp_mode.clone(),
+                c.schema_cache_bytes,
+            )
+        })
     });
 
     let (ubm, em, ntm, cache_bytes) = avro_cfg?;

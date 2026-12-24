@@ -35,6 +35,10 @@ arrow-schema = "58"
 # map-ordered output (inferred Avro schemas) are the same in every build.
 # `raw_value`: json_out's tests hand serde_json's private marker types to it.
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+# The Protobuf encoding's tests compile the generated schemas and decode
+# every encoded record against them.
+protox = "0.10"
+prost-reflect = "0.16"
 
 [features]
 # Canonical rows built from JSON literals, for test fixtures only.

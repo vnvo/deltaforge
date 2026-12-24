@@ -33,6 +33,8 @@ use super::EncodingError;
 use super::avro_cache::{Budget, Evict, SchemaCache, entry_overhead};
 use super::avro_infer::Inferred;
 use super::avro_plan::{BytesOut, Out, Plan, RecordPlan, ValueOut};
+use super::proto_out::ProtoOut;
+use super::proto_schema::MessageWire;
 use crate::canonical::CanonicalRow;
 use crate::envelope::EnvelopeData;
 
@@ -367,10 +369,24 @@ impl SchemaRegistryClient {
         hash: &str,
         auth: Option<(&str, &str)>,
     ) -> Result<u32, EncodingError> {
+        self.register_typed(subject, schema_json, hash, auth, Format::Avro)
+            .await
+    }
+
+    /// [`Self::register_hashed`] for a schema of `format` (its registry
+    /// schema type).
+    async fn register_typed(
+        &self,
+        subject: &str,
+        schema_json: &str,
+        hash: &str,
+        auth: Option<(&str, &str)>,
+        format: Format,
+    ) -> Result<u32, EncodingError> {
         let url = format!("{}/subjects/{}/versions", self.base_url, subject);
         let body = serde_json::json!({
             "schema": schema_json,
-            "schemaType": "AVRO"
+            "schemaType": format.schema_type()
         });
         let mut req = self
             .client
@@ -421,7 +437,8 @@ impl SchemaRegistryClient {
         debug!(
             subject,
             schema_id = register_resp.id,
-            "registered Avro schema"
+            schema_type = format.schema_type(),
+            "registered schema"
         );
 
         let key = id_key(subject, hash);
@@ -476,6 +493,79 @@ impl SchemaRegistryClient {
         Ok(Some(latest.schema))
     }
 
+    /// Every schema registered under `subject`, newest first (none when the
+    /// subject has none).
+    pub async fn all_schemas(
+        &self,
+        subject: &str,
+        auth: Option<(&str, &str)>,
+    ) -> Result<Vec<String>, EncodingError> {
+        let versions: Option<Vec<u32>> = self
+            .get_json(&format!("/subjects/{subject}/versions"), subject, auth)
+            .await?;
+        let mut versions = versions.unwrap_or_default();
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        let mut out = Vec::with_capacity(versions.len());
+        for v in versions {
+            let schema: Option<LatestResponse> = self
+                .get_json(
+                    &format!("/subjects/{subject}/versions/{v}"),
+                    subject,
+                    auth,
+                )
+                .await?;
+            // A version deleted since the listing is skipped.
+            if let Some(s) = schema {
+                out.push(s.schema);
+            }
+        }
+        Ok(out)
+    }
+
+    /// GET `path` as JSON: `None` on 404.
+    async fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        subject: &str,
+        auth: Option<(&str, &str)>,
+    ) -> Result<Option<T>, EncodingError> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.get(&url);
+        if let Some((u, p)) = auth {
+            req = req.basic_auth(u, Some(p));
+        }
+        let _permit = self.permit().await;
+        let resp = req.send().await.map_err(|e| {
+            if let Some(why) = df_tls::tls_failure(&e) {
+                return EncodingError::SchemaRegistry(format!(
+                    "TLS failure: {why}"
+                ));
+            }
+            EncodingError::SchemaRegistryUnavailable(format!(
+                "schema lookup failed for {subject}: {e}"
+            ))
+        })?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(registry_error(
+                status,
+                subject,
+                format!(
+                    "schema lookup failed for {subject}: HTTP {status}: {body}"
+                ),
+            ));
+        }
+        resp.json().await.map(Some).map_err(|e| {
+            EncodingError::SchemaRegistryUnavailable(format!(
+                "invalid schema registry response: {e}"
+            ))
+        })
+    }
+
     /// The cached ID of exactly the schema with canonical hash `hash`
     /// under `subject`.
     pub fn get_cached(&self, subject: &str, hash: &str) -> Option<u32> {
@@ -516,6 +606,37 @@ fn registry_error(
 // =============================================================================
 // Avro Encoder
 // =============================================================================
+
+/// What a registry encoder writes. Both formats share the schemas (the Avro
+/// envelope schema is the type policy of both), subjects, caches and the
+/// registry client; a Protobuf schema is generated from the Avro one (see
+/// [`super::proto_schema`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Format {
+    #[default]
+    Avro,
+    Protobuf,
+}
+
+impl Format {
+    /// The registry's `schemaType`.
+    pub const fn schema_type(self) -> &'static str {
+        match self {
+            Format::Avro => "AVRO",
+            Format::Protobuf => "PROTOBUF",
+        }
+    }
+}
+
+/// The ID-cache hash of a registered Protobuf schema text (apart from every
+/// Avro canonical hash).
+fn proto_hash(text: &str) -> String {
+    use sha2::Digest;
+    format!(
+        "proto:{}",
+        hex::encode(sha2::Sha256::digest(text.as_bytes()))
+    )
+}
 
 /// What a DDL-derived (Path A) schema is resolved for: the topic (its
 /// subject), the source relation, the exact source schema version the
@@ -570,6 +691,9 @@ struct Prepared {
     plan: Plan,
     /// Boxed: a schema without writers does not carry their slots.
     writers: Option<Box<Writers>>,
+    /// The Protobuf wire of the registered Protobuf schema: values are
+    /// written as Protobuf (and `writers` is `None`).
+    proto: Option<Arc<MessageWire>>,
 }
 
 /// apache-avro writers of a schema. A writer holds its own resolved copy of
@@ -649,7 +773,40 @@ impl Prepared {
         } else {
             None
         };
-        Ok((Arc::new(Prepared { id, plan, writers }), bytes))
+        Ok((
+            Arc::new(Prepared {
+                id,
+                plan,
+                writers,
+                proto: None,
+            }),
+            bytes,
+        ))
+    }
+
+    /// A Protobuf schema prepared: the Avro schema's plan (conversion reads
+    /// it) and the Protobuf wire (`text_len` bytes of schema text estimate
+    /// its size).
+    fn new_proto(
+        id: u32,
+        schema: &AvroSchema,
+        wire: Arc<MessageWire>,
+        text_len: usize,
+    ) -> Result<(Registered, u64), EncodingError> {
+        let plan = Plan::compile(schema)?;
+        let bytes = plan.heap_bytes()
+            + (text_len as u64) * 2
+            + std::mem::size_of::<Prepared>() as u64
+            + 16;
+        Ok((
+            Arc::new(Prepared {
+                id,
+                plan,
+                writers: None,
+                proto: Some(wire),
+            }),
+            bytes,
+        ))
     }
 }
 
@@ -765,6 +922,8 @@ struct InferredState {
 /// schema version uses the subject's inferred schema, widened to hold it.
 pub struct AvroEncoder {
     registry: SchemaRegistryClient,
+    /// What the encoder writes (Avro unless set by [`Self::with_format`]).
+    format: Format,
     strategy: SubjectStrategy,
     auth: Option<(String, String)>,
     /// Optional DDL-derived schema provider (Path A).
@@ -859,6 +1018,7 @@ impl AvroEncoder {
 
         Ok(Self {
             registry,
+            format: Format::Avro,
             strategy,
             auth,
             source_schemas,
@@ -894,6 +1054,17 @@ impl AvroEncoder {
                 .set(l as f64);
         }
         self
+    }
+
+    /// Write `format` (Avro by default).
+    pub fn with_format(mut self, format: Format) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// What the encoder writes.
+    pub fn format(&self) -> Format {
+        self.format
     }
 
     /// The estimated bytes of the prepared schemas and registered IDs held.
@@ -1188,6 +1359,13 @@ impl AvroEncoder {
             }
         }
 
+        if self.format == Format::Protobuf {
+            return Err(EncodingError::Avro(
+                "protobuf encoding needs the event's source schema version \
+                 (events without one are not supported yet)"
+                    .into(),
+            ));
+        }
         // The relation's full identity: Avro names carry its escaped parts,
         // so same-named tables of other databases or schemas never share a
         // name.
@@ -1378,6 +1556,11 @@ impl AvroEncoder {
         let Some(ddl) = event.ddl.as_ref() else {
             return Err(EncodingError::Avro("not a DDL event".into()));
         };
+        if self.format == Format::Protobuf {
+            return Err(EncodingError::Avro(
+                "protobuf encoding of DDL events is not supported yet".into(),
+            ));
+        }
         let connector = event.source.connector.as_str();
         let cached = self.ddl_schemas.read().get(connector).cloned();
         let (schema_json, hash) = match cached {
@@ -1513,6 +1696,13 @@ impl AvroEncoder {
         hash: Option<&str>,
         parsed: Option<Arc<AvroSchema>>,
     ) -> Result<(Registered, u64), EncodingError> {
+        if self.format == Format::Protobuf {
+            let schema = match parsed {
+                Some(s) => s,
+                None => Arc::new(parse_schema(schema_json)?),
+            };
+            return self.prepare_proto(subject, &schema).await;
+        }
         let hash = match hash {
             Some(h) => h.to_string(),
             None => canonical_schema_hash(schema_json)?,
@@ -1551,6 +1741,77 @@ impl AvroEncoder {
             self.schemas.budget().clone(),
             writers,
         )
+    }
+}
+
+impl AvroEncoder {
+    /// The Protobuf schema of `schema` under `subject`, numbered after the
+    /// subject's registered schemas, registered, and prepared.
+    async fn prepare_proto(
+        &self,
+        subject: &str,
+        schema: &AvroSchema,
+    ) -> Result<(Registered, u64), EncodingError> {
+        use super::proto_schema::{generate, parse};
+        let unavailable = |e: EncodingError| {
+            counter!(
+                "deltaforge_avro_encode_failure_total",
+                "reason" => "sr_unavailable"
+            )
+            .increment(1);
+            e
+        };
+        let not_ours = |e: EncodingError| {
+            EncodingError::SchemaRegistry(format!(
+                "subject {subject}: a registered schema is not a Protobuf \
+                 schema DeltaForge wrote, so its field numbers cannot be \
+                 kept: {e}"
+            ))
+        };
+        let mut prior = Vec::new();
+        if let Some(text) = self
+            .registry
+            .latest_schema(subject, self.auth())
+            .await
+            .map_err(unavailable)?
+        {
+            prior.push(parse(&text).map_err(not_ours)?);
+        }
+        let mut generated = generate(schema, &prior)?;
+        if generated.needs_history {
+            let all = self
+                .registry
+                .all_schemas(subject, self.auth())
+                .await
+                .map_err(unavailable)?;
+            prior = all
+                .iter()
+                .map(|t| parse(t).map_err(not_ours))
+                .collect::<Result<_, _>>()?;
+            generated = generate(schema, &prior)?;
+        }
+        let text = generated.file.render();
+        let hash = proto_hash(&text);
+        let id = match self.registry.get_cached(subject, &hash) {
+            Some(id) => id,
+            None => {
+                let id = self
+                    .registry
+                    .register_typed(
+                        subject,
+                        &text,
+                        &hash,
+                        self.auth(),
+                        Format::Protobuf,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                counter!("deltaforge_avro_schema_registrations_total")
+                    .increment(1);
+                id
+            }
+        };
+        Prepared::new_proto(id, schema, generated.wire, text.len())
     }
 }
 
@@ -1633,6 +1894,18 @@ fn encode_in(
         e
     };
     let cx = Cx::root(rows);
+    if let Some(wire) = &prepared.proto {
+        // The wire-format header: magic, schema ID, and the message indexes
+        // `[0]` (the envelope is the file's first message) as one zero byte.
+        let mut header = [0u8; 6];
+        header[1..5].copy_from_slice(&prepared.id.to_be_bytes());
+        let mut out = ProtoOut::with_prefix(&header, wire);
+        convert(json_value, &prepared.plan, &cx, &mut out).map_err(mismatch)?;
+        return out
+            .finish()
+            .map(Bytes::from)
+            .map_err(|e| mismatch(EncodingError::Avro(e)));
+    }
     let Some(writers) = &prepared.writers else {
         // Written directly: the wire-format header, then the datum.
         let mut header = [0u8; 5];
@@ -4247,5 +4520,227 @@ mod tests {
             "base64 record should encode: {:?}",
             encoded.err()
         );
+    }
+}
+
+/// Values converted from JSON to an Avro schema and written as Protobuf by
+/// `ProtoOut`, decoded by prost-reflect against the generated schema
+/// (compiled by protox): every type mapping, presence and nesting.
+#[cfg(test)]
+mod protobuf {
+    use super::*;
+    use crate::encoding::proto_schema::generate;
+    use prost_reflect::{
+        DescriptorPool, DynamicMessage, ReflectMessage, Value as V,
+    };
+    use serde_json::json;
+
+    /// The decoded message of `value` converted to `schema`.
+    fn round_trip(
+        schema: serde_json::Value,
+        value: serde_json::Value,
+    ) -> DynamicMessage {
+        let schema = AvroSchema::parse(&schema).unwrap();
+        let generated = generate(&schema, &[]).unwrap();
+        let text = generated.file.render();
+        let plan = Plan::compile(&schema).unwrap();
+        let mut out = ProtoOut::with_prefix(&[], &generated.wire);
+        convert(&value, &plan, &Cx::root(&[]), &mut out).unwrap();
+        let bytes = out.finish().unwrap();
+        let dir = tempfile_dir();
+        std::fs::write(dir.join("t.proto"), &text).unwrap();
+        let fds = protox::compile(["t.proto"], [&dir])
+            .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+        let pool = DescriptorPool::from_file_descriptor_set(fds).unwrap();
+        let full = format!(
+            "{}.{}",
+            generated.file.package, generated.file.messages[0].name
+        );
+        let desc = pool.get_message_by_name(&full).unwrap();
+        DynamicMessage::decode(desc, bytes.as_slice()).unwrap()
+    }
+
+    fn tempfile_dir() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicU32 =
+            std::sync::atomic::AtomicU32::new(0);
+        let d = std::env::temp_dir().join(format!(
+            "df-proto-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn get(m: &DynamicMessage, path: &str) -> Option<V> {
+        let mut cur = m.clone();
+        let parts: Vec<&str> = path.split('.').collect();
+        for (i, p) in parts.iter().enumerate() {
+            let f = cur.descriptor().get_field_by_name(p)?;
+            if !cur.has_field(&f) {
+                return None;
+            }
+            let v = cur.get_field(&f).into_owned();
+            if i + 1 == parts.len() {
+                return Some(v);
+            }
+            cur = v.as_message()?.clone();
+        }
+        None
+    }
+
+    fn record(fields: serde_json::Value) -> serde_json::Value {
+        json!({"type": "record", "name": "Envelope", "namespace": "t.ns", "fields": fields})
+    }
+
+    #[test]
+    fn scalars_and_logical_types_decode_exactly() {
+        let m = round_trip(
+            record(json!([
+                {"name": "i", "type": "int"},
+                {"name": "l", "type": "long"},
+                {"name": "d", "type": "double"},
+                {"name": "f", "type": "float"},
+                {"name": "b", "type": "boolean"},
+                {"name": "s", "type": "string"},
+                {"name": "raw", "type": "bytes"},
+                {"name": "u", "type": "string", "deltaforge.source_type": "bigint unsigned"},
+                {"name": "at", "type": {"type": "long", "logicalType": "timestamp-micros"}},
+                {"name": "atms", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+                {"name": "day", "type": {"type": "int", "logicalType": "date"}},
+                {"name": "tod", "type": {"type": "long", "logicalType": "time-micros"}},
+                {"name": "local", "type": {"type": "long", "logicalType": "local-timestamp-micros"}},
+                {"name": "id", "type": {"type": "string", "logicalType": "uuid"}}
+            ])),
+            json!({
+                "i": -5, "l": 1i64 << 40, "d": 2.5, "f": 0.5, "b": true,
+                "s": "héllo", "raw": {"_base64": "AAH/"},
+                "u": "18446744073709551615",
+                "at": "1969-12-31T23:59:58.500000Z",
+                "atms": "2023-11-14T22:13:20.123Z",
+                "day": "2022-01-08", "tod": "01:02:03.000004",
+                "local": "2023-11-14T22:13:20.000001",
+                "id": "67e55044-10b1-426f-9247-bb680e5fe0c8"
+            }),
+        );
+        assert_eq!(get(&m, "i"), Some(V::I64(-5)));
+        assert_eq!(get(&m, "l"), Some(V::I64(1 << 40)));
+        assert_eq!(get(&m, "d"), Some(V::F64(2.5)));
+        assert_eq!(get(&m, "f"), Some(V::F64(0.5)));
+        assert_eq!(get(&m, "b"), Some(V::Bool(true)));
+        assert_eq!(get(&m, "s"), Some(V::String("héllo".into())));
+        assert_eq!(get(&m, "raw"), Some(V::Bytes(vec![0, 1, 255].into())));
+        assert_eq!(get(&m, "u"), Some(V::U64(u64::MAX)));
+        // -1.5 s: seconds -2, nanos 500,000,000 (nanos never negative).
+        assert_eq!(get(&m, "at.seconds"), Some(V::I64(-2)));
+        assert_eq!(get(&m, "at.nanos"), Some(V::I32(500_000_000)));
+        assert_eq!(get(&m, "atms.seconds"), Some(V::I64(1_700_000_000)));
+        assert_eq!(get(&m, "atms.nanos"), Some(V::I32(123_000_000)));
+        assert_eq!(get(&m, "day"), Some(V::String("2022-01-08".into())));
+        assert_eq!(get(&m, "tod"), Some(V::String("01:02:03.000004".into())));
+        assert_eq!(
+            get(&m, "local"),
+            Some(V::String("2023-11-14T22:13:20.000001".into()))
+        );
+        assert_eq!(
+            get(&m, "id"),
+            Some(V::String("67e55044-10b1-426f-9247-bb680e5fe0c8".into()))
+        );
+    }
+
+    #[test]
+    fn null_is_absent_and_a_present_zero_is_kept() {
+        let schema = record(json!([
+            {"name": "n", "type": ["null", "long"]},
+            {"name": "s", "type": ["null", "string"]},
+            {"name": "row", "type": ["null", {"type": "record", "name": "Row", "fields": [
+                {"name": "x", "type": "long"}
+            ]}]}
+        ]));
+        let m = round_trip(
+            schema.clone(),
+            json!({"n": null, "s": null, "row": null}),
+        );
+        assert_eq!(get(&m, "n"), None);
+        assert_eq!(get(&m, "s"), None);
+        assert_eq!(get(&m, "row"), None);
+        let m = round_trip(schema, json!({"n": 0, "s": "", "row": {"x": 7}}));
+        assert_eq!(get(&m, "n"), Some(V::I64(0)), "a present zero");
+        assert_eq!(get(&m, "s"), Some(V::String(String::new())));
+        assert_eq!(get(&m, "row.x"), Some(V::I64(7)));
+    }
+
+    #[test]
+    fn arrays_maps_enums_and_oneofs_decode() {
+        let m = round_trip(
+            record(json!([
+                {"name": "tags", "type": {"type": "array", "items": "string"}},
+                {"name": "maybe", "type": {"type": "array", "items": ["null", "long"]}},
+                {"name": "opt", "type": ["null", {"type": "array", "items": "long"}]},
+                {"name": "attrs", "type": {"type": "map", "values": ["null", "string"]}},
+                {"name": "state", "type": {"type": "enum", "name": "State", "symbols": ["new", "done"]}},
+                {"name": "either", "type": ["null", "long", "string"]},
+                {"name": "big", "type": "string"},
+                {"name": "nested", "type": {"type": "record", "name": "Nested", "fields": [
+                    {"name": "t", "type": "string"},
+                    {"name": "after", "type": "long"}
+                ]}}
+            ])),
+            json!({
+                "tags": ["a", "b"],
+                "maybe": [1, null, 3],
+                "opt": [],
+                "attrs": {"k": "v".repeat(150), "z": null},
+                "state": "done",
+                "either": "text",
+                // A long text: its length needs a two-byte varint.
+                "big": "x".repeat(300),
+                // A nested message and a map entry longer than 127 bytes:
+                // their lengths, written when they end, take two bytes.
+                "nested": {"t": "y".repeat(200), "after": 5}
+            }),
+        );
+        let list = |v: Option<V>| v.unwrap().as_list().unwrap().to_vec();
+        assert_eq!(
+            list(get(&m, "tags")),
+            [V::String("a".into()), V::String("b".into())]
+        );
+        let maybe: Vec<Option<V>> = list(get(&m, "maybe"))
+            .into_iter()
+            .map(|w| get(w.as_message().unwrap(), "value"))
+            .collect();
+        assert_eq!(maybe, [Some(V::I64(1)), None, Some(V::I64(3))]);
+        // An empty array that is present: the wrapper without items.
+        let opt = get(&m, "opt").expect("present");
+        assert!(
+            list(
+                get(opt.as_message().unwrap(), "value")
+                    .or(Some(V::List(vec![])))
+            )
+            .is_empty()
+        );
+        let attrs = get(&m, "attrs").unwrap();
+        let attrs = attrs.as_map().unwrap();
+        assert_eq!(attrs.len(), 2);
+        assert_eq!(get(&m, "state"), Some(V::EnumNumber(1)));
+        assert_eq!(get(&m, "either_string"), Some(V::String("text".into())));
+        assert_eq!(get(&m, "either_long"), None);
+        assert_eq!(get(&m, "big"), Some(V::String("x".repeat(300))));
+        assert_eq!(get(&m, "nested.t"), Some(V::String("y".repeat(200))));
+        assert_eq!(get(&m, "nested.after"), Some(V::I64(5)));
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_kind_fails_before_any_record() {
+        let schema = AvroSchema::parse(&record(json!([
+            {"name": "u", "type": "string", "deltaforge.source_type": "bigint unsigned"}
+        ])))
+        .unwrap();
+        let generated = generate(&schema, &[]).unwrap();
+        let plan = Plan::compile(&schema).unwrap();
+        let mut out = ProtoOut::with_prefix(&[], &generated.wire);
+        // Text that is not a decimal u64 for a uint64 field.
+        convert(&json!({"u": "abc"}), &plan, &Cx::root(&[]), &mut out).unwrap();
+        assert!(out.finish().is_err());
     }
 }

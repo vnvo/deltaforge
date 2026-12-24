@@ -349,16 +349,15 @@ async fn resolve_encoding_sr(
     resolver: &dyn SecretResolver,
     creds: &mut ResolvedSinkCreds,
 ) -> Result<()> {
-    let EncodingCfg::Avro {
-        username,
-        password,
-        username_ref,
-        password_ref,
-        ..
-    } = encoding
-    else {
+    let Some((cfg, _)) = encoding.registry() else {
         return Ok(());
     };
+    let (username, password, username_ref, password_ref) = (
+        &cfg.username,
+        &cfg.password,
+        &cfg.username_ref,
+        &cfg.password_ref,
+    );
     if username.is_some() && username_ref.is_some() {
         bail!(
             "{connector} sink '{id}': schema registry username sets both an \
@@ -522,19 +521,12 @@ mod tests {
         password: Option<&str>,
         password_ref: Option<SecretReference>,
     ) -> EncodingCfg {
-        EncodingCfg::Avro {
+        EncodingCfg::Avro(deltaforge_config::RegistryEncodingCfg {
             schema_registry_url: "http://sr:8081".into(),
-            subject_strategy: Default::default(),
-            username: None,
             password: password.map(String::from),
-            username_ref: None,
             password_ref,
-            unsigned_bigint_mode: None,
-            enum_mode: None,
-            naive_timestamp_mode: None,
-            schema_cache_bytes: None,
-            schema_registry_tls: None,
-        }
+            ..Default::default()
+        })
     }
 
     #[tokio::test]

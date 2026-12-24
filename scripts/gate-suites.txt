@@ -27,6 +27,7 @@ serial-pg  runner/store_gate_pg_cli         -p runner --test store_gate_pg_cli
 serial-pg  sources/lib-pg                   -p sources --lib -- --include-ignored --test-threads=1 pg_queue_
 
 # Timing-sensitive or fixed-port suites
+serial     sinks/protobuf_encoding_tests    -p sinks --test protobuf_encoding_tests
 serial     sources/mysql_rotation_e2e       -p sources --test mysql_rotation_e2e
 serial     sources/mysql_window_memory_e2e  -p sources --test mysql_window_memory_e2e
 serial     sources/postgres_rotation_e2e    -p sources --test postgres_rotation_e2e
