@@ -12,12 +12,21 @@ pub mod health;
 mod jobs;
 pub(crate) mod online;
 pub mod prover;
+pub mod rotation;
 pub(crate) mod schema_cache;
 pub mod schema_loader;
 pub(crate) mod server;
 pub(crate) mod session;
 pub(crate) mod snapshot;
 pub mod source;
+
+/// Connection options for the source's DSN now (after a credential
+/// rotation, the new one).
+pub(crate) fn opts_now(
+    dsn: &crate::credentials::SharedDsn,
+) -> Result<mysql_async::Opts, String> {
+    crate::mysql::connect_opts(dsn.current().expose())
+}
 
 /// A topology id (32 lowercase hex digits, as the lineage records it) as
 /// its 16 bytes; `None` for anything else.

@@ -73,7 +73,8 @@ impl Server {
                 url: format!(
                     "mysql://root:pw@127.0.0.1:{}/?ssl-mode=DISABLED",
                     self.port
-                ),
+                )
+                .into(),
                 server_id: 9002,
             },
             start.clone(),

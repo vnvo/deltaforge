@@ -96,6 +96,7 @@ source:
 | `dsn` | string | `mysql://user:password@host:port/` with the MySQL DSN options. Exactly one of `dsn` or `dsn_secret`. |
 | `dsn_secret` | secret reference | A secret that holds the whole DSN. See [Secrets](../secrets.md). |
 | `credentials` | object | `username` and `password` secret references for a `dsn` without credentials. |
+| `rotation` | object | Controlled credential rotation, as for the [MySQL source](mysql.md): see [Credential rotation](#credential-rotation). |
 | `tables` | list | Table patterns, as for the [MySQL source](mysql.md#table-patterns). |
 | `table_options` | map | Per table (`db.table`): `identity_columns` and `assume_unique`, as for the MySQL source. A keyless table is copied by its identity columns. |
 | `snapshot` | object | The initial load. See [Snapshots](../snapshots.md). |
@@ -112,6 +113,35 @@ at v2.
 **TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
 `VERIFY_IDENTITY` by default). Every connection uses it, the binlog
 connections too.
+
+## Credential rotation
+
+With `rotation` set, the source follows its file-backed (or Vault-backed)
+credentials without a restart, with the same settings as the MySQL source
+(`trigger`, `poll_interval_ms`, `debounce_ms`, `max_secret_bytes`,
+`apply_timeout_ms`; see [Secrets](../secrets.md)). A new credential set is
+applied in two stages:
+
+1. **Check.** Beside the stream, the new credentials connect and the server
+   must pass the checks of a reconnect: a supported MariaDB, the required
+   binlog settings, and every domain of the committed position in its GTID
+   state. A connection failure is tried again; another server or position
+   refuses the candidate.
+2. **Switch,** between two transactions, with every item before it sent:
+   the same check again, then the binlog stream closes and a new one opens
+   at the committed position, which must deliver its first event. If it
+   cannot (for example, a user without the replication grants), the old
+   credentials open the stream again and the candidate is refused.
+
+Once switched, the catalog connection and the DDL reader reopen with the
+new credentials, and every later connection (online copy and table job
+readers, snapshot guards) takes them. A point-in-time copy that is running
+keeps the consistent-snapshot connections it opened at its start: they
+cannot reopen without losing the snapshot. The old credentials can be
+revoked once the switch is done. Nothing is lost or sent twice.
+
+As for the other sources, live credential rotation is outside the supported
+deployment envelope: see [Deployment support](../deployment-support.md).
 
 ## Positions and resume
 
@@ -222,6 +252,7 @@ hold. Positions of another topology are never ordered.
 
 ## Not available yet
 
-- Live credential rotation and dynamic Vault database credentials.
-- The tuning option `on_schema_drift`.
+- Dynamic Vault database credentials (also not available for the MySQL
+  source).
+- The option `on_schema_drift`.
 - Galera clusters and the `ed25519` authentication plugin.

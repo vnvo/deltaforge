@@ -239,7 +239,7 @@ impl MariadbSource {
             page_size: self.snapshot_cfg.discovery_page_size,
             lanes: self.snapshot_cfg.max_parallel_tables,
             reader: online::Reader {
-                opts: self.connect_opts()?,
+                dsn: self.dsn.clone(),
                 source_id: self.id.clone(),
                 pipeline: self.pipeline.clone(),
                 tenant: self.tenant.clone(),
