@@ -143,6 +143,7 @@ impl Fixture {
 
     async fn source(&self, s: &Server, cfg: SnapshotCfg) -> MariadbSource {
         MariadbSource {
+            on_schema_drift: Default::default(),
             id: "maria".into(),
             dsn: self.dsn.clone().unwrap_or_else(|| s.dsn()).into(),
             tables: self.tables.clone(),

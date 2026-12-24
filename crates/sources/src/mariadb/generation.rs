@@ -269,6 +269,7 @@ impl MariadbSource {
         conn: &mut Conn,
         version: u64,
         control: &GenerationControl,
+        drift: &super::drift::Drift,
     ) -> SourceResult<PlanSummary> {
         use crate::snapshot_driver::incidents as drafts;
         let queue = self.queue();
@@ -304,6 +305,7 @@ impl MariadbSource {
                         });
                     }
                 };
+                drift.check(&db, &table, &schema).await?;
                 let fingerprint =
                     schema_registry::SourceSchema::fingerprint(&schema);
                 let json = serde_json::to_value(&schema).map_err(other)?;
@@ -442,6 +444,7 @@ impl MariadbSource {
         lower_case_table_names: u8,
         tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
+        drift: &super::drift::Drift,
     ) -> SourceResult<GenerationRun> {
         use crate::snapshot_permits::{SnapshotPermits, global_cap, validate};
         let queue = &inputs.queue;
@@ -469,7 +472,9 @@ impl MariadbSource {
         // 2. The plan, page by page.
         let opts = self.connect_opts()?;
         let mut conn = Conn::new(opts.clone()).await.map_err(sql)?;
-        let plan = self.plan_generation(&mut conn, version, &control).await?;
+        let plan = self
+            .plan_generation(&mut conn, version, &control, drift)
+            .await?;
         let retention: Option<u64> = conn
             .query_first("SELECT @@binlog_expire_logs_seconds")
             .await
@@ -830,6 +835,7 @@ impl MariadbSource {
         lower_case_table_names: u8,
         tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
+        drift: &super::drift::Drift,
     ) -> SourceResult<OnlinePrep> {
         let queue = &inputs.queue;
         let run = format!("{:032x}", rand::random::<u128>());
@@ -848,7 +854,9 @@ impl MariadbSource {
             start.clone(),
             lower_case_table_names,
         ));
-        let plan = self.plan_generation(&mut conn, version, &control).await?;
+        let plan = self
+            .plan_generation(&mut conn, version, &control, drift)
+            .await?;
         let anchor = MariadbCheckpoint::new(lineage.to_string(), start);
         let (_, control) = queue
             .seal_and_run_as(

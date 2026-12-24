@@ -19,6 +19,7 @@ spec:
       selection_cache_bytes: 33554432
       snapshot: {mode: initial, max_parallel_tables: 2, chunk_size: 1000}
       proofs: {capture_wait_secs: 30, capture_attempts: 3, capture_pause_ms: 200}
+      on_schema_drift: halt
   processors: []
   sinks:
     - type: kafka
@@ -365,6 +366,19 @@ fn mariadb_tuning_options_change_nothing() {
         assert!(diff(&base, &b).is_empty(), "{field}: {:?}", diff(&base, &b));
         assert_eq!(base.digest, b.digest, "{field}");
     }
+}
+
+#[test]
+fn a_mariadb_drift_policy_change_refuses_as_for_mysql() {
+    let base = bind(MARIADB);
+    let changed = bind(&edited(MARIADB, |v| {
+        v["spec"]["source"]["config"]["on_schema_drift"] = "adapt".into();
+    }));
+    let d = diff(&base, &changed);
+    assert!(
+        d.iter().any(|x| x.field == "source.on_schema_drift"),
+        "{d:?}"
+    );
 }
 
 #[test]

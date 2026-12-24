@@ -237,6 +237,7 @@ fn cfg(s: &Server, proj: &Projected) -> MariadbSrcCfg {
             max_secret_bytes: LIMIT,
             apply_timeout_ms: 30_000,
         }),
+        on_schema_drift: Default::default(),
     }
 }
 
@@ -260,6 +261,7 @@ async fn start(s: &Server, proj: &Projected) -> Run {
     assert!(rotation.is_some());
     let backend: ArcStorageBackend = Arc::new(MemoryStorageBackend::new());
     let src = MariadbSource {
+        on_schema_drift: Default::default(),
         id: cfg.id.clone(),
         dsn: dsn.into(),
         tables: cfg.tables.clone(),

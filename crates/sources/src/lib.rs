@@ -463,6 +463,7 @@ pub async fn build_source(
                 .unwrap_or_default(),
             decode_workers: c.decode_workers,
             selection_cache_bytes: c.selection_cache_bytes,
+            on_schema_drift: c.on_schema_drift.clone(),
         })),
     }
 }

@@ -1017,6 +1017,11 @@ pub struct MariadbSrcCfg {
     /// (file-backed or Vault-backed credentials).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation: Option<CredentialRotationCfg>,
+    /// What a table's changed schema after a failover does, as for the
+    /// MySQL source: `adapt` (default) continues with the new schema,
+    /// `halt` stops the source.
+    #[serde(default)]
+    pub on_schema_drift: OnSchemaDrift,
 }
 
 /// Bounds of the MariaDB schema proofs (`docs/src/sources/mariadb.md`,
@@ -1120,6 +1125,7 @@ impl std::fmt::Debug for MariadbSrcCfg {
             .field("selection_cache_bytes", &self.selection_cache_bytes)
             .field("proofs", &self.proofs)
             .field("rotation", &self.rotation)
+            .field("on_schema_drift", &self.on_schema_drift)
             .finish()
     }
 }
@@ -1702,7 +1708,8 @@ spec:
       decode_workers: 2
       selection_cache_bytes: 33554432
       proofs: {capture_wait_secs: 120, capture_attempts: 9, capture_pause_ms: 250}
-      rotation: {trigger: {type: file, trusted_root: /run/secrets/db}}"#,
+      rotation: {trigger: {type: file, trusted_root: /run/secrets/db}}
+      on_schema_drift: halt"#,
         )
         .unwrap();
         let SourceCfg::Mariadb(c) = &s.spec.source else {
@@ -1736,6 +1743,7 @@ spec:
             Some(RotationTriggerCfg::File { trusted_root })
                 if trusted_root == std::path::Path::new("/run/secrets/db")
         ));
+        assert_eq!(c.on_schema_drift, OnSchemaDrift::Halt);
         // Neither Debug nor the sanitized view shows the password.
         assert!(!format!("{c:?}").contains("PLANTED-MDB-PW"));
         let shown = sanitized_spec_value(&s).to_string();
@@ -1746,7 +1754,6 @@ spec:
             "type_mapping: v2",
             // A MySQL proof bound has no meaning for MariaDB.
             "proofs: {max_seek_ms: 10}",
-            "on_schema_drift: halt",
         ] {
             let err = spec(&format!(
                 "      id: m\n      dsn: \"mysql://db/\"\n      tables: []\n      {option}"

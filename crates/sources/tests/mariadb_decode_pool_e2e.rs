@@ -124,6 +124,7 @@ async fn source(
     mode: Mode,
 ) -> MariadbSource {
     MariadbSource {
+        on_schema_drift: Default::default(),
         id: ID.into(),
         dsn: s.dsn().into(),
         tables: TABLES.iter().map(|t| format!("db.{t}")).collect(),

@@ -50,6 +50,8 @@ pub(super) struct JobCtx<'a> {
     /// The stream's position after its last whole transaction.
     pub position: &'a MariadbGtidPosition,
     pub cancel: &'a CancellationToken,
+    /// The failover drift checks of the run.
+    pub drift: &'a Arc<super::drift::Drift>,
 }
 
 /// A started job's copy.
@@ -213,8 +215,13 @@ impl MariadbSource {
         })
         .await
         .map_err(other)?;
-        let items = match self.prepare_job(c.conn, &tables).await {
+        let items = match self.prepare_job(c.conn, &tables, c.drift).await {
             Ok(items) => items,
+            // A schema drift halt fails the job and stops the source.
+            Err(e) if e.draft().is_some() => {
+                let _ = fail_job(jobs, id, format!("{e}")).await;
+                return Err(e);
+            }
             Err(e) => return fail_job(jobs, id, format!("{e}")).await,
         };
         let mut items: Vec<(String, PlanItem)> =
@@ -251,6 +258,7 @@ impl MariadbSource {
                 ddl: c.ddl,
                 limits: self.limits,
                 visible_wait: self.limits.reader_wait,
+                drift: Arc::clone(c.drift),
             },
             permits,
         })
@@ -272,6 +280,7 @@ impl MariadbSource {
         &self,
         conn: &mut Conn,
         tables: &[(String, String)],
+        drift: &super::drift::Drift,
     ) -> SourceResult<Vec<PlanItem>> {
         let scope = self.registry_scope.current()?;
         let mut items = Vec::with_capacity(tables.len());
@@ -285,6 +294,7 @@ impl MariadbSource {
                     });
                 }
             };
+            drift.check(db, table, &schema).await?;
             let fingerprint =
                 schema_registry::SourceSchema::fingerprint(&schema);
             let json = serde_json::to_value(&schema).map_err(other)?;

@@ -111,6 +111,7 @@ impl Fixture {
 
     async fn source(&self, s: &Server) -> MariadbSource {
         MariadbSource {
+            on_schema_drift: Default::default(),
             id: "maria".into(),
             dsn: s.dsn().into(),
             tables: vec!["db.t".into()],

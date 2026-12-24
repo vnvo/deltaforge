@@ -410,7 +410,7 @@ impl Serialize for SanitizedMariadbCfg<'_> {
         S: Serializer,
     {
         let c = self.0;
-        let mut st = serializer.serialize_struct("MariadbSrcCfg", 8)?;
+        let mut st = serializer.serialize_struct("MariadbSrcCfg", 9)?;
         st.serialize_field("id", &c.id)?;
         match redacted(&c.dsn) {
             Some(d) => st.serialize_field("dsn", &d)?,
@@ -428,6 +428,7 @@ impl Serialize for SanitizedMariadbCfg<'_> {
         st.serialize_field("table_options", &c.table_options)?;
         st.serialize_field("snapshot", &c.snapshot)?;
         st.serialize_field("outbox", &c.outbox)?;
+        st.serialize_field("on_schema_drift", &c.on_schema_drift)?;
         st.end()
     }
 }

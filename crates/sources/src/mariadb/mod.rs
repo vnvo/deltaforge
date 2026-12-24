@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod checkpoint;
 pub mod ddl_index;
 pub mod ddl_reader;
+pub(crate) mod drift;
 pub(crate) mod generation;
 pub mod gtid_position;
 pub mod health;

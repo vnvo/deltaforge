@@ -134,6 +134,8 @@ table shop.orders after failover: schema drift since the failover (1 change(s)) 
 Nothing was registered or emitted. ...
 ```
 
+On MariaDB the policy applies at each table's first use on another server (see [Schema drift after a failover](sources/mariadb.md#schema-drift-after-a-failover)).
+
 On PostgreSQL a cross-cluster change stops the source regardless of `on_schema_drift`; the policy applies to schema changes in the stream (and to a change made while the source was down, at each table's first Relation message).
 
 Use `halt` when your failover environments do not guarantee DDL sync to replicas before promotion.
