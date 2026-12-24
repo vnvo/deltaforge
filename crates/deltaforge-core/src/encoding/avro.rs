@@ -1359,13 +1359,6 @@ impl AvroEncoder {
             }
         }
 
-        if self.format == Format::Protobuf {
-            return Err(EncodingError::Avro(
-                "protobuf encoding needs the event's source schema version \
-                 (events without one are not supported yet)"
-                    .into(),
-            ));
-        }
         // The relation's full identity: Avro names carry its escaped parts,
         // so same-named tables of other databases or schemas never share a
         // name.
@@ -1556,11 +1549,6 @@ impl AvroEncoder {
         let Some(ddl) = event.ddl.as_ref() else {
             return Err(EncodingError::Avro("not a DDL event".into()));
         };
-        if self.format == Format::Protobuf {
-            return Err(EncodingError::Avro(
-                "protobuf encoding of DDL events is not supported yet".into(),
-            ));
-        }
         let connector = event.source.connector.as_str();
         let cached = self.ddl_schemas.read().get(connector).cloned();
         let (schema_json, hash) = match cached {
@@ -1633,7 +1621,17 @@ impl AvroEncoder {
             // instead of registering a narrower one.
             let seed =
                 match self.registry.latest_schema(subject, self.auth()).await {
-                    Ok(Some(latest)) => Inferred::seeded(record_name, &latest),
+                    Ok(Some(latest)) => match self.format {
+                        Format::Avro => Inferred::seeded(record_name, &latest),
+                        // Generated from the inferred schema: read back to
+                        // it (a schema of another shape starts afresh, and
+                        // its registration then fails closed).
+                        Format::Protobuf => {
+                            super::proto_schema::parse(&latest).ok().and_then(
+                                |f| Inferred::seeded_proto(record_name, &f),
+                            )
+                        }
+                    },
                     Ok(None) => None,
                     Err(e) => {
                         counter!(
@@ -4728,6 +4726,226 @@ mod protobuf {
         assert_eq!(get(&m, "big"), Some(V::String("x".repeat(300))));
         assert_eq!(get(&m, "nested.t"), Some(V::String("y".repeat(200))));
         assert_eq!(get(&m, "nested.after"), Some(V::I64(5)));
+    }
+
+    /// `value` converted to `schema` and written with `generated`.
+    fn proto_bytes(
+        schema: &AvroSchema,
+        generated: &crate::encoding::proto_schema::Generated,
+        value: &serde_json::Value,
+    ) -> Vec<u8> {
+        let plan = Plan::compile(schema).unwrap();
+        let mut out = ProtoOut::with_prefix(&[], &generated.wire);
+        convert(value, &plan, &Cx::root(&[]), &mut out).unwrap();
+        out.finish().unwrap()
+    }
+
+    /// `bytes` decoded with the envelope of the schema text `text`.
+    fn decode_text(text: &str, bytes: &[u8]) -> DynamicMessage {
+        let dir = tempfile_dir();
+        std::fs::write(dir.join("t.proto"), text).unwrap();
+        let fds = protox::compile(["t.proto"], [&dir])
+            .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
+        let pool = DescriptorPool::from_file_descriptor_set(fds).unwrap();
+        let file = crate::encoding::proto_schema::parse(text).unwrap();
+        let full = format!("{}.{}", file.package, file.messages[0].name);
+        let desc = pool.get_message_by_name(&full).unwrap();
+        DynamicMessage::decode(desc, bytes).unwrap()
+    }
+
+    fn number_of(text: &str, message: &str, field: &str) -> Option<u32> {
+        let file = crate::encoding::proto_schema::parse(text).unwrap();
+        let m = file.messages.iter().find(|m| m.name == message)?;
+        m.items.iter().find_map(|i| match i {
+            crate::encoding::proto_schema::Item::Field(f)
+                if f.name == field =>
+            {
+                Some(f.number)
+            }
+            crate::encoding::proto_schema::Item::Oneof { fields, .. } => {
+                fields.iter().find(|f| f.name == field).map(|f| f.number)
+            }
+            _ => None,
+        })
+    }
+
+    const INFERRED: &str = "deltaforge.mysql.shop.t.Value";
+
+    fn inferred_schema(
+        shape: &super::super::avro_infer::Inferred,
+    ) -> AvroSchema {
+        AvroSchema::parse_str(&shape.schema_json()).unwrap()
+    }
+
+    #[test]
+    fn inferred_events_decode_with_nulls_and_mixed_arrays() {
+        let mut shape = super::super::avro_infer::Inferred::new(INFERRED);
+        let v = json!({
+            "op": "c", "before": null, "tenant_id": null,
+            "after": {"id": 1, "tags": [1, 2], "mixed": [1, "a", null],
+                      "j": {"k": true}}
+        });
+        shape.absorb(v.as_object().unwrap());
+        let schema = inferred_schema(&shape);
+        let generated = generate(&schema, &[]).unwrap();
+        let text = generated.file.render();
+        assert!(!text.contains("tenant_id"), "a null-only field: {text}");
+        let m = decode_text(&text, &proto_bytes(&schema, &generated, &v));
+        assert_eq!(get(&m, "op"), Some(V::String("c".into())));
+        assert_eq!(get(&m, "before"), None);
+        assert_eq!(get(&m, "after.id"), Some(V::I64(1)));
+        assert_eq!(get(&m, "after.j.k"), Some(V::Bool(true)));
+        let tags = get(&m, "after.tags").unwrap();
+        assert_eq!(
+            get(tags.as_message().unwrap(), "value")
+                .unwrap()
+                .as_list()
+                .unwrap(),
+            [V::I64(1), V::I64(2)]
+        );
+        let mixed = get(&m, "after.mixed").unwrap();
+        let items: Vec<(Option<V>, Option<V>)> =
+            get(mixed.as_message().unwrap(), "value")
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .iter()
+                .map(|w| {
+                    let w = w.as_message().unwrap();
+                    (get(w, "value_long"), get(w, "value_string"))
+                })
+                .collect();
+        assert_eq!(
+            items,
+            [
+                (Some(V::I64(1)), None),
+                (None, Some(V::String("a".into()))),
+                (None, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_widened_field_keeps_its_number_and_old_records_still_decode() {
+        let mut shape = super::super::avro_infer::Inferred::new(INFERRED);
+        let v1 = json!({"after": {"id": 1, "n": 5, "tags": [1], "arr": [7]}});
+        shape.absorb(v1.as_object().unwrap());
+        let s1 = inferred_schema(&shape);
+        let g1 = generate(&s1, &[]).unwrap();
+        let t1 = g1.file.render();
+        let bytes1 = proto_bytes(&s1, &g1, &v1);
+
+        // id and arr gain a string, tags gain a string item.
+        let v2 = json!({"after": {"id": "x", "tags": [2, "b"], "arr": "s"}});
+        shape.absorb(v2.as_object().unwrap());
+        let s2 = inferred_schema(&shape);
+        let prior = crate::encoding::proto_schema::parse(&t1).unwrap();
+        let g2 = generate(&s2, &[prior]).unwrap();
+        let t2 = g2.file.render();
+        let after = "After";
+        assert!(number_of(&t1, after, "id").is_some(), "{t1}");
+        assert_eq!(
+            number_of(&t2, after, "id_long"),
+            number_of(&t1, after, "id"),
+            "the member of the old type keeps the number: {t2}"
+        );
+        assert_eq!(number_of(&t2, after, "n"), number_of(&t1, after, "n"));
+        assert_eq!(
+            number_of(&t2, after, "arr_array"),
+            number_of(&t1, after, "arr"),
+            "an array keeps its wrapper and number in the oneof: {t2}"
+        );
+        assert!(!t2.contains("reserved \"id\""), "{t2}");
+        // A v1 record decodes with the v2 schema.
+        let m = decode_text(&t2, &bytes1);
+        assert_eq!(get(&m, "after.id_long"), Some(V::I64(1)));
+        assert_eq!(get(&m, "after.n"), Some(V::I64(5)));
+        let arr = get(&m, "after.arr_array").expect("the old array");
+        assert_eq!(
+            get(arr.as_message().unwrap(), "value")
+                .unwrap()
+                .as_list()
+                .unwrap(),
+            [V::I64(7)]
+        );
+        // And a v2 record with its own schema.
+        let m = decode_text(&t2, &proto_bytes(&s2, &g2, &v2));
+        assert_eq!(get(&m, "after.id_string"), Some(V::String("x".into())));
+        // The tags wrapper's field changed type (int64 items to wrapped
+        // mixed items): a new number, the old one reserved.
+        let (old, new) = (
+            number_of(&t1, "After_tags", "value").unwrap(),
+            number_of(&t2, "After_tags", "value").unwrap(),
+        );
+        assert_ne!(old, new, "{t2}");
+        assert!(t2.contains(&format!("reserved {old};")), "{t2}");
+        let tags = get(&m, "after.tags").unwrap();
+        let tags = get(tags.as_message().unwrap(), "value").unwrap();
+        assert_eq!(tags.as_list().unwrap().len(), 2, "written under {new}");
+    }
+
+    #[test]
+    fn a_registered_inferred_schema_seeds_the_same_protobuf_schema() {
+        let mut shape = super::super::avro_infer::Inferred::new(INFERRED);
+        for v in [
+            json!({"op": "c", "before": null, "tenant_id": null,
+                   "after": {"id": 1, "tags": [1, null], "mixed": [1, "a"],
+                             "j": {"value": {"deep": 1.5}}}}),
+            json!({"after": {"id": "x", "o": {"z": 1}}}),
+            json!({"after": {"o": "flat"}}),
+        ] {
+            shape.absorb(v.as_object().unwrap());
+        }
+        let g = generate(&inferred_schema(&shape), &[]).unwrap();
+        let text = g.file.render();
+        let file = crate::encoding::proto_schema::parse(&text).unwrap();
+        let seeded =
+            super::super::avro_infer::Inferred::seeded_proto(INFERRED, &file)
+                .unwrap_or_else(|| panic!("not seeded from {text}"));
+        let again = generate(&inferred_schema(&seeded), &[file]).unwrap();
+        assert_eq!(again.file.render(), text);
+        let file = crate::encoding::proto_schema::parse(&text).unwrap();
+        assert!(
+            super::super::avro_infer::Inferred::seeded_proto(
+                "deltaforge.mysql.shop.other.Value",
+                &file
+            )
+            .is_none(),
+            "another record"
+        );
+    }
+
+    #[test]
+    fn a_ddl_event_record_decodes() {
+        let (_, schema) =
+            super::super::avro_schema::build_ddl_schema("mysql").unwrap();
+        let generated = generate(&schema, &[]).unwrap();
+        let text = generated.file.render();
+        let record = json!({
+            "mapping_version": 2,
+            "ddl": {"ddl_format": 2, "scope": "tables",
+                    "objects": [{"kind": "table", "database": "shop", "name": "orders"}],
+                    "database": "shop", "session_database": null,
+                    "sql": "ALTER TABLE shop.orders ADD COLUMN extra INT"},
+            "source": {"version": "t", "connector": "mysql", "name": "p",
+                       "ts_ms": 1, "db": "shop", "table": "_ddl"},
+            "op": "r", "ts_ms": 1_700_000_000_000_i64,
+            "event_id": null, "tenant_id": null, "transaction": null
+        });
+        let m = decode_text(&text, &proto_bytes(&schema, &generated, &record));
+        assert_eq!(get(&m, "mapping_version"), Some(V::I64(2)));
+        assert_eq!(
+            get(&m, "ddl.sql"),
+            Some(V::String(
+                "ALTER TABLE shop.orders ADD COLUMN extra INT".into()
+            ))
+        );
+        assert_eq!(get(&m, "ddl.session_database"), None);
+        let objects = get(&m, "ddl.objects").unwrap();
+        let list = get(objects.as_message().unwrap(), "value").unwrap();
+        let first = list.as_list().unwrap()[0].as_message().unwrap().clone();
+        assert_eq!(get(&first, "name"), Some(V::String("orders".into())));
+        assert_eq!(get(&m, "op"), Some(V::String("r".into())));
     }
 
     #[test]

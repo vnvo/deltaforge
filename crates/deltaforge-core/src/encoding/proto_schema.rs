@@ -20,14 +20,20 @@
 //!   message field has presence without a label); an array, a map or a
 //!   nullable array item or map value is wrapped in a message so that null
 //!   stays apart from empty. A union of more than one non-null branch is a
-//!   `oneof`.
+//!   `oneof` (an array item or map value of several types: a wrapper with a
+//!   `oneof value`). A field whose only type is null (an inferred field seen
+//!   null only) has no Protobuf field.
 //! - Field numbers (decision 2a of docs/specs/protobuf-design.md): a field
 //!   keeps the number its name had with the same type in the subject's
 //!   latest registered schema of the same package. A dropped field's number
 //!   and name are `reserved`. A name that comes back gets its old number
 //!   from an older version (newest first) when that number is free and the
-//!   type is the same. Any other field takes the next number after every
-//!   number used or reserved. The first version numbers fields in order.
+//!   type is the same. A field that became a `oneof` (an inferred field
+//!   that gained a type) gives its number to the member of its type. Any
+//!   other field takes the next number after every number used or reserved.
+//!   The first version numbers fields in order. Wrapper messages are
+//!   numbered the same way, so a wrapped value whose type changes takes a
+//!   new number.
 //!
 //! [`parse`] reads back only what [`ProtoFile::render`] writes (whitespace,
 //! comments and options aside): a subject whose latest schema is anything
@@ -104,9 +110,10 @@ pub(super) enum Wire {
     Array(Box<Wire>),
     /// Map entries (`key = 1`, `value = 2`) under the field's number.
     Map(Box<Wire>),
-    /// A message whose field 1 holds the value (a nullable item or value,
-    /// an array or map that may be null, or a nested array or map).
-    Wrapped(Box<Wire>),
+    /// A message whose one field (its number, 0 for a `oneof`) holds the
+    /// value: a nullable item or value, an item or value of several types,
+    /// an array or map that may be null, or a nested array or map.
+    Wrapped(u32, Box<Wire>),
 }
 
 /// A message: its fields in the Avro record's order, each with its number
@@ -337,6 +344,9 @@ enum Shape {
         /// Per Avro branch: None for null, else (member name, type, wire).
         branches: Vec<Option<(String, Label, String, Wire)>>,
     },
+    /// A field whose only type is null (an inferred field seen null only):
+    /// no Protobuf field, nothing written.
+    Absent,
 }
 
 impl Generator<'_> {
@@ -396,6 +406,9 @@ impl Generator<'_> {
             .custom_attributes
             .get(SOURCE_TYPE_ATTR)
             .and_then(|v| v.as_str());
+        if matches!(f.schema, AvroSchema::Null) {
+            return Ok(Shape::Absent);
+        }
         if let AvroSchema::Union(u) = &f.schema {
             let variants = u.variants();
             let nulls: Vec<usize> = variants
@@ -411,7 +424,7 @@ impl Generator<'_> {
                 let (label, ty, wire) =
                     self.boxed_type(&variants[values[0]], &ctx, source)?;
                 let label = match (label, &wire) {
-                    (Label::None, Wire::Message(_) | Wire::Wrapped(_)) => {
+                    (Label::None, Wire::Message(_) | Wire::Wrapped(..)) => {
                         Label::None
                     }
                     (Label::None, _) => Label::Optional,
@@ -432,7 +445,10 @@ impl Generator<'_> {
                     continue;
                 }
                 let member = format!("{}_{}", f.name, branch_name(v));
-                let ctx = format!("{message}_{member}");
+                // The field's own context, as without the oneof: an array
+                // or map keeps its wrapper (and its number) when the field
+                // widens into a oneof.
+                let ctx = format!("{message}_{}", f.name);
                 let (label, ty, wire) = self.boxed_type(v, &ctx, source)?;
                 branches.push(Some((member, label, ty, wire)));
             }
@@ -462,31 +478,28 @@ impl Generator<'_> {
     ) -> Result<(Label, String, Wire), EncodingError> {
         let (label, ty, wire) = self.plain_type(schema, ctx, source)?;
         if label == Label::Repeated || matches!(wire, Wire::Map(_)) {
-            return Ok(self.wrapper(ctx, label, ty, wire));
+            return self.wrapper(ctx, value_shape(label, ty, wire, None));
         }
         Ok((label, ty, wire))
     }
 
-    /// A message `ctx` whose field `value = 1` holds the value.
+    /// A message `ctx` whose one field `value` (or `oneof value`) holds the
+    /// value, numbered as any message's fields: a changed type takes a new
+    /// number.
     fn wrapper(
         &mut self,
         ctx: &str,
-        label: Label,
-        ty: String,
-        wire: Wire,
-    ) -> (Label, String, Wire) {
+        shape: Shape,
+    ) -> Result<(Label, String, Wire), EncodingError> {
         let name = self.take_name(ctx, None);
-        self.file.messages.push(Message {
-            name: name.clone(),
-            items: vec![Item::Field(Field {
-                name: "value".into(),
-                number: 1,
-                label,
-                ty,
-            })],
-            ..Default::default()
-        });
-        (Label::None, name, Wire::Wrapped(Box::new(wire)))
+        let (message, wire) = self.number(&name, vec![shape])?;
+        self.file.messages.push(message);
+        let (number, wire) = wire
+            .fields
+            .into_vec()
+            .pop()
+            .expect("a wrapper has one field");
+        Ok((Label::None, name, Wire::Wrapped(number, Box::new(wire))))
     }
 
     /// The type of a field, array item or map value (not a union).
@@ -613,44 +626,48 @@ impl Generator<'_> {
     ) -> Result<(Label, String, Wire), EncodingError> {
         if let AvroSchema::Union(u) = schema {
             let variants = u.variants();
-            let values: Vec<&AvroSchema> = variants
-                .iter()
-                .filter(|v| !matches!(v, AvroSchema::Null))
+            let values: Vec<usize> = (0..variants.len())
+                .filter(|&i| !matches!(variants[i], AvroSchema::Null))
                 .collect();
-            if values.len() != 1 {
-                return Err(err(
-                    "an array item or map value of several types has no \
-                     Protobuf form",
-                ));
+            let inner = format!("{ctx}Inner");
+            if values.len() == 1 {
+                let (label, ty, wire) =
+                    self.boxed_type(&variants[values[0]], &inner, source)?;
+                let label = match (label, &wire) {
+                    (Label::None, Wire::Message(_) | Wire::Wrapped(..)) => {
+                        Label::None
+                    }
+                    (Label::None, _) => Label::Optional,
+                    (l, _) => l,
+                };
+                let shape = value_shape(
+                    label,
+                    ty,
+                    wire,
+                    Some((variants.len(), values[0])),
+                );
+                return self.wrapper(ctx, shape);
             }
-            let (label, ty, wire) =
-                self.boxed_type(values[0], &format!("{ctx}Inner"), source)?;
-            let label = match (label, &wire) {
-                (Label::None, Wire::Message(_) | Wire::Wrapped(_)) => {
-                    Label::None
+            // Several types (an inferred array of mixed items): a `oneof`.
+            let mut branches = Vec::with_capacity(variants.len());
+            for v in variants {
+                if matches!(v, AvroSchema::Null) {
+                    branches.push(None);
+                    continue;
                 }
-                (Label::None, _) => Label::Optional,
-                (l, _) => l,
+                let member = format!("value_{}", branch_name(v));
+                let (label, ty, wire) = self.boxed_type(v, &inner, source)?;
+                branches.push(Some((member, label, ty, wire)));
+            }
+            let shape = Shape::Oneof {
+                name: "value".into(),
+                branches,
             };
-            // The wrapper's field 1 holds the one value branch.
-            let mut wire = Some(wire);
-            let branches: Vec<Option<(u32, Wire)>> = variants
-                .iter()
-                .map(|v| match v {
-                    AvroSchema::Null => None,
-                    _ => wire.take().map(|w| (1, w)),
-                })
-                .collect();
-            return Ok(self.wrapper(
-                ctx,
-                label,
-                ty,
-                Wire::Union(branches.into_boxed_slice()),
-            ));
+            return self.wrapper(ctx, shape);
         }
         let (label, ty, wire) = self.plain_type(schema, ctx, source)?;
         if label == Label::Repeated || matches!(wire, Wire::Map(_)) {
-            return Ok(self.wrapper(ctx, label, ty, wire));
+            return self.wrapper(ctx, value_shape(label, ty, wire, None));
         }
         Ok((label, ty, wire))
     }
@@ -662,8 +679,9 @@ impl Generator<'_> {
         name: &str,
         shapes: Vec<Shape>,
     ) -> Result<(Message, MessageWire), EncodingError> {
-        // Every field and oneof member, in order: (name, repeated, type).
-        let mut wanted: Vec<(String, bool, String)> = Vec::new();
+        // Every field and oneof member, in order: (name, repeated, type,
+        // its oneof).
+        let mut wanted: Vec<(String, bool, String, Option<&str>)> = Vec::new();
         for s in &shapes {
             match s {
                 Shape::Single {
@@ -673,26 +691,31 @@ impl Generator<'_> {
                         name.clone(),
                         *label == Label::Repeated,
                         ty.clone(),
+                        None,
                     ));
                 }
-                Shape::Oneof { branches, .. } => {
+                Shape::Oneof { name, branches } => {
                     for (m, l, t, _) in branches.iter().flatten() {
                         wanted.push((
                             m.clone(),
                             *l == Label::Repeated,
                             t.clone(),
+                            Some(name.as_str()),
                         ));
                     }
                 }
+                Shape::Absent => {}
             }
         }
-        let names: BTreeSet<&str> =
+        let mut names: BTreeSet<&str> =
             wanted.iter().map(|w| w.0.as_str()).collect();
         if names.len() != wanted.len() {
             return Err(err(format!(
                 "message {name} has two fields of one name"
             )));
         }
+        // A oneof's name is taken too (never reserved).
+        names.extend(wanted.iter().filter_map(|w| w.3));
         let versions: Vec<&Message> =
             self.prior.iter().filter_map(|f| f.message(name)).collect();
         let latest = self.prior.first().and_then(|f| f.message(name));
@@ -704,8 +727,26 @@ impl Generator<'_> {
             let latest_numbers: BTreeSet<u32> =
                 latest.fields().map(|f| f.number).collect();
             // 1. The latest version's number for the same name and type.
-            for (n, rep, ty) in &wanted {
+            for (n, rep, ty, _) in &wanted {
                 if let Some(f) = latest.field(n)
+                    && f.signature() == (*rep, ty.as_str())
+                    && used.insert(f.number)
+                {
+                    numbers.insert(n.clone(), f.number);
+                }
+            }
+            // 1b. A field that widened into a oneof (an inferred field that
+            // gained a type): the member of its type keeps its number.
+            for (n, rep, ty, oneof) in &wanted {
+                let Some(oneof) = oneof else { continue };
+                if numbers.contains_key(n) {
+                    continue;
+                }
+                let plain = latest.items.iter().find_map(|i| match i {
+                    Item::Field(f) if f.name == *oneof => Some(f),
+                    _ => None,
+                });
+                if let Some(f) = plain
                     && f.signature() == (*rep, ty.as_str())
                     && used.insert(f.number)
                 {
@@ -714,7 +755,7 @@ impl Generator<'_> {
             }
             // 2. A name that comes back: its number in an older version,
             // when free (never a number of the latest version's fields).
-            for (n, rep, ty) in &wanted {
+            for (n, rep, ty, _) in &wanted {
                 if numbers.contains_key(n) {
                     continue;
                 }
@@ -746,7 +787,7 @@ impl Generator<'_> {
                 .chain(used.iter().copied())
                 .max()
                 .unwrap_or(0);
-            for (n, _, _) in &wanted {
+            for (n, ..) in &wanted {
                 if !numbers.contains_key(n) {
                     next = next_number(next)?;
                     used.insert(next);
@@ -769,7 +810,7 @@ impl Generator<'_> {
                 .collect();
         } else {
             let mut next = 0;
-            for (n, _, _) in &wanted {
+            for (n, ..) in &wanted {
                 next = next_number(next)?;
                 numbers.insert(n.clone(), next);
             }
@@ -827,6 +868,7 @@ impl Generator<'_> {
                     });
                     fields.push((0, Wire::Union(wires.into_boxed_slice())));
                 }
+                Shape::Absent => fields.push((0, Wire::Null)),
             }
         }
         Ok((
@@ -840,6 +882,22 @@ impl Generator<'_> {
                 fields: fields.into_boxed_slice(),
             },
         ))
+    }
+}
+
+/// The one field `value` of a wrapper message.
+fn value_shape(
+    label: Label,
+    ty: String,
+    wire: Wire,
+    optional_in: Option<(usize, usize)>,
+) -> Shape {
+    Shape::Single {
+        name: "value".into(),
+        label,
+        ty,
+        wire,
+        optional_in,
     }
 }
 

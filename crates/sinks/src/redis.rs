@@ -35,7 +35,6 @@ use anyhow::Context;
 use async_trait::async_trait;
 use common::CompiledTemplate;
 use common::{RetryOutcome, RetryPolicy, redact_url_password, retry_async};
-use deltaforge_config::EncodingCfg;
 use deltaforge_config::RedisSinkCfg;
 use deltaforge_core::encoding::EncodingType;
 use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
@@ -159,14 +158,8 @@ impl RedisSink {
         let encoding_type = cfg.encoding.to_encoding_type();
 
         // Build Avro encoder if configured
-        if matches!(cfg.encoding, EncodingCfg::Protobuf(_)) {
-            anyhow::bail!(
-                "Redis sink '{}': protobuf encoding is not available on \
-                 this sink yet (it is on the Kafka sink)",
-                cfg.id
-            );
-        }
-        let avro_encoder = if let EncodingCfg::Avro(ref registry) = cfg.encoding
+        let avro_encoder = if let Some((registry, format)) =
+            cfg.encoding.registry()
         {
             let deltaforge_config::RegistryEncodingCfg {
                 schema_registry_url,
@@ -196,6 +189,7 @@ impl RedisSink {
                     schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
+                .with_format(crate::registry_format(format))
                 .with_schema_cache(
                     Some(schema_cache_bytes.unwrap_or_else(
                         deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
@@ -549,7 +543,7 @@ impl RedisSink {
 impl Sink for RedisSink {
     /// Avro carries no value for a column the source did not send.
     fn requires_complete_rows(&self) -> bool {
-        self.encoding == EncodingType::Avro
+        matches!(self.encoding, EncodingType::Avro | EncodingType::Protobuf)
     }
 
     /// Nothing is buffered after an acknowledged batch: every pipeline of an acknowledged batch had its replies before `send_batch` returned, and a
@@ -993,6 +987,33 @@ impl TlsEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `protobuf` sink encodes with the registry's Protobuf schema (an
+    /// inferred one here) and needs complete rows.
+    #[tokio::test]
+    async fn a_protobuf_sink_writes_the_protobuf_wire_format() {
+        use deltaforge_core::Sink as _;
+        let (url, seen) = crate::test_registry::start().await;
+        let cfg: RedisSinkCfg = serde_json::from_value(serde_json::json!({
+            "id": "r", "uri": "redis://127.0.0.1:1", "stream": "orders",
+            "encoding": {"type": "protobuf", "schema_registry_url": url}
+        }))
+        .unwrap();
+        let sink = RedisSink::new(
+            &cfg,
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap();
+        assert!(sink.requires_complete_rows());
+        let bytes = sink
+            .encode_event(&crate::test_registry::row_event(), "orders")
+            .await
+            .unwrap();
+        crate::test_registry::assert_protobuf(&seen, &bytes);
+    }
 
     #[test]
     fn permanent_failures_are_not_retryable() {

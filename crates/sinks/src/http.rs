@@ -11,7 +11,6 @@ use anyhow::Context;
 use async_trait::async_trait;
 use common::retry::{RetryOutcome, RetryPolicy, retry_async};
 use common::routing::CompiledTemplate;
-use deltaforge_config::EncodingCfg;
 use deltaforge_config::HttpSinkCfg;
 use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
 use deltaforge_core::envelope::Envelope;
@@ -41,6 +40,8 @@ pub struct HttpSink {
     /// Native-JSON rendering settings (`json_wide_integers`).
     json_opts: deltaforge_core::NativeOpts,
     avro_encoder: Option<AvroEncoder>,
+    /// Protobuf: a column the source did not send would read as null.
+    complete_rows: bool,
     required: bool,
     send_timeout: Duration,
     batch_timeout: Duration,
@@ -141,14 +142,8 @@ impl HttpSink {
         let envelope_type = cfg.envelope.to_envelope_type();
         let encoding_type = cfg.encoding.to_encoding_type();
 
-        if matches!(cfg.encoding, EncodingCfg::Protobuf(_)) {
-            anyhow::bail!(
-                "HTTP sink '{}': protobuf encoding is not available on \
-                 this sink yet (it is on the Kafka sink)",
-                cfg.id
-            );
-        }
-        let avro_encoder = if let EncodingCfg::Avro(ref registry) = cfg.encoding
+        let avro_encoder = if let Some((registry, format)) =
+            cfg.encoding.registry()
         {
             let deltaforge_config::RegistryEncodingCfg {
                 schema_registry_url,
@@ -178,6 +173,7 @@ impl HttpSink {
                     schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
+                .with_format(crate::registry_format(format))
                 .with_schema_cache(
                     Some(schema_cache_bytes.unwrap_or_else(
                         deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
@@ -214,6 +210,8 @@ impl HttpSink {
                 wide_integers: cfg.json_wide_integers,
             },
             avro_encoder,
+            complete_rows: encoding_type
+                == deltaforge_core::encoding::EncodingType::Protobuf,
             required: cfg.required.unwrap_or(true),
             send_timeout,
             batch_timeout,
@@ -359,6 +357,11 @@ impl HttpSink {
 
 #[async_trait]
 impl Sink for HttpSink {
+    /// Protobuf carries no value for a column the source did not send.
+    fn requires_complete_rows(&self) -> bool {
+        self.complete_rows
+    }
+
     /// Nothing is buffered after an acknowledged batch: every request of an acknowledged batch returned 2xx before `send_batch` returned, and a
     /// barrier is delivered only after every earlier batch was acknowledged.
     /// This sink keeps no watermark of its own.
@@ -678,5 +681,37 @@ fn outcome_to_sink_error(outcome: RetryOutcome<HttpRetryError>) -> SinkError {
                 details: e.to_string().into(),
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `protobuf` sink encodes with the registry's Protobuf schema (an
+    /// inferred one here) and needs complete rows.
+    #[tokio::test]
+    async fn a_protobuf_sink_writes_the_protobuf_wire_format() {
+        use deltaforge_core::Sink as _;
+        let (url, seen) = crate::test_registry::start().await;
+        let cfg: HttpSinkCfg = serde_json::from_value(serde_json::json!({
+            "id": "h", "url": "http://127.0.0.1:1/orders",
+            "encoding": {"type": "protobuf", "schema_registry_url": url}
+        }))
+        .unwrap();
+        let sink = HttpSink::new(
+            &cfg,
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap();
+        assert!(sink.requires_complete_rows());
+        let bytes = sink
+            .encode_event(&crate::test_registry::row_event(), "orders")
+            .await
+            .unwrap();
+        crate::test_registry::assert_protobuf(&seen, &bytes);
     }
 }

@@ -36,6 +36,18 @@ use std::sync::Arc;
 
 mod ownership_guard;
 
+/// The wire format of a configured Schema Registry encoding.
+pub(crate) fn registry_format(
+    format: deltaforge_config::RegistryFormat,
+) -> deltaforge_core::encoding::avro::Format {
+    use deltaforge_config::RegistryFormat as Cfg;
+    use deltaforge_core::encoding::avro::Format;
+    match format {
+        Cfg::Avro => Format::Avro,
+        Cfg::Protobuf => Format::Protobuf,
+    }
+}
+
 /// The prefix of every ownership record key of `pipeline`'s sinks.
 pub fn ownership_prefix(pipeline: &str) -> String {
     format!("{}/", ownership_guard::escape(pipeline))
@@ -468,6 +480,126 @@ pub async fn build_exactly_once_kafka_sink(
         _ => sink,
     };
     Ok((sink, committed))
+}
+
+/// A Schema Registry stand-in for the sinks' `protobuf` tests: every
+/// registration gets an ID per distinct schema text and is recorded
+/// (subject, schema type, text); other requests are not found (no latest
+/// schema).
+#[cfg(test)]
+pub(crate) mod test_registry {
+    use std::sync::{Arc, Mutex};
+
+    use deltaforge_core::canonical::{
+        CanonicalRow, CanonicalValue, DbValue, IntWidth, TypeMapping,
+    };
+    use deltaforge_core::{Event, EventId, Op, SourceInfo};
+    use prost_reflect::{DescriptorPool, DynamicMessage};
+    use serde_json::{Value, json};
+
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    pub(crate) async fn start() -> (String, Seen) {
+        let seen: Seen = Arc::default();
+        let register =
+            |axum::extract::State(seen): axum::extract::State<Seen>,
+             axum::extract::Path(subject): axum::extract::Path<String>,
+             axum::Json(body): axum::Json<Value>| async move {
+                let kind =
+                    body["schemaType"].as_str().unwrap_or("AVRO").to_string();
+                let text = body["schema"].as_str().unwrap_or("").to_string();
+                let mut seen = seen.lock().unwrap();
+                let id = match seen.iter().position(|(_, _, t)| *t == text) {
+                    Some(i) => i,
+                    None => {
+                        seen.push((subject, kind, text));
+                        seen.len() - 1
+                    }
+                };
+                axum::Json(json!({ "id": id + 1 }))
+            };
+        let app = axum::Router::new()
+            .route(
+                "/subjects/{subject}/versions",
+                axum::routing::post(register),
+            )
+            .with_state(Arc::clone(&seen));
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    /// A `shop.orders` insert without a source schema version (its schema
+    /// is inferred): `id` 7, `name` "Ada".
+    pub(crate) fn row_event() -> Event {
+        let row = CanonicalRow::new(vec![
+            (
+                "id".to_string(),
+                CanonicalValue::Db(DbValue::int(7, IntWidth::W32).unwrap()),
+            ),
+            (
+                "name".to_string(),
+                CanonicalValue::Db(DbValue::Text("Ada".into())),
+            ),
+        ])
+        .unwrap();
+        Event::new_row(
+            EventId::mysql_row_server(1, "binlog.000001", 4, 0),
+            SourceInfo {
+                version: "t".into(),
+                connector: "mysql".into(),
+                name: "p".into(),
+                ts_ms: 1_700_000_000_000,
+                db: "shop".into(),
+                schema: None,
+                table: "orders".into(),
+                snapshot: None,
+                position: Default::default(),
+            },
+            Op::Create,
+            None,
+            Some(row),
+            TypeMapping::V2,
+            1_700_000_000_000,
+            0,
+        )
+    }
+
+    /// `bytes` is the Protobuf wire format of [`row_event`] under the one
+    /// `PROTOBUF` schema registered.
+    pub(crate) fn assert_protobuf(seen: &Seen, bytes: &[u8]) {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one schema registered");
+        let (_, kind, text) = &seen[0];
+        assert_eq!(kind, "PROTOBUF", "{text}");
+        assert_eq!(bytes[0], 0, "magic byte");
+        assert_eq!(&bytes[1..5], 1u32.to_be_bytes(), "the schema ID");
+        assert_eq!(bytes[5], 0, "message indexes [0]");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.proto"), text).unwrap();
+        let fds = protox::compile(["s.proto"], [dir.path()]).unwrap();
+        let pool = DescriptorPool::from_file_descriptor_set(fds).unwrap();
+        let desc = pool
+            .get_file_by_name("s.proto")
+            .unwrap()
+            .messages()
+            .next()
+            .unwrap();
+        let m = DynamicMessage::decode(desc, &bytes[6..]).unwrap();
+        let after = m.get_field_by_name("after").unwrap();
+        let after = after.as_message().unwrap();
+        assert_eq!(
+            after.get_field_by_name("id").unwrap().as_i64(),
+            Some(7),
+            "{text}"
+        );
+        assert_eq!(
+            after.get_field_by_name("name").unwrap().as_str(),
+            Some("Ada")
+        );
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,8 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value as J, json};
 
+use super::proto_schema::{Item, Label, Message, ProtoFile};
+
 const BOOL: u8 = 1;
 const LONG: u8 = 2;
 const DOUBLE: u8 = 4;
@@ -112,6 +114,27 @@ impl Inferred {
         let mut names = HashSet::new();
         let root = parse_record(&schema, None, &mut names)?;
         (root.name == name).then_some(Self { root, names })
+    }
+
+    /// Resume from a Protobuf schema registered earlier for the subject (the
+    /// `protobuf` encoding generates it from this inference's schema): the
+    /// same shape, but for fields seen null only, which have no Protobuf
+    /// field and come back as they are seen. `None` when the file is not
+    /// one this inference produces, or names another record.
+    pub(super) fn seeded_proto(name: &str, file: &ProtoFile) -> Option<Self> {
+        let root = file.messages.first()?;
+        if format!("{}.{}", file.package, root.name) != name {
+            return None;
+        }
+        let mut names = HashSet::from([name.to_string()]);
+        let fields = proto_fields(file, root, &mut names)?;
+        Some(Self {
+            root: Record {
+                name: name.to_string(),
+                fields,
+            },
+            names,
+        })
     }
 
     /// Whether the current schema holds `value` exactly.
@@ -372,6 +395,129 @@ fn parse_items(t: &J) -> Option<Items> {
         }
     }
     Some(it)
+}
+
+/// The kind of a Protobuf scalar type the generator writes for one.
+fn proto_kind(ty: &str) -> Option<u8> {
+    match ty {
+        "bool" => Some(BOOL),
+        "int64" => Some(LONG),
+        "double" => Some(DOUBLE),
+        "string" => Some(STRING),
+        _ => None,
+    }
+}
+
+fn proto_message<'f>(file: &'f ProtoFile, name: &str) -> Option<&'f Message> {
+    file.messages.iter().find(|m| m.name == name)
+}
+
+/// The one item of a wrapper message named `name`.
+fn wrapped<'f>(file: &'f ProtoFile, name: &str) -> Option<&'f Item> {
+    match proto_message(file, name)?.items.as_slice() {
+        [item] => Some(item),
+        _ => None,
+    }
+}
+
+/// The fields of the inferred record `m` was generated from.
+fn proto_fields(
+    file: &ProtoFile,
+    m: &Message,
+    names: &mut HashSet<String>,
+) -> Option<Vec<(String, Field)>> {
+    let mut fields = Vec::with_capacity(m.items.len());
+    for item in &m.items {
+        let mut f = Field::default();
+        match item {
+            Item::Field(pf) => {
+                match pf.label {
+                    Label::Optional => f.kinds = proto_kind(&pf.ty)?,
+                    Label::None => proto_value(file, &pf.ty, &mut f, names)?,
+                    Label::Repeated => return None,
+                }
+                fields.push((pf.name.clone(), f));
+            }
+            Item::Oneof {
+                name,
+                fields: members,
+            } => {
+                for pf in members {
+                    if pf.label != Label::None {
+                        return None;
+                    }
+                    match proto_kind(&pf.ty) {
+                        Some(k) => f.kinds |= k,
+                        None => proto_value(file, &pf.ty, &mut f, names)?,
+                    }
+                }
+                fields.push((name.clone(), f));
+            }
+        }
+    }
+    Some(fields)
+}
+
+/// A field (or oneof member) of message type `ty`: an array's wrapper, or a
+/// nested record.
+fn proto_value(
+    file: &ProtoFile,
+    ty: &str,
+    f: &mut Field,
+    names: &mut HashSet<String>,
+) -> Option<()> {
+    if let Some(Item::Field(v)) = wrapped(file, ty)
+        && v.name == "value"
+        && v.label == Label::Repeated
+    {
+        if f.array.is_some() {
+            return None;
+        }
+        f.array = Some(proto_items(file, &v.ty)?);
+        return Some(());
+    }
+    if f.record.is_some() {
+        return None;
+    }
+    let m = proto_message(file, ty)?;
+    // Nested records are named `deltaforge.<Key>`; the generator qualifies
+    // a simple name already taken as `deltaforge_<Key>`.
+    let simple = ty.strip_prefix("deltaforge_").unwrap_or(ty);
+    let name = format!("deltaforge.{simple}");
+    if !names.insert(name.clone()) {
+        return None;
+    }
+    let fields = proto_fields(file, m, names)?;
+    f.record = Some(Record { name, fields });
+    Some(())
+}
+
+/// Array items of type `ty`: a scalar, or the wrapper of nullable items or
+/// items of several kinds (read as nullable: its Protobuf form is the same).
+fn proto_items(file: &ProtoFile, ty: &str) -> Option<Items> {
+    if let Some(kinds) = proto_kind(ty) {
+        return Some(Items {
+            nullable: false,
+            kinds,
+        });
+    }
+    let kinds = match wrapped(file, ty)? {
+        Item::Field(v) if v.name == "value" && v.label == Label::Optional => {
+            proto_kind(&v.ty)?
+        }
+        Item::Oneof { name, fields } if name == "value" => {
+            let mut kinds = 0;
+            for v in fields {
+                kinds |= proto_kind(&v.ty)?;
+            }
+            kinds
+        }
+        _ => return None,
+    };
+    Some(Items {
+        nullable: true,
+        kinds,
+    })
 }
 
 #[cfg(test)]
