@@ -129,14 +129,14 @@ impl<'w> ProtoOut<'w> {
     }
 
     /// The target of the value that starts now. A wrapped target opens its
-    /// wrapper message, whose field 1 is the target then.
+    /// wrapper message, whose one field is the target then.
     fn target(&mut self) -> Option<(u32, &'w Wire)> {
         loop {
             let (number, wire) = self.pending.take()?;
-            if let Wire::Wrapped(inner) = wire {
+            if let Wire::Wrapped(field, inner) = wire {
                 let start = self.open(number);
                 self.stack.push(Frame::Wrap { start });
-                self.pending = Some((1, inner));
+                self.pending = Some((*field, inner));
                 continue;
             }
             return Some((number, wire));

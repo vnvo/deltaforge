@@ -3,6 +3,9 @@
 //! network): DDL-derived schemas register as `PROTOBUF`, the records decode
 //! with the schema the registry returns for their ID, and a column keeps its
 //! field number across versions, also after it is dropped and comes back.
+//! Inferred schemas (events without a source schema version) widen across
+//! restarts under the registry's default compatibility, and DDL events
+//! register their own Protobuf schema.
 //!
 //! ```bash
 //! cargo test -p sinks --test protobuf_encoding_tests -- --include-ignored --test-threads=1
@@ -275,16 +278,37 @@ async fn schema_of(id: u32) -> (String, String) {
     )
 }
 
-/// The envelope descriptor of a registered schema text.
+/// The envelope descriptor of a registered schema text: its first message
+/// (message index `[0]`).
 fn envelope(text: &str) -> prost_reflect::MessageDescriptor {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.proto"), text).unwrap();
     let fds = protox::compile(["s.proto"], [dir.path()])
         .unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     let pool = DescriptorPool::from_file_descriptor_set(fds).unwrap();
-    pool.all_messages()
-        .find(|m| m.name() == "Envelope")
-        .expect("an Envelope message")
+    let file = pool.get_file_by_name("s.proto").expect("the compiled file");
+    file.messages().next().expect("a first message")
+}
+
+/// The schema ID of a record and the message its schema decodes.
+async fn decoded(bytes: &[u8]) -> (u32, String, DynamicMessage) {
+    assert_eq!(bytes[0], 0, "magic byte");
+    let id = u32::from_be_bytes(bytes[1..5].try_into().unwrap());
+    assert_eq!(bytes[5], 0, "message indexes [0]");
+    let (kind, text) = schema_of(id).await;
+    assert_eq!(kind, "PROTOBUF", "{text}");
+    let m = DynamicMessage::decode(envelope(&text), &bytes[6..]).unwrap();
+    (id, text, m)
+}
+
+/// The number of `field` (a field or oneof member) of `message`.
+fn number_in(text: &str, message: &str, field: &str) -> Option<u32> {
+    envelope(text)
+        .parent_pool()
+        .all_messages()
+        .find(|m| m.name() == message)?
+        .get_field_by_name(field)
+        .map(|f| f.number())
 }
 
 fn field(m: &DynamicMessage, path: &str) -> Option<V> {
@@ -474,4 +498,99 @@ async fn a_column_keeps_its_number_when_dropped_and_added_again() {
     let m =
         DynamicMessage::decode(envelope(&ids[2].1), &v1_again[6..]).unwrap();
     assert_eq!(field(&m, "after.b"), Some(V::String("y".into())));
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn inferred_schemas_widen_across_restarts_and_keep_their_numbers() {
+    infra().await;
+    let topic = "proto-inferred";
+    // No source schema version: the schema is inferred from the event.
+    let inferred = |row: Vec<(&str, CanonicalValue)>| {
+        let mut e = event("people", "unused", 1, row);
+        e.schema_version = None;
+        e.schema_sequence = None;
+        e
+    };
+    let first = inferred(vec![
+        ("id", int(1)),
+        ("name", text("Ada")),
+        ("note", CanonicalValue::Null),
+    ]);
+    let widened = inferred(vec![("id", text("x"))]);
+
+    let bytes1 = encode(&encoder(Arc::default()), topic, &first).await;
+    let (id1, text1, m) = decoded(&bytes1).await;
+    assert_eq!(field(&m, "after.id"), Some(V::I64(1)));
+    assert_eq!(field(&m, "after.name"), Some(V::String("Ada".into())));
+
+    // A restart: a new encoder resumes from the registered schema, so the
+    // widened one keeps name (not seen in this event) and moves id into a
+    // oneof whose int64 member keeps id's number.
+    let bytes2 = encode(&encoder(Arc::default()), topic, &widened).await;
+    let (id2, text2, m) = decoded(&bytes2).await;
+    assert_ne!(id1, id2, "a widened schema");
+    assert_eq!(field(&m, "after.id_string"), Some(V::String("x".into())));
+    assert!(number_in(&text1, "After", "id").is_some(), "{text1}");
+    assert_eq!(
+        number_in(&text2, "After", "id_long"),
+        number_in(&text1, "After", "id"),
+        "{text2}"
+    );
+    assert_eq!(
+        number_in(&text2, "After", "name"),
+        number_in(&text1, "After", "name"),
+        "kept across the restart: {text2}"
+    );
+    // A record of the first schema decodes with the widened one.
+    let m = DynamicMessage::decode(envelope(&text2), &bytes1[6..]).unwrap();
+    assert_eq!(field(&m, "after.id_long"), Some(V::I64(1)));
+    assert_eq!(field(&m, "after.name"), Some(V::String("Ada".into())));
+
+    // Another restart: the first event fits the widened schema as it is.
+    let bytes3 = encode(&encoder(Arc::default()), topic, &first).await;
+    let (id3, _, m) = decoded(&bytes3).await;
+    assert_eq!(id3, id2, "no narrower schema registered");
+    assert_eq!(field(&m, "after.id_long"), Some(V::I64(1)));
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_ddl_event_registers_its_own_protobuf_schema() {
+    infra().await;
+    let sql = "ALTER TABLE shop.orders ADD COLUMN extra INT";
+    let e = Event::new_ddl(
+        EventId::mysql_row_server(7, "binlog.000002", 90, 0),
+        SourceInfo {
+            version: "deltaforge-test".into(),
+            connector: "mysql".into(),
+            name: "protobuf".into(),
+            ts_ms: 1_760_000_000_000,
+            db: "shop".into(),
+            schema: None,
+            table: "_ddl".into(),
+            snapshot: None,
+            position: SourcePosition::default(),
+        },
+        serde_json::json!({
+            "ddl_format": 2, "scope": "tables",
+            "objects": [{"kind": "table", "database": "shop", "name": "orders"}],
+            "database": "shop", "session_database": null, "sql": sql
+        }),
+        TypeMapping::V2,
+        1_760_000_000_000,
+        0,
+    );
+    let enc = encoder(Arc::default());
+    let bytes = enc.encode_ddl("proto-ddl", &e).await.unwrap().to_vec();
+    let (_, text, m) = decoded(&bytes).await;
+    assert!(text.contains("message DdlEvent"), "{text}");
+    assert_eq!(field(&m, "ddl.sql"), Some(V::String(sql.into())));
+    assert_eq!(field(&m, "ddl.session_database"), None, "null is absent");
+    assert_eq!(field(&m, "source.db"), Some(V::String("shop".into())));
+    assert_eq!(field(&m, "op"), Some(V::String(e.op.as_str().into())));
+    assert_eq!(
+        enc.encode_ddl("proto-ddl", &e).await.unwrap().to_vec(),
+        bytes
+    );
 }

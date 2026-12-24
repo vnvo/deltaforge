@@ -544,14 +544,7 @@ impl KafkaSink {
                     schema_registry_tls.as_ref(),
                 )
                 .context("creating Avro encoder")?
-                .with_format(match format {
-                    deltaforge_config::RegistryFormat::Avro => {
-                        deltaforge_core::encoding::avro::Format::Avro
-                    }
-                    deltaforge_config::RegistryFormat::Protobuf => {
-                        deltaforge_core::encoding::avro::Format::Protobuf
-                    }
-                })
+                .with_format(crate::registry_format(format))
                 .with_schema_cache(
                     Some(schema_cache_bytes.unwrap_or_else(
                         deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
