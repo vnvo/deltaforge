@@ -105,6 +105,9 @@ pub struct MariadbSource {
     pub selection_cache_bytes: Option<u64>,
     /// Controlled credential rotation, if configured.
     pub rotation: Option<Arc<crate::rotation_manager::RotationSpec>>,
+    /// A table's changed schema after a failover: `halt` stops the source
+    /// ([`super::drift`]).
+    pub on_schema_drift: deltaforge_config::OnSchemaDrift,
 }
 
 fn sql_error(e: mysql_async::Error) -> SourceError {
@@ -149,6 +152,8 @@ struct Run<'a> {
     server_version: Option<u32>,
     reader: Arc<DdlReader>,
     catalog: Conn,
+    /// The failover drift checks ([`super::drift`]).
+    drift: Arc<super::drift::Drift>,
     /// The running online copy, if any.
     chunked: Option<Box<online::ChunkDriver>>,
     /// The progress members every checkpoint carries while it runs.
@@ -237,6 +242,22 @@ impl MariadbSource {
         let mut catalog = self.conn().await?;
         check_server(&mut catalog).await?;
         let (lineage, topology) = self.lineage().await?;
+        let server = super::drift::identity(&mut catalog).await?;
+        let drift = super::drift::Drift::open(
+            super::drift::DriftCfg {
+                backend: Arc::clone(&self.backend),
+                registry: Arc::clone(&self.registry),
+                scope: self.registry_scope.clone(),
+                tenant: &self.tenant,
+                pipeline: &self.pipeline,
+                source_id: &self.id,
+                lineage: &lineage,
+                halt: self.on_schema_drift
+                    == deltaforge_config::OnSchemaDrift::Halt,
+            },
+            server,
+        )
+        .await?;
         let lower_case_table_names: u8 = catalog
             .query_first("SELECT @@lower_case_table_names")
             .await
@@ -336,6 +357,7 @@ impl MariadbSource {
                         lower_case_table_names,
                         &tx,
                         &cancel,
+                        &drift,
                     )
                     .await?;
                 let start = prep.start.position.clone();
@@ -353,6 +375,7 @@ impl MariadbSource {
                         lower_case_table_names,
                         &tx,
                         &cancel,
+                        &drift,
                     )
                     .await?;
                 let start = ran.start.position.clone();
@@ -454,6 +477,7 @@ impl MariadbSource {
                         ddl: Arc::clone(&reader),
                         limits: self.limits,
                         visible_wait: self.limits.reader_wait,
+                        drift: Arc::clone(&drift),
                     },
                     permits: prep.permits,
                 })
@@ -492,6 +516,7 @@ impl MariadbSource {
             server_version: None,
             reader,
             catalog,
+            drift,
             progress: chunked
                 .as_ref()
                 .map_or_else(|| Arc::from(""), |d| d.members()),
@@ -562,6 +587,8 @@ impl MariadbSource {
                         if let Some(conn) = applied.catalog {
                             let old = std::mem::replace(&mut run.catalog, conn);
                             let _ = old.disconnect().await;
+                            // New credentials may reach another server.
+                            run.observe_server().await?;
                         }
                         if applied.first.is_some() {
                             // No connection of the old credentials stays in
@@ -673,6 +700,14 @@ impl MariadbSource {
                         .await
                         {
                             Ok(conn) => run.catalog = conn,
+                            Err(SourceError::Connect { details }) => {
+                                warn!(source_id = %self.id, error = %details, "reconnect failed");
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                        match run.observe_server().await {
+                            Ok(()) => {}
                             Err(SourceError::Connect { details }) => {
                                 warn!(source_id = %self.id, error = %details, "reconnect failed");
                                 continue;
@@ -793,6 +828,7 @@ impl Run<'_> {
                 ddl: Arc::clone(&self.reader),
                 position: &self.position,
                 cancel,
+                drift: &self.drift,
             })
             .await;
         match polled {
@@ -803,6 +839,8 @@ impl Run<'_> {
                 Ok(Some(rx))
             }
             Ok(None) => Ok(None),
+            // A schema drift halt (an incident) stops the source.
+            Err(e) if e.draft().is_some() => Err(e),
             Err(e) => {
                 warn!(source_id = %self.src.id, error = %e, "snapshot jobs not polled");
                 Ok(None)
@@ -1028,6 +1066,17 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// The catalog connection reaches the server the stream reads from
+    /// (after a reconnect or a rotation): another server is a failover,
+    /// and every schema the stream holds is proven again on it.
+    async fn observe_server(&mut self) -> SourceResult<()> {
+        let server = super::drift::identity(&mut self.catalog).await?;
+        if self.drift.observe(server, &self.position).await? {
+            self.schemas.clear();
+        }
+        Ok(())
+    }
+
     /// Forget the schemas a DDL may change.
     fn invalidate(&mut self, effect: &DdlEffect) {
         let lc = self.lower_case_table_names;
@@ -1115,6 +1164,7 @@ impl Run<'_> {
                         .into(),
                     });
                 };
+                self.drift.check(db, table, &schema).await?;
                 self.register(db, table, schema).await?
             }
             Proof::Changed { ddl, captured } => {
@@ -1185,7 +1235,9 @@ impl Run<'_> {
         unproven: &str,
     ) -> SourceResult<Arc<LoadedSchema>> {
         let (db, table) = (tm.database_name.as_str(), tm.table_name.as_str());
+        // A table with no catalog entry any more has nothing to compare.
         if let Some(schema) = captured {
+            self.drift.check(db, table, &schema).await?;
             self.register(db, table, schema).await?;
         }
         let src = self.src;

@@ -103,11 +103,11 @@ source:
 | `outbox` | object | `tables`: outbox table patterns, as for the MySQL source. See [Outbox](../outbox.md). |
 | `decode_workers` | integer | Threads that decode row images off the source task, as for the [MySQL source](mysql.md). Absent: the available cores minus two, at most four. `0` decodes on the source task. At most 64. Events leave the source in binlog order whatever the value. |
 | `selection_cache_bytes` | integer | Byte bound of the source's schema cache: the proven schemas of its active tables. Absent: a quarter of the process's memory limit, 256 MiB to 8 GiB, or 1 GiB without a limit. 16 MiB to 10 GiB. When the active tables do not fit, the least recently used schemas leave, and a table's schema is proven again (a catalog read on the server) at its next rows; the source logs a warning, at most every 5 minutes. Metrics: `deltaforge_mariadb_schema_cache_bytes`, `deltaforge_mariadb_schema_cache_limit_bytes` and `deltaforge_mariadb_schema_cache_evictions_total`. |
-
 | `proofs` | object | Bounds of the schema proofs: see [Schema proof bounds](#schema-proof-bounds). |
+| `on_schema_drift` | string | `adapt` (default) or `halt`: what a table's changed schema after a failover does. See [Schema drift after a failover](#schema-drift-after-a-failover). |
 
-The MySQL options `type_mapping` and `on_schema_drift`, and the MySQL
-`proofs` fields, are refused as unknown fields. The type mapping is fixed
+The MySQL option `type_mapping` and the MySQL `proofs` fields are refused
+as unknown fields. The type mapping is fixed
 at v2.
 
 **TLS** is set in the DSN as for the MySQL source (`ssl-mode`,
@@ -174,6 +174,36 @@ continues on a replica:
 Nothing is missed and nothing is sent again, and each row keeps its event
 id: the id is made from the transaction's GTID and the row's ordinal, not
 from a binlog file position.
+
+### Schema drift after a failover
+
+The source records the server it reads from: `@@server_id` and
+`@@hostname`. When the source starts, reconnects, or applies a credential
+rotation, and reaches another server, that is a failover. The source then
+proves the schema of each table again on the new server, and compares it
+with the table's last registered schema. Each table is compared once, at
+its first use on the new server: its first rows, its snapshot plan, its
+table job, or a new shape that an online copy proves.
+
+- The same schema: the table continues.
+- Another schema, with `on_schema_drift: halt`: the source stops before it
+  registers or emits anything of the table, with the incident
+  `schema_drift_blocked`, which names the table and the changed columns.
+  Apply the missing migrations on the server, or restart with
+  `on_schema_drift: adapt`. Each run checks the table again until it is
+  accepted; the incident is then resolved.
+- Another schema, with `on_schema_drift: adapt` (the default): the source
+  logs a warning and continues with the new schema.
+- A changed primary key stops the source with every policy.
+
+The comparison cannot tell a schema change outside the binlog from a DDL
+that ran after the table's last registered schema (on the old server, or
+on the new server before the table's first use). With `halt`, such a DDL
+also stops the source, as with the MySQL source.
+
+A changed `@@hostname` (for example, a container that is created again
+with a new default hostname) also counts as a failover. The only effect is
+one more schema comparison per table.
 
 ## Snapshot
 
@@ -254,5 +284,4 @@ hold. Positions of another topology are never ordered.
 
 - Dynamic Vault database credentials (also not available for the MySQL
   source).
-- The option `on_schema_drift`.
 - Galera clusters and the `ed25519` authentication plugin.

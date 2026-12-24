@@ -115,6 +115,8 @@ pub(crate) struct Reader {
     pub limits: ProofLimits,
     /// How long a chunk waits for what the stream received to be visible.
     pub visible_wait: Duration,
+    /// The run's failover drift checks.
+    pub drift: Arc<super::drift::Drift>,
 }
 
 impl Reader {
@@ -248,6 +250,11 @@ impl Reader {
         item: &PlanItem,
         schema: MySqlTableSchema,
     ) -> anyhow::Result<TableRead> {
+        // A halt is a `SourceError`: it stops the source, never retried.
+        self.drift
+            .check(&item.qualifier, &item.table, &schema)
+            .await
+            .map_err(anyhow::Error::from)?;
         let key = self.scope.current()?.key(&item.qualifier, &item.table);
         let fingerprint = schema_registry::SourceSchema::fingerprint(&schema);
         let json = serde_json::to_value(&schema)?;

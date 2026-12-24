@@ -10,16 +10,27 @@
 //!   to the replica and continue.
 //! - A server with `log_slave_updates` OFF is refused before any event, at
 //!   startup and on a reconnect behind the same address.
+//! - `on_schema_drift`: a table whose schema on the new server differs
+//!   from its schema before (an out-of-band DDL on the replica, outside the
+//!   binlog) stops the source under `halt` before anything of it is
+//!   emitted, after a restart on the replica and after a failover behind
+//!   the same address; a table with the same schema passes; `adapt`
+//!   continues with the new schema. A table job of such a table fails and
+//!   stops the source the same way, before any row is read.
 //!
 //! ```bash
 //! cargo test -p sources --test mariadb_failover_e2e -- --include-ignored --test-threads=1
 //! ```
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::time::Duration;
 
 use checkpoints::{CheckpointStore, MemCheckpointStore};
+use deltaforge_config::{
+    OnSchemaDrift, SnapshotCfg, SnapshotMode, SnapshotStrategy,
+};
+use deltaforge_core::incident::ReasonCode;
 use deltaforge_core::{EventId, Source, SourceError, SourceHandle, SourceItem};
 use gate_ownership::GateOwned;
 use mysql_async::prelude::Queryable;
@@ -230,6 +241,10 @@ impl Proxy {
 struct Fixture {
     backend: ArcStorageBackend,
     ckpt: Arc<dyn CheckpointStore>,
+    /// `on_schema_drift: halt` (else `adapt`) for the next runs.
+    halt: AtomicBool,
+    /// The snapshot settings of the next runs (none: stream only).
+    snapshot: std::sync::Mutex<SnapshotCfg>,
 }
 
 impl Fixture {
@@ -237,14 +252,21 @@ impl Fixture {
         Self {
             backend: Arc::new(MemoryStorageBackend::new()),
             ckpt: Arc::new(MemCheckpointStore::new().unwrap()),
+            halt: AtomicBool::new(false),
+            snapshot: Default::default(),
         }
     }
 
     async fn source(&self, dsn: String) -> MariadbSource {
         MariadbSource {
+            on_schema_drift: if self.halt.load(Ordering::SeqCst) {
+                OnSchemaDrift::Halt
+            } else {
+                OnSchemaDrift::Adapt
+            },
             id: "maria".into(),
             dsn: dsn.into(),
-            tables: vec!["db.t".into()],
+            tables: vec!["db.t".into(), "db.u".into()],
             tenant: "acme".into(),
             pipeline: "test".into(),
             registry: test_common::registry_on(&self.backend).await,
@@ -253,8 +275,7 @@ impl Fixture {
             type_mapping: deltaforge_core::TypeMapping::V2,
             server_id: 9100,
             limits: Default::default(),
-            // Stream only: no snapshot.
-            snapshot_cfg: Default::default(),
+            snapshot_cfg: self.snapshot.lock().unwrap().clone(),
             snapshot_cohort: Default::default(),
             table_options: Default::default(),
             outbox_tables: Default::default(),
@@ -505,4 +526,197 @@ async fn a_reconnect_to_a_server_without_log_slave_updates_is_refused() {
         f.checkpoint().await.position.to_string(),
         format!("0-7-{a}")
     );
+}
+
+/// The table `db.u`, created on the primary and applied by the replicas.
+async fn with_second_table(t: &Topology) {
+    t.primary
+        .run(&["CREATE TABLE db.u(id INT PRIMARY KEY, s VARCHAR(40))"])
+        .await;
+    t.replica.caught_up(&t.primary).await;
+}
+
+/// A column added to `db.u` on the replica only, outside its binlog (an
+/// out-of-band change: no DDL in the history).
+async fn drift_on_the_replica(t: &Topology) {
+    t.replica
+        .run(&[
+            "SET SESSION sql_log_bin = 0",
+            "ALTER TABLE db.u ADD COLUMN extra INT",
+        ])
+        .await;
+}
+
+/// The run stopped with the `schema_drift_blocked` incident naming `db.u`.
+fn assert_drift_blocked(r: deltaforge_core::SourceResult<()>) {
+    let e = r.expect_err("the source stops");
+    let draft = e.draft().unwrap_or_else(|| panic!("an incident: {e}"));
+    assert_eq!(draft.reason_code, ReasonCode::SchemaDriftBlocked, "{e}");
+    // The incident text names the table; its cause names the change.
+    assert!(format!("{e}").contains("db.u"), "{e}");
+    let cause = format!("{}", e.root());
+    assert!(
+        cause.contains("db.u") && cause.contains("columns added: extra"),
+        "{cause}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn halt_stops_at_a_table_whose_schema_differs_on_the_replica() {
+    let t = topology().await;
+    with_second_table(&t).await;
+    let f = Fixture::new();
+    f.halt.store(true, Ordering::SeqCst);
+    let (handle, mut rx) = f.start(t.primary.dsn()).await;
+    let a = next_seq(&t.primary).await;
+    t.primary
+        .run(&[
+            "INSERT INTO db.t VALUES (1, 't before')",
+            "INSERT INTO db.u VALUES (1, 'u before')",
+        ])
+        .await;
+    assert_eq!(rows(&mut rx, 2).await.len(), 2);
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+
+    drift_on_the_replica(&t).await;
+    t.primary
+        .run(&[
+            "INSERT INTO db.t VALUES (2, 't after')",
+            "INSERT INTO db.u VALUES (2, 'u after')",
+        ])
+        .await;
+    t.replica.caught_up(&t.primary).await;
+
+    // On the replica: `db.t` has the same schema and passes; `db.u`
+    // differs and stops the source before its transaction.
+    let (handle, mut rx) = f.start(t.replica.dsn()).await;
+    assert_eq!(
+        rows(&mut rx, 1).await,
+        [insert(7, a + 2, 2, "t after")],
+        "the same schema passes under halt"
+    );
+    let r = timeout(Duration::from_secs(60), handle.join)
+        .await
+        .expect("the source stops by itself")
+        .expect("the task ends");
+    assert_drift_blocked(r);
+    assert_eq!(
+        f.checkpoint().await.position.to_string(),
+        format!("0-7-{}", a + 2),
+        "nothing of db.u's transaction was committed"
+    );
+
+    // A halt records nothing: the next run stops again.
+    assert_drift_blocked(f.stopped(t.replica.dsn()).await);
+
+    // Under adapt the source continues with the replica's schema.
+    f.halt.store(false, Ordering::SeqCst);
+    let (handle, mut rx) = f.start(t.replica.dsn()).await;
+    let got = rows(&mut rx, 1).await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].after,
+        serde_json::json!({"id": 2, "s": "u after", "extra": null})
+    );
+    assert_eq!(got[0].gtid, format!("0-7-{}", a + 3));
+    // The adapted table is checked once: halt again, it streams on.
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+    f.halt.store(true, Ordering::SeqCst);
+    let (handle, mut rx) = f.start(t.replica.dsn()).await;
+    t.primary
+        .run(&["INSERT INTO db.u VALUES (3, 'u later')"])
+        .await;
+    let got = rows(&mut rx, 1).await;
+    assert_eq!(
+        got[0].after,
+        serde_json::json!({"id": 3, "s": "u later", "extra": null})
+    );
+    assert!(!handle.join.is_finished());
+    handle.cancel.cancel();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn halt_stops_after_a_failover_behind_the_same_address() {
+    let t = topology().await;
+    with_second_table(&t).await;
+    let proxy = Proxy::start(t.primary.port).await;
+    let f = Fixture::new();
+    f.halt.store(true, Ordering::SeqCst);
+    let (handle, mut rx) = f.start(dsn(proxy.port)).await;
+    t.primary
+        .run(&["INSERT INTO db.u VALUES (1, 'before')"])
+        .await;
+    assert_eq!(rows(&mut rx, 1).await.len(), 1);
+    let before = f.checkpoint().await.position.to_string();
+
+    drift_on_the_replica(&t).await;
+    t.replica.caught_up(&t.primary).await;
+    proxy.switch(t.replica.port);
+    t.primary
+        .run(&["INSERT INTO db.u VALUES (2, 'after')"])
+        .await;
+    t.replica.caught_up(&t.primary).await;
+    let r = timeout(Duration::from_secs(60), handle.join)
+        .await
+        .expect("the source stops by itself")
+        .expect("the task ends");
+    assert_drift_blocked(r);
+    assert_eq!(
+        f.checkpoint().await.position.to_string(),
+        before,
+        "nothing after the failover was committed"
+    );
+    while let Ok(item) = rx.try_recv() {
+        assert!(
+            !matches!(item, SourceItem::Event(_)),
+            "no row after the failover: {item:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn halt_fails_a_table_job_of_a_table_whose_schema_differs_on_the_replica()
+{
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let t = topology().await;
+    with_second_table(&t).await;
+    let f = Fixture::new();
+    f.halt.store(true, Ordering::SeqCst);
+    let (handle, mut rx) = f.start(t.primary.dsn()).await;
+    t.primary
+        .run(&["INSERT INTO db.u VALUES (1, 'streamed')"])
+        .await;
+    assert_eq!(rows(&mut rx, 1).await.len(), 1);
+    handle.cancel.cancel();
+    let _ = handle.join.await;
+    let before = f.checkpoint().await.position.to_string();
+
+    // On the replica, with no row of `db.u` streamed after the change: the
+    // table job is the first to read the table's schema there.
+    drift_on_the_replica(&t).await;
+    *f.snapshot.lock().unwrap() = SnapshotCfg {
+        mode: SnapshotMode::Never,
+        strategy: SnapshotStrategy::Online,
+        chunk_size: 20,
+        ..Default::default()
+    };
+    let jobs = JobStore::new(Arc::clone(&f.backend), "maria");
+    let (job, _) = jobs
+        .create("u", JobOrigin::Rest, vec!["db.u".into()])
+        .await
+        .unwrap();
+    assert_drift_blocked(f.stopped(t.replica.dsn()).await);
+    let failed = jobs.get(job.id).await.unwrap().unwrap().1;
+    assert_eq!(failed.state, JobState::Failed, "{failed:?}");
+    assert_eq!(failed.rows, 0, "no row read: {failed:?}");
+    assert!(
+        failed.error.as_deref().is_some_and(|e| e.contains("db.u")),
+        "{failed:?}"
+    );
+    assert_eq!(f.checkpoint().await.position.to_string(), before);
 }
