@@ -304,6 +304,20 @@ pub fn system_roots_pem() -> Result<String, Error> {
     roots_pem(system_roots(), default_ca_file())
 }
 
+/// For a client that takes one root set in place of its own
+/// (pgwire-replication): the public (Mozilla) roots, the system roots and
+/// the process CA file (when one is set) as one PEM text, read now. The
+/// same roots as a connection without its own CA setting.
+pub fn trusted_roots_pem() -> Result<String, Error> {
+    let roots: Vec<CertificateDer<'static>> =
+        webpki_root_certs::TLS_SERVER_ROOT_CERTS
+            .iter()
+            .chain(system_roots())
+            .cloned()
+            .collect();
+    roots_pem(&roots, default_ca_file())
+}
+
 fn roots_pem(
     system: &[CertificateDer<'static>],
     ca: Option<&str>,
@@ -920,6 +934,18 @@ mod tests {
             .unwrap();
         assert_eq!(certs.len(), 2);
         assert_eq!(certs[0], system);
+    }
+
+    #[test]
+    fn the_trusted_roots_text_holds_the_public_roots() {
+        let pem = trusted_roots_pem().unwrap();
+        let certs: std::collections::HashSet<_> =
+            CertificateDer::pem_slice_iter(pem.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let public = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        assert!(!public.is_empty());
+        assert!(public.iter().all(|c| certs.contains(c)));
     }
 
     #[test]

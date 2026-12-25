@@ -270,7 +270,8 @@ async fn observe(
         input.slot,
         input.publication,
         Lsn::from(0u64),
-    );
+    )
+    .map_err(|e| unavailable(anyhow::anyhow!("{e}")))?;
     let mut client =
         super::postgres_helpers::connect_replication(input.source_id, cfg)
             .await

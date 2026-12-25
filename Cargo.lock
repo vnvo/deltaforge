@@ -1766,6 +1766,7 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "url",
+ "webpki-root-certs",
  "webpki-roots 1.0.7",
 ]
 
@@ -4198,9 +4199,9 @@ dependencies = [
 
 [[package]]
 name = "pgwire-replication"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a50650abe90031924c509ad2a3ac1e8f1cb8387dceb0fa4c1db382ea36f6b22"
+checksum = "3b029545e43e733512bee958d87235528fd484923842677af738c11d3818077b"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

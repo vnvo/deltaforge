@@ -66,15 +66,30 @@ pub(super) fn parse_dsn(dsn: &str) -> PostgresSourceResult<PgDsn> {
 }
 
 /// The replication stream's TLS for `ssl` (the same roots and checks as
-/// every other PostgreSQL connection).
-fn replication_tls(ssl: &common::PgSsl, host: &str) -> TlsConfig {
+/// every other PostgreSQL connection): `sslrootcert` when it is set, else
+/// the public roots, the system roots and the process CA file, read now.
+fn replication_tls(
+    ssl: &common::PgSsl,
+    host: &str,
+) -> PostgresSourceResult<TlsConfig> {
     use common::PgSslMode;
     let root = ssl.root_cert.as_ref().map(std::path::PathBuf::from);
+    let verify = |tls: TlsConfig| -> PostgresSourceResult<TlsConfig> {
+        if root.is_some() {
+            return Ok(tls);
+        }
+        let pem = df_tls::trusted_roots_pem().map_err(|e| {
+            PostgresSourceError::InvalidDsn(format!(
+                "the replication stream's trusted roots: {e}"
+            ))
+        })?;
+        Ok(tls.with_ca_pem(pem))
+    };
     let tls = match ssl.mode {
-        PgSslMode::Disable => return TlsConfig::disabled(),
+        PgSslMode::Disable => return Ok(TlsConfig::disabled()),
         PgSslMode::Require => TlsConfig::require(),
-        PgSslMode::VerifyCa => TlsConfig::verify_ca(root),
-        PgSslMode::VerifyFull => TlsConfig::verify_full(root),
+        PgSslMode::VerifyCa => verify(TlsConfig::verify_ca(root.clone()))?,
+        PgSslMode::VerifyFull => verify(TlsConfig::verify_full(root.clone()))?,
     };
     // An IP host is verified against the certificate's IP addresses, like
     // every other PostgreSQL connection (pgwire-replication refuses an IP
@@ -86,10 +101,10 @@ fn replication_tls(ssl: &common::PgSsl, host: &str) -> TlsConfig {
     } else {
         tls
     };
-    match (&ssl.cert, &ssl.key) {
+    Ok(match (&ssl.cert, &ssl.key) {
         (Some(cert), Some(key)) => tls.with_client_cert(cert, key),
         _ => tls,
-    }
+    })
 }
 
 /// Prepare ReplicationClient from DSN + last checkpoint.
@@ -146,7 +161,7 @@ pub(super) async fn prepare_replication_client(
     };
 
     let config =
-        build_replication_config(&parsed, slot, publication, start_lsn);
+        build_replication_config(&parsed, slot, publication, start_lsn)?;
 
     Ok((components, config, last_checkpoint, incomplete_snapshot))
 }
@@ -160,11 +175,11 @@ pub(super) fn build_replication_config(
     slot: &str,
     publication: &str,
     start_lsn: Lsn,
-) -> ReplicationConfig {
+) -> PostgresSourceResult<ReplicationConfig> {
     // ReplicationConfig is #[non_exhaustive] as of 0.4.0 — build it via the
     // constructor + builder methods rather than a struct literal.
     let components = &dsn.components;
-    ReplicationConfig::new(
+    Ok(ReplicationConfig::new(
         components.host.clone(),
         components.user.clone(),
         components.password.clone(),
@@ -173,11 +188,11 @@ pub(super) fn build_replication_config(
         publication,
     )
     .with_port(components.port)
-    .with_tls(replication_tls(&dsn.ssl, &components.host))
+    .with_tls(replication_tls(&dsn.ssl, &components.host)?)
     .with_start_lsn(start_lsn)
     .with_status_interval(Duration::from_secs(STATUS_INTERVAL_SECS))
     .with_wakeup_interval(Duration::from_secs(IDLE_WAKEUP_INTERVAL_SECS))
-    .with_buffer_size(BUFFER_EVENTS)
+    .with_buffer_size(BUFFER_EVENTS))
 }
 
 /// The proof every replication stream passes before START_REPLICATION
