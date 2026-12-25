@@ -569,8 +569,11 @@ async fn connect_nats(
     // The certificate files are read again at each connect. The config
     // also serves a server that asks for TLS on a `nats://` URL.
     let tls = cfg.tls.clone().unwrap_or_default();
-    let config = df_tls::client_config_for(&tls.client_tls())
-        .map_err(|e| anyhow::anyhow!("tls: {e}"))?;
+    let config = df_tls::client_config_of(
+        &format!("sink {}", cfg.id),
+        &tls.client_tls(),
+    )
+    .map_err(|e| anyhow::anyhow!("tls: {e}"))?;
     let mut options = async_nats::ConnectOptions::new()
         .tls_client_config(config)
         .require_tls(nats_urls_select_tls(&cfg.url)?);

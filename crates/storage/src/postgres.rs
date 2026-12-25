@@ -283,6 +283,7 @@ impl PostgresStorageBackend {
     /// `"host=localhost dbname=deltaforge user=df password=secret"`
     pub async fn connect(dsn: &str) -> Result<Arc<Self>> {
         let (dsn, tls) = df_tls::MakePgTls::from_dsn(dsn);
+        let tls = tls.named("state store");
         let mut cfg = Config::new();
         cfg.url = Some(dsn);
         let fence = Arc::new(GateFence::default());

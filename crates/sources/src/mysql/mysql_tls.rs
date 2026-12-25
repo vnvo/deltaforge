@@ -65,17 +65,20 @@ pub(crate) fn binlog_tls(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_string();
-    let config = df_tls::client_config_for(&df_tls::ClientTls {
-        verify: match ssl.mode {
-            MySqlSslMode::Required => df_tls::Verify::Nothing,
-            MySqlSslMode::VerifyIdentity | MySqlSslMode::Disabled => {
-                df_tls::Verify::Full
-            }
+    let config = df_tls::client_config_of(
+        "mysql",
+        &df_tls::ClientTls {
+            verify: match ssl.mode {
+                MySqlSslMode::Required => df_tls::Verify::Nothing,
+                MySqlSslMode::VerifyIdentity | MySqlSslMode::Disabled => {
+                    df_tls::Verify::Full
+                }
+            },
+            root_cert: ssl.ca.as_deref(),
+            cert: ssl.cert.as_deref(),
+            key: ssl.key.as_deref(),
         },
-        root_cert: ssl.ca.as_deref(),
-        cert: ssl.cert.as_deref(),
-        key: ssl.key.as_deref(),
-    })
+    )
     .map_err(|e| e.to_string())?;
     let name = ServerName::try_from(host.clone())
         .map_err(|e| format!("TLS server name '{host}': {e}"))?;

@@ -880,6 +880,8 @@ enum Endpoint {
 }
 
 struct TlsEndpoint {
+    /// The component name of the expiry metric (`sink <id>`).
+    component: String,
     host: String,
     port: u16,
     redis: redis::RedisConnectionInfo,
@@ -931,6 +933,7 @@ impl Endpoint {
             anyhow::bail!("{}: not a TCP address", invalid());
         };
         Ok(Self::Tls(TlsEndpoint {
+            component: component.clone(),
             host,
             port,
             redis: info.redis,
@@ -953,8 +956,9 @@ impl TlsEndpoint {
     /// TCP, then the TLS handshake, then the Redis handshake. The
     /// certificate files are read again at each connect.
     async fn connect(&self) -> Result<MultiplexedConnection, RedisRetryError> {
-        let config = df_tls::client_config_for(&self.tls.client_tls())
-            .map_err(|e| RedisRetryError::Tls(e.to_string()))?;
+        let config =
+            df_tls::client_config_of(&self.component, &self.tls.client_tls())
+                .map_err(|e| RedisRetryError::Tls(e.to_string()))?;
         let host = self.host.trim_start_matches('[').trim_end_matches(']');
         let name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|e| {

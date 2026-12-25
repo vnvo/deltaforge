@@ -446,7 +446,7 @@ fn grpc_tls(
 /// built inside the async runtime.
 fn http_client(cfg: &Config) -> Result<reqwest::blocking::Client, String> {
     let tls = cfg.tls.clone().unwrap_or_default();
-    let mut config = df_tls::client_config_for(&tls.client_tls())
+    let mut config = df_tls::client_config_of("otlp", &tls.client_tls())
         .map_err(|e| format!("OTLP TLS: {e}"))?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let timeout = cfg.timeout;

@@ -157,7 +157,7 @@ pub async fn check_sink(
             };
             let tls = c.tls.clone().unwrap_or_default();
             let https = url.to_ascii_lowercase().starts_with("https://");
-            let config = crate::s3::preflight_tls_config(&tls)
+            let config = crate::s3::preflight_tls_config(&component, &tls)
                 .map(|c| https.then_some(c));
             out.push(
                 endpoint(&component, &url, config, &tls, Prelude::None).await,
@@ -188,8 +188,9 @@ pub async fn check_sink(
             for url in c.url.split(',').map(str::trim).filter(|u| !u.is_empty())
             {
                 // The client config of `connect_nats`.
-                let config = df_tls::client_config_for(&tls.client_tls())
-                    .map(|c| tls_url.then_some(c));
+                let config =
+                    df_tls::client_config_of(&component, &tls.client_tls())
+                        .map(|c| tls_url.then_some(c));
                 out.push(
                     endpoint(&component, url, config, &tls, Prelude::NatsInfo)
                         .await,
