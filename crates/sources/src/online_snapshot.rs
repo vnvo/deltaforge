@@ -163,6 +163,15 @@ pub(crate) trait Stream<E: Engine>: Send {
         &mut self,
         item: SourceItem,
     ) -> impl Future<Output = Result<(), ()>> + Send;
+    /// Whether a chunk may be asked for now (`false`: the copy waits, and
+    /// the stream drives it again later).
+    fn chunks_allowed(&self) -> bool {
+        true
+    }
+    /// A chunk's window just opened: record in it what the stream received
+    /// before that the chunk's read may not show (an engine whose views
+    /// cannot be placed exactly in the stream).
+    fn open_window(&mut self, _window: &mut Window<E>) {}
 }
 
 // ============================================================================
@@ -921,6 +930,9 @@ pub(crate) async fn drive<E: Engine, S: Stream<E>>(
             s.set_progress(Some(d.members()));
         }
         for i in 0..d.lanes.len() {
+            if !s.chunks_allowed() {
+                break;
+            }
             if let Some(w) = d.lanes[i]
                 .work
                 .as_mut()
@@ -935,6 +947,13 @@ pub(crate) async fn drive<E: Engine, S: Stream<E>>(
                     )
                 });
                 d.request(i, s.seen()).map_err(fail)?;
+                // The reader's answer is taken by this loop later, so the
+                // window holds this before the chunk is accepted.
+                if let Some(Phase::Waiting(window)) =
+                    d.lanes[i].work.as_mut().map(|w| &mut w.phase)
+                {
+                    s.open_window(window);
+                }
             }
         }
         if !s.at_tx_boundary() {

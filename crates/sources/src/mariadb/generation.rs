@@ -211,16 +211,15 @@ impl MariadbSource {
         Ok((start, Some(inputs)))
     }
 
-    /// A table's plan item from its registered schema: identity resolved,
-    /// its types checked (keyless tables or unsupported identity types
-    /// fail).
-    pub(super) fn plan_item(
+    /// The identity columns a plan item of `db`.`table` in `schema` gets
+    /// (keyless tables or unsupported identity types fail). The online
+    /// copy's lookback records keys by them too.
+    pub(super) fn plan_identity(
         &self,
-        db: String,
-        table: String,
+        db: &str,
+        table: &str,
         schema: &MySqlTableSchema,
-        registry_version: i32,
-    ) -> SourceResult<PlanItem> {
+    ) -> SourceResult<Vec<String>> {
         use crate::identity_resolution::{
             IdentitySchemaView, resolve_identity,
         };
@@ -233,8 +232,8 @@ impl MariadbSource {
         };
         let opts = self.table_options.get(&format!("{db}.{table}"));
         let resolved = resolve_identity(
-            &db,
-            &table,
+            db,
+            table,
             &view,
             opts.and_then(|o| o.identity_columns.as_deref()),
             opts.is_some_and(|o| o.assume_unique),
@@ -247,11 +246,25 @@ impl MariadbSource {
             crate::mysql::mysql_identity::mysql_identity_kind(col)
                 .map_err(|e| other(anyhow::anyhow!(e)))?;
         }
+        Ok(resolved.columns)
+    }
+
+    /// A table's plan item from its registered schema: identity resolved,
+    /// its types checked (keyless tables or unsupported identity types
+    /// fail).
+    pub(super) fn plan_item(
+        &self,
+        db: String,
+        table: String,
+        schema: &MySqlTableSchema,
+        registry_version: i32,
+    ) -> SourceResult<PlanItem> {
+        let identity = self.plan_identity(&db, &table, schema)?;
         Ok(PlanItem {
             item_format: crate::snapshot_queue::ITEM_FORMAT,
             qualifier: db,
             table,
-            identity: serde_json::to_value(&resolved.columns).map_err(other)?,
+            identity: serde_json::to_value(&identity).map_err(other)?,
             cursor_kind: mysql_cursor_kind(schema),
             schema_version: u64::try_from(registry_version).unwrap_or(0),
             signature: mysql_schema_signature(schema),

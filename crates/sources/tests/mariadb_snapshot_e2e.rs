@@ -794,11 +794,57 @@ async fn an_online_copy_loses_no_row_and_keeps_no_old_value_under_writes() {
     let mut held_u = BTreeMap::new();
     apply_values(&mut held_u, &events, "u");
     assert_eq!(held_u, values(&s, "u").await);
-    assert!(reads(&events, "t").len() >= 1_500);
+    // Every row the stream changed in the 10 s before its chunk comes from
+    // the stream (the writer changes every row many times): the copy
+    // emits the others.
+    assert!(!reads(&events, "t").is_empty());
+    assert_eq!(reads(&events, "u").len(), 300, "u has no writes");
     for e in events.iter().filter(|e| e.op == Op::Read) {
         assert_eq!(e.source.connector, "mariadb");
         assert_eq!(e.source.snapshot.as_deref(), Some("true"));
     }
+    stop(handle).await;
+}
+
+/// A MariaDB snapshot's reported binlog position can be one transaction
+/// off its read view, either way, so a chunk's window takes the keys the
+/// stream changed just before it opened, and drops them whatever the
+/// position says. A row updated after the copy started, before its first
+/// chunk is asked for (the copy first records the stream's changes for
+/// 10 s), comes only from the stream: the copy does not emit it, and the
+/// sink ends with the source's values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_row_the_stream_changed_just_before_its_chunk_comes_from_the_stream()
+{
+    let s = Server::start().await;
+    s.table("t", 100).await;
+    let f = Fixture::new(&["t"]);
+    let cfg = SnapshotCfg {
+        chunk_size: 10,
+        ..online()
+    };
+    let (handle, mut rx) = f.start(&s, cfg, 64).await;
+    // The stream runs; the copy waits for its lookback.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    s.run(&["UPDATE db.t SET s = 'changed' WHERE id = 5"]).await;
+    let mut events = Vec::new();
+    until_completed(&f, &mut rx, &mut events).await;
+
+    let of_5: Vec<_> = events
+        .iter()
+        .filter(|e| e.source.table == "t" && row_id(e) == Some(5))
+        .collect();
+    assert!(
+        of_5.iter().all(|e| e.op != Op::Read),
+        "the copy emits no row the stream changed before its chunk: {:?}",
+        of_5.iter().map(|e| e.op).collect::<Vec<_>>()
+    );
+    assert_eq!(of_5.len(), 1, "the stream's update");
+    assert_eq!(reads(&events, "t").len(), 99);
+    let mut held = BTreeMap::new();
+    apply_values(&mut held, &events, "t");
+    assert_eq!(held, values(&s, "t").await, "the sink holds t as it is");
     stop(handle).await;
 }
 
@@ -991,9 +1037,12 @@ async fn a_table_job_copies_a_table_while_it_streams_and_keeps_no_old_value() {
     let mut held = BTreeMap::new();
     apply_values(&mut held, &events, "t");
     assert_eq!(held, values(&s, "t").await, "the sink holds t as it is");
-    assert!(reads(&events, "t").len() >= 1_500);
+    // Every row the stream changed in the 10 s before its chunk comes from
+    // the stream (the writer changes every row many times).
+    let read = reads(&events, "t").len() as u64;
+    assert!(read > 0);
     let done = jobs.get(job.id).await.unwrap().unwrap().1;
-    assert!(done.rows >= 1_500 && done.done_at.is_some(), "{done:?}");
+    assert!(done.rows == read && done.done_at.is_some(), "{done:?}");
     for e in events.iter().filter(|e| e.op == Op::Read) {
         assert_eq!(e.source.connector, "mariadb");
     }

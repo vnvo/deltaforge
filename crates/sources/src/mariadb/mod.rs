@@ -11,6 +11,7 @@ pub(crate) mod generation;
 pub mod gtid_position;
 pub mod health;
 mod jobs;
+mod lookback;
 pub(crate) mod online;
 pub mod prover;
 pub mod rotation;

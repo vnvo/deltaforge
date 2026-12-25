@@ -2,14 +2,17 @@
 //! section 11; the engine-neutral driver is [`crate::online_snapshot`]).
 //!
 //! A chunk is read on its lane's own connection in a short
-//! `START TRANSACTION WITH CONSISTENT SNAPSHOT`: its view is the snapshot's
-//! GTID position `V` (`binlog_snapshot_*` and `BINLOG_GTID_POS`), exactly
-//! the binlog prefix the read sees, so a transaction is visible to the
-//! chunk when `V` holds its GTID and the chunk's bound `H` is `V` itself. A
-//! read whose view does not hold what the stream received before the chunk
-//! was asked for (the binlog has a transaction before the engine makes it
-//! visible) is done again after a short wait. No lock, no write and no DDL
-//! on the source.
+//! `START TRANSACTION WITH CONSISTENT SNAPSHOT`. The snapshot's reported
+//! GTID position `V` (`binlog_snapshot_*` and `BINLOG_GTID_POS`) is not
+//! exactly the binlog prefix the read sees: it can be one transaction off
+//! either way. So no transaction counts as visible to a chunk: its window
+//! drops the keys of every transaction it records, and starts with the keys
+//! the stream changed in the table just before it opened
+//! ([`super::lookback`]). The chunk's bound `H` is `@@gtid_binlog_pos`
+//! read after the read, a sure upper bound (a transaction is in the binlog
+//! before InnoDB makes it visible). A read whose `V` does not hold what the
+//! stream received before the chunk was asked for is done again after a
+//! short wait. No lock, no write and no DDL on the source.
 //!
 //! A DDL committed after a snapshot opened does not always fail its reads
 //! (an `ALTER ... ALGORITHM=INSTANT` is read in its new shape), so each
@@ -403,12 +406,14 @@ impl Reader {
             let n = rows.len();
             let events = t.shape.rows_to_events(rows)?;
             let keys = row_keys(&events, &t.keys, db, name)?;
+            // After the read: every transaction it saw is in the binlog.
+            let h = binlog_position(c).await.map_err(|e| anyhow!("{e}"))?;
             return Ok(ChunkRead {
                 end: n < req.limit,
                 last: keys.last().cloned(),
                 rows: events,
                 keys,
-                h: v.clone(),
+                h,
                 view: v,
             });
         }
@@ -432,8 +437,9 @@ fn gone(v: MariadbGtidPosition) -> ChunkRead {
 // The engine
 // ============================================================================
 
-/// MariaDB as an online snapshot engine: transactions by GTID, a chunk's
-/// view its snapshot's GTID position, positions GTID positions.
+/// MariaDB as an online snapshot engine: transactions by GTID, positions
+/// GTID positions. A chunk's view is its snapshot's reported position, but
+/// no transaction counts as visible in it (module docs).
 pub(crate) struct Mdb;
 
 impl Engine for Mdb {
@@ -445,8 +451,8 @@ impl Engine for Mdb {
     type Reader = Reader;
     type Seen = MariadbGtidPosition;
 
-    fn visible(view: &MariadbGtidPosition, tx: &MariadbGtid) -> bool {
-        view.holds(tx)
+    fn visible(_view: &MariadbGtidPosition, _tx: &MariadbGtid) -> bool {
+        false
     }
 
     fn passed(pos: &MariadbGtidPosition, bound: &MariadbGtidPosition) -> bool {
@@ -546,13 +552,12 @@ mod tests {
     }
 
     #[test]
-    fn a_view_sees_exactly_the_transactions_its_position_holds() {
+    fn no_transaction_counts_as_visible_in_a_view() {
+        // The reported position can be one transaction ahead of the read.
         let v = p("0-1-5,1-1-3");
-        assert!(Mdb::visible(&v, &g(0, 5)));
-        assert!(Mdb::visible(&v, &g(1, 1)));
+        assert!(!Mdb::visible(&v, &g(0, 5)));
+        assert!(!Mdb::visible(&v, &g(1, 1)));
         assert!(!Mdb::visible(&v, &g(0, 6)));
-        // A domain the view does not have: not visible.
-        assert!(!Mdb::visible(&v, &g(2, 1)));
     }
 
     #[test]
