@@ -189,7 +189,17 @@ fn sink(
     conf: &[(&str, &str)],
     exactly_once: bool,
 ) -> anyhow::Result<KafkaSink> {
-    let cfg = KafkaSinkCfg {
+    KafkaSink::new(
+        &cfg(port, conf, exactly_once),
+        CancellationToken::new(),
+        "tls-e2e",
+        None,
+        &sinks::ResolvedSinkCreds::default(),
+    )
+}
+
+fn cfg(port: u16, conf: &[(&str, &str)], exactly_once: bool) -> KafkaSinkCfg {
+    KafkaSinkCfg {
         encode_workers: None,
         json_wide_integers: Default::default(),
         id: "tls".into(),
@@ -208,14 +218,7 @@ fn sink(
             .collect::<HashMap<_, _>>(),
         secret_refs: Default::default(),
         filter: None,
-    };
-    KafkaSink::new(
-        &cfg,
-        CancellationToken::new(),
-        "tls-e2e",
-        None,
-        &sinks::ResolvedSinkCreds::default(),
-    )
+    }
 }
 
 async fn delivers(port: u16, conf: &[(&str, &str)]) {
@@ -385,4 +388,70 @@ async fn an_exactly_once_sink_with_an_untrusted_certificate_fails_to_start() {
     };
     assert!(err.contains("TLS"), "{err}");
     assert!(err.contains("certificate verify failed"), "{err}");
+}
+
+/// The connection check of `deltaforge preflight`: a metadata request with
+/// the producer's connection settings, its failures by class.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn preflight_checks_the_brokers_with_the_producer_settings() {
+    use df_tls::probe::Failure;
+    init_test_tracing();
+    kafka().await;
+    let p = pki();
+    let check = |port, conf: &[(&str, &str)]| {
+        let c = deltaforge_config::SinkCfg::Kafka(cfg(port, conf, false));
+        async move {
+            sinks::preflight::check_sink(
+                &c,
+                &sinks::ResolvedSinkCreds::default(),
+            )
+            .await
+            .remove(0)
+        }
+    };
+    let ok = check(SSL_PORT, &[("ssl.ca.location", &p.ca_file)]).await;
+    assert!(ok.ok(), "{ok:?}");
+    assert_eq!(ok.transport.as_deref(), Some("1 brokers"));
+
+    let untrusted =
+        check(SSL_PORT, &[("ssl.ca.location", &p.other_ca_file)]).await;
+    assert_eq!(untrusted.failure, Some(Failure::Handshake), "{untrusted:?}");
+    assert!(
+        untrusted
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("certificate verify failed"),
+        "{untrusted:?}"
+    );
+
+    let refused = check(
+        SASL_SSL_PORT,
+        &[
+            ("security.protocol", "SASL_SSL"),
+            ("sasl.mechanism", "SCRAM-SHA-512"),
+            ("sasl.username", SCRAM_USER),
+            ("sasl.password", "wrong"),
+            ("ssl.ca.location", &p.ca_file),
+        ],
+    )
+    .await;
+    assert_eq!(
+        refused.failure,
+        Some(Failure::Authentication),
+        "{refused:?}"
+    );
+
+    let mtls = check(
+        MTLS_PORT,
+        &[
+            ("ssl.ca.location", &p.ca_file),
+            ("ssl.certificate.location", &p.client_cert_file),
+            ("ssl.key.location", &p.client_key_file),
+        ],
+    )
+    .await;
+    assert!(mtls.ok(), "{mtls:?}");
+    assert!(mtls.client_not_after.is_some());
 }

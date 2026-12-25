@@ -242,23 +242,7 @@ fn skip_verify() -> TlsCfg {
 
 fn redis_sink(uri: &str, tls: Option<TlsCfg>) -> anyhow::Result<RedisSink> {
     RedisSink::new(
-        &RedisSinkCfg {
-            tls,
-            json_wide_integers: Default::default(),
-            id: "redis-tls".into(),
-            uri: uri.into(),
-            uri_secret: None,
-            credentials: None,
-            stream: "df-tls".into(),
-            key: None,
-            envelope: EnvelopeCfg::Native,
-            encoding: EncodingCfg::Json,
-            required: Some(true),
-            send_timeout_secs: Some(5),
-            batch_timeout_secs: Some(30),
-            connect_timeout_secs: Some(10),
-            filter: None,
-        },
+        &redis_cfg(uri, tls),
         CancellationToken::new(),
         "tls-e2e",
         None,
@@ -266,36 +250,60 @@ fn redis_sink(uri: &str, tls: Option<TlsCfg>) -> anyhow::Result<RedisSink> {
     )
 }
 
+fn redis_cfg(uri: &str, tls: Option<TlsCfg>) -> RedisSinkCfg {
+    RedisSinkCfg {
+        tls,
+        json_wide_integers: Default::default(),
+        id: "redis-tls".into(),
+        uri: uri.into(),
+        uri_secret: None,
+        credentials: None,
+        stream: "df-tls".into(),
+        key: None,
+        envelope: EnvelopeCfg::Native,
+        encoding: EncodingCfg::Json,
+        required: Some(true),
+        send_timeout_secs: Some(5),
+        batch_timeout_secs: Some(30),
+        connect_timeout_secs: Some(10),
+        filter: None,
+    }
+}
+
 fn nats_sink(url: &str, tls: Option<TlsCfg>) -> anyhow::Result<NatsSink> {
     NatsSink::new(
-        &NatsSinkCfg {
-            tls,
-            json_wide_integers: Default::default(),
-            id: "nats-tls".into(),
-            url: url.into(),
-            subject: SUBJECT.into(),
-            key: None,
-            envelope: EnvelopeCfg::Native,
-            encoding: EncodingCfg::Json,
-            stream: None,
-            required: Some(true),
-            send_timeout_secs: Some(5),
-            batch_timeout_secs: Some(30),
-            connect_timeout_secs: Some(10),
-            credentials_file: None,
-            username: None,
-            password: None,
-            token: None,
-            username_ref: None,
-            password_ref: None,
-            token_ref: None,
-            filter: None,
-        },
+        &nats_cfg(url, tls),
         CancellationToken::new(),
         "tls-e2e",
         None,
         &sinks::ResolvedSinkCreds::default(),
     )
+}
+
+fn nats_cfg(url: &str, tls: Option<TlsCfg>) -> NatsSinkCfg {
+    NatsSinkCfg {
+        tls,
+        json_wide_integers: Default::default(),
+        id: "nats-tls".into(),
+        url: url.into(),
+        subject: SUBJECT.into(),
+        key: None,
+        envelope: EnvelopeCfg::Native,
+        encoding: EncodingCfg::Json,
+        stream: None,
+        required: Some(true),
+        send_timeout_secs: Some(5),
+        batch_timeout_secs: Some(30),
+        connect_timeout_secs: Some(10),
+        credentials_file: None,
+        username: None,
+        password: None,
+        token: None,
+        username_ref: None,
+        password_ref: None,
+        token_ref: None,
+        filter: None,
+    }
 }
 
 async fn delivers(sink: &dyn Sink) {
@@ -492,4 +500,82 @@ fn nats_a_missing_ca_file_is_refused_at_startup() {
         nats_sink("tls://localhost:4222", Some(tls)),
         "/nonexistent/ca.pem",
     );
+}
+
+/// The connection check of `deltaforge preflight` (`sinks::preflight`):
+/// the handshake with each sink's own TLS configuration (NATS after its
+/// plaintext INFO line), the client certificate's refusal found.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn preflight_reaches_redis_and_nats_over_tls() {
+    use deltaforge_config::SinkCfg;
+    use df_tls::probe::Failure;
+    init_test_tracing();
+    let check = |c: SinkCfg| async move {
+        sinks::preflight::check_sink(&c, &sinks::ResolvedSinkCreds::default())
+            .await
+            .remove(0)
+    };
+    let redis = redis_server(false).await;
+    let ok = check(SinkCfg::Redis(redis_cfg(
+        &format!("rediss://localhost:{redis}"),
+        Some(trusted()),
+    )))
+    .await;
+    assert!(ok.ok(), "{ok:?}");
+    assert_eq!(ok.transport.as_deref(), Some("TLSv1_3"));
+    let untrusted = check(SinkCfg::Redis(redis_cfg(
+        &format!("rediss://localhost:{redis}"),
+        None,
+    )))
+    .await;
+    assert_eq!(
+        untrusted.failure,
+        Some(Failure::UntrustedCa),
+        "{untrusted:?}"
+    );
+
+    let redis_mtls = redis_server(true).await;
+    let refused = check(SinkCfg::Redis(redis_cfg(
+        &format!("rediss://localhost:{redis_mtls}"),
+        Some(trusted()),
+    )))
+    .await;
+    assert_eq!(
+        refused.failure,
+        Some(Failure::ClientCertificate),
+        "{refused:?}"
+    );
+
+    let nats = nats_server(false).await;
+    let ok = check(SinkCfg::Nats(nats_cfg(
+        &format!("tls://localhost:{nats}"),
+        Some(trusted()),
+    )))
+    .await;
+    assert!(ok.ok(), "{ok:?}");
+    assert!(
+        ok.transport
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("TLSv1_")
+    );
+    let nats_mtls = nats_server(true).await;
+    let refused = check(SinkCfg::Nats(nats_cfg(
+        &format!("tls://localhost:{nats_mtls}"),
+        Some(trusted()),
+    )))
+    .await;
+    assert_eq!(
+        refused.failure,
+        Some(Failure::ClientCertificate),
+        "{refused:?}"
+    );
+    let mtls = check(SinkCfg::Nats(nats_cfg(
+        &format!("tls://localhost:{nats_mtls}"),
+        Some(with_client_cert()),
+    )))
+    .await;
+    assert!(mtls.ok(), "{mtls:?}");
+    assert!(mtls.client_not_after.is_some());
 }

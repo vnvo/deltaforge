@@ -601,6 +601,11 @@ DeltaForge reads the certificate files at startup and again at each new
 connection. Thus a replaced file applies to the next connection, without a
 restart.
 
+To check the TLS settings before you deploy, run `deltaforge preflight`. It
+does the TLS handshake with every sink, Schema Registry and Vault endpoint, and
+reports the TLS version, the certificate expiry or the failure. See
+[connection check](deployment-support.md#connection-check).
+
 Rules:
 
 - A `tls` block with a plaintext URL stops the pipeline at startup.

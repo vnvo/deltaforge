@@ -35,6 +35,8 @@ use tokio_postgres::tls::{
 
 pub use tokio_postgres;
 
+pub mod probe;
+
 /// An error while setting TLS up (files, names), or the handshake's.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 

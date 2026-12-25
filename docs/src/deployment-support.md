@@ -114,9 +114,30 @@ Preflight resolves the config's secrets and source DSN exactly as startup does, 
 
 - **PostgreSQL**: `wal_level = logical`; the publication exists and has tables; WAL-retention capacity vs estimated snapshot size. **Slot validation is mode-aware**: DeltaForge creates and owns the replication slot in every supported mode, so an absent slot on a fresh deployment is reported as informational, not a failure. An *existing* slot is checked under the same ownership rules as startup - a slot that is invalidated, WAL-lost, currently active (another consumer), or **foreign** (no matching ownership record for this server/database) fails closed.
 - **MySQL**: `log_bin` on, `binlog_format = ROW`, `gtid_mode = ON`, captured tables on InnoDB, binlog retention window. No `RELOAD` privilege: nothing DeltaForge does takes a lock on the server.
-- **Both**: connectivity; **source and sink credential references** are resolved (a missing/invalid secret or an inline+reference conflict fails here); commit-policy validity vs sink count; at least one sink configured; and **source ids are unique** across the supplied config(s).
+- **Both**: connectivity to the source and to every sink ([connection check](#connection-check)); **source and sink credential references** are resolved (a missing/invalid secret or an inline+reference conflict fails here); commit-policy validity vs sink count; at least one sink configured; and **source ids are unique** across the supplied config(s).
 
-Wildcard table patterns are reported as not validated per-table (server-level checks still run). Preflight validates **credentials and configuration**, not endpoints: **sink endpoint reachability is not probed** (a documented follow-up), and the slot-ownership check requires pointing preflight at the deployment's storage backend (the same `--storage-*` flags the server uses).
+Wildcard table patterns are reported as not validated per-table (server-level checks still run). The slot-ownership check requires pointing preflight at the deployment's storage backend (the same `--storage-*` flags the server uses).
+
+### Connection check
+
+Preflight connects to every sink endpoint, to the Schema Registry of each sink that uses one, and to Vault. It uses the TLS settings that the component uses when it runs (the `tls` block, `--tls-ca-file`, the Kafka `client_conf`). It writes no data:
+
+| Endpoint | What preflight does |
+| --- | --- |
+| HTTP, ClickHouse, Elasticsearch, S3, Schema Registry, Vault | TCP connect and TLS handshake (TCP connect only for `http://`) |
+| Redis | TCP connect and TLS handshake for `rediss://` |
+| NATS | TCP connect, the server's `INFO` line, then the TLS handshake for `tls://` |
+| Kafka | A metadata request with the producer's connection and security settings (TLS, SASL) |
+
+For each endpoint, the report gives the TLS version (or `plaintext`), and the expiry of the server certificate and of the client certificate. In the JSON report these are the `endpoints` of each pipeline (`transport`, `peer_not_after`, `client_not_after` as Unix times).
+
+A failure has a class: `unreachable`, `timeout`, `untrusted_ca`, `host_name`, `expired`, `not_yet_valid`, `client_certificate` (the server refused the client certificate, or it needs one), `authentication` (Kafka SASL), `handshake` (another TLS failure) or `config` (a bad file or URL).
+
+- A failure of a required sink, its Schema Registry or Vault is an error. Preflight fails.
+- A failure of an optional sink (`required: false`) is a warning.
+- A certificate that expires in less than 14 days, or that has expired, is a warning.
+
+When preflight runs as the deploy gate (the Helm chart's initContainer), a required sink that is down stops the pod in `Init` until the sink is available again. The pipeline cannot deliver to that sink anyway.
 
 **Startup checks that preflight does not run.** The source checks these when it starts (and MySQL again on every reconnect) and refuses to run if one fails; preflight does not report them:
 

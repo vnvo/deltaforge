@@ -520,3 +520,109 @@ async fn s3_a_durable_startup_read_names_the_tls_failure() {
     assert!(text.contains("s3 TLS failure"), "{text}");
     assert!(text.to_lowercase().contains("unknownissuer"), "{text}");
 }
+
+// The connection check of `deltaforge preflight` (`sinks::preflight`).
+
+use deltaforge_config::SinkCfg;
+use df_tls::probe::Failure;
+use sinks::preflight::{EndpointCheck, check_sink};
+
+async fn check(cfg: SinkCfg) -> Vec<EndpointCheck> {
+    check_sink(&cfg, &sinks::ResolvedSinkCreds::default()).await
+}
+
+#[tokio::test]
+async fn preflight_reports_the_tls_version_and_writes_nothing() {
+    let ca = ca("check-ca");
+    let (cert, key) = leaf(&ca, &["127.0.0.1"]);
+    let (port, requests) = serve(&cert, &key, None).await;
+    let url = format!("https://127.0.0.1:{port}/e");
+    let checks = check(SinkCfg::Http(http_cfg(&url, trust(&ca)))).await;
+    assert_eq!(checks.len(), 1);
+    let c = &checks[0];
+    assert!(c.ok(), "{c:?}");
+    assert_eq!(c.component, "sink tls-http");
+    assert_eq!(c.endpoint, format!("127.0.0.1:{port}"));
+    assert_eq!(c.transport.as_deref(), Some("TLSv1_3"));
+    assert!(c.peer_not_after.is_some());
+    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    assert_eq!(requests.load(Ordering::SeqCst), 0, "a request was sent");
+}
+
+#[tokio::test]
+async fn preflight_classes_the_tls_failures() {
+    let ca = ca("check-fail-ca");
+    let (cert, key) = leaf(&ca, &["other.example"]);
+    let (port, _) = serve(&cert, &key, None).await;
+    let url = format!("https://127.0.0.1:{port}/e");
+    let failure = |c: Vec<EndpointCheck>| c[0].failure;
+    assert_eq!(
+        failure(check(SinkCfg::Http(http_cfg(&url, None))).await),
+        Some(Failure::UntrustedCa)
+    );
+    assert_eq!(
+        failure(check(SinkCfg::Http(http_cfg(&url, trust(&ca)))).await),
+        Some(Failure::HostName)
+    );
+    let skip = TlsCfg {
+        insecure_skip_verify: true,
+        ..Default::default()
+    };
+    let c = check(SinkCfg::Http(http_cfg(&url, Some(skip)))).await;
+    assert_eq!(
+        c[0].transport.as_deref(),
+        Some("TLSv1_3 (certificate not verified)")
+    );
+}
+
+#[tokio::test]
+async fn preflight_finds_a_missing_client_certificate() {
+    let server_ca = ca("check-mtls-server-ca");
+    let client_ca = ca("check-mtls-client-ca");
+    let (cert, key) = leaf(&server_ca, &["127.0.0.1"]);
+    let (port, _) = serve(&cert, &key, Some(&client_ca.pem)).await;
+    let url = format!("https://127.0.0.1:{port}/e");
+    let c = check(SinkCfg::Http(http_cfg(&url, trust(&server_ca)))).await;
+    assert_eq!(c[0].failure, Some(Failure::ClientCertificate), "{c:?}");
+
+    let (ccert, ckey) = leaf(&client_ca, &["deltaforge"]);
+    let tls = TlsCfg {
+        ca_file: Some(server_ca.file.clone()),
+        cert_file: Some(write("check-client.pem", &ccert)),
+        key_file: Some(write("check-client.key", &ckey)),
+        ..Default::default()
+    };
+    let c = check(SinkCfg::Http(http_cfg(&url, Some(tls)))).await;
+    assert!(c[0].ok(), "{c:?}");
+    assert!(c[0].client_not_after.is_some());
+}
+
+#[tokio::test]
+async fn preflight_checks_plaintext_and_the_schema_registry() {
+    let ca = ca("check-sr-ca");
+    let (cert, key) = leaf(&ca, &["127.0.0.1"]);
+    let (sr_port, _) = serve(&cert, &key, None).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let plain = listener.local_addr().unwrap().port();
+    let mut cfg: HttpSinkCfg = serde_yaml::from_str(&format!(
+        "id: sr-http\nurl: http://127.0.0.1:{plain}/e\n\
+         encoding:\n  type: avro\n  schema_registry_url: https://127.0.0.1:{sr_port}\n  \
+         schema_registry_tls:\n    ca_file: {}\n",
+        ca.file
+    ))
+    .unwrap();
+    cfg.tls = None;
+    let c = check(SinkCfg::Http(cfg)).await;
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(c[0].transport.as_deref(), Some("plaintext"));
+    assert_eq!(c[1].component, "sink sr-http schema registry");
+    assert_eq!(c[1].transport.as_deref(), Some("TLSv1_3"), "{c:?}");
+
+    drop(listener);
+    let c = check(SinkCfg::Http(http_cfg(
+        &format!("http://127.0.0.1:{plain}/e"),
+        None,
+    )))
+    .await;
+    assert_eq!(c[0].failure, Some(Failure::Unreachable), "{c:?}");
+}

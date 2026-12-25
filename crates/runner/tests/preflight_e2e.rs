@@ -68,7 +68,9 @@ async fn pg_client(port: u16) -> tokio_postgres::Client {
     client
 }
 
-fn config_yaml(port: u16) -> String {
+/// The pipeline config: the source on `port`, a plaintext Redis sink on
+/// `sink_port` (preflight connects to it), `required` or not.
+fn config_yaml(port: u16, sink_port: u16, required: bool) -> String {
     format!(
         r#"apiVersion: deltaforge/v1
 kind: Pipeline
@@ -90,12 +92,12 @@ spec:
     - type: redis
       config:
         id: r1
-        uri: "redis://127.0.0.1:6379"
+        uri: "redis://127.0.0.1:{sink_port}"
         stream: df.events
         envelope:
           type: native
         encoding: json
-        required: false
+        required: {required}
   batch:
     max_events: 100
     max_bytes: 8388608
@@ -159,7 +161,11 @@ async fn preflight_slot_ownership_lifecycle() {
     .await
     .unwrap();
 
-    let cfg = write_config(&config_yaml(port));
+    // The sink endpoint: preflight's connection check reaches it (TCP only
+    // for a plaintext URL).
+    let sink = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_port = sink.local_addr().unwrap().port();
+    let cfg = write_config(&config_yaml(port, sink_port, true));
     let specs = load_cfg(cfg.path().to_str().unwrap()).expect("load config");
     let chkpt: Arc<dyn CheckpointStore> =
         Arc::new(MemCheckpointStore::new().unwrap());
@@ -170,6 +176,48 @@ async fn preflight_slot_ownership_lifecycle() {
         report.ok,
         "fresh deployment must pass preflight; got: {:?}",
         report.pipelines
+    );
+
+    let endpoints = &report.pipelines[0].endpoints;
+    assert_eq!(endpoints.len(), 1, "{endpoints:?}");
+    assert_eq!(endpoints[0].transport.as_deref(), Some("plaintext"));
+    assert!(report.to_text().contains("ok:    sink r1 127.0.0.1:"));
+
+    // 1b. A sink endpoint nobody listens on fails preflight.
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let check_closed = |required| {
+        let cfg = write_config(&config_yaml(port, closed_port, required));
+        let specs = load_cfg(cfg.path().to_str().unwrap()).unwrap();
+        let chkpt = chkpt.clone();
+        async move { check_all(&specs, &chkpt).await }
+    };
+    let report = check_closed(true).await;
+    assert!(!report.ok, "an unreachable sink must fail preflight");
+    let expected = format!(
+        "connection check: sink r1 127.0.0.1:{closed_port}: unreachable"
+    );
+    assert!(
+        report.pipelines[0]
+            .hard_errors
+            .iter()
+            .any(|e| e.starts_with(&expected)),
+        "{:?}",
+        report.pipelines[0].hard_errors
+    );
+
+    // An optional sink (`required: false`) that cannot be reached is a
+    // warning.
+    let report = check_closed(false).await;
+    assert!(report.ok, "{:?}", report.pipelines);
+    assert!(
+        report.pipelines[0]
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("connection check (optional sink): sink r1")),
+        "{:?}",
+        report.pipelines[0].warnings
     );
 
     // 2. Foreign slot: create it out of band with no ownership record -> FAIL.
@@ -344,7 +392,7 @@ spec:
     - type: redis
       config:
         id: r1
-        uri: "redis://127.0.0.1:6379"
+        uri: "redis://127.0.0.1:{sink_port}"
         uri_secret:
           provider: env
           location: DEFINITELY_MISSING_REDIS_URI_SECRET_XYZ
