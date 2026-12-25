@@ -1079,37 +1079,45 @@ pub(crate) fn note_images<E: Engine>(
     decoder: &TableDecoder,
     images: &Images,
 ) {
-    let ordinals: Option<Vec<usize>> = window
-        .key_cols()
+    match image_keys(decoder, window.key_cols(), images) {
+        Some(keys) => {
+            for key in keys {
+                window.note(tx.clone(), key);
+            }
+        }
+        None => window.note(tx, None),
+    }
+}
+
+/// The keys (`key_cols`) of a rows event's images, before and after, in
+/// order (`None` in the list: an image without a decodable key; `None`:
+/// a key column the table does not have).
+pub(crate) fn image_keys(
+    decoder: &TableDecoder,
+    key_cols: &[String],
+    images: &Images,
+) -> Option<Vec<Option<Key>>> {
+    let ordinals: Vec<usize> = key_cols
         .iter()
         .map(|k| decoder.columns.iter().position(|c| c.name == *k))
-        .collect();
-    let Some(ordinals) = ordinals else {
-        window.note(tx, None);
-        return;
+        .collect::<Option<_>>()?;
+    let key = |included: &[bool], values: &[ColumnValue]| {
+        image_key(decoder, &ordinals, included, values)
     };
-    let mut note = |included: &[bool], values: &[ColumnValue]| {
-        let key = image_key(decoder, &ordinals, included, values);
-        window.note(tx.clone(), key);
-    };
-    match images {
+    Some(match images {
         Images::Insert { included, rows }
         | Images::Delete { included, rows } => {
-            for r in rows {
-                note(included, r);
-            }
+            rows.iter().map(|r| key(included, r)).collect()
         }
         Images::Update {
             before,
             after,
             rows,
-        } => {
-            for (b, a) in rows {
-                note(before, b);
-                note(after, a);
-            }
-        }
-    }
+        } => rows
+            .iter()
+            .flat_map(|(b, a)| [key(before, b), key(after, a)])
+            .collect(),
+    })
 }
 
 /// A statement the stream dispatched that may change tables without row

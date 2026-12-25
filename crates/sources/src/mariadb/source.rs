@@ -40,6 +40,7 @@ use super::checkpoint::{MariadbCheckpoint, compare_checkpoints};
 use super::ddl_reader::{DdlReader, ReaderTarget};
 use super::generation::{OnlinePrep, Start, completed_start};
 use super::gtid_position::MariadbGtidPosition;
+use super::lookback::{LOOKBACK, Lookback, MAX_KEYS};
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
 use super::schema_cache::SchemaCache;
@@ -156,6 +157,8 @@ struct Run<'a> {
     drift: Arc<super::drift::Drift>,
     /// The running online copy, if any.
     chunked: Option<Box<online::ChunkDriver>>,
+    /// The stream's recent keys while a copy runs ([`super::lookback`]).
+    lookback: Option<Lookback>,
     /// The progress members every checkpoint carries while it runs.
     progress: Arc<str>,
     /// The topology id the lineage hashes (table job rows carry it).
@@ -520,6 +523,7 @@ impl MariadbSource {
             progress: chunked
                 .as_ref()
                 .map_or_else(|| Arc::from(""), |d| d.members()),
+            lookback: chunked.as_ref().map(|_| new_lookback()),
             chunked,
             topology,
             signals: crate::snapshot_jobs::split_table(
@@ -627,8 +631,10 @@ impl MariadbSource {
                     Some(next) => next,
                     None => {
                         run.flush().await?;
+                        let lookback_until = run.lookback_wait();
                         tokio::select! {
                             r = stream.read() => Next::Read(r),
+                            () = tokio::time::sleep_until(lookback_until.unwrap_or_else(tokio::time::Instant::now)), if lookback_until.is_some() => Next::Lookback,
                             Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => Next::Chunk(r),
                             _ = job_poll.tick(), if run.chunked.is_none() && run.group.is_none() => Next::Jobs,
                             _ = async {
@@ -651,6 +657,13 @@ impl MariadbSource {
                         continue;
                     }
                     Next::Rotation => continue,
+                    Next::Lookback => {
+                        run.step().await?;
+                        if run.chunked.is_none() {
+                            chunk_rx = None;
+                        }
+                        continue;
+                    }
                     Next::Jobs => {
                         if let Some(rx) =
                             run.poll_jobs(&chkpt, &job_run, &cancel).await?
@@ -760,6 +773,8 @@ enum Next {
     ),
     Chunk(online::ChunkResult),
     Jobs,
+    /// The online copy may ask for chunks again ([`super::lookback`]).
+    Lookback,
     /// A rotation candidate or a finished preflight.
     Rotation,
 }
@@ -835,6 +850,7 @@ impl Run<'_> {
             Ok(Some((driver, rx))) => {
                 self.progress = driver.members();
                 self.chunked = Some(driver);
+                self.lookback.get_or_insert_with(new_lookback);
                 self.step().await?;
                 Ok(Some(rx))
             }
@@ -880,6 +896,16 @@ impl Run<'_> {
         }
     }
 
+    /// When the online copy may ask for chunks again, if it waits for its
+    /// lookback ([`super::lookback`]) at a transaction boundary.
+    fn lookback_wait(&self) -> Option<tokio::time::Instant> {
+        if self.chunked.is_none() || self.group.is_some() {
+            return None;
+        }
+        let at = self.lookback.as_ref()?.chunks_from();
+        (at > tokio::time::Instant::now()).then_some(at)
+    }
+
     /// Drive the online copy ([`crate::online_snapshot::drive`]).
     async fn step(&mut self) -> SourceResult<()> {
         let Some(mut d) = self.chunked.take() else {
@@ -888,6 +914,7 @@ impl Run<'_> {
         let r = crate::online_snapshot::drive(&mut d, self).await;
         if d.is_done() {
             self.progress = Arc::from("");
+            self.lookback = None;
         } else {
             self.chunked = Some(d);
         }
@@ -1387,6 +1414,28 @@ impl Run<'_> {
                 &images,
             );
         }
+        if let Some(lookback) = self.lookback.as_mut() {
+            let src = self.src;
+            let (db, table) = (&tm.database_name, &tm.table_name);
+            if lookback.knows(db, table, loaded.sequence, || {
+                src.plan_identity(db, table, &loaded.schema).ok()
+            }) {
+                let keys = lookback.cols(db, table).and_then(|cols| {
+                    crate::mysql::mysql_online::image_keys(
+                        &loaded.decoder,
+                        cols,
+                        &images,
+                    )
+                });
+                lookback.record(
+                    tokio::time::Instant::now(),
+                    db,
+                    table,
+                    transaction_gtid,
+                    keys.unwrap_or_else(|| vec![None]),
+                );
+            }
+        }
         let job = RowsJob {
             decoder: Arc::clone(&loaded.decoder),
             source_id: self.src.id.clone(),
@@ -1405,6 +1454,11 @@ impl Run<'_> {
         }
         Ok(())
     }
+}
+
+/// A new lookback record ([`super::lookback`]).
+fn new_lookback() -> Lookback {
+    Lookback::new(tokio::time::Instant::now(), LOOKBACK, MAX_KEYS)
 }
 
 impl crate::online_snapshot::Stream<online::Mdb> for Run<'_> {
@@ -1436,6 +1490,21 @@ impl crate::online_snapshot::Stream<online::Mdb> for Run<'_> {
 
     fn received(&mut self, _pos: &MariadbGtidPosition) {
         // The stream's position is what it handed over: nothing to move.
+    }
+
+    fn chunks_allowed(&self) -> bool {
+        self.lookback
+            .as_ref()
+            .is_none_or(|l| tokio::time::Instant::now() >= l.chunks_from())
+    }
+
+    fn open_window(
+        &mut self,
+        window: &mut crate::online_snapshot::Window<online::Mdb>,
+    ) {
+        if let Some(l) = self.lookback.as_mut() {
+            l.seed(tokio::time::Instant::now(), window);
+        }
     }
 
     fn set_progress(&mut self, members: Option<Arc<str>>) {

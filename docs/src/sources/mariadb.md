@@ -222,6 +222,22 @@ Both strategies of the MySQL source are available, without locks:
   plan refuses the attempt. After three attempts and 30 s the source stops
   with a [`mariadb_snapshot_anchor_refused`](../apireference.md) incident.
 
+A MariaDB consistent snapshot's reported binlog position
+(`binlog_snapshot_file`, `binlog_snapshot_position`) can be another
+session's: the server keeps these status values in one buffer for all
+sessions, and `SHOW STATUS` calls that run at the same time (for example a
+monitoring tool's) overwrite each other's. So an online copy (and a table job) on MariaDB does not use that position to
+decide which rows to leave out: a chunk leaves out every row the stream
+changed during the 10 s before the chunk was asked for, and every row the
+stream changes while the chunk is read. Those rows reach the sinks as
+their own change events, with the full row. Thus:
+
+- The copy reads its first chunk 10 s after it starts.
+- Under heavy writes, more rows come from change events and fewer from the
+  copy. The sinks end with the same rows.
+- If the stream changes more than 262,144 rows within 10 s, the copy asks
+  for no chunk for the next 10 s.
+
 On-demand table jobs (REST) are available, as for the MySQL source. The
 [`resnapshot` recovery operation](../recovery.md#resnapshot) replaces a
 blocked generation (for example after the server purged the sinks'
