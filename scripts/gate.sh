@@ -202,9 +202,10 @@ if [ "$TIER" = quick ]; then
   QUICK_RULES=${GATE_QUICK_RULES:-$ROOT/scripts/gate-quick.txt}
   base=${GATE_QUICK_BASE:-$(git merge-base HEAD origin/main)} || die "no merge base with origin/main"
   parts=()
-  while read -r f; do
-    [ -n "$f" ] || continue
-    matched=0
+  # quick_match FILE: add the suites of FILE's rules to `parts`; fails
+  # when FILE has no rule.
+  quick_match() {
+    local f=$1 matched=0 pre suites name
     case $f in
       vendor/*) QUICK_VENDOR=1; matched=1 ;;
     esac
@@ -232,7 +233,57 @@ if [ "$TIER" = quick ]; then
         [ "$suites" = - ] || parts+=("$suites")
       fi
     done < <(grep -Ev '^\s*(#|$)' "$QUICK_RULES")
-    if [ "$matched" = 0 ]; then
+    [ "$matched" = 1 ]
+  }
+  # lock_packages REV: one line per registry or git package of Cargo.lock
+  # at REV (the working tree when REV is empty): name, version, source and
+  # checksum. Workspace crates have no source; their own Cargo.toml rules
+  # cover them.
+  lock_packages() {
+    { if [ -n "$1" ]; then git show "$1:Cargo.lock"; else cat Cargo.lock; fi; } |
+      awk '/^\[\[package\]\]/ { if (src != "") print n, v, src, sum; n = v = src = sum = "" }
+           /^name = /     { n = $3 }
+           /^version = /  { v = $3 }
+           /^source = /   { src = $3 }
+           /^checksum = / { sum = $3 }
+           END { if (src != "") print n, v, src, sum }' | tr -d '"' | sort -u
+  }
+  # quick_lock: the suites of a Cargo.lock change. A package that is only
+  # added needs none: the Cargo.toml that added it has its own rule. A
+  # package that changed (another version, source or checksum of a name the
+  # base has) selects the rules of every workspace crate that depends on it
+  # (`cargo tree -i`), as if that crate's Cargo.toml changed. A removed
+  # package left through another change (a Cargo.toml, or a package that
+  # changed). Fails when the lock cannot be read or a dependent has no rule.
+  quick_lock() {
+    local old new pkg crates c
+    old=$(lock_packages "$base") && new=$(lock_packages "") || return 1
+    [ -n "$new" ] || return 1
+    local old_names
+    old_names=$(awk '{print $1}' <<< "$old" | sort -u)
+    while read -r pkg; do
+      [ -n "$pkg" ] || continue
+      set -- $pkg
+      grep -qxF -- "$1" <<< "$old_names" || continue
+      crates=$(cargo tree --offline --workspace --target all -i "$1@$2" -e normal,build,dev \
+        --prefix none 2>/dev/null) || return 1
+      while read -r c; do
+        quick_match "$c" || {
+          echo "gate: quick: $c (depends on $1 $2) has no rule in $QUICK_RULES" >&2
+          return 1
+        }
+      done < <(sed -n "s#^[^ ]* v[^ ]* (\\($ROOT\\)/\\([^)]*\\))\\( (\\*)\\)\\?\$#\\2/Cargo.toml#p" <<< "$crates" | sort -u)
+    done < <(comm -13 <(echo "$old") <(echo "$new"))
+  }
+  while read -r f; do
+    [ -n "$f" ] || continue
+    if [ "$f" = Cargo.lock ]; then
+      quick_lock && continue
+      echo "gate: quick: the Cargo.lock change has no rule; running the core gate" >&2
+      TIER=core
+      break
+    fi
+    if ! quick_match "$f"; then
       echo "gate: quick: $f has no rule in $QUICK_RULES; running the core gate" >&2
       TIER=core
       break
