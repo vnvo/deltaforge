@@ -1744,6 +1744,8 @@ async fn start_mariadb() -> (ContainerAsync<GenericImage>, u16) {
         "GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'df'@'%'"
             .to_string(),
         "GRANT SELECT ON shop.* TO 'df'@'%'".to_string(),
+        // point_in_time blocks commits for its anchor (BACKUP STAGE).
+        "GRANT RELOAD ON *.* TO 'df'@'%'".to_string(),
         "CREATE TABLE shop.orders (id INT PRIMARY KEY, sku VARCHAR(64))"
             .to_string(),
         format!(

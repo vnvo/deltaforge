@@ -329,8 +329,10 @@ async fn the_snapshot_and_the_stream_lose_no_row_under_writes() {
     stop(handle).await;
 }
 
-/// The grants the MariaDB source page documents are enough: a snapshot of
-/// each strategy and the stream after it, as a user with only those grants.
+/// The grants the MariaDB source page documents are enough: the online
+/// snapshot and the stream with the first two, `point_in_time` with
+/// `RELOAD` too (its anchor blocks commits for a moment). Without `RELOAD`,
+/// a `point_in_time` snapshot stops at once with an error naming it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn the_documented_grants_are_enough_to_snapshot_and_stream() {
@@ -349,15 +351,37 @@ async fn the_documented_grants_are_enough_to_snapshot_and_stream() {
         max_parallel_tables: 2,
         ..Default::default()
     };
+    let dsn = format!(
+        "mysql://deltaforge:dfpw@127.0.0.1:{}/?ssl-mode=DISABLED",
+        s.port
+    );
+    // Without RELOAD, point_in_time stops before any row.
+    {
+        let mut f = Fixture::new(&["t"]);
+        f.dsn = Some(dsn.clone());
+        let (handle, mut rx) =
+            f.start(&s, point_in_time(SnapshotMode::Initial), 64).await;
+        let drain =
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let ended = timeout(Duration::from_secs(60), handle.join)
+            .await
+            .expect("the source stops")
+            .expect("the task ends");
+        drain.abort();
+        match ended {
+            Err(e @ deltaforge_core::SourceError::Auth { .. }) => {
+                assert!(format!("{e}").contains("RELOAD"), "{e}");
+            }
+            other => panic!("expected the RELOAD error, got {other:?}"),
+        }
+    }
+    s.run(&["GRANT RELOAD ON *.* TO 'deltaforge'@'%'"]).await;
     for (n, cfg) in [online, point_in_time(SnapshotMode::Initial)]
         .into_iter()
         .enumerate()
     {
         let mut f = Fixture::new(&["t"]);
-        f.dsn = Some(format!(
-            "mysql://deltaforge:dfpw@127.0.0.1:{}/?ssl-mode=DISABLED",
-            s.port
-        ));
+        f.dsn = Some(dsn.clone());
         let (handle, mut rx) = f.start(&s, cfg.clone(), 64).await;
         let snap = collect_until(&mut rx, Duration::from_secs(60), |e| {
             reads(e, "t").len() == 100
@@ -614,6 +638,56 @@ async fn a_plan_moving_statement_refuses_the_anchor_attempt() {
         .await
         .unwrap();
     assert_eq!(attempts, Some(2), "two refused attempts, then the anchor");
+}
+
+/// While another session holds the commit block (a backup), the
+/// point-in-time anchor cannot block commits: each attempt waits 5 s, and
+/// after three the source stops with `mariadb_snapshot_anchor_refused`
+/// (`commit_block_timeout`) before any row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn a_commit_block_that_cannot_be_taken_stops_the_anchor() {
+    use deltaforge_core::incident::{EvidenceKey, EvidenceValue, ReasonCode};
+    let s = Server::start().await;
+    s.table("t", 3).await;
+    // A backup holds the commit block for the whole test.
+    let mut backup = s.conn().await;
+    backup.query_drop("BACKUP STAGE START").await.unwrap();
+    backup
+        .query_drop("BACKUP STAGE BLOCK_COMMIT")
+        .await
+        .unwrap();
+    let f = Fixture::new(&["t"]);
+    let (handle, mut rx) =
+        f.start(&s, point_in_time(SnapshotMode::Initial), 64).await;
+    let rows = tokio::spawn(async move {
+        let mut n = 0;
+        while let Some(item) = rx.recv().await {
+            if matches!(item, SourceItem::Event(e) if e.op == Op::Read) {
+                n += 1;
+            }
+        }
+        n
+    });
+    let ended = timeout(Duration::from_secs(90), handle.join)
+        .await
+        .expect("the source stops")
+        .expect("the task ends");
+    backup.query_drop("BACKUP STAGE END").await.unwrap();
+    let e = ended.expect_err("the anchor is refused");
+    let draft = e.draft().unwrap_or_else(|| panic!("an incident: {e}"));
+    assert_eq!(
+        draft.reason_code,
+        ReasonCode::MariadbSnapshotAnchorRefused,
+        "{e}"
+    );
+    match draft.evidence.get(EvidenceKey::ReasonClass) {
+        Some(EvidenceValue::Text { value }) => {
+            assert_eq!(value, "commit_block_timeout")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rows.await.unwrap(), 0, "no row was read");
 }
 
 fn online() -> SnapshotCfg {
