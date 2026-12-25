@@ -38,8 +38,17 @@ jobs:
           toolchain: 1.97.1
 
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
           cache-on-failure: true
+
+      # The v8 crate keeps its native library in target/debug/gn_out, which
+      # the cache does not save. With a partial cache (Cargo.lock changed),
+      # v8 can be compiled again while its build script is not run, and the
+      # library is missing. Remove v8's outputs so that its build script runs.
+      - name: Rebuild v8 on a partial cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo clean -p v8
 
       - name: Build and test
         run: cargo test --workspace
