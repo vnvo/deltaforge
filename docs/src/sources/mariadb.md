@@ -59,11 +59,15 @@ GRANT REPLICATION SLAVE, BINLOG MONITOR ON *.* TO 'deltaforge'@'%';
 
 -- Table reads (snapshot) and schema capture
 GRANT SELECT ON your_database.* TO 'deltaforge'@'%';
+
+-- Only for snapshot.strategy point_in_time: the anchor's commit block
+GRANT RELOAD ON *.* TO 'deltaforge'@'%';
 ```
 
-These grants are enough for both snapshot strategies and the stream (a live
-test runs with only these grants). No lock is taken on the server and no
-`RELOAD` is needed.
+The first two grants are enough for the online snapshot and the stream;
+`point_in_time` also needs `RELOAD` (a live test runs with only these
+grants). Without `RELOAD`, a `point_in_time` snapshot stops at once with
+an authentication error that names the privilege.
 
 ### Connections
 
@@ -213,14 +217,21 @@ one more schema comparison per table.
 
 ## Snapshot
 
-Both strategies of the MySQL source are available, without locks:
+Both strategies of the MySQL source are available:
 
-- **Online** (the default): chunked copy while the stream runs.
-- **Point in time**: the copy workers open consistent snapshots; the anchor
-  is their lowest binlog position. A statement in the binlog between the
-  position read before the plan check and the anchor that can change the
-  plan refuses the attempt. After three attempts and 30 s the source stops
-  with a [`mariadb_snapshot_anchor_refused`](../apireference.md) incident.
+- **Online** (the default): chunked copy while the stream runs. No lock.
+- **Point in time**: the source blocks commits for a few milliseconds
+  (`BACKUP STAGE BLOCK_COMMIT`; reads and other statements continue) while
+  the copy workers open their consistent snapshots. The anchor is the
+  binlog position at that moment, so every snapshot is at exactly the
+  anchor. This needs the `RELOAD` privilege. If commits cannot be blocked
+  within 5 s (another backup or a long commit holds them), the attempt is
+  repeated; after three such attempts the source stops with a
+  [`mariadb_snapshot_anchor_refused`](../apireference.md) incident
+  (`commit_block_timeout`). A statement in the binlog between the position
+  read before the plan check and the anchor that can change the plan also
+  refuses the attempt; after three attempts and 30 s the source stops with
+  the same incident (`snapshot_plan_ddl`).
 
 A MariaDB consistent snapshot's reported binlog position
 (`binlog_snapshot_file`, `binlog_snapshot_position`) can be another

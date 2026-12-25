@@ -288,11 +288,14 @@ pub(crate) fn mysql_snapshot_anchor_refused(
     )
 }
 
-/// [`mysql_snapshot_anchor_refused`] for a MariaDB source; `position` is
-/// the last attempt's anchor (a GTID position).
+/// A MariaDB snapshot anchor refused on every attempt: `class`
+/// `snapshot_plan_ddl` (as [`mysql_snapshot_anchor_refused`]) or
+/// `commit_block_timeout` (commits could not be blocked in time);
+/// `position` is the last attempt's position (a GTID position).
 pub(crate) fn mariadb_snapshot_anchor_refused(
     source_id: &str,
     attempts: u32,
+    class: &str,
     moved: &str,
     position: &str,
 ) -> SourceError {
@@ -308,7 +311,7 @@ pub(crate) fn mariadb_snapshot_anchor_refused(
     .with_evidence(|e| {
         e.text(K::SourceId, source_id)
             .count(K::Attempts, u64::from(attempts))
-            .text(K::ReasonClass, "snapshot_plan_ddl")
+            .text(K::ReasonClass, class)
             .text(K::SchemaChange, moved)
             .text(K::CheckpointPosition, position);
     })
@@ -318,7 +321,7 @@ pub(crate) fn mariadb_snapshot_anchor_refused(
         SourceError::Schema {
             details: format!(
                 "the snapshot anchor was refused {attempts} time(s) \
-                 (snapshot_plan_ddl): {moved} ran while it was taken"
+                 ({class}): {moved}"
             )
             .into(),
         },

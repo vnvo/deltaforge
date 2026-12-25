@@ -40,7 +40,8 @@ use crate::snapshot_queue::{
 pub(crate) type Inputs = crate::snapshot_driver::GenerationInputs<MariadbOrder>;
 
 /// The snapshot connections a generation cannot start without: the control
-/// connection (plan, anchor), the guard's and one worker.
+/// connection (plan, anchor), the guard's (before the guard opens, the
+/// anchor's commit block uses it) and one worker.
 const BASE_SNAPSHOT_CONNECTIONS: u32 = 3;
 
 /// The snapshot connections an online generation cannot start without:

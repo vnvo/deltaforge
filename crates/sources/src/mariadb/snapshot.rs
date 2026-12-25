@@ -1,16 +1,18 @@
 //! The MariaDB point-in-time snapshot (docs/specs/mariadb-design.md,
 //! section 11): the anchor from the workers' consistent snapshots, the plan
 //! checks, the copy's schemas with a proof per table, the sinks' floor and
-//! the generation's guard. No lock is taken on the source.
+//! the generation's guard.
 //!
-//! After `START TRANSACTION WITH CONSISTENT SNAPSHOT` a MariaDB session
-//! reports its snapshot's binlog coordinate (`binlog_snapshot_file`,
-//! `binlog_snapshot_position`): every transaction before it is visible,
-//! none after. Its GTID position is `BINLOG_GTID_POS(file, pos)`. The anchor
-//! is the lowest of the workers' positions: everything before it is in
-//! every worker's view, and the stream from it carries everything else (a
-//! transaction after it may be in a later worker's view too: a bounded
-//! overlap, at least once).
+//! A MariaDB session's reported snapshot coordinate (`binlog_snapshot_file`,
+//! `binlog_snapshot_position`) can be another session's: the server keeps
+//! these status values in one buffer for all sessions, and concurrent
+//! `SHOW STATUS` calls overwrite each other's. So the anchor is taken under
+//! a short commit block instead (`BACKUP STAGE BLOCK_COMMIT`, which needs
+//! `RELOAD`): while no transaction can commit, every worker opens its
+//! consistent snapshot, and `@@gtid_binlog_pos` is exactly the binlog prefix
+//! each snapshot sees. The block lasts a few milliseconds; reads and other
+//! statements are not blocked. This is the only lock the MariaDB source
+//! takes, and only for `point_in_time`.
 //!
 //! A DDL committed after a worker's snapshot does not always fail its
 //! reads: an `ALTER ... ALGORITHM=INSTANT` is read in its new shape. So
@@ -90,13 +92,14 @@ pub(crate) async fn snapshot_position(
     })
 }
 
-/// Open `n` snapshot workers at once: each `REPEATABLE READ`, its session
-/// pinned, its consistent snapshot started; with its snapshot's position.
-async fn open_workers(
+/// Connect `n` snapshot workers at once: each `REPEATABLE READ`, its
+/// session pinned, no transaction yet (they open their snapshots under the
+/// commit block).
+async fn connect_workers(
     opts: &Opts,
     source: &str,
     n: usize,
-) -> SourceResult<Vec<(CopyConn, MariadbGtidPosition)>> {
+) -> SourceResult<Vec<CopyConn>> {
     let mut opening = tokio::task::JoinSet::new();
     for _ in 0..n {
         let (opts, source) = (opts.clone(), source.to_string());
@@ -112,14 +115,12 @@ async fn open_workers(
                 // Values as stored: TIMESTAMP in UTC, text as the column's
                 // own bytes (decoded by its character set, as the binlog's).
                 SNAPSHOT_SESSION,
-                "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             ] {
                 c.query_drop(statement)
                     .await
-                    .map_err(sql("open a snapshot worker"))?;
+                    .map_err(sql("set up a snapshot worker"))?;
             }
-            let at = snapshot_position(&mut c).await?;
-            Ok::<_, SourceError>((c, at))
+            Ok::<_, SourceError>(c)
         });
     }
     let mut workers = Vec::with_capacity(n);
@@ -131,22 +132,103 @@ async fn open_workers(
     Ok(workers)
 }
 
-/// The lowest of positions of one binlog history; `None` when two are not
-/// ordered (not one history).
-fn lowest<'a>(
-    mut positions: impl Iterator<Item = &'a MariadbGtidPosition>,
-) -> Option<MariadbGtidPosition> {
-    let first = positions.next()?.clone();
-    positions.try_fold(first, |low, p| match low.compare(p) {
-        CheckpointOrder::Before | CheckpointOrder::Equal => Some(low),
-        CheckpointOrder::After => Some(p.clone()),
-        CheckpointOrder::Incomparable => None,
+/// How long one commit block may wait for its lock, and for the workers to
+/// open their snapshots under it.
+pub(crate) const COMMIT_BLOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// The server error of a lock wait that timed out.
+const ER_LOCK_WAIT_TIMEOUT: u16 = 1205;
+
+/// The server error of a missing privilege.
+const ER_SPECIFIC_ACCESS_DENIED: u16 = 1227;
+
+fn server_code(e: &mysql_async::Error) -> Option<u16> {
+    match e {
+        mysql_async::Error::Server(s) => Some(s.code),
+        _ => None,
+    }
+}
+
+/// Block commits on a connection of its own (`BACKUP STAGE BLOCK_COMMIT`),
+/// open every worker's consistent snapshot, read the anchor
+/// (`@@gtid_binlog_pos`: the binlog prefix every snapshot sees), and end
+/// the block. `Ok(None)`: the block or the snapshots did not come within
+/// [`COMMIT_BLOCK_WAIT`] (another backup, a long commit): try again. The
+/// block ends when its connection closes, so no error path leaves it.
+async fn snapshots_under_commit_block(
+    opts: &Opts,
+    workers: Vec<CopyConn>,
+) -> SourceResult<Option<(Vec<CopyConn>, MariadbGtidPosition)>> {
+    let mut lock =
+        Conn::new(opts.clone())
+            .await
+            .map_err(|e| SourceError::Connect {
+                details: format!("connect the snapshot commit block: {e}")
+                    .into(),
+            })?;
+    let block = [
+        format!(
+            "SET SESSION lock_wait_timeout = {}",
+            COMMIT_BLOCK_WAIT.as_secs()
+        ),
+        "BACKUP STAGE START".to_string(),
+        "BACKUP STAGE BLOCK_COMMIT".to_string(),
+    ];
+    for statement in &block {
+        match lock.query_drop(statement).await {
+            Ok(()) => {}
+            Err(e) if server_code(&e) == Some(ER_LOCK_WAIT_TIMEOUT) => {
+                return Ok(None);
+            }
+            Err(e) if server_code(&e) == Some(ER_SPECIFIC_ACCESS_DENIED) => {
+                return Err(SourceError::Auth {
+                    details: format!(
+                        "snapshot.strategy point_in_time on MariaDB blocks \
+                         commits for a moment (BACKUP STAGE), which needs \
+                         the RELOAD privilege: {e}"
+                    )
+                    .into(),
+                });
+            }
+            Err(e) => return Err(sql("block commits for the anchor")(e)),
+        }
+    }
+    let mut opening = tokio::task::JoinSet::new();
+    for mut w in workers {
+        opening.spawn(async move {
+            w.query_drop("START TRANSACTION WITH CONSISTENT SNAPSHOT")
+                .await
+                .map_err(sql("open a snapshot worker"))?;
+            Ok::<_, SourceError>(w)
+        });
+    }
+    let opened = tokio::time::timeout(COMMIT_BLOCK_WAIT, async {
+        let mut opened = Vec::new();
+        while let Some(joined) = opening.join_next().await {
+            opened.push(joined.map_err(|e| {
+                SourceError::Other(anyhow!("snapshot worker task: {e}"))
+            })??);
+        }
+        Ok::<_, SourceError>(opened)
     })
+    .await;
+    let Ok(opened) = opened else {
+        // Too slow under the block: closing the connection ends it.
+        drop(lock);
+        return Ok(None);
+    };
+    let opened = opened?;
+    let anchor = binlog_position(&mut lock).await?;
+    lock.query_drop("BACKUP STAGE END")
+        .await
+        .map_err(sql("end the anchor's commit block"))?;
+    let _ = lock.disconnect().await;
+    Ok(Some((opened, anchor)))
 }
 
 /// An anchor: the workers (each in its consistent snapshot), the anchor
-/// (their lowest position) and the position `d0` read before the plan was
-/// verified.
+/// (the binlog position under the commit block) and the position `d0` read
+/// before the plan was verified.
 pub(crate) struct Anchored {
     pub workers: Vec<CopyConn>,
     pub anchor: MariadbGtidPosition,
@@ -172,18 +254,22 @@ pub(crate) struct AnchorCtx<'a> {
     pub reader_wait: Duration,
 }
 
-/// Establish a generation's anchor without any lock (module docs):
+/// Establish a generation's anchor (module docs):
 ///
 /// 1. `d0` = `@@gtid_binlog_pos`.
 /// 2. The plan verified live against the catalog ([`verify_plan`]).
-/// 3. The workers' consistent snapshots; the anchor is their lowest
-///    position (at or after `d0`).
+/// 3. Under a short commit block, the workers' consistent snapshots; the
+///    anchor is `@@gtid_binlog_pos` read under the block (at or after
+///    `d0`). A block that does not come within [`COMMIT_BLOCK_WAIT`]
+///    refuses the attempt; after [`ANCHOR_ATTEMPTS`] such attempts the
+///    source stops with a `mariadb_snapshot_anchor_refused` incident
+///    (`commit_block_timeout`).
 /// 4. The reader reads to the anchor: a statement in (`d0`, anchor] that
 ///    can change the planned set or a planned table's shape refuses the
 ///    attempt (the verification may have missed it). The workers are
 ///    closed and the anchor taken again, at least [`ANCHOR_ATTEMPTS`]
 ///    times and for [`ANCHOR_REFUSED_FOR`], then the source stops with a
-///    `mariadb_snapshot_anchor_refused` incident.
+///    `mariadb_snapshot_anchor_refused` incident (`snapshot_plan_ddl`).
 pub(crate) async fn acquire_anchor<'a>(
     ctx: AnchorCtx<'_>,
     mut check: impl FnMut() -> PlanCheck<'a>,
@@ -191,14 +277,15 @@ pub(crate) async fn acquire_anchor<'a>(
     let allow = common::AllowList::new(ctx.patterns);
     let first = Instant::now();
     let mut attempt = 0u32;
+    let mut blocked = 0u32;
     loop {
         attempt += 1;
         let d0 = binlog_position(ctx.conn).await?;
         verify_plan(ctx.conn, &mut check()).await?;
         crate::snapshot_probe::after_plan_verified_on(ctx.dsn).await;
-        let opened = tokio::time::timeout(
+        let workers = tokio::time::timeout(
             ctx.timeout,
-            open_workers(ctx.opts, ctx.source, ctx.workers),
+            connect_workers(ctx.opts, ctx.source, ctx.workers),
         )
         .await
         .map_err(|_| {
@@ -209,19 +296,38 @@ pub(crate) async fn acquire_anchor<'a>(
                 ctx.timeout
             ))
         })??;
-        let anchor = lowest(opened.iter().map(|(_, p)| p))
-            .filter(|a| within(&d0, a))
-            .ok_or_else(|| SourceError::Lineage {
+        let Some((opened, anchor)) =
+            snapshots_under_commit_block(ctx.opts, workers).await?
+        else {
+            blocked += 1;
+            warn!(source_id = %ctx.source, attempt = blocked, "commits could not be blocked for the snapshot anchor in time; taking it again");
+            if blocked >= ANCHOR_ATTEMPTS {
+                return Err(
+                    crate::incident_drafts::mariadb_snapshot_anchor_refused(
+                        ctx.source,
+                        blocked,
+                        "commit_block_timeout",
+                        &format!(
+                            "commits were not blocked within {:?} (another \
+                             backup or a long commit holds them)",
+                            COMMIT_BLOCK_WAIT
+                        ),
+                        &d0.to_string(),
+                    ),
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        if !within(&d0, &anchor) {
+            return Err(SourceError::Lineage {
                 details: format!(
-                    "the snapshot workers' positions are not one binlog \
-                     history after {d0}: {:?}",
-                    opened
-                        .iter()
-                        .map(|(_, p)| p.to_string())
-                        .collect::<Vec<_>>()
+                    "the snapshot anchor {anchor} is not after {d0} in one \
+                     binlog history"
                 )
                 .into(),
-            })?;
+            });
+        }
         ctx.reader
             .wait_covering(&anchor, ctx.reader_wait)
             .await
@@ -239,7 +345,7 @@ pub(crate) async fn acquire_anchor<'a>(
             })?;
         let Some((gtid, moved)) = moved else {
             return Ok(Anchored {
-                workers: opened.into_iter().map(|(c, _)| c).collect(),
+                workers: opened,
                 anchor,
                 d0,
             });
@@ -252,7 +358,8 @@ pub(crate) async fn acquire_anchor<'a>(
                 crate::incident_drafts::mariadb_snapshot_anchor_refused(
                     ctx.source,
                     attempt,
-                    &moved,
+                    "snapshot_plan_ddl",
+                    &format!("{moved} ran while it was taken"),
                     &anchor.to_string(),
                 ),
             );
@@ -611,16 +718,6 @@ mod tests {
 
     fn p(t: &str) -> MariadbGtidPosition {
         MariadbGtidPosition::parse(t).unwrap()
-    }
-
-    #[test]
-    fn the_anchor_is_the_lowest_worker_position_of_one_history() {
-        let ws = [p("0-7-9,1-7-3"), p("0-7-7,1-7-3"), p("0-7-8,1-7-3")];
-        assert_eq!(lowest(ws.iter()), Some(p("0-7-7,1-7-3")));
-        assert_eq!(lowest([p("0-7-5")].iter()), Some(p("0-7-5")));
-        // Not one history: neither is in the other's.
-        assert_eq!(lowest([p("0-7-9,1-7-1"), p("0-7-7,1-7-3")].iter()), None);
-        assert_eq!(lowest(std::iter::empty()), None);
     }
 
     #[test]
