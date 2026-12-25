@@ -11,7 +11,7 @@ Event -> Envelope (structure) -> Encoding (bytes) -> Sink
 ```
 
 - **Envelope**: Controls the JSON structure of the output (what fields exist, how they're nested)
-- **Encoding**: Controls the wire format (JSON bytes, Avro binary with Schema Registry)
+- **Encoding**: Controls the wire format (JSON bytes, Avro or Protobuf binary with Schema Registry)
 
 ## Envelope Formats
 
@@ -254,7 +254,7 @@ DeltaForge defaults to **safe** type mappings that prioritize correctness over c
 | PG `timestamp` (no tz) | `string` (ISO-8601) | Same as above — naive local time, not an instant | `naive_timestamp_mode: timestamp` |
 | MySQL `TIMESTAMP` | `timestamp-millis` | Stored as UTC — safe to use logical type | — |
 | PG `timestamptz` | `timestamp-micros` | Stored as UTC — safe to use logical type | — |
-| `DECIMAL(p,s)` | `decimal` logical type | Uses exact precision/scale from DDL | — |
+| `DECIMAL(p,s)` | `string` (exact decimal text) | Every digit kept; no Avro `decimal` encoding yet | — |
 | PG `numeric` (no precision) | `string` | Unbounded precision can't be expressed in Avro `decimal` | — |
 
 **Full type mapping tables** for MySQL and PostgreSQL are documented in the [Avro Schema Registry RFC](https://github.com/deltaforge/deltaforge/blob/main/docs/specs/avro-schema-registry.md).
@@ -282,6 +282,94 @@ When the source table schema changes (column added/removed/altered), DeltaForge 
 - When you need compact binary payloads (~40-60% smaller than JSON)
 - When you want schema evolution enforcement via Schema Registry compatibility rules
 - Production pipelines where schema governance matters
+
+### Protobuf (with Schema Registry)
+
+Protobuf encoding writes the [Confluent Protobuf wire format](https://docs.confluent.io/platform/current/schema-registry/fundamentals/serdes-develop/index.html#wire-format) and registers its schemas with schema type `PROTOBUF`:
+
+```
+[0x00][4-byte schema ID (big-endian)][0x00 (message indexes: the first message)][Protobuf payload]
+```
+
+Consumers read it with a Confluent-compatible Protobuf deserializer (for example `KafkaProtobufDeserializer`), or with the schema that the registry returns for the record's schema ID.
+
+```yaml
+sinks:
+  - type: kafka
+    config:
+      id: events-protobuf
+      brokers: localhost:9092
+      topic: events
+      encoding:
+        type: protobuf
+        schema_registry_url: "http://schema-registry:8081"
+```
+
+**Content-Type:** `application/x-protobuf`
+
+The Kafka, Redis, NATS and HTTP sinks take `protobuf`. It has the same settings as `avro` (see the [Avro configuration table](#configuration)): subject strategies, registry authentication and TLS, the type conversion policies and `schema_cache_bytes`. The registry request cap and the first-registration behavior are the same.
+
+#### Schema
+
+DeltaForge makes the Protobuf schema (proto3) from the same envelope schema that the Avro encoding uses: DDL-derived when the source has the table's schema, inferred from the event when it does not. One `.proto` file per table version:
+
+- The envelope is the first message of the file (message index `[0]`). Each Avro record is a message, each Avro field a field.
+- The package is the Avro namespace, for example `deltaforge.cdc.mysql.shop.orders`.
+- A nullable column is an `optional` field: a null value is an absent field, apart from a zero value or an empty string.
+
+| Avro type in the envelope schema | Protobuf type |
+|---|---|
+| `int`, `long` | `int64` (a column changed from `INT` to `BIGINT` keeps its field number) |
+| `float`, `double` | `double` |
+| `boolean` | `bool` |
+| `string` | `string` |
+| `string` of a MySQL or MariaDB `BIGINT UNSIGNED` column (`unsigned_bigint_mode: string`) | `uint64` (exact) |
+| `bytes`, `fixed` | `bytes` |
+| `timestamp-millis`, `timestamp-micros` (UTC instants: MySQL `TIMESTAMP`, PostgreSQL `timestamptz`) | `google.protobuf.Timestamp` |
+| `date`, `time-*`, `local-timestamp-*`, `uuid` | `string` (ISO-8601; a UUID in its hyphenated form) |
+| `enum` (`enum_mode: enum`) | `enum` (values `<Enum>_<symbol>`) |
+| record | message |
+| array | `repeated` (wrapped in a message when the array, or an item, can be null) |
+| map | `map<string, T>` (wrapped in a message when the map, or a value, can be null) |
+| union of two or more non-null types | `oneof`, one member `<field>_<type>` per type |
+
+`naive_timestamp_mode` has no effect on Protobuf: a naive date and time is always an ISO-8601 string. Decimals are strings, as in the Avro schema.
+
+#### Field numbers
+
+Protobuf finds a field by its number, not by its name. A column keeps its field number in every later schema version of its table:
+
+- The numbers come from the subject's registered schemas. A restart, a second process or a cache eviction finds the same numbers. DeltaForge keeps no state of its own for them.
+- A column keeps the number that its name has, with the same type, in the latest version.
+- A dropped column's number and name are `reserved`. A column that comes back gets its earlier number back, from an older version, when that number is free and the type is the same.
+- A column whose Protobuf type changes gets a new number, and the old number is reserved.
+- A new column gets the next free number (numbers 19000 to 19999 are skipped).
+
+DeltaForge reads back only the schemas it wrote. If the subject's latest schema has another form, the event fails: DeltaForge cannot keep the field numbers.
+
+#### Inferred schemas
+
+Events without a source schema (for example events that a processor makes) get a schema inferred from the event, as with Avro. The schema only widens:
+
+- A restart continues from the latest registered schema. It does not register a narrower schema.
+- A field that gets a second type becomes a `oneof`. The member of the earlier type keeps the field's number, so records written before decode with the new schema.
+- A field that was only null so far has no Protobuf field until it gets a value.
+
+#### DDL events
+
+A DDL event is its own record (message `DdlEvent`) under the topic's DDL subject, as with Avro.
+
+#### Requirements and limits
+
+- Protobuf sinks need complete row images, as Avro sinks do (MySQL `binlog_row_image = FULL`; see [Data Types](types.md#typed-sinks)).
+- The HTTP sink's `batch_mode` needs `encoding: json`.
+- The registry's compatibility rules decide if a new version is accepted. The schemas that DeltaForge writes keep the default `BACKWARD` compatibility: adding, dropping or widening a column registers.
+
+#### When to use
+
+- Consumers that read Protobuf with a Schema Registry
+- When you need compact binary payloads and generated classes in your consumers' languages
+- When unsigned 64-bit values must stay numbers (`uint64`)
 
 ## Configuration Examples
 
@@ -411,6 +499,7 @@ These codes appear in the `op` field regardless of envelope format.
 |----------|-------------|----------|-------------------|
 | JSON | Baseline | Lowest | None |
 | Avro | ~40-60% smaller | Moderate (schema lookup + binary encoding) | Schema Registry enforced |
+| Protobuf | Similar to Avro | Moderate (schema lookup + binary encoding) | Schema Registry enforced |
 
 The native envelope is recommended for maximum throughput when you control both ends of the pipeline. For interoperability with external systems or when format stability is critical, use `debezium` or `cloudevents`.
 

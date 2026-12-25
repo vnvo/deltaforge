@@ -9,7 +9,7 @@ All sinks support configurable **envelope formats** and **wire encodings**. See 
 | Option | Values | Default | Description |
 |--------|--------|---------|-------------|
 | `envelope` | `native`, `debezium`, `cloudevents` | `native` | Output JSON structure |
-| `encoding` | `json`, `avro` | `json` | Wire format (`avro` requires Schema Registry) |
+| `encoding` | `json`, `avro`, `protobuf` | `json` | Wire format (`avro` and `protobuf` require Schema Registry) |
 
 **Quick example:**
 

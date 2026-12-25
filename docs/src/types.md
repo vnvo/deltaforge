@@ -59,7 +59,7 @@ as ordinary fields in native JSON.
 
 ## Typed sinks
 
-Avro, Parquet and ClickHouse convert each value to its column's target type
+Avro, Protobuf, Parquet and ClickHouse convert each value to its column's target type
 exactly, or fail with a conversion failure (the `sink_conversion_failed`
 incident: dead-lettered when a DLQ acknowledges it; otherwise the pipeline
 stops and the sink's checkpoint stays before the event, so a restart meets
@@ -79,6 +79,9 @@ are delivered again). Nothing is rounded, truncated, wrapped or defaulted:
 | PostgreSQL time | long (time-micros) | Time64(Microsecond) |
 | DATETIME / timestamp | string, or local-timestamp-micros (`naive_timestamp_mode: timestamp`) | Utf8, or Timestamp(Microsecond, no zone) |
 | TIMESTAMP / timestamptz | long (timestamp-micros) | Timestamp(Microsecond, UTC) |
+
+Protobuf uses the Avro schema and maps its types as
+[Protobuf encoding](envelopes.md#protobuf-with-schema-registry) shows.
 
 MySQL zero dates and timestamps, infinities, PostgreSQL `24:00:00` and
 values finer than a target's unit fail in typed temporal targets. A
