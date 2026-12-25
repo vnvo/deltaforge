@@ -2,9 +2,11 @@
 //! windows of the online copy.
 //!
 //! A MariaDB consistent snapshot cannot be placed exactly in the binlog:
-//! its reported position (`binlog_snapshot_*`) can be one transaction off
-//! either way, and no server value is a sure lower bound of what a read
-//! shows (a transaction is in the binlog before InnoDB makes it visible).
+//! its reported position (`binlog_snapshot_*`) can be another session's
+//! (the server keeps these status values in one buffer for all sessions,
+//! and concurrent `SHOW STATUS` calls overwrite each other's), and no other
+//! server value is a sure lower bound of what a read shows (a transaction
+//! is in the binlog before InnoDB makes it visible).
 //! So a chunk's window drops the keys of every transaction it records,
 //! whatever the snapshot position says, and it starts with the keys the
 //! stream changed in its table during the last [`LOOKBACK`]: a transaction

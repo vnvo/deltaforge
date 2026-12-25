@@ -3,9 +3,10 @@
 //!
 //! A chunk is read on its lane's own connection in a short
 //! `START TRANSACTION WITH CONSISTENT SNAPSHOT`. The snapshot's reported
-//! GTID position `V` (`binlog_snapshot_*` and `BINLOG_GTID_POS`) is not
-//! exactly the binlog prefix the read sees: it can be one transaction off
-//! either way. So no transaction counts as visible to a chunk: its window
+//! GTID position `V` (`binlog_snapshot_*` and `BINLOG_GTID_POS`) can be
+//! another session's: the server keeps these status values in one buffer
+//! for all sessions, and concurrent `SHOW STATUS` calls overwrite each
+//! other's. So no transaction counts as visible to a chunk: its window
 //! drops the keys of every transaction it records, and starts with the keys
 //! the stream changed in the table just before it opened
 //! ([`super::lookback`]). The chunk's bound `H` is `@@gtid_binlog_pos`
@@ -553,7 +554,7 @@ mod tests {
 
     #[test]
     fn no_transaction_counts_as_visible_in_a_view() {
-        // The reported position can be one transaction ahead of the read.
+        // The reported position can be another session's.
         let v = p("0-1-5,1-1-3");
         assert!(!Mdb::visible(&v, &g(0, 5)));
         assert!(!Mdb::visible(&v, &g(1, 1)));

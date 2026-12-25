@@ -222,9 +222,11 @@ Both strategies of the MySQL source are available, without locks:
   plan refuses the attempt. After three attempts and 30 s the source stops
   with a [`mariadb_snapshot_anchor_refused`](../apireference.md) incident.
 
-A MariaDB consistent snapshot's reported binlog position can be one
-transaction away from what its read shows, in either direction. So an
-online copy (and a table job) on MariaDB does not use that position to
+A MariaDB consistent snapshot's reported binlog position
+(`binlog_snapshot_file`, `binlog_snapshot_position`) can be another
+session's: the server keeps these status values in one buffer for all
+sessions, and `SHOW STATUS` calls that run at the same time (for example a
+monitoring tool's) overwrite each other's. So an online copy (and a table job) on MariaDB does not use that position to
 decide which rows to leave out: a chunk leaves out every row the stream
 changed during the 10 s before the chunk was asked for, and every row the
 stream changes while the chunk is read. Those rows reach the sinks as

@@ -806,8 +806,9 @@ async fn an_online_copy_loses_no_row_and_keeps_no_old_value_under_writes() {
     stop(handle).await;
 }
 
-/// A MariaDB snapshot's reported binlog position can be one transaction
-/// off its read view, either way, so a chunk's window takes the keys the
+/// A MariaDB snapshot's reported binlog position can be another session's
+/// (concurrent `SHOW STATUS` calls share one buffer), so a chunk's window
+/// takes the keys the
 /// stream changed just before it opened, and drops them whatever the
 /// position says. A row updated after the copy started, before its first
 /// chunk is asked for (the copy first records the stream's changes for
