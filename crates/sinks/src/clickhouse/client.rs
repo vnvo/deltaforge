@@ -41,7 +41,8 @@ pub fn is_fence_rejection(e: &SinkError) -> bool {
 }
 
 pub struct ClickHouseClient {
-    http: reqwest::Client,
+    /// Built again when a certificate file of the `tls` block changes.
+    http: std::sync::Arc<df_tls::reload::Reloading<reqwest::Client>>,
     base: String,
     database: String,
     user: Option<String>,
@@ -59,17 +60,22 @@ impl ClickHouseClient {
         user: Option<String>,
         password: Option<String>,
     ) -> anyhow::Result<Self> {
-        let tls = df_tls::http_client_config(
+        let timeout = Duration::from_secs(cfg.send_timeout_secs);
+        let http = df_tls::reload::http_client(
             &format!("sink {}", cfg.id),
             &cfg.url,
             cfg.tls.as_ref(),
+            move |tls| {
+                reqwest::Client::builder()
+                    .timeout(timeout)
+                    .use_preconfigured_tls(tls)
+                    .build()
+                    .map_err(|e| e.to_string())
+            },
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let b = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.send_timeout_secs))
-            .use_preconfigured_tls(tls);
         Ok(Self {
-            http: b.build()?,
+            http: std::sync::Arc::new(http),
             base: cfg.url.trim_end_matches('/').to_string(),
             database: cfg.database.clone(),
             user,
@@ -105,7 +111,7 @@ impl ClickHouseClient {
             details: e.to_string().into(),
         })?;
 
-        let mut req = self.http.post(url).body(body);
+        let mut req = self.http.current().post(url).body(body);
         // Pair the auth headers: some ClickHouse builds reject an
         // `X-ClickHouse-User` sent without an `X-ClickHouse-Key` (even for a
         // no-password user), so always send the key (empty when no password).

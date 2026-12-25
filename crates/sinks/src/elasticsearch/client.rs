@@ -92,7 +92,8 @@ pub trait EsTransport: Send + Sync {
 }
 
 pub struct ElasticsearchClient {
-    http: reqwest::Client,
+    /// Built again when a certificate file of the `tls` block changes.
+    http: std::sync::Arc<df_tls::reload::Reloading<reqwest::Client>>,
     base: String,
     auth: EsAuthResolved,
     timeout: Duration,
@@ -103,17 +104,22 @@ impl ElasticsearchClient {
         cfg: &ElasticsearchSinkCfg,
         auth: EsAuthResolved,
     ) -> anyhow::Result<Self> {
-        let tls = df_tls::http_client_config(
+        let timeout = Duration::from_secs(cfg.send_timeout_secs);
+        let http = df_tls::reload::http_client(
             &format!("sink {}", cfg.id),
             &cfg.url,
             cfg.tls.as_ref(),
+            move |tls| {
+                reqwest::Client::builder()
+                    .timeout(timeout)
+                    .use_preconfigured_tls(tls)
+                    .build()
+                    .map_err(|e| e.to_string())
+            },
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let b = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.send_timeout_secs))
-            .use_preconfigured_tls(tls);
         Ok(Self {
-            http: b.build()?,
+            http: std::sync::Arc::new(http),
             base: cfg.url.trim_end_matches('/').to_string(),
             auth,
             timeout: Duration::from_secs(cfg.send_timeout_secs),
@@ -194,7 +200,7 @@ impl ElasticsearchClient {
 #[async_trait]
 impl EsTransport for ElasticsearchClient {
     async fn get_json(&self, path: &str) -> Result<Value, SinkError> {
-        let req = self.http.get(format!("{}/{path}", self.base));
+        let req = self.http.current().get(format!("{}/{path}", self.base));
         let resp = self
             .with_auth(req)
             .send()
@@ -211,6 +217,7 @@ impl EsTransport for ElasticsearchClient {
     async fn bulk(&self, body: Vec<u8>) -> Result<Vec<u8>, SinkError> {
         let req = self
             .http
+            .current()
             .post(self.bulk_url())
             .header("Content-Type", "application/x-ndjson")
             .body(body);
@@ -234,8 +241,10 @@ impl EsTransport for ElasticsearchClient {
         path: &str,
         body: Option<&Value>,
     ) -> Result<(u16, Value), SinkError> {
-        let mut req =
-            self.http.request(method, format!("{}/{path}", self.base));
+        let mut req = self
+            .http
+            .current()
+            .request(method, format!("{}/{path}", self.base));
         if let Some(b) = body {
             req = req.json(b);
         }

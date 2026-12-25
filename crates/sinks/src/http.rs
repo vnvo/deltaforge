@@ -30,7 +30,8 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct HttpSink {
     id: String,
     pipeline: String,
-    client: reqwest::Client,
+    /// Built again when a certificate file of the `tls` block changes.
+    client: Arc<df_tls::reload::Reloading<reqwest::Client>>,
     url: String,
     url_template: CompiledTemplate,
     method: reqwest::Method,
@@ -72,20 +73,25 @@ impl HttpSink {
             .map(|s| Duration::from_secs(s as u64))
             .unwrap_or(DEFAULT_BATCH_TIMEOUT);
 
-        // Build reqwest client with connection pooling and timeouts.
-        let tls = df_tls::http_client_config(
+        // The reqwest client (connection pooling, timeouts), built again
+        // when a certificate file changes: requests in flight finish on the
+        // old client.
+        let client = df_tls::reload::http_client(
             &format!("sink {}", cfg.id),
             &cfg.url,
             cfg.tls.as_ref(),
+            move |config| {
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(config)
+                    .connect_timeout(connect_timeout)
+                    .timeout(send_timeout)
+                    .pool_max_idle_per_host(10)
+                    .build()
+                    .map_err(|e| format!("failed to build HTTP client: {e}"))
+            },
         )
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .connect_timeout(connect_timeout)
-            .timeout(send_timeout)
-            .pool_max_idle_per_host(10)
-            .build()
-            .context("failed to build HTTP client")?;
+        let client = Arc::new(client);
 
         // Parse URL template.
         let url_template = CompiledTemplate::parse(&cfg.url)
@@ -331,6 +337,7 @@ impl HttpSink {
     ) -> Result<(), HttpRetryError> {
         let resp = self
             .client
+            .current()
             .request(self.method.clone(), url)
             .headers(self.headers.clone())
             .body(body)

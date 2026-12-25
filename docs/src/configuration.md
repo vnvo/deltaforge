@@ -599,7 +599,11 @@ CA file.
 
 DeltaForge reads the certificate files at startup and again at each new
 connection. Thus a replaced file applies to the next connection, without a
-restart.
+restart. The HTTP clients (HTTP sink, ClickHouse, Elasticsearch, Schema
+Registry, Vault) keep their connections open: they check their files every
+30 seconds and, when one changed, use a new client with the new files.
+Requests in flight finish on the old client. A changed file that cannot be
+loaded is logged as an error, and the client keeps the last good files.
 
 To check the TLS settings before you deploy, run `deltaforge preflight`. It
 does the TLS handshake with every sink, Schema Registry and Vault endpoint, and

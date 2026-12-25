@@ -37,6 +37,7 @@ pub use tokio_postgres;
 
 pub mod expiry;
 pub mod probe;
+pub mod reload;
 
 /// An error while setting TLS up (files, names), or the handshake's.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -444,6 +445,19 @@ pub struct TlsCfg {
 }
 
 impl TlsCfg {
+    /// The files a client of this block reads: the CA file (the process CA
+    /// file without one), the client certificate and its key. A client
+    /// rebuilds its TLS settings when one of them changes
+    /// ([`reload::Reloading`]).
+    pub fn files(&self) -> Vec<std::path::PathBuf> {
+        let ca = self.ca_file.as_deref().or(default_ca_file());
+        [ca, self.cert_file.as_deref(), self.key_file.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+
     /// The client settings of this block.
     pub fn client_tls(&self) -> ClientTls<'_> {
         ClientTls {

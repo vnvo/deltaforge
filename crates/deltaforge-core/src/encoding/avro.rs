@@ -258,7 +258,8 @@ fn registry_permits(base_url: &str) -> Arc<tokio::sync::Semaphore> {
 /// holds IDs only (bounded, see [`SchemaRegistryClient::bound_ids`]): an
 /// evicted ID is registered again, idempotently.
 pub struct SchemaRegistryClient {
-    client: reqwest::Client,
+    /// Built again when a certificate file of the `tls` block changes.
+    client: Arc<df_tls::reload::Reloading<reqwest::Client>>,
     base_url: String,
     ids: SchemaCache<u32>,
     /// This process's requests in flight to the registry (see
@@ -299,16 +300,22 @@ impl SchemaRegistryClient {
         _password: Option<&str>,
         tls: Option<&df_tls::TlsCfg>,
     ) -> Result<Self, EncodingError> {
-        let tls_config =
-            df_tls::http_client_config("schema registry", base_url, tls)
-                .map_err(|e| EncodingError::SchemaRegistry(e.to_string()))?;
         // Credentials are sent per request (see `AvroEncoder::auth`).
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(tls_config)
-            .timeout(std::time::Duration::from_secs(10))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .build()
-            .map_err(|e| EncodingError::SchemaRegistry(e.to_string()))?;
+        let client = df_tls::reload::http_client(
+            "schema registry",
+            base_url,
+            tls,
+            |tls_config| {
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(tls_config)
+                    .timeout(std::time::Duration::from_secs(10))
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(EncodingError::SchemaRegistry)?;
+        let client = Arc::new(client);
 
         let base_url = base_url.trim_end_matches('/').to_string();
         Ok(Self {
@@ -390,6 +397,7 @@ impl SchemaRegistryClient {
         });
         let mut req = self
             .client
+            .current()
             .post(&url)
             .header("Content-Type", "application/vnd.schemaregistry.v1+json")
             .json(&body);
@@ -455,7 +463,7 @@ impl SchemaRegistryClient {
     ) -> Result<Option<String>, EncodingError> {
         let url =
             format!("{}/subjects/{}/versions/latest", self.base_url, subject);
-        let mut req = self.client.get(&url);
+        let mut req = self.client.current().get(&url);
         if let Some((u, p)) = auth {
             req = req.basic_auth(u, Some(p));
         }
@@ -530,7 +538,7 @@ impl SchemaRegistryClient {
         auth: Option<(&str, &str)>,
     ) -> Result<Option<T>, EncodingError> {
         let url = format!("{}{path}", self.base_url);
-        let mut req = self.client.get(&url);
+        let mut req = self.client.current().get(&url);
         if let Some((u, p)) = auth {
             req = req.basic_auth(u, Some(p));
         }
