@@ -20,6 +20,7 @@ base64 = { workspace = true }
 tracing = { workspace = true }
 metrics = { workspace = true }
 url = { workspace = true }
+x509-parser = { version = "0.18", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

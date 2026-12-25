@@ -102,6 +102,7 @@ pub(crate) mod incident;
 pub mod kafka;
 pub mod kafka_progress;
 pub mod nats;
+pub mod preflight;
 pub mod redis;
 pub mod s3;
 pub mod secret_resolve;

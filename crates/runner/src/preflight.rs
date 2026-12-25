@@ -7,8 +7,10 @@
 //! resolves secrets and the source DSN the same way startup does, so a missing
 //! secret or an unreachable source is reported here rather than at run time.
 //!
-//! Sink reachability is not yet probed (the sink trait has no health primitive);
-//! that is a documented follow-up.
+//! Every sink endpoint, its Schema Registry and Vault are reached with the
+//! TLS configuration the component builds in production
+//! ([`sinks::preflight`]): the TLS version, the certificate expiry, or the
+//! failure by class. Nothing is written to them.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -18,6 +20,7 @@ use anyhow::Result;
 use checkpoints::CheckpointStore;
 use deltaforge_config::{PipelineSpec, SourceCfg, load_cfg};
 use serde::Serialize;
+use sinks::preflight::EndpointCheck;
 use sources::mysql::mysql_health;
 use sources::postgres::postgres_health::{self, SlotPresence};
 use sources::postgres::postgres_slot_owner::{self, SlotPreflight};
@@ -31,6 +34,9 @@ pub struct PipelineCheck {
     pub source: String,
     pub hard_errors: Vec<String>,
     pub warnings: Vec<String>,
+    /// The connection check of each endpoint.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub endpoints: Vec<EndpointCheck>,
 }
 
 impl PipelineCheck {
@@ -58,6 +64,9 @@ impl PreflightReport {
         for p in &self.pipelines {
             let status = if p.ok() { "OK    " } else { "FAILED" };
             let _ = writeln!(out, "[{status}] {} ({})", p.pipeline, p.source);
+            for c in p.endpoints.iter().filter(|c| c.ok()) {
+                let _ = writeln!(out, "         ok:    {}", c.summary());
+            }
             for e in &p.hard_errors {
                 let _ = writeln!(out, "         ERROR: {e}");
             }
@@ -166,6 +175,7 @@ async fn check_pipeline(
 ) -> PipelineCheck {
     let mut hard = Vec::new();
     let mut warn = Vec::new();
+    let mut endpoints = Vec::new();
 
     let source_label = match &spec.spec.source {
         SourceCfg::Postgres(c) => format!("postgres:{}", c.id),
@@ -207,13 +217,43 @@ async fn check_pipeline(
                     hard.push(format!("resolve source credentials: {e:#}"))
                 }
             }
-            if let Err(e) =
-                sinks::resolve_sink_secrets(spec, resolver.as_ref()).await
-            {
-                hard.push(format!("resolve sink credentials: {e:#}"));
+            match sinks::resolve_sink_secrets(spec, resolver.as_ref()).await {
+                Ok(secrets) => {
+                    endpoints =
+                        sinks::preflight::check_endpoints(spec, &secrets).await
+                }
+                Err(e) => hard.push(format!("resolve sink credentials: {e:#}")),
             }
         }
         Err(e) => hard.push(format!("resolve secret providers: {e:#}")),
+    }
+
+    if let Some(vault) =
+        spec.spec.secrets.as_ref().and_then(|s| s.vault.as_ref())
+    {
+        endpoints.push(
+            sinks::preflight::http(
+                "vault",
+                &vault.address,
+                vault.tls.as_deref(),
+            )
+            .await,
+        );
+    }
+    for c in &endpoints {
+        match (c.ok(), c.required) {
+            (true, _) => {}
+            (false, true) => {
+                hard.push(format!("connection check: {}", c.summary()))
+            }
+            (false, false) => warn.push(format!(
+                "connection check (optional sink): {}",
+                c.summary()
+            )),
+        }
+        for w in &c.warnings {
+            warn.push(format!("{} {}: {w}", c.component, c.endpoint));
+        }
     }
 
     PipelineCheck {
@@ -221,6 +261,7 @@ async fn check_pipeline(
         source: source_label,
         hard_errors: hard,
         warnings: warn,
+        endpoints,
     }
 }
 
@@ -422,12 +463,14 @@ mod tests {
                 source: "postgres:pg".into(),
                 hard_errors: vec![],
                 warnings: vec!["w".into()],
+                endpoints: vec![],
             },
             PipelineCheck {
                 pipeline: "b".into(),
                 source: "mysql:my".into(),
                 hard_errors: vec!["boom".into()],
                 warnings: vec![],
+                endpoints: vec![],
             },
         ];
         let report = PreflightReport::from_checks(checks);
@@ -505,6 +548,7 @@ mod tests {
             source: "postgres:pg".into(),
             hard_errors: vec![],
             warnings: vec![],
+            endpoints: vec![],
         }]);
         assert!(report.ok);
         assert!(report.to_text().contains("preflight: PASS"));

@@ -75,6 +75,18 @@ impl Connector {
     }
 }
 
+/// The rustls config of the store's HTTP client, for the connection
+/// check of `deltaforge preflight`.
+pub(crate) fn preflight_config(
+    tls: &df_tls::TlsCfg,
+) -> Result<rustls::ClientConfig, df_tls::Error> {
+    Connector {
+        tls: tls.clone(),
+        watch: TlsWatch::default(),
+    }
+    .rustls_config()
+}
+
 impl HttpConnector for Connector {
     fn connect(
         &self,

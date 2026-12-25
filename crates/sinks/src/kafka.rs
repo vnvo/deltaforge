@@ -196,6 +196,102 @@ impl ClientContext for KafkaMetricsContext {
     }
 }
 
+/// The connection settings of this sink's clients: `(defaults, base)`.
+/// `defaults` has the brokers, the client id and the security defaults;
+/// `base` adds `client_conf` and the referenced credentials over them.
+fn connection_config(
+    cfg: &KafkaSinkCfg,
+    creds: &crate::ResolvedSinkCreds,
+) -> anyhow::Result<(ClientConfig, ClientConfig)> {
+    let mut defaults = ClientConfig::new();
+    defaults
+        .set("bootstrap.servers", &cfg.brokers)
+        .set("client.id", format!("deltaforge-{}", cfg.id))
+        .set("socket.keepalive.enable", "true");
+    let roots_pem = df_tls::default_roots_pem()
+        .map_err(|e| anyhow::anyhow!("kafka sink {}: {e}", cfg.id))?;
+    for (k, v) in
+        security_defaults(&cfg.client_conf, creds, roots_pem.as_deref())
+    {
+        defaults.set(k, v);
+    }
+    let mut base = defaults.clone();
+    for (k, v) in &cfg.client_conf {
+        base.set(k, v);
+    }
+    for (k, v) in creds.iter() {
+        base.set(k, v);
+    }
+    Ok((defaults, base))
+}
+
+/// Records the first TLS or SASL failure of a preflight client.
+struct ProbeContext(SecurityFailure);
+
+impl ClientContext for ProbeContext {
+    fn error(&self, error: KafkaError, reason: &str) {
+        if let Some(kind) = security_kind(error.rdkafka_error_code()) {
+            self.0.record(kind, reason);
+        }
+    }
+}
+
+impl rdkafka::producer::ProducerContext for ProbeContext {
+    type DeliveryOpaque = ();
+    fn delivery(
+        &self,
+        _: &rdkafka::producer::DeliveryResult<'_>,
+        _: Self::DeliveryOpaque,
+    ) {
+    }
+}
+
+/// The connection check of `deltaforge preflight`: a metadata request
+/// with the connection settings the producer uses. Nothing is produced.
+/// `Ok`: the number of brokers in the answer.
+pub(crate) async fn probe(
+    cfg: &KafkaSinkCfg,
+    creds: &crate::ResolvedSinkCreds,
+) -> Result<usize, df_tls::probe::ProbeError> {
+    use df_tls::probe::{Failure, PROBE_TIMEOUT, ProbeError};
+    let (_, base) = connection_config(cfg, creds)
+        .map_err(|e| ProbeError::new(Failure::Config, format!("{e:#}")))?;
+    let security = SecurityFailure::default();
+    let producer: rdkafka::producer::BaseProducer<ProbeContext> = base
+        .create_with_context(ProbeContext(security.clone()))
+        .map_err(|e| ProbeError::new(Failure::Config, e.to_string()))?;
+    let seen = security.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        let answer = producer
+            .client()
+            .fetch_metadata(None, PROBE_TIMEOUT)
+            .map(|m| m.brokers().len());
+        // The client's errors reach its context only when it is polled:
+        // serve them to find a TLS or SASL cause.
+        if answer.is_err() {
+            for _ in 0..10 {
+                producer.poll(Duration::from_millis(100));
+                if seen.get().is_some() {
+                    break;
+                }
+            }
+        }
+        answer
+    })
+    .await
+    .map_err(|e| ProbeError::new(Failure::Config, e.to_string()))?;
+    answer.map_err(|e| match security.get() {
+        Some(cause) if cause.starts_with("TLS") => {
+            ProbeError::new(Failure::Handshake, cause)
+        }
+        Some(cause) => ProbeError::new(Failure::Authentication, cause),
+        None => ProbeError::new(
+            Failure::Unreachable,
+            format!("no broker answered in {} s: {e}", PROBE_TIMEOUT.as_secs()),
+        ),
+    })
+}
+
 /// Default linger time for batching (ms).
 /// Keep at 5ms: the coordinator enqueues entire batches (hundreds–thousands of
 /// messages) in one burst, so rdkafka batches naturally without needing a long
@@ -406,27 +502,7 @@ impl KafkaSink {
                 "encode_workers must be from 1 to {MAX_ENCODE_WORKERS} (got {n})"
             );
         }
-        let mut client_cfg = ClientConfig::new();
-
-        // Core connection settings
-        client_cfg
-            .set("bootstrap.servers", &cfg.brokers)
-            .set("client.id", format!("deltaforge-{}", cfg.id))
-            .set("socket.keepalive.enable", "true");
-        let roots_pem = df_tls::default_roots_pem()
-            .map_err(|e| anyhow::anyhow!("kafka sink {}: {e}", cfg.id))?;
-        for (k, v) in
-            security_defaults(&cfg.client_conf, creds, roots_pem.as_deref())
-        {
-            client_cfg.set(k, v);
-        }
-        let mut client_base = client_cfg.clone();
-        for (k, v) in &cfg.client_conf {
-            client_base.set(k, v);
-        }
-        for (k, v) in creds.iter() {
-            client_base.set(k, v);
-        }
+        let (mut client_cfg, client_base) = connection_config(cfg, creds)?;
         let transactional_id = transactional_id
             .unwrap_or_else(|| format!("deltaforge-{}-{}", pipeline, cfg.id));
 

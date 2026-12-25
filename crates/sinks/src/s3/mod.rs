@@ -35,6 +35,7 @@ mod s3_server_it;
 mod sink;
 mod store_cond;
 mod tls;
+pub(crate) use tls::preflight_config as preflight_tls_config;
 mod writer_pool;
 
 pub use durable_sink::{
