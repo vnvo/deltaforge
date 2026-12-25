@@ -2342,6 +2342,58 @@ async fn postgres_cdc_untrusted_server_certificate_stops_the_source()
     Ok(())
 }
 
+/// A server CA given only as the process CA file (`--tls-ca-file`, no
+/// `sslrootcert`) is trusted by the replication stream too, as by every
+/// other PostgreSQL connection. The only test of this binary that sets the
+/// process CA file (set once per process); every other DSN here has its
+/// own `sslrootcert`.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn postgres_cdc_streams_with_the_process_ca_file_only() -> Result<()> {
+    let (db, client) = pg_setup("tls_process_ca").await?;
+    client
+        .execute("CREATE TABLE orders (id INT PRIMARY KEY)", &[])
+        .await?;
+    client
+        .execute(&format!("GRANT SELECT ON orders TO {PG_CDC_USER}"), &[])
+        .await?;
+    create_pub_slot(&client, "pub_pca", "slot_pca", &["orders"]).await?;
+
+    let ca = &test_common::test_tls().ca_file;
+    df_tls::set_default_ca_file(ca).map_err(|e| anyhow::anyhow!(e))?;
+    let mut src = make_source(
+        "tls-process-ca",
+        &db,
+        "slot_pca",
+        "pub_pca",
+        vec!["public.orders".into()],
+        AllowList::default(),
+    )
+    .await;
+    let dsn = pg_cdc_dsn(&db)
+        .await
+        .replace(&format!(" sslrootcert={ca}"), "");
+    assert!(!dsn.contains("sslrootcert") && dsn.contains("verify-full"));
+    src.dsn = dsn.into();
+    let (mut rx, handle) = start_source(src).await?;
+
+    client.execute("INSERT INTO orders VALUES (1)", &[]).await?;
+    let events = collect_until(&mut rx, Duration::from_secs(30), |e| {
+        e.iter().any(|x| has_id(x, 1))
+    })
+    .await;
+    assert!(
+        events.iter().any(|e| has_id(e, 1)),
+        "the stream delivers the insert"
+    );
+
+    handle.stop();
+    handle.join().await.ok();
+    cleanup_repl(&client, "pub_pca", "slot_pca").await;
+    pg_drop_db(&db).await;
+    Ok(())
+}
+
 /// Test that missing slot is auto-created by ensure_slot_and_publication.
 #[tokio::test]
 #[ignore = "requires docker"]

@@ -2969,7 +2969,7 @@ impl PostgresSource {
                         &self.slot,
                         &self.publication,
                         ctx.resume_lsn,
-                    );
+                    )?;
 
                     match connect_replication_with_retries(
                         &self.id,

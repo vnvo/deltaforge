@@ -133,7 +133,8 @@ async fn open_stream(
         &proof.slot,
         publication,
         start_lsn,
-    );
+    )
+    .map_err(|_| ())?;
     connect_replication_with_retries(
         &proof.source_id,
         config,
