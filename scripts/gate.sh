@@ -374,18 +374,23 @@ echo "tier $TIER" > "$OUT/summary"
 echo "tree before $(tree_hash)" | tee -a "$OUT/summary"
 start=$(date +%s)
 started_at=$(date -u +%Y-%m-%dT%H:%M:%S)
+# Each summary line ends with the step's start (seconds after the gate's
+# start) and its duration, so the longest path can be read from it.
+export GATE_START=$start
 
-summ() { # name exit-code log
-  local c
+summ() { # name exit-code log [step-start]
+  local c t0=${4:-$(date +%s)}
   c=$(grep "^test result" "$3" 2>/dev/null | awk '{p+=$4; f+=$6} END {printf "%d passed, %d failed", p, f}')
-  echo "$1 rc=$2 ($c)" >> "$OUT/summary"
+  echo "$1 rc=$2 ($c) [+$((t0 - GATE_START)) s, $(($(date +%s) - t0)) s]" >> "$OUT/summary"
 }
 run() { # name log cmd... (in the background, so a signal is handled at once)
-  local name=$1 log=$2
+  local name=$1 log=$2 t0 rc
   shift 2
+  t0=$(date +%s)
   "$@" > "$log" 2>&1 &
   wait $!
-  summ "$name" "$?" "$log"
+  rc=$?
+  summ "$name" "$rc" "$log" "$t0"
 }
 # One manifest suite: name, then cargo test arguments.
 suite() {
@@ -436,9 +441,9 @@ lane() {
 
 # Each crate of the vendor manifest, from a copy in a gate-owned temporary
 # directory outside the workspace (so it builds against its own manifest),
-# with the workspace Cargo.lock; every command under a hard timeout
-# (GATE_VENDOR_TIMEOUT seconds, default 1800). The directory is removed
-# afterwards, and by `cleanup` on any exit.
+# with the workspace Cargo.lock and rust-toolchain.toml; every command under
+# a hard timeout (GATE_VENDOR_TIMEOUT seconds, default 1800). The directory
+# is removed afterwards, and by `cleanup` on any exit.
 VENDOR_TMP=""
 vendor_step() { # name step target dir cmd...
   local name=$1 step=$2 target=$3 dir=$4
@@ -454,7 +459,11 @@ vendor_crates() {
     name=$(basename "$dir")
     copy="$VENDOR_TMP/$name"
     target="$ROOT/target/vendor-gate/$name"
-    cp -a -- "$dir" "$copy" && cp -- Cargo.lock "$copy/Cargo.lock"
+    # The repo's lock file and toolchain: outside the repo rustup would
+    # pick the machine's default toolchain, and another clippy finds
+    # other lints.
+    cp -a -- "$dir" "$copy" && cp -- Cargo.lock "$copy/Cargo.lock" &&
+      cp -- rust-toolchain.toml "$copy/rust-toolchain.toml"
     if [ "$level" = strict ]; then
       vendor_step "$name" fmt "$target" "$copy" cargo fmt -- --check
       vendor_step "$name" clippy "$target" "$copy" cargo clippy --all-targets -- -D warnings
