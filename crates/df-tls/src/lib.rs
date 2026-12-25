@@ -35,6 +35,7 @@ use tokio_postgres::tls::{
 
 pub use tokio_postgres;
 
+pub mod expiry;
 pub mod probe;
 
 /// An error while setting TLS up (files, names), or the handshake's.
@@ -104,6 +105,7 @@ pub fn is_tls_error(e: &tokio_postgres::Error) -> bool {
 #[derive(Clone, Debug)]
 pub struct MakePgTls {
     ssl: Result<Arc<PgSsl>, Arc<str>>,
+    component: Arc<str>,
 }
 
 impl MakePgTls {
@@ -117,11 +119,18 @@ impl MakePgTls {
                 dsn,
                 Self {
                     ssl: Ok(Arc::new(ssl)),
+                    component: PG_COMPONENT.into(),
                 },
             ),
             // `tokio_postgres` always asks the connector after the socket
             // connects, whatever `sslmode` says.
-            Err(e) => (dsn.to_string(), Self { ssl: Err(e.into()) }),
+            Err(e) => (
+                dsn.to_string(),
+                Self {
+                    ssl: Err(e.into()),
+                    component: PG_COMPONENT.into(),
+                },
+            ),
         }
     }
 
@@ -129,7 +138,15 @@ impl MakePgTls {
     pub fn new(ssl: PgSsl) -> Self {
         Self {
             ssl: Ok(Arc::new(ssl)),
+            component: PG_COMPONENT.into(),
         }
+    }
+
+    /// The same connector, its certificates reported as `component` in the
+    /// expiry metric (default `postgres`).
+    pub fn named(mut self, component: &str) -> Self {
+        self.component = component.into();
+        self
     }
 
     fn client_config(&self) -> Result<Option<Arc<ClientConfig>>, Error> {
@@ -137,25 +154,32 @@ impl MakePgTls {
         if !ssl.mode.encrypts() {
             return Ok(None);
         }
-        client_config(ssl).map(|c| Some(Arc::new(c)))
+        client_config(&self.component, ssl).map(|c| Some(Arc::new(c)))
     }
 }
+
+/// The expiry metric's component of a PostgreSQL connection that is not
+/// named ([`MakePgTls::named`]).
+const PG_COMPONENT: &str = "postgres";
 
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn client_config(ssl: &PgSsl) -> Result<ClientConfig, Error> {
-    client_config_for(&ClientTls {
-        verify: match ssl.mode {
-            PgSslMode::Require => Verify::Nothing,
-            PgSslMode::VerifyCa => Verify::Chain,
-            PgSslMode::VerifyFull | PgSslMode::Disable => Verify::Full,
+fn client_config(component: &str, ssl: &PgSsl) -> Result<ClientConfig, Error> {
+    client_config_of(
+        component,
+        &ClientTls {
+            verify: match ssl.mode {
+                PgSslMode::Require => Verify::Nothing,
+                PgSslMode::VerifyCa => Verify::Chain,
+                PgSslMode::VerifyFull | PgSslMode::Disable => Verify::Full,
+            },
+            root_cert: ssl.root_cert.as_deref(),
+            cert: ssl.cert.as_deref(),
+            key: ssl.key.as_deref(),
         },
-        root_cert: ssl.root_cert.as_deref(),
-        cert: ssl.cert.as_deref(),
-        key: ssl.key.as_deref(),
-    })
+    )
 }
 
 /// How a TLS client verifies the server's certificate.
@@ -186,6 +210,24 @@ pub struct ClientTls<'a> {
 /// now. Every DeltaForge TLS client builds its configuration here, so the
 /// same settings verify the same way on every connection.
 pub fn client_config_for(tls: &ClientTls<'_>) -> Result<ClientConfig, Error> {
+    build_client_config(tls, None)
+}
+
+/// [`client_config_for`] for the client `component` (for example
+/// `sink kafka-main`), which also sets the certificate expiry metric
+/// ([`expiry`]) of its client certificate and CA files now, and of the
+/// server's certificate at each verified handshake.
+pub fn client_config_of(
+    component: &str,
+    tls: &ClientTls<'_>,
+) -> Result<ClientConfig, Error> {
+    build_client_config(tls, Some(component))
+}
+
+fn build_client_config(
+    tls: &ClientTls<'_>,
+    component: Option<&str>,
+) -> Result<ClientConfig, Error> {
     let provider = provider();
     let roots = Arc::new(root_store(tls.root_cert)?);
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -200,6 +242,26 @@ pub fn client_config_for(tls: &ClientTls<'_>) -> Result<ClientConfig, Error> {
             WebPkiServerVerifier::builder_with_provider(roots, provider)
                 .build()?
         }
+    };
+    let verifier: Arc<dyn ServerCertVerifier> = match component {
+        Some(c) => {
+            if let Some(cert) = tls.cert {
+                expiry::record_client_file(c, cert);
+            }
+            match tls.root_cert {
+                Some(ca) => expiry::record_ca_file(c, ca),
+                None => {
+                    if let Some(ca) = default_ca_file() {
+                        expiry::record_ca_file(c, ca);
+                    }
+                }
+            }
+            Arc::new(expiry::RecordPeer {
+                inner: verifier,
+                component: c.into(),
+            })
+        }
+        None => verifier,
     };
     let builder = builder
         .dangerous()
@@ -279,6 +341,7 @@ static SYSTEM_ROOTS: OnceLock<Vec<CertificateDer<'static>>> = OnceLock::new();
 /// replaced file is used by the next connection. Set once per process.
 pub fn set_default_ca_file(path: &str) -> Result<(), Error> {
     add_pem_file(&mut RootCertStore::empty(), path, "--tls-ca-file")?;
+    expiry::record_ca_file("process", path);
     DEFAULT_CA_FILE
         .set(path.to_string())
         .map_err(|_| "the process CA file is already set".into())
@@ -414,7 +477,8 @@ pub fn http_client_config(
     let tls_url = scheme == "https";
     check_transport(component, url, tls_url, tls)?;
     let default = TlsCfg::default();
-    let mut config = client_config_for(&tls.unwrap_or(&default).client_tls())?;
+    let mut config =
+        client_config_of(component, &tls.unwrap_or(&default).client_tls())?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
@@ -430,7 +494,7 @@ pub fn stream_client_config(
 ) -> Result<ClientConfig, Error> {
     check_transport(component, url, tls_url, tls)?;
     let default = TlsCfg::default();
-    client_config_for(&tls.unwrap_or(&default).client_tls())
+    client_config_of(component, &tls.unwrap_or(&default).client_tls())
 }
 
 /// The checks and warnings of [`http_client_config`] for any scheme:

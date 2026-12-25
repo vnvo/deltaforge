@@ -96,6 +96,15 @@ fn server_config(
         .with_single_cert(chain, key)
         .map_err(|e| format!("{what}: {e}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // The expiry metric, at each load: `API TLS` is component `api`.
+    let component = what.trim_end_matches(" TLS").to_ascii_lowercase();
+    df_tls::expiry::record_server_file(
+        &component,
+        &files.cert_file.display().to_string(),
+    );
+    if let Some(ca) = &files.client_ca_file {
+        df_tls::expiry::record_ca_file(&component, &ca.display().to_string());
+    }
     Ok(config)
 }
 

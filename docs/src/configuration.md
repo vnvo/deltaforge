@@ -624,6 +624,31 @@ Warnings:
 A NATS server can ask for TLS on a `nats://` URL. Then DeltaForge uses TLS with
 the trusted CAs above. Use `tls://` to make TLS necessary.
 
+### Certificate expiry metric
+
+The gauge `deltaforge_tls_certificate_expiry_timestamp_seconds{component, role, source}`
+gives the expiry time (notAfter) of a certificate, as a Unix time in seconds.
+
+| `role` | Certificate | `source` | Read |
+| --- | --- | --- | --- |
+| `client` | The first certificate of a client certificate file (`tls.cert_file`, `sslcert`, Kafka `ssl.certificate.location`) | The file path | When the component loads the file: at startup and at each new connection |
+| `ca` | The certificate that expires first in a CA file DeltaForge loads (`tls.ca_file`, `sslrootcert`, Kafka `ssl.ca.location`, `--tls-ca-file`, the API client CA file) | The file path | Same |
+| `server` | The first certificate of the API or metrics listener certificate file | The file path | At startup and at each reload of the file |
+| `peer` | The certificate the server sent at the last verified handshake | The server name | At each handshake |
+
+`component` is the sink (`sink <id>`), `schema registry`, `vault`, `otlp`,
+`state store`, `postgres`, `mysql`, `api`, `metrics`, or `process` for the
+`--tls-ca-file`. The public and system CAs are not reported.
+
+Kafka uses its own TLS library, so its `peer` certificate is not reported. Use
+`deltaforge preflight` to see it ([connection check](deployment-support.md#connection-check)).
+
+Alert when a certificate expires in less than 14 days:
+
+```promql
+deltaforge_tls_certificate_expiry_timestamp_seconds - time() < 14 * 86400
+```
+
 ## Batching
 
 <table>

@@ -60,6 +60,8 @@ impl TlsWatch {
 /// Builds the store's HTTP client from the `tls` block.
 #[derive(Debug)]
 pub(crate) struct Connector {
+    /// The component name of the expiry metric, for example `sink s3-main`.
+    pub(crate) component: String,
     pub(crate) tls: df_tls::TlsCfg,
     pub(crate) watch: TlsWatch,
 }
@@ -69,7 +71,8 @@ impl Connector {
     pub(crate) fn rustls_config(
         &self,
     ) -> Result<rustls::ClientConfig, df_tls::Error> {
-        let mut config = df_tls::client_config_for(&self.tls.client_tls())?;
+        let mut config =
+            df_tls::client_config_of(&self.component, &self.tls.client_tls())?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(config)
     }
@@ -78,9 +81,11 @@ impl Connector {
 /// The rustls config of the store's HTTP client, for the connection
 /// check of `deltaforge preflight`.
 pub(crate) fn preflight_config(
+    component: &str,
     tls: &df_tls::TlsCfg,
 ) -> Result<rustls::ClientConfig, df_tls::Error> {
     Connector {
+        component: component.to_string(),
         tls: tls.clone(),
         watch: TlsWatch::default(),
     }

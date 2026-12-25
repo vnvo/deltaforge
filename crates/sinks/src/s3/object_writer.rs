@@ -155,6 +155,7 @@ pub fn build_object_store(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     let connector = super::tls::Connector {
+        component: params.component.clone(),
         tls: params.tls.clone().unwrap_or_default(),
         watch: params.tls_watch.clone(),
     };

@@ -396,7 +396,12 @@ mod tests {
     }
 
     fn ca() -> Ca {
+        ca_until(4096)
+    }
+
+    fn ca_until(year: i32) -> Ca {
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.not_after = rcgen::date_time_ymd(year, 1, 1);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = KeyPair::generate().unwrap();
         let cert = params.self_signed(&key).unwrap();
@@ -608,5 +613,127 @@ mod tests {
         handshake("localhost", first, client(&ca, None), Prelude::NatsInfo)
             .await
             .unwrap();
+    }
+
+    // The certificate expiry metric (`crate::expiry`).
+
+    /// `(role, source) -> value` of every expiry series recorded while `f`
+    /// runs on a runtime of its own (the recorder is this thread's).
+    fn expiry_series(
+        f: impl std::future::Future<Output = ()>,
+    ) -> Vec<(String, String, String, f64)> {
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        let recorder = DebuggingRecorder::new();
+        let snap = recorder.snapshotter();
+        metrics::with_local_recorder(&recorder, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(f)
+        });
+        let mut out: Vec<_> = snap
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(ck, ..)| ck.key().name() == crate::expiry::METRIC)
+            .filter_map(|(ck, _, _, v)| {
+                let label = |n: &str| {
+                    ck.key()
+                        .labels()
+                        .find(|l| l.key() == n)
+                        .map(|l| l.value().to_string())
+                        .unwrap_or_default()
+                };
+                match v {
+                    DebugValue::Gauge(g) => Some((
+                        label("component"),
+                        label("role"),
+                        label("source"),
+                        g.into_inner(),
+                    )),
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
+
+    const Y2100: f64 = 4_102_444_800.0;
+    const Y2090: f64 = 3_786_912_000.0;
+    const Y2080: f64 = 3_471_292_800.0;
+
+    #[test]
+    fn a_named_client_reports_its_files_and_the_peer() {
+        let ca = ca();
+        let (cert, key) = leaf(&ca, "localhost", 2100);
+        let (c, k) = leaf_cert(&ca, "client", 2090);
+        let cert_file = pem_file("expiry-client", &c.pem());
+        let key_file = pem_file("expiry-key", &k.serialize_pem());
+        // A CA file whose second certificate expires first (2080).
+        let later = ca_until(2080);
+        let ca_file = pem_file(
+            "expiry-ca",
+            &format!("{}{}", ca.cert.pem(), later.cert.pem()),
+        );
+        let series = expiry_series(async {
+            let port = serve(cert, &key, None, false).await;
+            let config = crate::client_config_of(
+                "sink s1",
+                &crate::ClientTls {
+                    verify: crate::Verify::Full,
+                    root_cert: Some(&ca_file),
+                    cert: Some(&cert_file),
+                    key: Some(&key_file),
+                },
+            )
+            .unwrap();
+            handshake("localhost", port, config, Prelude::None)
+                .await
+                .unwrap();
+        });
+        let ca_min = Y2080;
+        let s = |c: &str, r: &str, src: &str, v: f64| {
+            (c.to_string(), r.to_string(), src.to_string(), v)
+        };
+        assert_eq!(
+            series,
+            vec![
+                s("sink s1", "ca", &ca_file, ca_min),
+                s("sink s1", "client", &cert_file, Y2090),
+                s("sink s1", "peer", "localhost", Y2100),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unnamed_client_reports_nothing_and_a_failed_handshake_no_peer() {
+        let ca = ca();
+        let other = self::ca();
+        let (cert, key) = leaf(&ca, "localhost", 2100);
+        let other_file = pem_file("expiry-other", &other.cert.pem());
+        let series = expiry_series(async {
+            let port = serve(cert, &key, None, false).await;
+            handshake("localhost", port, client(&ca, None), Prelude::None)
+                .await
+                .unwrap();
+            let refused = crate::client_config_of(
+                "sink s2",
+                &crate::ClientTls {
+                    verify: crate::Verify::Full,
+                    root_cert: Some(&other_file),
+                    cert: None,
+                    key: None,
+                },
+            )
+            .unwrap();
+            handshake("localhost", port, refused, Prelude::None)
+                .await
+                .unwrap_err();
+        });
+        // Only the CA file of the named client; no peer (not verified).
+        assert_eq!(series.len(), 1, "{series:?}");
+        assert_eq!(series[0].1, "ca");
     }
 }

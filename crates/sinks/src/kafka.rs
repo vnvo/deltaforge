@@ -222,6 +222,16 @@ fn connection_config(
     for (k, v) in creds.iter() {
         base.set(k, v);
     }
+    // librdkafka reads these files itself: the expiry metric reads them
+    // here, when the client is made.
+    let component = format!("sink {}", cfg.id);
+    if let Some(cert) = base.get("ssl.certificate.location") {
+        df_tls::expiry::record_client_file(&component, cert);
+    }
+    // "probe" is librdkafka's system store, not a file.
+    if let Some(ca) = base.get("ssl.ca.location").filter(|ca| *ca != "probe") {
+        df_tls::expiry::record_ca_file(&component, ca);
+    }
     Ok((defaults, base))
 }
 
