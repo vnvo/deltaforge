@@ -11,6 +11,12 @@
 # A changed file that matches no rule (and is not such a test file) makes the
 # quick gate run the full core gate instead: add a rule rather than guess.
 #
+# Cargo.lock has no rule: a package that is only added selects nothing (the
+# Cargo.toml that added it has a rule); a package that changed (version,
+# source or checksum) selects the rules of each workspace crate that depends
+# on it (`cargo tree -i`), as if its Cargo.toml changed. A dependent without
+# a rule, or a cargo tree failure, runs the core gate.
+#
 # The quick gate always runs fmt, clippy (also with `vault`) and the
 # workspace tests; the vendored crates only when vendor/ changed.
 
