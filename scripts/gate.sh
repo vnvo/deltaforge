@@ -36,6 +36,11 @@
 # result is valid only when they match. The hash is computed in a temporary
 # Git index; the repository's index is never modified.
 #
+# One gate runs at a time on a host: a gate holds the lock file
+# GATE_LOCK (default /tmp/deltaforge-gate.lock) for its whole run, and a
+# second gate waits for it (GATE_LOCK_WAIT=<seconds> bounds the wait; 0
+# fails at once). --check and GATE_QUICK_LIST=1 take no lock.
+#
 # Results go to $GATE_DIR/<label> (default target/gate/<label>); the label is
 # a plain name, and an existing directory there is replaced only if a gate
 # wrote it. The gate stops if less than GATE_MIN_FREE_GB (default 4) is free
@@ -259,6 +264,25 @@ case "$BASE" in
 esac
 OUT="$BASE/$LABEL"
 [ "$(dirname -- "$OUT")" = "$BASE" ] || die "output $OUT is not inside $BASE"
+
+# One gate at a time on a host: suites use fixed ports and measure timing,
+# so two gates interfere. The lock is held on fd 9 for the whole run (the
+# kernel releases it when the gate exits, also after SIGKILL); a second gate
+# waits for it. GATE_LOCK names the lock file (default
+# /tmp/deltaforge-gate.lock); GATE_LOCK_WAIT=<seconds> bounds the wait (0:
+# fail at once; unset: wait).
+LOCK=${GATE_LOCK:-/tmp/deltaforge-gate.lock}
+exec 9>>"$LOCK" || die "cannot open the gate lock $LOCK"
+if ! flock -n 9; then
+  echo "gate: another gate holds $LOCK ($(cat -- "$LOCK.holder" 2>/dev/null || echo "holder unknown")); waiting" >&2
+  if [ -n "${GATE_LOCK_WAIT:-}" ]; then
+    flock -w "$GATE_LOCK_WAIT" 9 ||
+      die "another gate still holds $LOCK after ${GATE_LOCK_WAIT} s"
+  else
+    flock 9 || die "cannot take the gate lock $LOCK"
+  fi
+fi
+echo "pid $$, label $LABEL, tree $ROOT, since $(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$LOCK.holder"
 
 min_free=${GATE_MIN_FREE_GB:-4}
 free_gb=$(df --output=avail -BG -- "$ROOT" | tail -1 | tr -dc 0-9)

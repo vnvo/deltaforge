@@ -199,7 +199,7 @@ The `dev.sh` script provides shortcuts for common tasks:
 
 ## Resilience and performance tests
 
-Fault and recovery behaviour (source disconnects and failover, sink outages, restarts, binlog purge, dropped slots, schema drift, exactly-once delivery) is covered by self-provisioning integration suites (testcontainers) run by `scripts/gate.sh`; see `scripts/gate-suites.txt` for the list and lanes. Throughput suites: `runner/throughput_e2e` and `runner/mysql_throughput_e2e`.
+Fault and recovery behaviour (source disconnects and failover, sink outages, restarts, binlog purge, dropped slots, schema drift, exactly-once delivery) is covered by self-provisioning integration suites (testcontainers) run by `scripts/gate.sh`; see `scripts/gate-suites.txt` for the list and lanes. One gate runs at a time on a host: a second `scripts/gate.sh` waits for the first (lock file `GATE_LOCK`, default `/tmp/deltaforge-gate.lock`; `GATE_LOCK_WAIT=<seconds>` limits the wait, `0` fails at once). Throughput suites: `runner/throughput_e2e` and `runner/mysql_throughput_e2e`.
 
 ### Avro encoding tests
 

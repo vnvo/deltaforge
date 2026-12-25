@@ -9,9 +9,10 @@
 #   SIGINT          the probe hangs; SIGINT to the gate stops the suite and
 #                   removes the probe's container (exit 130)
 #   SIGINT during   a step before the suites blocks (GATE_SELFTEST_BLOCK,
-#   a step          through the gate's own step runner); SIGINT stops the gate
-#                   within 10 s (130), the step is gone and the run's
-#                   container is removed
+#   a step          through the gate's own step runner); a second gate is
+#                   refused while it runs (the gate lock); SIGINT stops the
+#                   gate within 10 s (130), the step is gone, the run's
+#                   container is removed and the lock is free
 #
 # Around both runs it plants containers of other runs: a stale run (owner
 # process gone) that the gate start removes, and a live run and another
@@ -68,7 +69,7 @@ grep -Ev '^\s*(#|$)' scripts/gate-suites.txt | grep -v 'gate-ownership/gate_prob
   awk '{print "excluded", $2, "not part of the gate self-test"}' > "$S/manifest"
 echo "parallel gate-ownership/gate_probe -p gate-ownership --test gate_probe" >> "$S/manifest"
 # Run in the background; `exec` makes `$!` the gate itself, not a subshell.
-gate() { GATE_MANIFEST="$S/manifest" GATE_ONLY_SUITES=1 GATE_DIR="$S/gate" exec scripts/gate.sh "$@"; }
+gate() { GATE_MANIFEST="$S/manifest" GATE_ONLY_SUITES=1 GATE_DIR="$S/gate" GATE_LOCK="$S/gate.lock" exec scripts/gate.sh "$@"; }
 
 echo "== forced failure"
 plant
@@ -128,6 +129,11 @@ blocker=$(cat "$S/block" 2>/dev/null)
 run_id=$(cat "$S/gate/$TAG-step/run-id" 2>/dev/null)
 blocking() { [ -n "$blocker" ] && kill -0 "$blocker" 2>/dev/null; }
 check "the blocking step runs" blocking
+# One gate at a time: a second gate does not start while this one runs.
+second=$( (GATE_LOCK_WAIT=0 gate "$TAG-second") 2>&1)
+rc=$?
+check "a second gate is refused while one runs (rc=$rc)" [ "$rc" -ne 0 ]
+check "the refusal names the running gate" grep -q "another gate holds" <<<"$second"
 OWNED=$(docker run -d --label "deltaforge.gate.selftest=$TAG" --label "$RUN_LABEL=$run_id" \
   --entrypoint sleep postgres:17 3600)
 kill -INT $gate_pid
@@ -142,6 +148,7 @@ wait $gate_pid
 rc=$?
 check "the interrupted gate exits 130 (rc=$rc)" [ "$rc" -eq 130 ]
 check "the blocking step is gone" bash -c "! kill -0 $blocker 2>/dev/null"
+check "the gate lock is free after the gate" flock -n "$S/gate.lock" true
 check "the run's container is removed" gone "$OWNED"
 check "the run's containers are removed" run_gone "$run_id"
 kill -KILL "$blocker" 2>/dev/null
