@@ -1,8 +1,9 @@
 name: Test coverage
 
-# Run by hand only for now: the job does not build on the hosted runner
-# (the `v8` crate's native library is not found).
+# Not on pull requests: the job is long and coverage is informational.
 on:
+  push:
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -19,8 +20,20 @@ jobs:
           components: llvm-tools-preview
 
       - uses: Swatinem/rust-cache@v2
+        id: cache
         with:
           cache-on-failure: true
+
+      # The v8 crate keeps its native library in <target>/debug/gn_out, which
+      # the cache does not save. With a partial cache (Cargo.lock changed),
+      # v8 can be compiled again while its build script is not run, and the
+      # library is missing. Remove v8's outputs (cargo llvm-cov builds in
+      # target/llvm-cov-target) so that its build script runs.
+      - name: Rebuild v8 on a partial cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          cargo clean -p v8
+          cargo clean -p v8 --target-dir target/llvm-cov-target
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
