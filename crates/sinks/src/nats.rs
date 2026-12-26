@@ -99,6 +99,9 @@ pub struct NatsSink {
     /// Cached NATS client and JetStream context with RwLock for interior mutability.
     /// Using Option to allow lazy initialization and reconnection.
     client: RwLock<Option<ClientState>>,
+    /// The `tls` block's files: a client made before one changed is
+    /// replaced at the next use.
+    certs: df_tls::reload::FileWatch,
     /// Cancellation token for graceful shutdown.
     cancel: CancellationToken,
     /// Timeouts (extracted from config or defaults).
@@ -111,6 +114,8 @@ pub struct NatsSink {
 struct ClientState {
     _client: Client,
     jetstream: JetStreamContext,
+    /// When it connected (to compare with a certificate file change).
+    created: std::time::Instant,
 }
 
 impl NatsSink {
@@ -248,6 +253,10 @@ impl NatsSink {
             encoding: encoding_type,
             avro_encoder,
             client: RwLock::new(None),
+            certs: df_tls::reload::FileWatch::new(
+                cfg.tls.clone().unwrap_or_default().files(),
+                df_tls::reload::CLIENT_CHECK_EVERY,
+            ),
             cancel,
             send_timeout,
             batch_timeout,
@@ -426,7 +435,9 @@ impl NatsSink {
         // Fast path: check if we have a valid cached connection
         {
             let guard = self.client.read().await;
-            if let Some(ref state) = *guard {
+            if let Some(ref state) = *guard
+                && !self.certs.changed_since(state.created)
+            {
                 return Ok(state.jetstream.clone());
             }
         }
@@ -435,7 +446,9 @@ impl NatsSink {
         let mut guard = self.client.write().await;
 
         // Double-check after acquiring write lock (another task may have connected)
-        if let Some(ref state) = *guard {
+        if let Some(ref state) = *guard
+            && !self.certs.changed_since(state.created)
+        {
             return Ok(state.jetstream.clone());
         }
 
@@ -608,6 +621,7 @@ async fn connect_nats(
     Ok(ClientState {
         _client: client,
         jetstream,
+        created: std::time::Instant::now(),
     })
 }
 

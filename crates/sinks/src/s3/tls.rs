@@ -103,15 +103,29 @@ impl HttpConnector for Connector {
                 source: e,
             }
         };
-        let config = self.rustls_config().map_err(generic)?;
-        let client = reqwest::Client::builder()
-            .use_preconfigured_tls(config)
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .build()
-            .map_err(|e| generic(Box::new(e)))?;
+        // Built again when a file of the `tls` block changes.
+        let this = Connector {
+            component: self.component.clone(),
+            tls: self.tls.clone(),
+            watch: self.watch.clone(),
+        };
+        let client = df_tls::reload::Reloading::every(
+            self.component.clone(),
+            self.tls.files(),
+            df_tls::reload::CLIENT_CHECK_EVERY,
+            move || {
+                let config = this.rustls_config().map_err(|e| e.to_string())?;
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(config)
+                    .timeout(REQUEST_TIMEOUT)
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .build()
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .map_err(|e| generic(e.into()))?;
         Ok(HttpClient::new(Service {
-            client,
+            client: Arc::new(client),
             watch: self.watch.clone(),
         }))
     }
@@ -119,14 +133,15 @@ impl HttpConnector for Connector {
 
 #[derive(Debug)]
 struct Service {
-    client: reqwest::Client,
+    client: Arc<df_tls::reload::Reloading<reqwest::Client>>,
     watch: TlsWatch,
 }
 
 #[async_trait]
 impl HttpService for Service {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        match self.client.call(req).await {
+        let client = self.client.current();
+        match client.call(req).await {
             Err(e) => match df_tls::tls_failure(&e) {
                 // Not retried: the object store retries only connect,
                 // request and timeout errors.

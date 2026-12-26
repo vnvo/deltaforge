@@ -3856,7 +3856,9 @@ dependencies = [
 name = "o11y"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
+ "bytes",
  "deltaforge-core",
  "df-tls",
  "metrics",
@@ -3864,6 +3866,7 @@ dependencies = [
  "metrics-util 0.20.4",
  "once_cell",
  "opentelemetry",
+ "opentelemetry-http",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rand 0.9.4",

@@ -659,3 +659,40 @@ async fn a_replaced_client_certificate_file_is_used_without_a_restart() {
     assert!(e.to_string().to_lowercase().contains("unknownca"), "{e}");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 }
+
+/// The S3 store's client uses a replaced client certificate file after the
+/// next check (every 30 s), without a new store.
+#[tokio::test]
+async fn s3_a_replaced_client_certificate_file_is_used_without_a_restart() {
+    let server_ca = ca("s3-reload-server-ca");
+    let client_ca = ca("s3-reload-client-ca");
+    let other_ca = ca("s3-reload-other-ca");
+    let (cert, key) = leaf(&server_ca, &["localhost"]);
+    let (port, requests) = serve(&cert, &key, Some(&client_ca.pem)).await;
+    let (ccert, ckey) = leaf(&client_ca, &["deltaforge"]);
+    let tls = TlsCfg {
+        ca_file: Some(server_ca.file.clone()),
+        cert_file: Some(write("s3-reload-client.pem", &ccert)),
+        key_file: Some(write("s3-reload-client.key", &ckey)),
+        ..Default::default()
+    };
+    let store = sinks::s3::build_object_store(&s3_params(port, Some(tls)))
+        .expect("store");
+    let path = object_store::path::Path::from("t/a.json");
+    store.put(&path, "x".into()).await.expect("put");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let (ocert, okey) = leaf(&other_ca, &["deltaforge"]);
+    write("s3-reload-client.pem", &ocert);
+    write("s3-reload-client.key", &okey);
+    tokio::time::sleep(
+        df_tls::reload::CLIENT_CHECK_EVERY + Duration::from_secs(1),
+    )
+    .await;
+    let e = store.put(&path, "y".into()).await.unwrap_err();
+    assert!(
+        format!("{e:?}").to_lowercase().contains("unknownca"),
+        "{e:?}"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}

@@ -143,6 +143,20 @@ impl MakePgTls {
         }
     }
 
+    /// The files its connections read: the CA file (the process CA file
+    /// without one), the client certificate and key.
+    pub fn files(&self) -> Vec<std::path::PathBuf> {
+        let Ok(ssl) = &self.ssl else {
+            return Vec::new();
+        };
+        let ca = ssl.root_cert.as_deref().or(default_ca_file());
+        [ca, ssl.cert.as_deref(), ssl.key.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+
     /// The same connector, its certificates reported as `component` in the
     /// expiry metric (default `postgres`).
     pub fn named(mut self, component: &str) -> Self {
