@@ -607,7 +607,11 @@ restart. Clients that keep their connections open check their files every
 | HTTP sink, ClickHouse, Elasticsearch, Schema Registry, Vault, S3, OTLP over HTTP | A new client with the new files; requests in flight finish on the old client |
 | NATS | A new NATS client at the next send |
 | PostgreSQL state store | A pooled connection made before the change is replaced when it is next taken |
+| Kafka (`ssl.ca.location`, `ssl.certificate.location`, `ssl.key.location`, `ssl.keystore.location`) | A new producer between batches; an exactly-once producer starts its transactions again under the same `transactional.id` |
 | OTLP over gRPC | Not reloaded: restart DeltaForge after a change |
+
+Kafka gets the process CA file (`--tls-ca-file`) as PEM text, not as a file
+path: restart DeltaForge after a change to that file.
 
 A changed file that cannot be loaded is logged as an error, and the client
 keeps the last good files.
