@@ -455,3 +455,71 @@ async fn preflight_checks_the_brokers_with_the_producer_settings() {
     assert!(mtls.ok(), "{mtls:?}");
     assert!(mtls.client_not_after.is_some());
 }
+
+/// A copy of the trusted CA file that one test replaces.
+fn own_ca_file(name: &str) -> String {
+    let path = std::path::Path::new(&pki().ca_file)
+        .with_file_name(format!("{name}-ca.pem"));
+    std::fs::copy(&pki().ca_file, &path).unwrap();
+    path.display().to_string()
+}
+
+/// More than one check interval of the certificate files.
+const AFTER_A_CHECK: Duration = Duration::from_secs(31);
+
+/// A replaced CA file is used by the next batch, with no restart: the
+/// producer is made again and the broker's certificate is refused.
+async fn a_replaced_ca_file_is_used(exactly_once: bool) {
+    init_test_tracing();
+    kafka().await;
+    let ca = own_ca_file(if exactly_once { "eos" } else { "alo" });
+    let sink = sink(SSL_PORT, &[("ssl.ca.location", &ca)], exactly_once)
+        .expect("sink");
+    sink.send_batch(&[make_test_event(1)])
+        .await
+        .expect("the first batch is delivered");
+    std::fs::copy(&pki().other_ca_file, &ca).unwrap();
+    tokio::time::sleep(AFTER_A_CHECK).await;
+    let err = sink
+        .send_batch(&[make_test_event(2)])
+        .await
+        .expect_err("the new CA file refuses the broker");
+    let text = err.to_string();
+    assert!(
+        matches!(err, deltaforge_core::SinkError::Fatal { .. }),
+        "not fatal: {text}"
+    );
+    assert!(text.contains("certificate verify failed"), "{text}");
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_replaced_ca_file_is_used_without_a_restart() {
+    a_replaced_ca_file_is_used(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_exactly_once_sink_uses_a_replaced_ca_file_without_a_restart() {
+    a_replaced_ca_file_is_used(true).await;
+}
+
+/// A replaced file that librdkafka cannot read leaves the current producer
+/// in use.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_unreadable_replaced_ca_file_keeps_the_current_producer() {
+    init_test_tracing();
+    kafka().await;
+    let ca = own_ca_file("garbage");
+    let sink =
+        sink(SSL_PORT, &[("ssl.ca.location", &ca)], false).expect("sink");
+    sink.send_batch(&[make_test_event(1)])
+        .await
+        .expect("the first batch is delivered");
+    std::fs::write(&ca, "not a certificate\n").unwrap();
+    tokio::time::sleep(AFTER_A_CHECK).await;
+    sink.send_batch(&[make_test_event(2)])
+        .await
+        .expect("the current producer delivers");
+}

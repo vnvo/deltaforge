@@ -32,7 +32,7 @@
 //! ```
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -222,17 +222,21 @@ fn connection_config(
     for (k, v) in creds.iter() {
         base.set(k, v);
     }
-    // librdkafka reads these files itself: the expiry metric reads them
-    // here, when the client is made.
-    let component = format!("sink {}", cfg.id);
-    if let Some(cert) = base.get("ssl.certificate.location") {
+    record_cert_expiry(&cfg.id, &base);
+    Ok((defaults, base))
+}
+
+/// librdkafka reads the certificate files itself: the expiry metric reads
+/// them when a client is made.
+fn record_cert_expiry(sink: &str, cfg: &ClientConfig) {
+    let component = format!("sink {sink}");
+    if let Some(cert) = cfg.get("ssl.certificate.location") {
         df_tls::expiry::record_client_file(&component, cert);
     }
     // "probe" is librdkafka's system store, not a file.
-    if let Some(ca) = base.get("ssl.ca.location").filter(|ca| *ca != "probe") {
+    if let Some(ca) = cfg.get("ssl.ca.location").filter(|ca| *ca != "probe") {
         df_tls::expiry::record_ca_file(&component, ca);
     }
-    Ok((defaults, base))
 }
 
 /// Records the first TLS or SASL failure of a preflight client.
@@ -377,7 +381,17 @@ pub struct KafkaSink {
     id: String,
     pipeline: String,
     cfg: KafkaSinkCfg,
-    producer: FutureProducer<KafkaMetricsContext>,
+    /// The producer, made again when a certificate file changes
+    /// ([`KafkaSink::reload_if_changed`]).
+    slot: std::sync::Mutex<ProducerSlot>,
+    /// The producer's settings, for a producer made again.
+    producer_cfg: ClientConfig,
+    /// The certificate files librdkafka reads when a producer is made.
+    certs: df_tls::reload::FileWatch,
+    /// Calls that use the producer hold it shared; a new producer replaces
+    /// the current one only when no call holds it (between batches, never
+    /// in an open transaction).
+    calls: tokio::sync::RwLock<()>,
 
     /// static fallback (kept for fast path)
     topic: String,
@@ -419,6 +433,31 @@ pub struct KafkaSink {
 
     /// The first TLS or SASL failure of the producer.
     security: SecurityFailure,
+}
+
+/// The sink's producer and when it was made.
+struct ProducerSlot {
+    producer: Arc<FutureProducer<KafkaMetricsContext>>,
+    created: Instant,
+    /// After a new producer could not be made, the next try is not before
+    /// this time.
+    next_try: Instant,
+}
+
+/// The certificate files of a librdkafka configuration ("probe" is the
+/// system store, not a file).
+fn cert_files(cfg: &ClientConfig) -> Vec<std::path::PathBuf> {
+    [
+        "ssl.ca.location",
+        "ssl.certificate.location",
+        "ssl.key.location",
+        "ssl.keystore.location",
+    ]
+    .iter()
+    .filter_map(|k| cfg.get(k))
+    .filter(|v| *v != "probe")
+    .map(std::path::PathBuf::from)
+    .collect()
 }
 
 /// The exactly-once state of a transactional sink (`docs/src/guarantees.md`).
@@ -581,6 +620,7 @@ impl KafkaSink {
             sink_id: cfg.id.clone(),
             security: security.clone(),
         };
+        let created = Instant::now();
         let producer: FutureProducer<KafkaMetricsContext> =
             client_cfg.create_with_context(context).with_context(|| {
                 format!(
@@ -719,7 +759,17 @@ impl KafkaSink {
             id: cfg.id.clone(),
             pipeline: pipeline.to_string(),
             cfg: cfg.clone(),
-            producer,
+            slot: std::sync::Mutex::new(ProducerSlot {
+                producer: Arc::new(producer),
+                created,
+                next_try: created,
+            }),
+            certs: df_tls::reload::FileWatch::new(
+                cert_files(&client_cfg),
+                df_tls::reload::CLIENT_CHECK_EVERY,
+            ),
+            producer_cfg: client_cfg,
+            calls: tokio::sync::RwLock::new(()),
             topic: cfg.topic.clone(),
             topic_template,
             key_template,
@@ -834,7 +884,7 @@ impl KafkaSink {
             .partition(write.eos.partition)
             .key(&write.eos.key)
             .payload(&write.record);
-        self.producer.send_result(record).map_err(|(e, _)| e)
+        self.producer().send_result(record).map_err(|(e, _)| e)
     }
 
     /// The commit of a transaction carrying a progress record failed in a
@@ -874,7 +924,8 @@ impl KafkaSink {
         &self,
         write: &ProgressWrite<'_>,
     ) -> SinkResult<()> {
-        if let Err(e) = self.producer.begin_transaction() {
+        let _call = self.calls.read().await;
+        if let Err(e) = self.producer().begin_transaction() {
             return Err(SinkError::Connect {
                 details: format!("begin_transaction failed: {e}").into(),
             });
@@ -894,7 +945,7 @@ impl KafkaSink {
                 details: "progress record not delivered".into(),
             });
         }
-        match finish_transaction(&ProducerTxn(&self.producer)) {
+        match finish_transaction(&ProducerTxn(&self.producer())) {
             TxnEnd::Committed => Ok(()),
             TxnEnd::Aborted(reason) => Err(SinkError::Connect {
                 details: format!("progress commit aborted: {reason}").into(),
@@ -1069,7 +1120,7 @@ impl KafkaSink {
         total_bytes: &mut u64,
     ) -> Result<(), Enqueue> {
         if self.transactional && !*began {
-            if let Err(e) = self.producer.begin_transaction() {
+            if let Err(e) = self.producer().begin_transaction() {
                 let is_fatal =
                     matches!(&e, KafkaError::Transaction(re) if re.is_fatal());
                 // ProducerFenced or other fatal error — cannot recover: the
@@ -1088,14 +1139,14 @@ impl KafkaSink {
             *began = true;
         }
         *total_bytes += payload.len() as u64;
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         // The record takes its headers: librdkafka owns them once enqueued.
         let mut record = FutureRecord::to(&topic).payload(&payload).key(&key);
         if let Some(h) = headers {
             record = record.headers(h);
         }
         loop {
-            match self.producer.send_result(record) {
+            match self.producer().send_result(record) {
                 Ok(delivery) => {
                     deliveries.push(delivery);
                     return Ok(());
@@ -1122,7 +1173,7 @@ impl KafkaSink {
         )
         .increment(1);
         if let Err(e) = self
-            .producer
+            .producer()
             .abort_transaction(std::time::Duration::from_secs(10))
         {
             warn!(error = %e, "abort_transaction failed after a preparation failure");
@@ -1386,7 +1437,7 @@ impl Sink for KafkaSink {
                         record = record.headers(h.clone());
                     }
 
-                    self.producer
+                    self.producer()
                         .send(record, Timeout::After(self.send_timeout))
                         .await
                         .map(|_| ())
@@ -1526,11 +1577,108 @@ impl KafkaSink {
         if let Some(e) = self.security_error() {
             return Err(e);
         }
+        self.reload_if_changed().await?;
+        let _call = self.calls.read().await;
         tokio::select! {
             r = work => r.map_err(|e| self.or_security(e)),
             () = self.security.recorded() => Err(self
                 .security_error()
                 .expect("a recorded security failure")),
+        }
+    }
+
+    /// The current producer.
+    fn producer(&self) -> Arc<FutureProducer<KafkaMetricsContext>> {
+        self.slot.lock().expect("producer slot").producer.clone()
+    }
+
+    /// Make the producer again when a certificate file changed after it
+    /// was made: librdkafka reads the files only when a producer is made.
+    /// Runs only when no call uses the producer. An exactly-once producer
+    /// starts with `init_transactions` under the same `transactional.id`,
+    /// as after a restart. A producer that cannot be made (a file that
+    /// cannot be read) leaves the current one in use, and the next try
+    /// waits [`df_tls::reload::CLIENT_CHECK_EVERY`]. A TLS or SASL failure
+    /// of the new producer stops the sink, as it does at startup.
+    async fn reload_if_changed(&self) -> SinkResult<()> {
+        let due = {
+            let slot = self.slot.lock().expect("producer slot");
+            slot.next_try <= Instant::now()
+                && self.certs.changed_since(slot.created)
+        };
+        if !due {
+            return Ok(());
+        }
+        let Ok(_only) = self.calls.try_write() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let cfg = self.producer_cfg.clone();
+        let context = KafkaMetricsContext {
+            pipeline: self.pipeline.clone(),
+            sink_id: self.id.clone(),
+            security: self.security.clone(),
+        };
+        let transactional = self.transactional;
+        let made = tokio::task::spawn_blocking(move || {
+            let producer: FutureProducer<KafkaMetricsContext> = cfg
+                .create_with_context(context)
+                .map_err(|e| (false, e.to_string()))?;
+            if transactional {
+                producer
+                    .init_transactions(Duration::from_secs(30))
+                    .map_err(|e| (true, e.to_string()))?;
+            }
+            Ok(producer)
+        })
+        .await
+        .map_err(|e| SinkError::Connect {
+            details: format!("making a new kafka producer: {e}").into(),
+        })?;
+        match made {
+            Ok(producer) => {
+                record_cert_expiry(&self.id, &self.producer_cfg);
+                let old = std::mem::replace(
+                    &mut *self.slot.lock().expect("producer slot"),
+                    ProducerSlot {
+                        producer: Arc::new(producer),
+                        created: started,
+                        next_try: started,
+                    },
+                );
+                info!(
+                    sink_id = %self.id,
+                    "kafka producer made again with the changed certificate files"
+                );
+                // Every record of the old producer had its delivery report:
+                // dropping it does not wait for records.
+                tokio::task::spawn_blocking(move || drop(old));
+                Ok(())
+            }
+            Err((initialized, e)) => {
+                if let Some(e) = self.security_error() {
+                    return Err(e);
+                }
+                if initialized {
+                    // The new producer may have fenced the current one:
+                    // the batch fails and the next call tries again.
+                    return Err(SinkError::Connect {
+                        details: format!(
+                            "init_transactions of a new kafka producer: {e}"
+                        )
+                        .into(),
+                    });
+                }
+                warn!(
+                    sink_id = %self.id,
+                    error = %e,
+                    "a new kafka producer could not be made; the current one \
+                     stays in use"
+                );
+                self.slot.lock().expect("producer slot").next_try =
+                    Instant::now() + df_tls::reload::CLIENT_CHECK_EVERY;
+                Ok(())
+            }
         }
     }
 
@@ -1717,7 +1865,7 @@ impl KafkaSink {
             Ok(_) => {
                 // Commit transaction if exactly-once.
                 if self.transactional {
-                    match finish_transaction(&ProducerTxn(&self.producer)) {
+                    match finish_transaction(&ProducerTxn(&self.producer())) {
                         TxnEnd::Committed => {}
                         TxnEnd::Aborted(reason) => {
                             // Definitely not committed: nothing visible.
@@ -1776,7 +1924,7 @@ impl KafkaSink {
                     )
                     .increment(1);
                     if let Err(abort_err) = self
-                        .producer
+                        .producer()
                         .abort_transaction(std::time::Duration::from_secs(10))
                     {
                         warn!(error = %abort_err, "abort_transaction failed after delivery failure");
@@ -2631,7 +2779,11 @@ mod tests {
                 })
                 .collect();
             let result = sink.send_batch(&events).await.unwrap();
-            assert_eq!(sink.producer.in_flight_count(), 0, "nothing enqueued");
+            assert_eq!(
+                sink.producer().in_flight_count(),
+                0,
+                "nothing enqueued"
+            );
             let failed: Vec<usize> =
                 result.dlq_failures.iter().map(|(i, _)| *i).collect();
             assert_eq!(failed, (0..24).collect::<Vec<_>>());
@@ -2791,7 +2943,7 @@ mod tests {
                 let err = sink.send_batch(&events).await.expect_err("refused");
                 assert!(!err.is_dlq_eligible(), "{err}");
                 assert_eq!(
-                    sink.producer.in_flight_count(),
+                    sink.producer().in_flight_count(),
                     0,
                     "nothing enqueued"
                 );
