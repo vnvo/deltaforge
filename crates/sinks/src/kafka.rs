@@ -1748,10 +1748,6 @@ impl KafkaSink {
         class: &str,
         cause: SinkError,
     ) -> SinkError {
-        use deltaforge_core::incident::{
-            ActionCode, Component, EvidenceKey as K, IncidentDraft, ReasonCode,
-            Retryability, SafetyState,
-        };
         counter!(
             "deltaforge_sink_split_transaction_failures_total",
             "pipeline" => self.pipeline.clone(),
@@ -1759,25 +1755,9 @@ impl KafkaSink {
             "cause" => class.to_string(),
         )
         .increment(1);
-        let draft = IncidentDraft::new(
-            ReasonCode::SplitTransactionFailed,
-            Component::Sink {
-                id: self.id.clone(),
-            },
-            Retryability::AutoRetry,
-            SafetyState::HaltedSafe,
-            cause.cause_code(),
+        deltaforge_core::incident::split_transaction_failed(
+            &self.id, tx_id, pieces, class, cause,
         )
-        .discriminate("transaction", tx_id)
-        .discriminate("cause", class)
-        .with_evidence(|e| {
-            e.text(K::SinkId, &self.id)
-                .text(K::TransactionId, tx_id)
-                .text(K::ReasonClass, class)
-                .count(K::Pieces, u64::from(pieces));
-        })
-        .with_actions(&[ActionCode::InspectLogs]);
-        SinkError::incident(draft, cause)
     }
 
     /// One piece of a source transaction delivered in pieces: written into

@@ -81,6 +81,12 @@ async fn kafka() -> ContainerAsync<GenericImage> {
         .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
         .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
         .with_env_var("KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS", "0")
+        // Timed-out transactions are aborted within half a second (the
+        // split transaction timeout test).
+        .with_env_var(
+            "KAFKA_TRANSACTION_ABORT_TIMED_OUT_TRANSACTION_CLEANUP_INTERVAL_MS",
+            "500",
+        )
         .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "true")
         .with_env_var("CLUSTER_ID", "MkU3OEVBNTcwNTJENDM2Qi")
         .with_mapped_port(KAFKA_PORT, KAFKA_PORT.tcp())
@@ -315,4 +321,221 @@ spec:
         Some(behind)
     );
     mgr.stop("eos").await.unwrap();
+}
+
+/// A pipeline `name` reading `shop.t` into exactly-once topic
+/// `{name}_once` (and plain topic `{name}_plain`), with pieces of 200 rows
+/// above 1,000 rows, and `extra` on the exactly-once sink.
+async fn split_spec(
+    m: &ContainerAsync<GenericImage>,
+    name: &str,
+    extra: &str,
+) -> PipelineSpec {
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: {name}, tenant: t}}
+spec:
+  source:
+    type: mysql
+    config:
+      id: src-{name}
+      dsn: "{dsn}"
+      tables: [shop.t]
+      snapshot: {{mode: never}}
+  processors: []
+  sinks:
+    - type: kafka
+      config:
+        id: once
+        brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
+        topic: {name}_once
+        envelope: {{type: native}}
+        exactly_once: true
+        progress_topic: {name}_progress{extra}
+    - type: kafka
+      config:
+        id: plain
+        brokers: "{brokers}"
+        client_conf: {{security.protocol: plaintext}}
+        topic: {name}_plain
+        envelope: {{type: native}}
+  batch: {{max_events: 200, max_tx_events: 1000}}
+"#,
+        dsn = dsn(m).await,
+        brokers = brokers(),
+    );
+    serde_yaml::from_str(&yaml).expect("spec")
+}
+
+/// Rows `ids` inserted in one source transaction.
+async fn insert_one_tx(
+    m: &ContainerAsync<GenericImage>,
+    ids: std::ops::RangeInclusive<i64>,
+) {
+    let values: Vec<String> = ids.map(|i| format!("({i}, 'v{i}')")).collect();
+    sql(
+        m,
+        &[format!("INSERT INTO shop.t VALUES {}", values.join(","))],
+    )
+    .await;
+}
+
+async fn shop(m: &ContainerAsync<GenericImage>) {
+    sql(
+        m,
+        &[
+            "CREATE DATABASE shop".into(),
+            "CREATE TABLE shop.t (id INT PRIMARY KEY, v VARCHAR(16))".into(),
+        ],
+    )
+    .await;
+}
+
+/// A transaction of 3,000 rows (15 pieces) is one Kafka transaction: every
+/// row once in the exactly-once topic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_large_transaction_is_one_kafka_transaction() {
+    let (_k, m) = tokio::join!(kafka(), mysql());
+    shop(&m).await;
+    let mgr = PipelineManager::with_backend(Arc::new(
+        storage::MemoryStorageBackend::new(),
+    ))
+    .await
+    .unwrap();
+    mgr.start_pipeline(split_spec(&m, "big", "").await)
+        .await
+        .expect("create pipeline");
+    until_status(&mgr, "big", "running").await;
+    insert_one_tx(&m, 1..=3000).await;
+    let once = ids_in("big_once", 3000).await;
+    let want: BTreeMap<i64, usize> = (1..=3000).map(|i| (i, 1)).collect();
+    assert_eq!(once, want);
+    mgr.stop("big").await.unwrap();
+}
+
+/// Kafka stops answering in the middle of a split transaction (paused for
+/// 40 s): the split fails, the pipeline restarts by itself and writes the
+/// transaction again; the exactly-once topic has every row once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_short_kafka_failure_mid_split_restarts_and_writes_once() {
+    let (_k, m) = tokio::join!(kafka(), mysql());
+    shop(&m).await;
+    let mgr = PipelineManager::with_backend(Arc::new(
+        storage::MemoryStorageBackend::new(),
+    ))
+    .await
+    .unwrap();
+    mgr.start_pipeline(split_spec(&m, "blip", "").await)
+        .await
+        .expect("create pipeline");
+    until_status(&mgr, "blip", "running").await;
+    insert(&m, 1..=1).await;
+    assert_eq!(ids_in("blip_once", 1).await.len(), 1);
+
+    let docker = |cmd: &str| {
+        std::process::Command::new("docker")
+            .args([cmd, KAFKA_NAME])
+            .output()
+            .expect("docker");
+    };
+    // Kafka paused before the transaction, for longer than the 30 s
+    // message timeout: its first piece's delivery fails.
+    docker("pause");
+    insert_one_tx(&m, 2..=30_001).await;
+    tokio::time::sleep(Duration::from_secs(40)).await;
+    docker("unpause");
+
+    until_status(&mgr, "blip", "failed").await;
+    until_status(&mgr, "blip", "running").await;
+    let once = ids_in("blip_once", 30_001).await;
+    let want: BTreeMap<i64, usize> = (1..=30_001).map(|i| (i, 1)).collect();
+    assert_eq!(once, want);
+    // The restarted pipeline settled the incident: nothing blocks it.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let p = mgr.get("blip").await.unwrap();
+        if !p.incidents.as_ref().is_some_and(|i| i.blocks_readiness()) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "still blocked: {}",
+            serde_json::to_string(&p.incidents).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    mgr.stop("blip").await.unwrap();
+}
+
+/// A split transaction that can never commit within its timeout (1 s for
+/// 200,000 rows) restarts 3 times (5, 30, 120 s), then the pipeline stays
+/// failed with `split_transaction_failed`; nothing of it is visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_too_short_timeout_stops_after_three_restarts() {
+    let (_k, m) = tokio::join!(kafka(), mysql());
+    shop(&m).await;
+    let mgr = PipelineManager::with_backend(Arc::new(
+        storage::MemoryStorageBackend::new(),
+    ))
+    .await
+    .unwrap();
+    mgr.start_pipeline(
+        split_spec(&m, "slow", "\n        transaction_timeout_ms: 1000").await,
+    )
+    .await
+    .expect("create pipeline");
+    until_status(&mgr, "slow", "running").await;
+    insert_one_tx(&m, 1..=200_000).await;
+
+    // 3 failures each followed by a restart, then the 4th stays failed.
+    let started = Instant::now();
+    let mut failures = 0;
+    let mut last = String::new();
+    while started.elapsed() < Duration::from_secs(400) {
+        let p = mgr.get("slow").await.unwrap();
+        if p.status == "failed" && last != "failed" {
+            failures += 1;
+        }
+        last = p.status.clone();
+        if failures == 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(failures, 4, "3 restarts, then failed");
+    // It stays failed: no 4th restart.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let p = mgr.get("slow").await.unwrap();
+    assert_eq!(p.status, "failed");
+    let shown = serde_json::to_string(&p.incidents).unwrap();
+    assert!(shown.contains("split_transaction_failed"), "{shown}");
+    assert!(shown.contains("timeout"), "{shown}");
+    assert!(ids_in_quiet("slow_once").await == 0, "nothing committed");
+}
+
+/// The records a `read_committed` consumer sees in `topic` within 10 s.
+async fn ids_in_quiet(topic: &str) -> usize {
+    let c: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set("group.id", format!("eos-e2e-{}", uuid::Uuid::new_v4()))
+        .set("auto.offset.reset", "earliest")
+        .set("isolation.level", "read_committed")
+        .create()
+        .unwrap();
+    c.subscribe(&[topic]).unwrap();
+    let mut n = 0;
+    while let Ok(r) =
+        tokio::time::timeout(Duration::from_secs(10), c.recv()).await
+    {
+        if r.is_ok() {
+            n += 1;
+        }
+    }
+    n
 }

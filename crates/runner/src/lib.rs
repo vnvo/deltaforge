@@ -1,3 +1,4 @@
+mod auto_restart;
 pub mod config_overlay;
 pub mod coordinator;
 pub mod destination_ownership;

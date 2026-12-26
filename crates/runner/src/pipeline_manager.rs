@@ -1192,6 +1192,8 @@ pub struct PipelineManager {
     /// The overlays of config pipelines, as `GET /pipelines` shows them.
     pub(crate) overlays:
         Arc<RwLock<HashMap<String, rest_api::pipelines::PipelineOverlay>>>,
+    /// Restarts a pipeline whose split transaction failed.
+    pub(crate) auto_restart: Arc<crate::auto_restart::AutoRestart>,
 }
 
 impl PipelineManager {
@@ -1275,6 +1277,7 @@ impl PipelineManager {
             restore_errors: Default::default(),
             holds: Default::default(),
             overlays: Default::default(),
+            auto_restart: Default::default(),
         })
     }
 
@@ -1309,6 +1312,7 @@ impl PipelineManager {
             restore_errors: Default::default(),
             holds: Default::default(),
             overlays: Default::default(),
+            auto_restart: Default::default(),
         }
     }
 
@@ -2018,6 +2022,7 @@ impl PipelineManager {
         let health_for_task = Arc::clone(&health);
         let (pipelines_for_coord, run_for_coord) =
             (Arc::clone(&self.pipelines), src_handle.boundary.clone());
+        let mgr_for_restart = self.clone();
 
         let join = tokio::spawn(async move {
             let result = coord.run(event_rx, cancel_for_task, pause_rx).await;
@@ -2044,6 +2049,47 @@ impl PipelineManager {
             } else {
                 crate::incidents::TaskExit::Clean
             };
+            // A failed split transaction restarts the pipeline (bounded).
+            // The restart acts only on this runtime, still failed: a patch,
+            // a reset or an operator's own resume replaced or changed it.
+            let mut exit = exit;
+            if let crate::incidents::TaskExit::Failed(draft) = &mut exit {
+                let mgr = mgr_for_restart.clone();
+                let failed = Arc::clone(&health_for_task);
+                let restart: crate::auto_restart::Restart =
+                    Arc::new(move |name: String| {
+                        let mgr = mgr.clone();
+                        let failed = Arc::clone(&failed);
+                        Box::pin(async move {
+                            use crate::auto_restart::Outcome;
+                            let same =
+                                mgr.pipelines.read().get(&name).is_some_and(
+                                    |rt| {
+                                        Arc::ptr_eq(&rt.health, &failed)
+                                            && rt.is_failed()
+                                    },
+                                );
+                            if !same {
+                                return Outcome::Skipped;
+                            }
+                            match PipelineController::resume(&mgr, &name).await
+                            {
+                                Ok(_) => Outcome::Done,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        pipeline = %name,
+                                        error = %e,
+                                        "the automatic restart failed"
+                                    );
+                                    Outcome::Failed
+                                }
+                            }
+                        })
+                    });
+                mgr_for_restart
+                    .auto_restart
+                    .on_failure(&pname, draft, restart);
+            }
             // The transition first, then the gauge, computed from it.
             health_for_task.exit(crate::incidents::Task::Coordinator, exit);
             publish_run_status(
@@ -3186,6 +3232,7 @@ impl PipelineController for PipelineManager {
     }
 
     async fn pause(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        self.auto_restart.cancel(name);
         let _lifecycle = self.lifecycle.lock().await;
         self.refuse_while_recovering(name).await?;
         self.require_registered(name)?;
@@ -3202,6 +3249,7 @@ impl PipelineController for PipelineManager {
     }
 
     async fn resume(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        self.auto_restart.cancel(name);
         // Serialize against other lifecycle operations: the Stopped branch below
         // re-spawns and replaces the runtime, which must not interleave with a
         // concurrent delete/start of the same pipeline.
@@ -3302,6 +3350,7 @@ impl PipelineController for PipelineManager {
     }
 
     async fn stop(&self, name: &str) -> Result<PipeInfo, PipelineAPIError> {
+        self.auto_restart.cancel(name);
         // Serialize against other lifecycle operations.
         let _lifecycle = self.lifecycle.lock().await;
         let status = self
@@ -3364,6 +3413,7 @@ impl PipelineController for PipelineManager {
     }
 
     async fn delete(&self, name: &str) -> Result<(), PipelineAPIError> {
+        self.auto_restart.cancel(name);
         // Serialize the whole destructive teardown against other lifecycle ops so
         // a replacement pipeline cannot start (and claim the freed source id) while
         // this one is still stopping or being cleaned up.
@@ -4542,6 +4592,7 @@ spec:
             restore_errors: Default::default(),
             holds: Default::default(),
             overlays: Default::default(),
+            auto_restart: Default::default(),
         }
     }
 

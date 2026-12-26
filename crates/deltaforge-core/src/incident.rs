@@ -1083,12 +1083,14 @@ pub fn explain(
             ev.show(K::SettingValue),
         ),
         ReasonCode::SplitTransactionFailed => format!(
-            "{component} could not commit source transaction {} (delivered in \
-             {} pieces) as one Kafka transaction: {}. Nothing of it is \
-             visible to read_committed consumers; the checkpoint stays before \
-             it, so a restart writes it again whole. For timeout, raise \
-             transaction_timeout_ms above the time the transaction takes to \
-             deliver (rows / throughput).",
+            "{component} could not deliver source transaction {} (delivered \
+             in {} pieces so far): {}. The checkpoint stays before it, so a \
+             restart delivers it again whole; an exactly-once Kafka sink \
+             shows nothing of it to read_committed consumers. Unless fenced, \
+             the pipeline restarts automatically (at most 3 times for one \
+             transaction). For timeout, raise transaction_timeout_ms (or \
+             sink_batch_deadline_secs) above the time the transaction takes \
+             to deliver (rows / throughput).",
             ev.show(K::TransactionId),
             ev.show(K::Pieces),
             ev.show(K::ReasonClass),
@@ -1174,6 +1176,45 @@ pub fn explain(
             cause.as_str(),
         ),
     }
+}
+
+/// The `split_transaction_failed` incident around `cause`: a source
+/// transaction delivered in pieces (`oversized_tx: split`) could not be
+/// delivered by sink `sink_id`. `class` is `timeout`, `fenced`, `delivery`
+/// or `abort`; `pieces` counts the pieces delivered so far, the failed one
+/// included. A `fenced` cause needs an operator (another producer owns the
+/// transactional id); the others restart automatically.
+pub fn split_transaction_failed(
+    sink_id: &str,
+    tx_id: &str,
+    pieces: u32,
+    class: &str,
+    cause: crate::SinkError,
+) -> crate::SinkError {
+    let retry = if class == "fenced" {
+        Retryability::OperatorAction
+    } else {
+        Retryability::AutoRetry
+    };
+    let draft = IncidentDraft::new(
+        ReasonCode::SplitTransactionFailed,
+        Component::Sink {
+            id: sink_id.to_string(),
+        },
+        retry,
+        SafetyState::HaltedSafe,
+        cause.cause_code(),
+    )
+    .discriminate("transaction", tx_id)
+    .discriminate("cause", class)
+    .with_evidence(|e| {
+        e.text(EvidenceKey::SinkId, sink_id)
+            .text(EvidenceKey::TransactionId, tx_id)
+            .text(EvidenceKey::ReasonClass, class)
+            .count(EvidenceKey::Pieces, u64::from(pieces));
+    })
+    .with_actions(&[ActionCode::InspectLogs]);
+    crate::SinkError::incident(draft, cause)
 }
 
 #[cfg(test)]
