@@ -136,11 +136,14 @@ pub enum ReasonCode {
     /// (MySQL `online`: `gtid_mode = ON`, `binlog_row_image = FULL`): the
     /// source stopped before any row.
     SnapshotRequirementUnmet,
+    /// An exactly-once Kafka sink could not commit a source transaction
+    /// delivered in pieces as one Kafka transaction.
+    SplitTransactionFailed,
 }
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 34] = [
+    pub const ALL: [ReasonCode; 35] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -175,6 +178,7 @@ impl ReasonCode {
         Self::MysqlSnapshotAnchorRefused,
         Self::MariadbSnapshotAnchorRefused,
         Self::SnapshotRequirementUnmet,
+        Self::SplitTransactionFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -223,6 +227,7 @@ impl ReasonCode {
                 "mariadb_snapshot_anchor_refused"
             }
             Self::SnapshotRequirementUnmet => "snapshot_requirement_unmet",
+            Self::SplitTransactionFailed => "split_transaction_failed",
         }
     }
 }
@@ -526,6 +531,10 @@ pub enum EvidenceKey {
     SettingValue,
     /// The value a source server setting needs.
     RequiredValue,
+    /// A source transaction id (as in `transaction.id`).
+    TransactionId,
+    /// How many pieces of a split source transaction were delivered.
+    Pieces,
 }
 
 impl EvidenceKey {
@@ -583,6 +592,8 @@ impl EvidenceKey {
             Self::Setting => "setting",
             Self::SettingValue => "setting_value",
             Self::RequiredValue => "required_value",
+            Self::TransactionId => "transaction_id",
+            Self::Pieces => "pieces",
         }
     }
 }
@@ -1070,6 +1081,17 @@ pub fn explain(
             ev.show(K::Setting),
             ev.show(K::RequiredValue),
             ev.show(K::SettingValue),
+        ),
+        ReasonCode::SplitTransactionFailed => format!(
+            "{component} could not commit source transaction {} (delivered in \
+             {} pieces) as one Kafka transaction: {}. Nothing of it is \
+             visible to read_committed consumers; the checkpoint stays before \
+             it, so a restart writes it again whole. For timeout, raise \
+             transaction_timeout_ms above the time the transaction takes to \
+             deliver (rows / throughput).",
+            ev.show(K::TransactionId),
+            ev.show(K::Pieces),
+            ev.show(K::ReasonClass),
         ),
         ReasonCode::PgMessageTooLarge => format!(
             "{component} received a replication message of {} bytes, over its \

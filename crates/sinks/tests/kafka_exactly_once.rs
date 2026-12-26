@@ -192,6 +192,7 @@ fn cfg(topic: &str, progress: &str) -> KafkaSinkCfg {
         required: Some(true),
         exactly_once: Some(true),
         progress_topic: Some(progress.into()),
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf: HashMap::from([(
             "security.protocol".to_string(),
@@ -226,6 +227,7 @@ fn ctx(position: &str) -> SinkBatchContext {
         ),
         durable_watermark: Some(position.as_bytes().to_vec()),
         batch_id: None,
+        piece: None,
     }
 }
 
@@ -469,4 +471,188 @@ async fn a_generation_start_moves_the_progress_record() {
         .await
         .unwrap();
     assert_eq!(committed_records(&topic).await, 2);
+}
+
+/// The context of one piece of source transaction `tx`; only the last piece
+/// carries a position (the transaction's end).
+fn piece_ctx(tx: &str, index: u32, last: bool, end: &str) -> SinkBatchContext {
+    let mut c = ctx(end);
+    if !last {
+        c.checkpoint = CheckpointMeta::from_slice(b"");
+        c.durable_watermark = None;
+    }
+    c.piece = Some(deltaforge_core::Piece {
+        tx_id: tx.into(),
+        index,
+        last,
+    });
+    c
+}
+
+/// Every record a `read_uncommitted` consumer sees in `topic`.
+async fn uncommitted_records(topic: &str) -> usize {
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .set("group.id", unique("reader"))
+        .set("auto.offset.reset", "earliest")
+        .set("isolation.level", "read_uncommitted")
+        .create()
+        .unwrap();
+    consumer.subscribe(&[topic]).unwrap();
+    let mut n = 0;
+    while let Ok(Ok(_)) =
+        tokio::time::timeout(Duration::from_secs(5), consumer.recv()).await
+    {
+        n += 1;
+    }
+    n
+}
+
+/// A source transaction delivered in three pieces is one Kafka transaction:
+/// a `read_committed` consumer sees nothing until the last piece, then
+/// every row once, with one progress record.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_split_transaction_is_one_kafka_transaction() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let c = cfg(&topic, &progress);
+    let (sink, _) = started(&c, "p").await;
+    for (i, ev) in [(0, 1), (1, 2)] {
+        sink.send_batch_with_context(
+            &[make_test_event(ev)],
+            &piece_ctx("tx-1", i, false, "1:1"),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(committed_records(&topic).await, 0, "open transaction");
+    assert_eq!(uncommitted_records(&topic).await, 2);
+    sink.send_batch_with_context(
+        &[make_test_event(3)],
+        &piece_ctx("tx-1", 2, true, "1:1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(committed_records(&topic).await, 3);
+    let (_, record) = started(&c, "p").await;
+    assert_eq!(record.unwrap().watermark, b"1:1");
+}
+
+/// A split transaction committed before a restart and replayed by the
+/// source is not visible twice: its last piece is at the committed
+/// position, so the sink aborts the Kafka transaction it wrote the pieces
+/// into.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_committed_split_replayed_is_not_written_again() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let c = cfg(&topic, &progress);
+    let pieces = |sink: KafkaSink| async move {
+        for (i, last) in [(0, false), (1, false), (2, true)] {
+            sink.send_batch_with_context(
+                &[make_test_event(i as i64)],
+                &piece_ctx("tx-1", i, last, "1:1"),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    pieces(started(&c, "p").await.0).await;
+    pieces(started(&c, "p").await.0).await;
+    assert_eq!(committed_records(&topic).await, 3);
+}
+
+/// A source that sends a split transaction again from its start (a piece 0
+/// while one is open): the open Kafka transaction is aborted, and only the
+/// second delivery is visible.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_split_sent_again_from_its_start_is_written_once() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let c = cfg(&topic, &progress);
+    let (sink, _) = started(&c, "p").await;
+    for (i, last) in [(0, false), (1, false), (0, false), (1, false), (2, true)]
+    {
+        sink.send_batch_with_context(
+            &[make_test_event(i as i64)],
+            &piece_ctx("tx-1", i, last, "1:1"),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(committed_records(&topic).await, 3);
+}
+
+/// A piece out of order fails the batch.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_gap_in_pieces_fails() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let c = cfg(&topic, &progress);
+    let (sink, _) = started(&c, "p").await;
+    sink.send_batch_with_context(
+        &[make_test_event(1)],
+        &piece_ctx("tx-1", 0, false, "1:1"),
+    )
+    .await
+    .unwrap();
+    let err = sink
+        .send_batch_with_context(
+            &[make_test_event(2)],
+            &piece_ctx("tx-1", 2, false, "1:1"),
+        )
+        .await
+        .expect_err("a gap");
+    assert!(err.to_string().contains("piece 2"), "{err}");
+    assert_eq!(committed_records(&topic).await, 0);
+}
+
+/// A split transaction whose rows all go to the dead-letter queue (every
+/// topic fails to resolve) begins no Kafka transaction: each piece reports
+/// its failures, the last piece ends the split, and a whole batch after it
+/// is accepted (no split is left open).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_all_dlq_split_leaves_no_open_transaction() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let mut c = cfg(&topic, &progress);
+    c.topic = "${no_such_field}".into();
+    let (sink, _) = started(&c, "p").await;
+    for (i, last) in [(0, false), (1, false), (2, true)] {
+        let r = sink
+            .send_batch_with_context(
+                &[make_test_event(i as i64)],
+                &piece_ctx("tx-1", i, last, "1:1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.dlq_failures.len(), 1, "piece {i}");
+    }
+    let r = sink
+        .send_batch_with_context(&[make_test_event(9)], &ctx("1:2"))
+        .await
+        .expect("no split is open");
+    assert_eq!(r.dlq_failures.len(), 1);
+}
+
+/// A transaction timeout below the producer's 30 s message timeout starts
+/// (the message, delivery and request timeouts are capped at it) and
+/// commits.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_short_transaction_timeout_starts_and_commits() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let mut c = cfg(&topic, &progress);
+    c.transaction_timeout_ms = Some(5_000);
+    let (sink, _) = started(&c, "p").await;
+    sink.send_batch_with_context(&[make_test_event(1)], &ctx("1:1"))
+        .await
+        .unwrap();
+    assert_eq!(committed_records(&topic).await, 1);
 }

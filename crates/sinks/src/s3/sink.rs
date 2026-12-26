@@ -712,6 +712,7 @@ mod tests {
             ),
             durable_watermark: None,
             batch_id: None,
+            piece: None,
         };
         let files = |dir: &std::path::Path| {
             walk(dir).into_iter().filter(|p| p.is_file()).count()

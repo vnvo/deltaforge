@@ -117,7 +117,15 @@ A transaction is kept in one batch up to `batch.max_tx_events` / `batch.max_tx_b
 | `split` (default) | The transaction is delivered in pieces of the batch size (`max_events` / `max_bytes`). The checkpoint stays before the transaction until its last piece is delivered, so a crash or restart reads it again from its start: pieces already delivered can be delivered again (at-least-once, same event ids). Every event of the transaction carries `transaction.split: true` (JSON forms; the Avro and Parquet schemas do not carry it). The next transaction is in one batch again. Counter `deltaforge_transactions_split_total`. |
 | `fail` | The pipeline stops with `OversizedTxError` and the checkpoint does not move. A restart reads the same transaction again, so raise the caps or reduce the transaction at the source. |
 
-A consumer that needs atomic transactions can see from `transaction.split` that this one arrives in several batches. With `split`, a transaction above the caps is not atomic for an exactly-once Kafka consumer, and a durable_v2 S3 sink and replay capture need every batch to end at a transaction: so for a pipeline with any of these the default is `fail`, and an explicit `split` is refused at start.
+A consumer that needs atomic transactions can see from `transaction.split` that this one arrives in several batches. A durable_v2 S3 sink and replay capture need every batch to end at a transaction: for a pipeline with either of these the default is `fail`, and an explicit `split` is refused at start.
+
+**Exactly-once Kafka with `split`.** A required exactly-once Kafka sink writes all pieces of a split transaction into one Kafka transaction, and commits it with its progress record at the last piece. A `read_committed` consumer sees the source transaction whole and once:
+
+- The whole transactions buffered before a split transaction are delivered as their own batch first: a piece holds rows of one transaction only.
+- A crash before the last piece: the open Kafka transaction is aborted when the sink starts again, and the source reads the transaction again from its start. A crash after the commit: the replayed transaction is at or before the committed position, so the sink aborts the Kafka transaction it writes the replayed pieces into.
+- While a split transaction is open, `read_committed` consumers wait on every partition it writes (the last stable offset does not move), for as long as the transaction takes to deliver.
+- The transaction must commit within `transaction_timeout_ms` (default 60 s). Set it above the time the largest transaction takes to deliver (rows / throughput), and not above the broker's `transaction.max.timeout.ms` (default 15 min). A split transaction that fails stops the pipeline with incident `split_transaction_failed` (`reason_class`: `timeout`, `fenced`, `delivery` or `abort`).
+- An exactly-once Kafka sink that is optional (`required: false`, or a quorum `commit_policy` can pass without it) keeps `fail`: after a failed split it would keep receiving batches, and later progress would skip that transaction for good. An explicit `split` is refused at start.
 
 ### Disconnect inside a transaction (PostgreSQL)
 

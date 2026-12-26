@@ -346,6 +346,11 @@ pub fn verified_start_check(
             | ReasonCode::SinkDestinationConflict,
             Component::Sink { .. },
         ) => Some(PIPELINE_RECOVERED),
+        // A split transaction that failed: settled when the restarted
+        // pipeline is verified running; a later failure is a new occurrence.
+        (ReasonCode::SplitTransactionFailed, Component::Sink { .. }) => {
+            Some(PIPELINE_RECOVERED)
+        }
         // A value the source could not decode (an operator fixes the data
         // or the schema, then restarts): the same rule.
         (
@@ -1980,6 +1985,20 @@ mod tests {
             } => Some(check.clone()),
             _ => None,
         }
+    }
+
+    /// A failed split transaction is settled when the restarted pipeline is
+    /// verified running, so readiness does not stay blocked after a
+    /// successful restart.
+    #[test]
+    fn a_split_transaction_failure_is_settled_by_a_verified_start() {
+        assert_eq!(
+            verified_start_check(
+                ReasonCode::SplitTransactionFailed,
+                &Component::Sink { id: "k".into() },
+            ),
+            Some(PIPELINE_RECOVERED)
+        );
     }
 
     #[tokio::test]

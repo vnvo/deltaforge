@@ -431,6 +431,18 @@ pub struct KafkaSink {
     /// before the first batch.
     eos: Option<ExactlyOnce>,
 
+    /// The source transaction delivered in pieces whose Kafka transaction
+    /// is open (exactly-once only).
+    open_split: std::sync::Mutex<Option<OpenSplit>>,
+
+    /// Set for the whole call of a piece (the open split is taken out of
+    /// `open_split` during it): no new producer while it is set.
+    in_piece: std::sync::atomic::AtomicBool,
+
+    /// `transaction.timeout.ms`: a split transaction open longer than this
+    /// is aborted by the broker.
+    txn_timeout: Duration,
+
     /// The first TLS or SASL failure of the producer.
     security: SecurityFailure,
 }
@@ -458,6 +470,146 @@ fn cert_files(cfg: &ClientConfig) -> Vec<std::path::PathBuf> {
     .filter(|v| *v != "probe")
     .map(std::path::PathBuf::from)
     .collect()
+}
+
+/// The default `transaction.timeout.ms` of an exactly-once sink.
+pub const DEFAULT_TXN_TIMEOUT_MS: u64 = 60_000;
+
+/// A source transaction delivered in pieces, written into one open Kafka
+/// transaction until its last piece.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenSplit {
+    tx_id: String,
+    /// The index the next piece must have.
+    next_index: u32,
+    /// Whether the Kafka transaction has begun (a piece whose rows all went
+    /// to the dead-letter queue begins nothing).
+    began: bool,
+    /// When the Kafka transaction began.
+    began_at: Option<Instant>,
+}
+
+/// What a delivery does with the Kafka transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxnStep {
+    /// Begin and commit (a whole batch).
+    Whole,
+    /// Begin, do not commit (the first piece).
+    Begin,
+    /// Write into the open transaction, do not commit (a middle piece).
+    Continue,
+    /// Write into the open transaction, then the progress record, and
+    /// commit (the last piece).
+    Finish,
+}
+
+impl TxnStep {
+    fn commits(self) -> bool {
+        matches!(self, Self::Whole | Self::Finish)
+    }
+}
+
+/// The open split after `piece` arrives with `open` as the current one, and
+/// whether an open Kafka transaction must be aborted first: a piece 0 while
+/// a split is open means the source sent the transaction again from its
+/// start. Any other piece must continue the open split in order.
+fn next_split(
+    open: Option<OpenSplit>,
+    piece: &deltaforge_core::Piece,
+) -> Result<(OpenSplit, bool), String> {
+    match open {
+        _ if piece.index == 0 => {
+            let abort = open.as_ref().is_some_and(|o| o.began);
+            Ok((
+                OpenSplit {
+                    tx_id: piece.tx_id.clone(),
+                    next_index: 0,
+                    began: false,
+                    began_at: None,
+                },
+                abort,
+            ))
+        }
+        Some(o) if o.tx_id == piece.tx_id && o.next_index == piece.index => {
+            Ok((o, false))
+        }
+        Some(o) => Err(format!(
+            "piece {} of transaction {} arrived while piece {} of \
+             transaction {} was expected",
+            piece.index, piece.tx_id, o.next_index, o.tx_id
+        )),
+        None => Err(format!(
+            "piece {} of transaction {} arrived without its first piece",
+            piece.index, piece.tx_id
+        )),
+    }
+}
+
+/// The class of a split transaction failure, from the error text. The
+/// broker reports an abort for its transaction timeout as an invalid
+/// producer epoch, as it does a fence: a failure at or after the timeout
+/// since the begin is `timeout`, an earlier one `fenced`.
+fn split_cause(
+    error: &str,
+    open_for: Option<Duration>,
+    timeout: Duration,
+) -> &'static str {
+    let e = error.to_lowercase();
+    if e.contains("fenced") || e.contains("epoch") {
+        if open_for.is_some_and(|d| d >= timeout) {
+            "timeout"
+        } else {
+            "fenced"
+        }
+    } else if e.contains("aborted") || e.contains("abort") {
+        "abort"
+    } else {
+        "delivery"
+    }
+}
+
+/// The broker's default `transaction.max.timeout.ms`.
+const BROKER_DEFAULT_MAX_TXN_TIMEOUT_MS: u64 = 900_000;
+
+/// `transaction.timeout.ms` of `cfg` and a startup warning, if any. Set
+/// only with `exactly_once`; never 0.
+fn txn_timeout(
+    cfg: &KafkaSinkCfg,
+) -> anyhow::Result<(Duration, Option<String>)> {
+    let Some(ms) = cfg.transaction_timeout_ms else {
+        return Ok((Duration::from_millis(DEFAULT_TXN_TIMEOUT_MS), None));
+    };
+    anyhow::ensure!(
+        cfg.exactly_once == Some(true),
+        "sink {}: transaction_timeout_ms needs exactly_once: true",
+        cfg.id
+    );
+    anyhow::ensure!(
+        ms > 0,
+        "sink {}: transaction_timeout_ms must be above 0",
+        cfg.id
+    );
+    let warn = (ms > BROKER_DEFAULT_MAX_TXN_TIMEOUT_MS).then(|| {
+        format!(
+            "sink {}: transaction_timeout_ms {ms} is above the broker's default \
+             transaction.max.timeout.ms ({BROKER_DEFAULT_MAX_TXN_TIMEOUT_MS}): \
+             the broker must allow it, or init_transactions fails",
+            cfg.id
+        )
+    });
+    Ok((Duration::from_millis(ms), warn))
+}
+
+/// The producer timeouts of an exactly-once sink: 30 s per message and
+/// delivery, 15 s per request, capped at `transaction.timeout.ms` (which
+/// librdkafka requires).
+fn transactional_timeouts(txn: Duration) -> [(&'static str, String); 3] {
+    let cap = |ms: u128| ms.min(txn.as_millis()).to_string();
+    [
+        ("message.timeout.ms", cap(30_000)),
+        ("delivery.timeout.ms", cap(30_000)),
+        ("request.timeout.ms", cap(15_000)),
+    ]
 }
 
 /// The exactly-once state of a transactional sink (`docs/src/guarantees.md`).
@@ -567,13 +719,20 @@ impl KafkaSink {
         // Timeout configuration.
         // When transactional, all timeouts must be <= transaction.timeout.ms
         // (default 60000ms). Use shorter timeouts to stay within the bound.
+        let (txn_timeout, txn_warning) = txn_timeout(cfg)?;
+        if let Some(w) = txn_warning {
+            warn!("{w}");
+        }
         if transactional {
             client_cfg
-                .set("transaction.timeout.ms", "60000")
-                .set("message.timeout.ms", "30000")
-                .set("delivery.timeout.ms", "30000")
-                .set("request.timeout.ms", "15000")
+                .set(
+                    "transaction.timeout.ms",
+                    txn_timeout.as_millis().to_string(),
+                )
                 .set("retry.backoff.ms", "100");
+            for (k, v) in transactional_timeouts(txn_timeout) {
+                client_cfg.set(k, v);
+            }
         } else {
             client_cfg
                 .set("message.timeout.ms", "60000")
@@ -785,6 +944,9 @@ impl KafkaSink {
             transactional_id,
             client_base,
             eos: None,
+            open_split: std::sync::Mutex::new(None),
+            in_piece: std::sync::atomic::AtomicBool::new(false),
+            txn_timeout,
             security,
         })
     }
@@ -1476,7 +1638,9 @@ impl Sink for KafkaSink {
                 .into(),
             });
         }
-        self.deliver(events, None).await.map(|(r, _)| r)
+        self.deliver(events, None, TxnStep::Whole, &mut false)
+            .await
+            .map(|(r, _)| r)
     }
 
     /// An exactly-once sink commits each batch with its progress record and
@@ -1494,6 +1658,16 @@ impl Sink for KafkaSink {
         let Some(eos) = &self.eos else {
             return self.send_batch(events).await;
         };
+        if let Some(piece) = &ctx.piece {
+            return self.send_piece(events, ctx, eos, piece).await;
+        }
+        if let Some(open) = self.take_open_split() {
+            return Err(self.abandon_split(
+                &open,
+                "a whole batch arrived while a split transaction was open"
+                    .into(),
+            ));
+        }
         let watermark = ctx.durable_watermark.as_deref().ok_or_else(|| {
             SinkError::Fatal {
                 details: format!(
@@ -1537,7 +1711,9 @@ impl Sink for KafkaSink {
             watermark,
             previous,
         };
-        let (result, committed) = self.deliver(events, Some(&write)).await?;
+        let (result, committed) = self
+            .deliver(events, Some(&write), TxnStep::Whole, &mut false)
+            .await?;
         if committed {
             *eos.committed.lock().expect("committed") =
                 Some(watermark.to_vec());
@@ -1547,6 +1723,204 @@ impl Sink for KafkaSink {
 }
 
 impl KafkaSink {
+    /// The open split, taken out (a failure leaves none).
+    fn take_open_split(&self) -> Option<OpenSplit> {
+        self.open_split.lock().expect("open split").take()
+    }
+
+    /// Abort the open Kafka transaction of `open` (its outcome is logged:
+    /// nothing of it is visible either way) and the error that stops the
+    /// pipeline.
+    fn abandon_split(&self, open: &OpenSplit, why: String) -> SinkError {
+        if open.began {
+            self.abort_after_failure();
+        }
+        SinkError::Fatal {
+            details: format!("kafka sink {}: {why}", self.id).into(),
+        }
+    }
+
+    /// The `split_transaction_failed` incident around `cause`.
+    fn split_failed(
+        &self,
+        tx_id: &str,
+        pieces: u32,
+        class: &str,
+        cause: SinkError,
+    ) -> SinkError {
+        use deltaforge_core::incident::{
+            ActionCode, Component, EvidenceKey as K, IncidentDraft, ReasonCode,
+            Retryability, SafetyState,
+        };
+        counter!(
+            "deltaforge_sink_split_transaction_failures_total",
+            "pipeline" => self.pipeline.clone(),
+            "sink" => self.id.clone(),
+            "cause" => class.to_string(),
+        )
+        .increment(1);
+        let draft = IncidentDraft::new(
+            ReasonCode::SplitTransactionFailed,
+            Component::Sink {
+                id: self.id.clone(),
+            },
+            Retryability::AutoRetry,
+            SafetyState::HaltedSafe,
+            cause.cause_code(),
+        )
+        .discriminate("transaction", tx_id)
+        .discriminate("cause", class)
+        .with_evidence(|e| {
+            e.text(K::SinkId, &self.id)
+                .text(K::TransactionId, tx_id)
+                .text(K::ReasonClass, class)
+                .count(K::Pieces, u64::from(pieces));
+        })
+        .with_actions(&[ActionCode::InspectLogs]);
+        SinkError::incident(draft, cause)
+    }
+
+    /// One piece of a source transaction delivered in pieces: written into
+    /// one Kafka transaction that the last piece commits with the progress
+    /// record. The last piece carries the transaction's end position: at or
+    /// before the committed one, the transaction was committed before (a
+    /// replay after a restart), and the Kafka transaction is aborted instead.
+    async fn send_piece(
+        &self,
+        events: &[Event],
+        ctx: &deltaforge_core::SinkBatchContext,
+        eos: &ExactlyOnce,
+        piece: &deltaforge_core::Piece,
+    ) -> SinkResult<BatchResult> {
+        use deltaforge_core::CheckpointOrder;
+        use std::sync::atomic::Ordering;
+        /// Clears `in_piece` however the call ends (also when dropped).
+        struct InPiece<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for InPiece<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        self.in_piece.store(true, Ordering::SeqCst);
+        let _in_piece = InPiece(&self.in_piece);
+        let (mut open, abort_first) =
+            match next_split(self.take_open_split(), piece) {
+                Ok(next) => next,
+                Err(why) => {
+                    // The open split (if any) was taken: abort its
+                    // transaction, whichever producer state it is in.
+                    self.abort_after_failure();
+                    return Err(SinkError::Fatal {
+                        details: format!("kafka sink {}: {why}", self.id)
+                            .into(),
+                    });
+                }
+            };
+        if abort_first {
+            warn!(
+                sink_id = %self.id,
+                tx_id = %piece.tx_id,
+                "the source sent a split transaction again from its start: \
+                 the open Kafka transaction is aborted"
+            );
+            self.abort_after_failure();
+        }
+        let mut write = None;
+        let step = if piece.last {
+            let watermark =
+                ctx.durable_watermark.as_deref().ok_or_else(|| {
+                    SinkError::Fatal {
+                        details: format!(
+                            "exactly-once sink {}: the last piece of a split \
+                             transaction has no source position",
+                            self.id
+                        )
+                        .into(),
+                    }
+                })?;
+            let previous = eos.committed.lock().expect("committed").clone();
+            if let Some(prev) = &previous {
+                match Self::order(eos, watermark, prev) {
+                    CheckpointOrder::After => {}
+                    CheckpointOrder::Before | CheckpointOrder::Equal => {
+                        if open.began {
+                            self.abort_after_failure();
+                        }
+                        counter!(
+                            "deltaforge_sink_exactly_once_skipped_batches_total",
+                            "pipeline" => self.pipeline.clone(),
+                            "sink" => self.id.clone(),
+                        )
+                        .increment(1);
+                        debug!("split transaction already committed; aborted");
+                        return Ok(BatchResult::ok());
+                    }
+                    CheckpointOrder::Incomparable => {
+                        if open.began {
+                            self.abort_after_failure();
+                        }
+                        return Err(SinkError::Fatal {
+                            details: format!(
+                                "exactly-once sink {}: the split \
+                                 transaction's source position cannot be \
+                                 ordered against the committed one",
+                                self.id
+                            )
+                            .into(),
+                        });
+                    }
+                }
+            }
+            write = Some(ProgressWrite {
+                eos,
+                record: self
+                    .progress_record(ctx.checkpoint.as_bytes(), watermark),
+                boundary: ctx.checkpoint.as_bytes(),
+                watermark,
+                previous,
+            });
+            TxnStep::Finish
+        } else if piece.index == 0 {
+            TxnStep::Begin
+        } else {
+            TxnStep::Continue
+        };
+        let started = Instant::now();
+        let mut began = open.began;
+        match self.deliver(events, write.as_ref(), step, &mut began).await {
+            Ok((result, committed)) => {
+                if began && open.began_at.is_none() {
+                    open.began_at = Some(started);
+                }
+                open.began = began;
+                if piece.last {
+                    if committed && let Some(w) = &write {
+                        *eos.committed.lock().expect("committed") =
+                            Some(w.watermark.to_vec());
+                    }
+                } else {
+                    open.next_index += 1;
+                    *self.open_split.lock().expect("open split") = Some(open);
+                }
+                Ok(result)
+            }
+            Err(e) => {
+                // An uncertain commit keeps its own incident (settled by
+                // reading the progress record).
+                if matches!(&e, SinkError::Incident { draft, .. }
+                    if draft.reason_code
+                        == deltaforge_core::incident::ReasonCode::SinkAckUncertain)
+                {
+                    return Err(e);
+                }
+                let open_for = open.began_at.map(|t| t.elapsed());
+                let class =
+                    split_cause(&format!("{e:#}"), open_for, self.txn_timeout);
+                Err(self.split_failed(&piece.tx_id, piece.index + 1, class, e))
+            }
+        }
+    }
+
     /// Deliver a batch (with `progress`, in the transaction that carries
     /// that progress record; returns whether it committed one).
     ///
@@ -1563,8 +1937,11 @@ impl KafkaSink {
         &self,
         events: &[Event],
         progress: Option<&ProgressWrite<'_>>,
+        step: TxnStep,
+        began: &mut bool,
     ) -> SinkResult<(BatchResult, bool)> {
-        self.guarded(self.deliver_unchecked(events, progress)).await
+        self.guarded(self.deliver_unchecked(events, progress, step, began))
+            .await
     }
 
     /// Runs `work` until it completes or librdkafka reports a TLS or SASL
@@ -1601,6 +1978,12 @@ impl KafkaSink {
     /// waits [`df_tls::reload::CLIENT_CHECK_EVERY`]. A TLS or SASL failure
     /// of the new producer stops the sink, as it does at startup.
     async fn reload_if_changed(&self) -> SinkResult<()> {
+        // A new producer would end the open Kafka transaction of a split.
+        if self.in_piece.load(std::sync::atomic::Ordering::SeqCst)
+            || self.open_split.lock().expect("open split").is_some()
+        {
+            return Ok(());
+        }
         let due = {
             let slot = self.slot.lock().expect("producer slot");
             slot.next_try <= Instant::now()
@@ -1699,8 +2082,11 @@ impl KafkaSink {
         &self,
         events: &[Event],
         progress: Option<&ProgressWrite<'_>>,
+        step: TxnStep,
+        began: &mut bool,
     ) -> SinkResult<(BatchResult, bool)> {
-        if events.is_empty() {
+        // The last piece of a split commits even without rows of its own.
+        if events.is_empty() && !(step == TxnStep::Finish && *began) {
             return Ok((BatchResult::ok(), false));
         }
 
@@ -1717,7 +2103,6 @@ impl KafkaSink {
         let mut prepared_all: Vec<Prepared<'_>> = Vec::new();
         let mut deliveries = Vec::with_capacity(events.len());
         let mut dlq_failures: Vec<(usize, SinkError)> = Vec::new();
-        let mut began = false;
         let mut total_bytes = 0u64;
         let mut enqueue_error: Option<KafkaError> = None;
 
@@ -1764,7 +2149,7 @@ impl KafkaSink {
                     if let Err(e) = self
                         .enqueue(
                             prepared,
-                            &mut began,
+                            &mut *began,
                             &mut deliveries,
                             &mut total_bytes,
                         )
@@ -1801,7 +2186,7 @@ impl KafkaSink {
                     // Unreachable for interleaved (JSON) batches; should it
                     // happen, records already enqueued outside a transaction
                     // are delivered at least once more on the retry.
-                    if began {
+                    if *began {
                         self.abort_after_failure();
                     }
                     return Err(e);
@@ -1813,7 +2198,7 @@ impl KafkaSink {
             if let Err(e) = self
                 .enqueue(
                     prepared,
-                    &mut began,
+                    &mut *began,
                     &mut deliveries,
                     &mut total_bytes,
                 )
@@ -1832,7 +2217,7 @@ impl KafkaSink {
         // The progress record goes last, in the same transaction: it
         // commits with the batch's records or not at all.
         if let Some(write) = progress
-            && began
+            && *began
             && enqueue_error.is_none()
         {
             match self.enqueue_progress(write) {
@@ -1863,8 +2248,9 @@ impl KafkaSink {
 
         match result {
             Ok(_) => {
-                // Commit transaction if exactly-once.
-                if self.transactional {
+                // Commit transaction if exactly-once (a piece before the
+                // last keeps it open).
+                if self.transactional && step.commits() {
                     match finish_transaction(&ProducerTxn(&self.producer())) {
                         TxnEnd::Committed => {}
                         TxnEnd::Aborted(reason) => {
@@ -2353,6 +2739,189 @@ fn uncertain_commit(attempts: u32, reason: &str) -> SinkError {
 
 #[cfg(test)]
 mod tests {
+
+    mod split {
+        use super::super::{OpenSplit, next_split, split_cause};
+        use deltaforge_core::Piece;
+        use std::time::Duration;
+
+        fn piece(tx: &str, index: u32) -> Piece {
+            Piece {
+                tx_id: tx.into(),
+                index,
+                last: false,
+            }
+        }
+
+        fn open(tx: &str, next_index: u32, began: bool) -> OpenSplit {
+            OpenSplit {
+                tx_id: tx.into(),
+                next_index,
+                began,
+                began_at: None,
+            }
+        }
+
+        fn kafka_cfg(
+            exactly_once: bool,
+            timeout: Option<u64>,
+        ) -> deltaforge_config::KafkaSinkCfg {
+            let mut c: deltaforge_config::KafkaSinkCfg =
+                serde_yaml::from_str("{id: k, brokers: \"b:9092\", topic: t}")
+                    .unwrap();
+            c.exactly_once = exactly_once.then_some(true);
+            c.transaction_timeout_ms = timeout;
+            c
+        }
+
+        /// librdkafka refuses a message or delivery timeout above
+        /// `transaction.timeout.ms`: a short transaction timeout caps them.
+        #[test]
+        fn a_short_transaction_timeout_caps_the_producer_timeouts() {
+            let t = super::super::transactional_timeouts(
+                Duration::from_millis(1000),
+            );
+            for key in [
+                "message.timeout.ms",
+                "delivery.timeout.ms",
+                "request.timeout.ms",
+            ] {
+                let v: u64 = t
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .parse()
+                    .unwrap();
+                assert!(v <= 1000, "{key} = {v}");
+            }
+            let t = super::super::transactional_timeouts(
+                Duration::from_millis(60_000),
+            );
+            let get = |key: &str| {
+                t.iter().find(|(k, _)| *k == key).unwrap().1.clone()
+            };
+            assert_eq!(get("message.timeout.ms"), "30000");
+            assert_eq!(get("request.timeout.ms"), "15000");
+        }
+
+        #[test]
+        fn transaction_timeout_defaults_to_60s() {
+            let (t, warn) =
+                super::super::txn_timeout(&kafka_cfg(true, None)).unwrap();
+            assert_eq!(t, Duration::from_millis(60_000));
+            assert!(warn.is_none());
+            let (t, _) =
+                super::super::txn_timeout(&kafka_cfg(true, Some(300_000)))
+                    .unwrap();
+            assert_eq!(t, Duration::from_millis(300_000));
+        }
+
+        #[test]
+        fn a_timeout_above_900s_warns() {
+            let (_, warn) =
+                super::super::txn_timeout(&kafka_cfg(true, Some(900_001)))
+                    .unwrap();
+            assert!(warn.unwrap().contains("transaction.max.timeout.ms"));
+        }
+
+        #[test]
+        fn transaction_timeout_without_exactly_once_is_refused() {
+            let e = super::super::txn_timeout(&kafka_cfg(false, Some(1000)))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("exactly_once"), "{e}");
+            assert!(
+                super::super::txn_timeout(&kafka_cfg(true, Some(0))).is_err()
+            );
+        }
+
+        #[test]
+        fn piece_0_starts_a_split() {
+            let (o, abort) = next_split(None, &piece("t", 0)).unwrap();
+            assert_eq!(o, open("t", 0, false));
+            assert!(!abort);
+        }
+
+        #[test]
+        fn the_next_piece_continues_the_split() {
+            let (o, abort) =
+                next_split(Some(open("t", 1, true)), &piece("t", 1)).unwrap();
+            assert_eq!(o, open("t", 1, true));
+            assert!(!abort);
+        }
+
+        #[test]
+        fn piece_0_while_open_aborts_and_begins_again() {
+            let (o, abort) =
+                next_split(Some(open("t", 2, true)), &piece("t", 0)).unwrap();
+            assert_eq!(o, open("t", 0, false));
+            assert!(abort, "the open Kafka transaction is aborted");
+            // Nothing began yet: nothing to abort.
+            let (_, abort) =
+                next_split(Some(open("t", 1, false)), &piece("t", 0)).unwrap();
+            assert!(!abort);
+        }
+
+        #[test]
+        fn a_gap_in_pieces_fails() {
+            let e = next_split(Some(open("t", 1, true)), &piece("t", 2))
+                .unwrap_err();
+            assert!(e.contains("piece 2") && e.contains("piece 1"), "{e}");
+        }
+
+        #[test]
+        fn another_tx_id_while_open_fails() {
+            assert!(
+                next_split(Some(open("t", 1, true)), &piece("u", 1)).is_err()
+            );
+        }
+
+        #[test]
+        fn a_later_piece_without_its_first_fails() {
+            assert!(next_split(None, &piece("t", 3)).is_err());
+        }
+
+        #[test]
+        fn an_epoch_error_after_the_timeout_is_cause_timeout() {
+            let t = Duration::from_secs(60);
+            assert_eq!(
+                split_cause(
+                    "Invalid producer epoch",
+                    Some(Duration::from_secs(61)),
+                    t
+                ),
+                "timeout"
+            );
+        }
+
+        #[test]
+        fn an_epoch_error_before_the_timeout_is_cause_fenced() {
+            let t = Duration::from_secs(60);
+            assert_eq!(
+                split_cause("Producer fenced", Some(Duration::from_secs(3)), t),
+                "fenced"
+            );
+            assert_eq!(split_cause("producer fenced", None, t), "fenced");
+        }
+
+        #[test]
+        fn other_failures_are_abort_or_delivery() {
+            let t = Duration::from_secs(60);
+            assert_eq!(
+                split_cause(
+                    "commit_transaction failed and the transaction was aborted",
+                    None,
+                    t
+                ),
+                "abort"
+            );
+            assert_eq!(
+                split_cause("kafka batch error: Message timed out", None, t),
+                "delivery"
+            );
+        }
+    }
     use super::*;
 
     /// TLS and SASL settings that a Kafka client needs (the build links

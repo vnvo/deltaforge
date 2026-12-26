@@ -79,6 +79,8 @@ struct BuildingBatch {
     /// re-derived) into the delivery context. It is the single watermark
     /// authority. `None` for non-durable / no-boundary batches.
     boundary: Option<deltaforge_core::SourceBoundary>,
+    /// Set when the batch is a piece of a split source transaction.
+    piece: Option<deltaforge_core::Piece>,
     /// Whether the approaching-cap warning has already fired for the currently-open
     /// transaction (per dimension), so it is emitted at most once per transaction.
     /// Reset when the open region closes at a boundary.
@@ -95,6 +97,7 @@ impl BuildingBatch {
             committed_len: 0,
             committed_bytes: 0,
             boundary: None,
+            piece: None,
             approaching_events_warned: false,
             approaching_bytes_warned: false,
         }
@@ -215,21 +218,34 @@ fn mark_split(ev: &mut Event) {
 /// The open transaction just passed its cap with `oversized_tx: split`:
 /// mark its buffered rows and cut the batch before its last row, which
 /// stays in the new batch (so the last piece always holds a row for the
-/// commit boundary). Returns the piece to deliver: the whole transactions
-/// before it (with their boundary) and the transaction's rows so far
-/// (none of them carries a boundary, so the piece checkpoints at most at
-/// the boundary before the transaction).
-fn begin_split(b: &mut BuildingBatch, max_events: usize) -> BuildingBatch {
+/// commit boundary). Returns what to deliver, in order: the whole
+/// transactions buffered before it (with their boundary), if any, as a
+/// batch of their own, and the transaction's rows so far (none of them
+/// carries a boundary, so that piece checkpoints at most at the boundary
+/// before the transaction). The whole transactions are never in a piece:
+/// an exactly-once sink holds a piece in an open transaction, so their
+/// checkpoint must not ride with it.
+fn begin_split(
+    b: &mut BuildingBatch,
+    max_events: usize,
+) -> (Option<BuildingBatch>, BuildingBatch) {
     let start = b.committed_len;
     for ev in &mut b.raw[start..] {
         mark_split(ev);
     }
     let last = b.raw.pop().expect("the event that passed the cap");
     b.bytes -= event_size_hint(&last);
-    let piece = std::mem::replace(b, BuildingBatch::with_capacity(max_events));
+    let mut whole =
+        std::mem::replace(b, BuildingBatch::with_capacity(max_events));
     b.bytes += event_size_hint(&last);
     b.raw.push(last);
-    piece
+    let mut piece = BuildingBatch::with_capacity(max_events);
+    piece.raw = whole.raw.split_off(start);
+    piece.bytes = whole.bytes - whole.committed_bytes;
+    piece.started_at = whole.started_at;
+    whole.bytes = whole.committed_bytes;
+    let whole = (!whole.raw.is_empty()).then_some(whole);
+    (whole, piece)
 }
 
 /// Close the open transaction at a commit marker. The boundary `checkpoint`
@@ -385,6 +401,8 @@ struct Processed<Tok> {
     commit_only_cp: Option<CheckpointMeta>,
     /// The batch's source boundary (its delivery context).
     boundary: Option<deltaforge_core::SourceBoundary>,
+    /// The batch's piece of a split source transaction, if it is one.
+    piece: Option<deltaforge_core::Piece>,
     reason: &'static str,
     /// The batch's trace (`pipeline.batch`); empty unless exported.
     trace: Trace,
@@ -440,7 +458,27 @@ struct Accumulator {
     /// `oversized_tx: split` (never with replay capture).
     split_oversized: bool,
     /// The open transaction is above its cap and is delivered in pieces.
-    splitting: bool,
+    split: Option<SplitState>,
+}
+
+/// The source transaction being delivered in pieces.
+struct SplitState {
+    tx_id: String,
+    /// The index the next piece gets.
+    next_index: u32,
+}
+
+impl SplitState {
+    /// Label the next piece.
+    fn next(&mut self, last: bool) -> deltaforge_core::Piece {
+        let piece = deltaforge_core::Piece {
+            tx_id: self.tx_id.clone(),
+            index: self.next_index,
+            last,
+        };
+        self.next_index += 1;
+        piece
+    }
 }
 
 struct DeliveryItem {
@@ -1861,7 +1899,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             max_tx_events,
             max_tx_bytes,
             split_oversized,
-            splitting: false,
+            split: None,
         };
 
         // Mirrors the quiesce-ack this receiver last published, so we ack/clear only on
@@ -2086,7 +2124,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             max_tx_events,
             max_tx_bytes,
             split_oversized,
-            splitting,
+            split,
         } = acc;
         let (replay_on, respect_source_tx) = (*replay_on, *respect_source_tx);
         let (max_events, max_bytes, max_tx_events, max_tx_bytes) =
@@ -2110,7 +2148,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             if replay_on {
                                 capture_accum.push((*ev).clone());
                             }
-                            if *splitting {
+                            if let Some(state) = split.as_mut() {
                                 // A piece is cut when a row arrives and the
                                 // batch is full, so the last piece always
                                 // holds the last row (and the commit).
@@ -2120,12 +2158,13 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                     || b.bytes + event_size_hint(&ev)
                                         > max_bytes
                                 {
-                                    let piece = std::mem::replace(
+                                    let mut piece = std::mem::replace(
                                         b,
                                         BuildingBatch::with_capacity(
                                             max_events,
                                         ),
                                     );
+                                    piece.piece = Some(state.next(false));
                                     send_to_delivery(
                                         deliver_tx, inflight, piece, "split_tx",
                                     )
@@ -2144,11 +2183,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                 max_tx_bytes,
                             ) {
                                 if *split_oversized {
-                                    *splitting = true;
                                     let tx_id = tx_tracker
                                         .active()
                                         .unwrap_or("<unknown>")
                                         .to_string();
+                                    let mut state = SplitState {
+                                        tx_id: tx_id.clone(),
+                                        next_index: 0,
+                                    };
                                     warn!(
                                         pipeline = %self.pipeline_name,
                                         tx_id = %tx_id,
@@ -2167,14 +2209,26 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                         "pipeline" => self.pipeline_name.to_string(),
                                     )
                                     .increment(1);
-                                    let piece = begin_split(b, max_events);
+                                    let (whole, mut piece) =
+                                        begin_split(b, max_events);
+                                    if let Some(whole) = whole {
+                                        send_to_delivery(
+                                            deliver_tx,
+                                            inflight,
+                                            whole,
+                                            "tx_commit",
+                                        )
+                                        .await?;
+                                    }
                                     if !piece.raw.is_empty() {
+                                        piece.piece = Some(state.next(false));
                                         send_to_delivery(
                                             deliver_tx, inflight, piece,
                                             "split_tx",
                                         )
                                         .await?;
                                     }
+                                    *split = Some(state);
                                     continue;
                                 }
                                 counter!(
@@ -2276,7 +2330,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                         // reached (a split transaction's last piece:
                         // at once, so the checkpoint moves past it).
                         close_tx(b, boundary.clone());
-                        let split_end = std::mem::take(splitting);
+                        let split_end = split.take();
                         // Persist the replay envelope for the whole tx
                         // before any flush can commit its checkpoint
                         // (fail-closed).
@@ -2290,13 +2344,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             boundary.durable_watermark.as_deref(),
                         )?;
                         if cut
-                            || split_end
+                            || split_end.is_some()
                             || soft_limit_reached(b, max_events, max_bytes)
                         {
-                            let full = std::mem::replace(
+                            let mut full = std::mem::replace(
                                 b,
                                 BuildingBatch::with_capacity(max_events),
                             );
+                            full.piece = split_end.map(|mut s| s.next(true));
                             send_to_delivery(
                                 deliver_tx,
                                 inflight,
@@ -2315,7 +2370,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                         tx_tracker.abort(&tx_id)?;
                         let dropped = abandon_open_tx(b);
                         capture_accum.truncate(*capture_tx_start);
-                        if std::mem::take(splitting) {
+                        if split.take().is_some() {
                             // Pieces already delivered cannot be
                             // recalled: its replay may deliver them again.
                             warn!(
@@ -2532,6 +2587,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             processed,
             commit_only_cp,
             boundary: b.boundary.take(),
+            piece: b.piece.take(),
             reason,
             trace,
         })
@@ -2561,6 +2617,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             processed,
             commit_only_cp,
             boundary,
+            piece,
             reason,
             trace: _,
         } = p;
@@ -2770,6 +2827,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .and_then(|bd| bd.durable_watermark.as_ref())
                 .map(|w| w.to_vec()),
             batch_id: None,
+            piece,
         });
 
         let sink_futs = live_sinks.iter().map(|sink| {
@@ -3258,6 +3316,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .as_ref()
                 .map(|w| w.to_vec()),
             batch_id: None,
+            piece: None,
         };
         let deadline = self.sink_batch_deadline;
         let outcomes = join_all(live_sinks.iter().map(|sink| {
@@ -4694,14 +4753,141 @@ mod tests {
         drop(tx);
         coord.run(rx, cancel, pause_rx).await.unwrap();
 
-        // The first piece holds the whole transaction before it and the
-        // split rows 0..2; then the piece 3, 4; row 5 waits for the commit
-        // and is discarded at the stop.
-        assert_eq!(sink.batch_sizes(), vec![4, 2]);
+        // The whole transaction before it goes as its own batch; the first
+        // piece holds the split rows 0..2; then the piece 3, 4; row 5 waits
+        // for the commit and is discarded at the stop.
+        assert_eq!(sink.batch_sizes(), vec![1, 3, 2]);
         assert_eq!(sink.ids(), vec![100, 0, 1, 2, 3, 4]);
         assert_eq!(
             store.get_raw("src::sink::kafka").await.unwrap().as_deref(),
             Some(&b"cp-0"[..])
+        );
+    }
+
+    /// Runs `items` through a split coordinator; returns the sink.
+    async fn run_split(items: Vec<SourceItem>) -> Arc<MockSink> {
+        use checkpoints::MemCheckpointStore;
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let sink = MockSink::new("kafka", true);
+        let coord = tx_coord(store, Arc::clone(&sink), split_cfg());
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_pause_tx, pause_rx) =
+            tokio::sync::watch::channel(PauseState::default());
+        for item in items {
+            tx.send(item).await.unwrap();
+        }
+        drop(tx);
+        coord.run(rx, cancel, pause_rx).await.unwrap();
+        sink
+    }
+
+    fn tx_rows(
+        ids: std::ops::Range<i64>,
+        tx_id: &str,
+        cp: &[u8],
+    ) -> Vec<SourceItem> {
+        ids.map(|i| SourceItem::event(tx_event(i, tx_id, cp)))
+            .collect()
+    }
+
+    fn piece(tx: &str, index: u32, last: bool) -> Option<(String, u32, bool)> {
+        Some((tx.to_string(), index, last))
+    }
+
+    /// Every piece of a split transaction is labelled: its transaction,
+    /// indexes from 0, and `last` only on the piece with the commit.
+    #[tokio::test]
+    async fn split_pieces_are_labelled() {
+        let mut items = vec![begin("gtid:1")];
+        items.extend(tx_rows(0..7, "gtid:1", b"cp-0"));
+        items.push(commit("gtid:1", b"cp-1"));
+        let sink = run_split(items).await;
+        assert_eq!(sink.batch_sizes(), vec![3, 2, 2]);
+        assert_eq!(
+            sink.pieces(),
+            vec![
+                piece("gtid:1", 0, false),
+                piece("gtid:1", 1, false),
+                piece("gtid:1", 2, true),
+            ]
+        );
+    }
+
+    /// The whole transactions buffered before a split are delivered as their
+    /// own batch (no piece), before piece 0, which holds only split rows.
+    #[tokio::test]
+    async fn the_prefix_is_delivered_before_piece_0() {
+        let mut items = vec![begin("gtid:0")];
+        items.extend(tx_rows(100..101, "gtid:0", b"cp-x"));
+        items.push(commit("gtid:0", b"cp-0"));
+        items.push(begin("gtid:1"));
+        items.extend(tx_rows(0..6, "gtid:1", b"cp-0"));
+        items.push(commit("gtid:1", b"cp-1"));
+        let sink = run_split(items).await;
+        assert_eq!(sink.batch_sizes(), vec![1, 3, 2, 1]);
+        assert_eq!(sink.ids(), vec![100, 0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            sink.pieces(),
+            vec![
+                None,
+                piece("gtid:1", 0, false),
+                piece("gtid:1", 1, false),
+                piece("gtid:1", 2, true),
+            ]
+        );
+    }
+
+    /// A transaction after a split transaction is never inside a piece.
+    #[tokio::test]
+    async fn a_transaction_after_a_split_is_its_own_batch() {
+        let mut items = vec![begin("gtid:1")];
+        items.extend(tx_rows(0..5, "gtid:1", b"cp-0"));
+        items.push(commit("gtid:1", b"cp-1"));
+        items.push(begin("gtid:2"));
+        items.extend(tx_rows(10..13, "gtid:2", b"cp-1"));
+        items.push(commit("gtid:2", b"cp-2"));
+        let sink = run_split(items).await;
+        let pieces = sink.pieces();
+        let sizes = sink.batch_sizes();
+        let ids = sink.ids();
+        // The rows of gtid:2 are in batches without a piece.
+        let mut at = 0;
+        for (size, p) in sizes.iter().zip(&pieces) {
+            let batch = &ids[at..at + size];
+            if batch.iter().any(|id| *id >= 10) {
+                assert!(p.is_none(), "gtid:2 in a piece: {batch:?} {p:?}");
+                assert!(batch.iter().all(|id| *id >= 10), "mixed: {batch:?}");
+            }
+            at += size;
+        }
+        assert!(
+            pieces.iter().flatten().any(|p| p.2),
+            "gtid:1 has a last piece"
+        );
+    }
+
+    /// A source that abandons a split transaction and sends it again
+    /// starts its pieces at 0 again.
+    #[tokio::test]
+    async fn a_tx_abort_restarts_the_piece_count() {
+        let mut items = vec![begin("gtid:1")];
+        items.extend(tx_rows(0..6, "gtid:1", b"cp-0"));
+        items.push(SourceItem::TxAbort {
+            tx_id: "gtid:1".into(),
+        });
+        items.push(begin("gtid:1"));
+        items.extend(tx_rows(0..5, "gtid:1", b"cp-0"));
+        items.push(commit("gtid:1", b"cp-1"));
+        let sink = run_split(items).await;
+        assert_eq!(
+            sink.pieces(),
+            vec![
+                piece("gtid:1", 0, false),
+                piece("gtid:1", 1, false),
+                piece("gtid:1", 0, false),
+                piece("gtid:1", 1, true),
+            ]
         );
     }
 
@@ -6796,6 +6982,8 @@ mod tests {
         ids: std::sync::Mutex<Vec<i64>>,
         /// `transaction.split` of every delivered event, in order.
         splits: std::sync::Mutex<Vec<bool>>,
+        /// The `piece` of every delivered batch, in order.
+        pieces: std::sync::Mutex<Vec<Option<deltaforge_core::Piece>>>,
         /// What an authoritative read proves, by the boundary's content
         /// identity; any other boundary is undecided.
         proves:
@@ -6812,8 +7000,19 @@ mod tests {
                 batch_sizes: std::sync::Mutex::new(Vec::new()),
                 ids: std::sync::Mutex::new(Vec::new()),
                 splits: std::sync::Mutex::new(Vec::new()),
+                pieces: std::sync::Mutex::new(Vec::new()),
                 proves: Default::default(),
             })
+        }
+
+        /// `(tx_id, index, last)` of each delivered batch's piece, in order.
+        fn pieces(&self) -> Vec<Option<(String, u32, bool)>> {
+            self.pieces
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|p| p.as_ref().map(|p| (p.tx_id.clone(), p.index, p.last)))
+                .collect()
         }
 
         fn proves(
@@ -6877,6 +7076,18 @@ mod tests {
             self.send_batch(std::slice::from_ref(_event))
                 .await
                 .map(|_| ())
+        }
+
+        async fn send_batch_with_context(
+            &self,
+            events: &[Event],
+            ctx: &deltaforge_core::SinkBatchContext,
+        ) -> SinkResult<deltaforge_core::BatchResult> {
+            let r = self.send_batch(events).await;
+            if r.is_ok() {
+                self.pieces.lock().unwrap().push(ctx.piece.clone());
+            }
+            r
         }
 
         async fn send_batch(
