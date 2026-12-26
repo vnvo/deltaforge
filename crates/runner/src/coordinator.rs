@@ -2866,12 +2866,24 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                     deadline_secs = d.as_secs(),
                                     "sink exceeded coordinator deadline"
                                 );
-                                Err(SinkError::Backpressure {
+                                let timed_out = SinkError::Backpressure {
                                     details: format!(
                                         "sink exceeded coordinator deadline of {}s",
                                         d.as_secs()
                                     )
                                     .into(),
+                                };
+                                // A piece cut by the deadline fails its split
+                                // transaction: the restart path handles it.
+                                Err(match &ctx.piece {
+                                    Some(p) => deltaforge_core::incident::split_transaction_failed(
+                                        &sink_id,
+                                        &p.tx_id,
+                                        p.index + 1,
+                                        "timeout",
+                                        timed_out,
+                                    ),
+                                    None => timed_out,
                                 })
                             }
                         }
