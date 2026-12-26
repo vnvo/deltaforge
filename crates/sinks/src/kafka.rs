@@ -600,6 +600,18 @@ fn txn_timeout(
     Ok((Duration::from_millis(ms), warn))
 }
 
+/// The producer timeouts of an exactly-once sink: 30 s per message and
+/// delivery, 15 s per request, capped at `transaction.timeout.ms` (which
+/// librdkafka requires).
+fn transactional_timeouts(txn: Duration) -> [(&'static str, String); 3] {
+    let cap = |ms: u128| ms.min(txn.as_millis()).to_string();
+    [
+        ("message.timeout.ms", cap(30_000)),
+        ("delivery.timeout.ms", cap(30_000)),
+        ("request.timeout.ms", cap(15_000)),
+    ]
+}
+
 /// The exactly-once state of a transactional sink (`docs/src/guarantees.md`).
 struct ExactlyOnce {
     /// Orders source positions (durable watermarks).
@@ -717,10 +729,10 @@ impl KafkaSink {
                     "transaction.timeout.ms",
                     txn_timeout.as_millis().to_string(),
                 )
-                .set("message.timeout.ms", "30000")
-                .set("delivery.timeout.ms", "30000")
-                .set("request.timeout.ms", "15000")
                 .set("retry.backoff.ms", "100");
+            for (k, v) in transactional_timeouts(txn_timeout) {
+                client_cfg.set(k, v);
+            }
         } else {
             client_cfg
                 .set("message.timeout.ms", "60000")
@@ -2760,6 +2772,37 @@ mod tests {
             c.exactly_once = exactly_once.then_some(true);
             c.transaction_timeout_ms = timeout;
             c
+        }
+
+        /// librdkafka refuses a message or delivery timeout above
+        /// `transaction.timeout.ms`: a short transaction timeout caps them.
+        #[test]
+        fn a_short_transaction_timeout_caps_the_producer_timeouts() {
+            let t = super::super::transactional_timeouts(
+                Duration::from_millis(1000),
+            );
+            for key in [
+                "message.timeout.ms",
+                "delivery.timeout.ms",
+                "request.timeout.ms",
+            ] {
+                let v: u64 = t
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .unwrap()
+                    .1
+                    .parse()
+                    .unwrap();
+                assert!(v <= 1000, "{key} = {v}");
+            }
+            let t = super::super::transactional_timeouts(
+                Duration::from_millis(60_000),
+            );
+            let get = |key: &str| {
+                t.iter().find(|(k, _)| *k == key).unwrap().1.clone()
+            };
+            assert_eq!(get("message.timeout.ms"), "30000");
+            assert_eq!(get("request.timeout.ms"), "15000");
         }
 
         #[test]

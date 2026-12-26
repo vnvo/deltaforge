@@ -639,3 +639,20 @@ async fn an_all_dlq_split_leaves_no_open_transaction() {
         .expect("no split is open");
     assert_eq!(r.dlq_failures.len(), 1);
 }
+
+/// A transaction timeout below the producer's 30 s message timeout starts
+/// (the message, delivery and request timeouts are capped at it) and
+/// commits.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_short_transaction_timeout_starts_and_commits() {
+    kafka().await;
+    let (topic, progress) = (unique("data"), unique("progress"));
+    let mut c = cfg(&topic, &progress);
+    c.transaction_timeout_ms = Some(5_000);
+    let (sink, _) = started(&c, "p").await;
+    sink.send_batch_with_context(&[make_test_event(1)], &ctx("1:1"))
+        .await
+        .unwrap();
+    assert_eq!(committed_records(&topic).await, 1);
+}
