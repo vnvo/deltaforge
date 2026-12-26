@@ -38,14 +38,15 @@ serial     runner/mariadb_pipeline_e2e@10.11 -p runner --test mariadb_pipeline_e
 serial     runner/mariadb_pipeline_e2e@11.8  -p runner --test mariadb_pipeline_e2e -- --include-ignored --test-threads=1
 serial     runner/throughput_e2e            -p runner --test throughput_e2e
 serial     runner/mysql_throughput_e2e      -p runner --test mysql_throughput_e2e
-# Fixed Kafka host port; MySQL and PostgreSQL value parity across snapshot,
-# CDC and the JSON / Avro / Parquet sinks.
-serial     runner/type_parity_e2e           -p runner --test type_parity_e2e
 serial     runner/reliability_soak_e2e      -p runner --test reliability_soak_e2e
 serial     scale-harness/ci_tier            -p scale-harness --test ci_tier
 serial     scale-harness/live_ttfce         -p scale-harness --test live_ttfce
 
 # Live suites, run concurrently
+# Type parity first: the longest suite (about 60 min) starts at once. Its
+# Kafka host port (9396) is used by no other suite; its other containers
+# use free ports.
+parallel   runner/type_parity_e2e           -p runner --test type_parity_e2e
 # The measurement build's selection-cache override and instrumentation
 # (`perf-phases`; default builds are covered by the workspace step).
 parallel   sources/lib-perf-phases          -p sources --lib --features perf-phases -- --test-threads=1 perf_
