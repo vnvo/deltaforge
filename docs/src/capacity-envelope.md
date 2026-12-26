@@ -46,9 +46,9 @@ DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte bud
 | `max_inflight` | 1 | batch depth (see [Concurrency](#concurrency-and-in-flight)) |
 | `max_tx_events` | 10,000 (`split`), 250,000 (`fail`) | events in one source transaction |
 | `max_tx_bytes` | 16 MiB (`split`), 128 MiB (`fail`) | source bytes in one source transaction |
-| `oversized_tx` | `split` (`fail` with exactly-once Kafka, durable_v2 S3 or replay capture) | behaviour when a transaction exceeds the caps |
+| `oversized_tx` | `split` (`fail` with an optional exactly-once Kafka sink, durable_v2 S3 or replay capture) | behaviour when a transaction exceeds the caps |
 
-A single source transaction larger than `max_tx_events`/`max_tx_bytes` is delivered in pieces by default (`oversized_tx: split`). The coordinator holds a transaction until it reaches a cap, so the caps set the peak memory of a pipeline. A pipeline that needs whole transactions per batch (exactly-once Kafka, durable_v2 S3, replay capture) uses `fail`: there a larger transaction stops the pipeline.
+A single source transaction larger than `max_tx_events`/`max_tx_bytes` is delivered in pieces by default (`oversized_tx: split`). The coordinator holds a transaction until it reaches a cap, so the caps set the peak memory of a pipeline. A pipeline that needs whole transactions per batch (an optional exactly-once Kafka sink, durable_v2 S3, replay capture) uses `fail`: there a larger transaction stops the pipeline.
 
 ### Memory of a held transaction
 

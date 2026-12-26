@@ -713,6 +713,7 @@ mod tests {
             checkpoint: CheckpointMeta::from_vec(b"cp".to_vec()),
             durable_watermark: Some(watermark.as_bytes().to_vec()),
             batch_id: None,
+            piece: None,
         }
     }
 
@@ -751,6 +752,7 @@ mod tests {
             checkpoint: CheckpointMeta::from_vec(b"cp".to_vec()),
             durable_watermark: None,
             batch_id: None,
+            piece: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[], &no_wm).await,
@@ -761,6 +763,7 @@ mod tests {
             checkpoint: CheckpointMeta::from_vec(Vec::new()),
             durable_watermark: Some(b"1".to_vec()),
             batch_id: None,
+            piece: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[], &no_cp).await,
@@ -971,6 +974,7 @@ mod tests {
             checkpoint: CheckpointMeta::from_vec(b"cp".to_vec()),
             durable_watermark: Some(b"not-a-number".to_vec()),
             batch_id: None,
+            piece: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[row(None, "db", "t", 2)], &bad)

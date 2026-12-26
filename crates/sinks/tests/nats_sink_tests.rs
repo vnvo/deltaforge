@@ -324,6 +324,7 @@ async fn nats_sink_sends_batch() -> Result<()> {
             ),
             durable_watermark: None,
             batch_id: None,
+            piece: None,
         },
     )
     .await?;

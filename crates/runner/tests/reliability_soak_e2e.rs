@@ -359,6 +359,7 @@ async fn start_pipe(
             required: Some(true),
             exactly_once: None,
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(4),
             client_conf: std::collections::HashMap::from([(
                 "security.protocol".to_string(),

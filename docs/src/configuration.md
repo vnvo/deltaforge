@@ -408,6 +408,7 @@ sinks:
 | `required` | bool | `true` | Gates checkpoints |
 | `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (needs `batch.respect_source_tx: true`) |
 | `progress_topic` | string | `deltaforge.progress` | Compacted topic holding an exactly-once sink's committed position |
+| `transaction_timeout_ms` | int | `60000` | `transaction.timeout.ms` of an exactly-once sink (only with `exactly_once: true`). A split transaction is one Kafka transaction: set it above the time the largest transaction takes to deliver (rows / throughput), up to the broker's `transaction.max.timeout.ms` (default 900000; a higher value logs a warning at start) |
 | `send_timeout_secs` | int | `30` | Send timeout |
 | `client_conf` | map | - | librdkafka overrides |
 
@@ -691,7 +692,7 @@ batch:
 | `max_inflight` | int | `1` | Max concurrent batches |
 | `max_tx_events` | int | `10000` (`split`), `250000` (`fail`) | Events of one source transaction before `oversized_tx` applies |
 | `max_tx_bytes` | int | 16 MiB (`split`), 128 MiB (`fail`) | Source bytes of one source transaction before `oversized_tx` applies (not the decoded memory: see [Capacity envelope](capacity-envelope.md#memory-of-a-held-transaction)) |
-| `oversized_tx` | `split` \| `fail` | `split`; `fail` with exactly-once Kafka, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of the batch size (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
+| `oversized_tx` | `split` \| `fail` | `split`; `fail` with an optional exactly-once Kafka sink, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of the batch size (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
 
 </td>
 </tr>

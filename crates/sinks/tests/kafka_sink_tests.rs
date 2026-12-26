@@ -290,6 +290,7 @@ fn make_sink(
         required: Some(true),
         exactly_once: None,
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf: HashMap::from([(
             "security.protocol".to_string(),
@@ -371,6 +372,7 @@ async fn kafka_sink_sends_batch() -> Result<()> {
             ),
             durable_watermark: None,
             batch_id: None,
+            piece: None,
         },
     )
     .await?;
@@ -927,6 +929,7 @@ async fn kafka_sink_idempotent_mode() -> Result<()> {
             required: Some(true),
             exactly_once: Some(false),
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([(
                 "security.protocol".to_string(),
@@ -977,6 +980,7 @@ async fn kafka_sink_exactly_once_mode() -> Result<()> {
             required: Some(true),
             exactly_once: Some(true),
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([(
                 "security.protocol".to_string(),
@@ -1138,6 +1142,7 @@ async fn kafka_sink_custom_config() -> Result<()> {
         required: Some(true),
         exactly_once: None,
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf,
         secret_refs: Default::default(),
@@ -1215,6 +1220,7 @@ async fn kafka_sink_optional() -> Result<()> {
         required: Some(false),
         exactly_once: None,
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: None,
         client_conf: HashMap::from([(
             "security.protocol".to_string(),
@@ -1297,6 +1303,7 @@ async fn kafka_sink_recovers_after_restart() -> Result<()> {
             required: Some(true),
             exactly_once: None,
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([(
                 "security.protocol".to_string(),
@@ -1455,6 +1462,7 @@ async fn kafka_sink_respects_cancellation() -> Result<()> {
             required: Some(true),
             exactly_once: None,
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(2),
             client_conf: HashMap::from([(
                 "security.protocol".to_string(),
@@ -1710,6 +1718,7 @@ async fn kafka_sink_routing_key_and_headers() -> Result<()> {
         required: Some(true),
         exactly_once: None,
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf: HashMap::from([(
             "security.protocol".to_string(),
@@ -1889,6 +1898,7 @@ fn make_txn_sink(
         required: Some(true),
         exactly_once: Some(true),
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf: HashMap::from([(
             "security.protocol".to_string(),

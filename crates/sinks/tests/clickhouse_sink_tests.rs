@@ -264,6 +264,7 @@ async fn upsert_mode_auto_creates_and_reflects_current_state() {
             ),
             durable_watermark: None,
             batch_id: None,
+            piece: None,
         },
     )
     .await

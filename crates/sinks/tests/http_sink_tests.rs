@@ -435,6 +435,7 @@ async fn http_sink_acknowledges_a_barrier_after_a_batch() -> Result<()> {
         checkpoint: deltaforge_core::CheckpointMeta::from_vec(b"cp".to_vec()),
         durable_watermark: None,
         batch_id: None,
+        piece: None,
     };
     sink.barrier(&deltaforge_core::BarrierKind::Terminal, &ctx)
         .await?;

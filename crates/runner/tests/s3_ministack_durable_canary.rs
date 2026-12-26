@@ -101,6 +101,7 @@ fn ctx(lsn: u64) -> SinkBatchContext {
         checkpoint: CheckpointMeta::from_vec(wm.clone()),
         durable_watermark: Some(wm),
         batch_id: None,
+        piece: None,
     }
 }
 
@@ -442,6 +443,7 @@ fn wm_ctx(bytes: Vec<u8>) -> SinkBatchContext {
         checkpoint: CheckpointMeta::from_vec(bytes.clone()),
         durable_watermark: Some(bytes),
         batch_id: None,
+        piece: None,
     }
 }
 

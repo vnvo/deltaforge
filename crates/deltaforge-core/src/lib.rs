@@ -1223,6 +1223,22 @@ pub struct SinkBatchContext {
     pub durable_watermark: Option<Vec<u8>>,
     /// Optional stable batch identity for diagnostics/logging.
     pub batch_id: Option<String>,
+    /// Set on each piece of a source transaction delivered in pieces
+    /// (`oversized_tx: split`); `None` for every other batch.
+    pub piece: Option<Piece>,
+}
+
+/// One piece of a source transaction delivered in pieces. Only the last
+/// piece carries the transaction's commit boundary (its `checkpoint` and
+/// `durable_watermark`); the others carry no boundary of their own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    /// The source transaction id (as in `transaction.id`).
+    pub tx_id: String,
+    /// 0 for the first piece.
+    pub index: u32,
+    /// The piece that holds the transaction's last row and its commit.
+    pub last: bool,
 }
 
 /// What an authoritative read of one uncertain acknowledgement boundary

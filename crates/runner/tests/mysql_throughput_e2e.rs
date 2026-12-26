@@ -341,6 +341,7 @@ async fn spawn_pipeline(
             required: Some(true),
             exactly_once: None,
             progress_topic: None,
+            transaction_timeout_ms: None,
             send_timeout_secs: Some(30),
             client_conf: HashMap::from([
                 ("security.protocol".to_string(), "plaintext".to_string()),

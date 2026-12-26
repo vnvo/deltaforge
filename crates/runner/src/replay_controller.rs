@@ -314,6 +314,7 @@ fn build_ctx(envelope: &StoredReplayEnvelope) -> Result<SinkBatchContext> {
         checkpoint,
         durable_watermark,
         batch_id: None,
+        piece: None,
     })
 }
 

@@ -211,6 +211,7 @@ fn cfg(port: u16, conf: &[(&str, &str)], exactly_once: bool) -> KafkaSinkCfg {
         required: Some(true),
         exactly_once: exactly_once.then_some(true),
         progress_topic: None,
+        transaction_timeout_ms: None,
         send_timeout_secs: Some(30),
         client_conf: conf
             .iter()
@@ -522,4 +523,73 @@ async fn an_unreadable_replaced_ca_file_keeps_the_current_producer() {
     sink.send_batch(&[make_test_event(2)])
         .await
         .expect("the current producer delivers");
+}
+
+/// A certificate file that changes while a split transaction is open does
+/// not end it: the exactly-once sink makes its new producer only after the
+/// split commits (a new producer would abort the open Kafka transaction).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_certificate_change_during_a_split_waits_for_its_commit() {
+    use deltaforge_core::{CheckpointMeta, Piece, SinkBatchContext};
+    init_test_tracing();
+    kafka().await;
+    let ca = own_ca_file("split");
+    let mut sink =
+        sink(SSL_PORT, &[("ssl.ca.location", &ca)], true).expect("sink");
+    sink.start_exactly_once(std::sync::Arc::new(Seq))
+        .await
+        .expect("start");
+    let piece = |index: u32, last: bool| SinkBatchContext {
+        checkpoint: CheckpointMeta::from_slice(if last {
+            b"cp-1"
+        } else {
+            b""
+        }),
+        durable_watermark: last.then(|| b"1".to_vec()),
+        batch_id: None,
+        piece: Some(Piece {
+            tx_id: "tx-1".into(),
+            index,
+            last,
+        }),
+    };
+    sink.send_batch_with_context(&[make_test_event(1)], &piece(0, false))
+        .await
+        .expect("piece 0");
+    // The same certificate, written again: a change the watch sees.
+    let body = std::fs::read(&ca).unwrap();
+    std::fs::write(&ca, &body).unwrap();
+    tokio::time::sleep(AFTER_A_CHECK).await;
+    sink.send_batch_with_context(&[make_test_event(2)], &piece(1, false))
+        .await
+        .expect("piece 1 in the same Kafka transaction");
+    sink.send_batch_with_context(&[make_test_event(3)], &piece(2, true))
+        .await
+        .expect("the split commits");
+}
+
+/// Orders decimal positions.
+struct Seq;
+
+impl deltaforge_core::CheckpointComparator for Seq {
+    fn order(
+        &self,
+        proposed: &[u8],
+        reference: &[u8],
+    ) -> deltaforge_core::CheckpointOrder {
+        let n =
+            |b: &[u8]| std::str::from_utf8(b).unwrap().parse::<u64>().unwrap();
+        match n(proposed).cmp(&n(reference)) {
+            std::cmp::Ordering::Less => {
+                deltaforge_core::CheckpointOrder::Before
+            }
+            std::cmp::Ordering::Equal => {
+                deltaforge_core::CheckpointOrder::Equal
+            }
+            std::cmp::Ordering::Greater => {
+                deltaforge_core::CheckpointOrder::After
+            }
+        }
+    }
 }
