@@ -603,7 +603,8 @@ fn spawn_renewal(weak: Weak<VaultShared>, mut lease: Lease) {
 // -----------------------------------------------------------------------------
 
 struct VaultShared {
-    http: reqwest::Client,
+    /// Built again when a certificate file of the `tls` block changes.
+    http: df_tls::reload::Reloading<reqwest::Client>,
     base: Url,
     conn: VaultConnection,
     token: RwLock<SecretString>,
@@ -613,21 +614,24 @@ impl VaultShared {
     fn build(conn: VaultConnection) -> Result<Self, SecretError> {
         let base = Url::parse(&conn.address)
             .map_err(|_| unavailable(&conn_reference(&conn.address)))?;
-        let tls = df_tls::http_client_config(
+        let (connect, request) = (conn.timeouts.connect, conn.timeouts.request);
+        let http = df_tls::reload::http_client(
             "vault",
             &conn.address,
             conn.tls.as_ref(),
+            move |tls| {
+                reqwest::Client::builder()
+                    .use_preconfigured_tls(tls)
+                    .connect_timeout(connect)
+                    .timeout(request)
+                    .build()
+                    .map_err(|e| e.to_string())
+            },
         )
         .map_err(|e| {
             tracing::error!(error = %e, "vault tls");
             unavailable(&conn_reference(&conn.address))
         })?;
-        let http = reqwest::Client::builder()
-            .use_preconfigured_tls(tls)
-            .connect_timeout(conn.timeouts.connect)
-            .timeout(conn.timeouts.request)
-            .build()
-            .map_err(|_| unavailable(&conn_reference(&conn.address)))?;
         let empty = SecretString::new(
             String::new(),
             conn.max_secret_bytes,
@@ -701,7 +705,7 @@ impl VaultShared {
         kv_not_found: bool,
         reference: &SecretReference,
     ) -> Result<T, SecretError> {
-        let req = self.with_headers(self.http.get(url), token);
+        let req = self.with_headers(self.http.current().get(url), token);
         let bytes = self.execute(req, cap, kv_not_found, reference).await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             provider(reference, ProviderFailureKind::InvalidResponse)
@@ -716,7 +720,8 @@ impl VaultShared {
         cap: usize,
         reference: &SecretReference,
     ) -> Result<T, SecretError> {
-        let req = self.with_headers(self.http.post(url).json(body), token);
+        let req =
+            self.with_headers(self.http.current().post(url).json(body), token);
         let bytes = self.execute(req, cap, false, reference).await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             provider(reference, ProviderFailureKind::InvalidResponse)
@@ -792,7 +797,8 @@ impl VaultShared {
         body: &B,
         reference: &SecretReference,
     ) -> Result<T, SecretError> {
-        let req = self.with_headers(self.http.post(url).json(body), token);
+        let req =
+            self.with_headers(self.http.current().post(url).json(body), token);
         let bytes = self.execute_lease(req, reference).await?;
         serde_json::from_slice(&bytes).map_err(|_| {
             provider(reference, ProviderFailureKind::InvalidResponse)
@@ -1066,6 +1072,7 @@ impl VaultLeaseApi for VaultShared {
         // caller treats revocation as idempotent.
         let req = self.with_headers(
             self.http
+                .current()
                 .post(self.url("sys/leases/revoke"))
                 .json(&LeaseIdBody { lease_id }),
             Some(&token),

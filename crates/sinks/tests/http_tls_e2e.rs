@@ -626,3 +626,36 @@ async fn preflight_checks_plaintext_and_the_schema_registry() {
     .await;
     assert_eq!(c[0].failure, Some(Failure::Unreachable), "{c:?}");
 }
+
+/// A replaced client certificate file is used by new connections after the
+/// next check (every 30 s), without a restart: here the new certificate is
+/// of a CA the server does not trust, so the server now refuses it.
+#[tokio::test]
+async fn a_replaced_client_certificate_file_is_used_without_a_restart() {
+    let server_ca = ca("reload-server-ca");
+    let client_ca = ca("reload-client-ca");
+    let other_ca = ca("reload-other-ca");
+    let (cert, key) = leaf(&server_ca, &["127.0.0.1"]);
+    let (port, requests) = serve(&cert, &key, Some(&client_ca.pem)).await;
+    let (ccert, ckey) = leaf(&client_ca, &["deltaforge"]);
+    let tls = TlsCfg {
+        ca_file: Some(server_ca.file.clone()),
+        cert_file: Some(write("reload-client.pem", &ccert)),
+        key_file: Some(write("reload-client.key", &ckey)),
+        ..Default::default()
+    };
+    let s = sink(&format!("https://127.0.0.1:{port}/e"), Some(tls)).unwrap();
+    s.send(&make_test_event(1)).await.unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let (ocert, okey) = leaf(&other_ca, &["deltaforge"]);
+    write("reload-client.pem", &ocert);
+    write("reload-client.key", &okey);
+    tokio::time::sleep(
+        df_tls::reload::CLIENT_CHECK_EVERY + Duration::from_secs(1),
+    )
+    .await;
+    let e = s.send(&make_test_event(2)).await.unwrap_err();
+    assert!(e.to_string().to_lowercase().contains("unknownca"), "{e}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
