@@ -625,13 +625,21 @@ fn check_transaction_processors(spec: &PipelineSpec) -> Result<()> {
 /// Why a pipeline needs every batch to end at a source transaction, so
 /// that a transaction is never delivered in pieces.
 fn whole_transactions_needed(spec: &PipelineSpec) -> Option<&'static str> {
-    use deltaforge_config::{S3Durability, SinkCfg};
+    use deltaforge_config::{CommitPolicy, S3Durability, SinkCfg};
     let sinks = &spec.spec.sinks;
-    if sinks
-        .iter()
-        .any(|s| matches!(s, SinkCfg::Kafka(k) if k.exactly_once == Some(true)))
-    {
-        return Some("an exactly-once Kafka sink");
+    // A required exactly-once Kafka sink writes a split transaction as one
+    // Kafka transaction. An optional one (not required, or one a quorum can
+    // pass without) keeps receiving batches after a failed split, which
+    // later progress would then skip for good: whole transactions only.
+    let quorum_skips = matches!(
+        spec.spec.commit_policy,
+        Some(CommitPolicy::Quorum { quorum }) if quorum < sinks.len()
+    );
+    if sinks.iter().any(|s| {
+        matches!(s, SinkCfg::Kafka(k) if k.exactly_once == Some(true)
+            && (k.required == Some(false) || quorum_skips))
+    }) {
+        return Some("an optional exactly-once Kafka sink");
     }
     if sinks.iter().any(|s| {
         matches!(s, SinkCfg::S3(c) if c.durability == S3Durability::DurableV2)
@@ -4046,16 +4054,26 @@ spec:
         let fail = spec("", "  batch: {oversized_tx: fail}");
         assert_eq!(policy(&fail), Some(Fail));
 
+        // A required exactly-once Kafka sink writes a split transaction as
+        // one Kafka transaction: split is its default, and accepted.
         let eos = spec(", exactly_once: true", "");
-        assert_eq!(policy(&eos), Some(Fail));
+        assert_eq!(policy(&eos), Some(Split));
+        let eos_split =
+            spec(", exactly_once: true", "  batch: {oversized_tx: split}");
+        assert_eq!(policy(&eos_split), Some(Split));
+
+        // An optional one could skip a failed split for good: whole
+        // transactions only.
+        let optional = spec(", exactly_once: true, required: false", "");
+        assert_eq!(policy(&optional), Some(Fail));
         let e = effective_batch(&spec(
-            ", exactly_once: true",
+            ", exactly_once: true, required: false",
             "  batch: {oversized_tx: split}",
         ))
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("exactly-once Kafka") && e.contains("fail"),
+            e.contains("optional exactly-once Kafka") && e.contains("fail"),
             "{e}"
         );
 
@@ -4068,6 +4086,33 @@ spec:
         .unwrap_err()
         .to_string();
         assert!(e.contains("replay capture"), "{e}");
+    }
+
+    /// An exactly-once Kafka sink that a quorum commit policy can pass
+    /// without is optional: whole transactions only.
+    #[test]
+    fn a_quorum_without_the_exactly_once_sink_needs_whole_transactions() {
+        use deltaforge_config::OversizedTxPolicy::Fail;
+        let spec: PipelineSpec = serde_yaml::from_str(
+            r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {name: p, tenant: t}
+spec:
+  source:
+    type: mysql
+    config: {id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}
+  processors: []
+  commit_policy: {mode: quorum, quorum: 1}
+  sinks:
+    - type: kafka
+      config: {id: k, brokers: "b:9092", topic: t, exactly_once: true}
+    - type: kafka
+      config: {id: k2, brokers: "b:9092", topic: t2}
+"#,
+        )
+        .unwrap();
+        assert_eq!(effective_batch(&spec).unwrap().oversized_tx, Some(Fail));
     }
 
     struct RowsSink(bool);

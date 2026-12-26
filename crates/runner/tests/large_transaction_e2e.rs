@@ -408,11 +408,13 @@ async fn a_large_transaction_is_delivered_in_pieces(db: Db, name: &str) {
         .unwrap();
     let source_id = format!("src-{name}");
 
-    // Refused: an exactly-once sink needs whole transactions per batch.
+    // Refused: an optional exactly-once sink needs whole transactions per
+    // batch (a required one writes a split transaction as one Kafka
+    // transaction).
     let mut refused = spec(
         &format!("{name}-eos"),
         &db.source_yaml(&format!("src-{name}-eos")).await,
-        "\n        exactly_once: true",
+        "\n        exactly_once: true\n        required: false",
     );
     refused.spec.batch.as_mut().unwrap().oversized_tx =
         Some(deltaforge_config::OversizedTxPolicy::Split);

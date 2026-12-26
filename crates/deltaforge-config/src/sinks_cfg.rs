@@ -725,6 +725,15 @@ pub struct KafkaSinkCfg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress_topic: Option<String>,
 
+    /// `transaction.timeout.ms` of an exactly-once sink, in milliseconds. A
+    /// source transaction delivered in pieces (`oversized_tx: split`) is one
+    /// Kafka transaction: set this above the time the largest transaction
+    /// takes to deliver (rows / throughput), up to the broker's
+    /// `transaction.max.timeout.ms`. Only with `exactly_once: true`.
+    /// Default: 60000
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_timeout_ms: Option<u64>,
+
     /// Timeout for individual message sends (seconds).
     /// Default: 30
     #[serde(default)]
