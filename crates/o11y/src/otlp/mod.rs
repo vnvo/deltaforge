@@ -442,23 +442,56 @@ fn grpc_tls(
 }
 
 /// The blocking HTTP client of an OTLP/HTTP exporter, with the `df-tls`
-/// client config. Built on its own thread: a blocking client cannot be
-/// built inside the async runtime.
-fn http_client(cfg: &Config) -> Result<reqwest::blocking::Client, String> {
+/// client config, built again when a file of its TLS settings changes
+/// (checked every 30 s). A blocking client cannot be built inside the async
+/// runtime, so each build runs on a thread of its own.
+fn http_client(cfg: &Config) -> Result<ReloadingClient, String> {
     let tls = cfg.tls.clone().unwrap_or_default();
-    let mut config = df_tls::client_config_of("otlp", &tls.client_tls())
-        .map_err(|e| format!("OTLP TLS: {e}"))?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let timeout = cfg.timeout;
-    std::thread::spawn(move || {
-        reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(config)
-            .timeout(timeout)
-            .build()
-    })
-    .join()
-    .map_err(|_| "OTLP HTTP client: the builder thread panicked".to_string())?
-    .map_err(|e| format!("OTLP HTTP client: {e}"))
+    let files = tls.files();
+    let client = df_tls::reload::Reloading::every(
+        "otlp",
+        files,
+        df_tls::reload::CLIENT_CHECK_EVERY,
+        move || {
+            let mut config =
+                df_tls::client_config_of("otlp", &tls.client_tls())
+                    .map_err(|e| format!("OTLP TLS: {e}"))?;
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            std::thread::spawn(move || {
+                reqwest::blocking::Client::builder()
+                    .tls_backend_preconfigured(config)
+                    .timeout(timeout)
+                    .build()
+            })
+            .join()
+            .map_err(|_| {
+                "OTLP HTTP client: the builder thread panicked".to_string()
+            })?
+            .map_err(|e| format!("OTLP HTTP client: {e}"))
+        },
+    )?;
+    Ok(ReloadingClient(std::sync::Arc::new(client)))
+}
+
+/// The OTLP/HTTP exporter's client: each export uses the current client.
+#[derive(Debug, Clone)]
+struct ReloadingClient(
+    std::sync::Arc<df_tls::reload::Reloading<reqwest::blocking::Client>>,
+);
+
+#[async_trait::async_trait]
+impl opentelemetry_http::HttpClient for ReloadingClient {
+    async fn send_bytes(
+        &self,
+        request: opentelemetry_http::Request<bytes::Bytes>,
+    ) -> Result<
+        opentelemetry_http::Response<bytes::Bytes>,
+        opentelemetry_http::HttpError,
+    > {
+        let client = self.0.current();
+        client.send_bytes(request).await
+    }
 }
 
 fn service_version(cfg: &Config) -> String {

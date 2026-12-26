@@ -303,3 +303,38 @@ async fn the_postgres_state_store_connects_over_tls() {
     .expect_err("untrusted server");
     assert!(format!("{e:#}").contains("UnknownIssuer"), "{e:#}");
 }
+
+/// A pooled state store connection made before a certificate file changed
+/// is replaced when it is next taken (the pool checks the files every
+/// 30 s): here the replaced CA file no longer trusts the server, so the
+/// new connection is refused.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn the_state_store_pool_uses_a_replaced_ca_file() {
+    use storage::StorageBackend as _;
+    let s = server().await;
+    let ca = s.dir.join("store-ca.pem");
+    std::fs::copy(s.file("ca.pem"), &ca).unwrap();
+    let store = storage::PostgresStorageBackend::connect(&s.dsn(
+        "localhost",
+        "postgres",
+        &format!("sslrootcert={}", ca.display()),
+    ))
+    .await
+    .expect("state store over verify-full");
+    store
+        .kv_get("reload", "k")
+        .await
+        .expect("a pooled connection");
+
+    std::fs::copy(s.file("other-ca.pem"), &ca).unwrap();
+    tokio::time::sleep(
+        df_tls::reload::CLIENT_CHECK_EVERY + Duration::from_secs(1),
+    )
+    .await;
+    let e = store
+        .kv_get("reload", "k")
+        .await
+        .expect_err("the old connection is replaced; the new one refused");
+    assert!(format!("{e:#}").contains("UnknownIssuer"), "{e:#}");
+}

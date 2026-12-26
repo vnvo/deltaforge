@@ -579,3 +579,49 @@ async fn preflight_reaches_redis_and_nats_over_tls() {
     assert!(mtls.ok(), "{mtls:?}");
     assert!(mtls.client_not_after.is_some());
 }
+
+/// A replaced client certificate file is used after the next check (every
+/// 30 s), without a restart: the sink makes a new NATS client, and the
+/// server refuses the new certificate, which its CA did not sign.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn nats_uses_a_replaced_client_certificate_without_a_restart() {
+    init_test_tracing();
+    let port = nats_server(true).await;
+    let p = pki();
+    let dir = std::env::temp_dir()
+        .join(format!("df-nats-reload-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert = dir.join("client.pem").display().to_string();
+    let key = dir.join("client.key").display().to_string();
+    std::fs::copy(&p.client_cert_file, &cert).unwrap();
+    std::fs::copy(&p.client_key_file, &key).unwrap();
+    let tls = TlsCfg {
+        ca_file: Some(p.ca_file.clone()),
+        cert_file: Some(cert.clone()),
+        key_file: Some(key.clone()),
+        ..TlsCfg::default()
+    };
+    ensure_stream(port, true).await;
+    let sink =
+        nats_sink(&format!("tls://localhost:{port}"), Some(tls)).unwrap();
+    delivers(&sink).await;
+
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    let other = rcgen::CertificateParams::new(vec!["df-client".to_string()])
+        .unwrap()
+        .self_signed(&other_key)
+        .unwrap();
+    std::fs::write(&cert, other.pem()).unwrap();
+    std::fs::write(&key, other_key.serialize_pem()).unwrap();
+    tokio::time::sleep(
+        df_tls::reload::CLIENT_CHECK_EVERY + Duration::from_secs(1),
+    )
+    .await;
+    let err = sink
+        .send_batch(&[make_test_event(3)])
+        .await
+        .expect_err("the server refuses the new certificate");
+    assert!(err.to_string().to_lowercase().contains("tls"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -104,6 +104,16 @@ impl<T> Reloading<T> {
     }
 }
 
+impl<T> std::fmt::Debug for Reloading<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reloading")
+            .field("what", &self.what)
+            .field("paths", &self.paths)
+            .field("every", &self.every)
+            .finish_non_exhaustive()
+    }
+}
+
 /// An HTTP client of `component` for `url` that is built again when a
 /// file of its `tls` block changes (checked every [`CLIENT_CHECK_EVERY`]):
 /// `build` makes the client from the rustls config of
@@ -126,6 +136,62 @@ pub fn http_client<T>(
             .map_err(|e| e.to_string())?;
         build(config)
     })
+}
+
+/// When a set of files last changed, for a client that keeps its
+/// connections (a pool, a NATS client): a connection made before the
+/// change is replaced. The files are checked at most once per interval.
+pub struct FileWatch {
+    paths: Vec<PathBuf>,
+    every: Duration,
+    state: Mutex<WatchState>,
+}
+
+struct WatchState {
+    stamps: Vec<Option<(SystemTime, u64)>>,
+    checked: Instant,
+    changed: Option<Instant>,
+}
+
+impl FileWatch {
+    /// Watch `paths` from now, checked at most once per `every`.
+    pub fn new(paths: Vec<PathBuf>, every: Duration) -> Self {
+        let stamps = stamps(&paths);
+        Self {
+            paths,
+            every,
+            state: Mutex::new(WatchState {
+                stamps,
+                checked: Instant::now(),
+                changed: None,
+            }),
+        }
+    }
+
+    /// Whether a file changed after `since` (a connection made at `since`
+    /// uses old files). Checks the files first when a check is due.
+    pub fn changed_since(&self, since: Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.paths.is_empty() && state.checked.elapsed() >= self.every {
+            state.checked = Instant::now();
+            let now = stamps(&self.paths);
+            if now != state.stamps {
+                state.stamps = now;
+                state.changed = Some(Instant::now());
+                tracing::info!(
+                    files = ?self.paths,
+                    "a certificate file changed; new connections use it"
+                );
+            }
+        }
+        state.changed.is_some_and(|at| at > since)
+    }
+
+    #[cfg(test)]
+    fn expire_check(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.checked = Instant::now() - self.every;
+    }
 }
 
 fn stamps(paths: &[PathBuf]) -> Vec<Option<(SystemTime, u64)>> {
@@ -190,5 +256,25 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_watch_marks_what_was_made_before_a_change() {
+        let dir = tempfile_dir().join("watch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cert.pem");
+        std::fs::write(&path, "a").unwrap();
+        let w = FileWatch::new(vec![path.clone()], Duration::from_secs(30));
+        let before = Instant::now();
+        assert!(!w.changed_since(before));
+
+        std::fs::write(&path, "bb").unwrap();
+        // Not checked again within the interval.
+        assert!(!w.changed_since(before));
+        w.expire_check();
+        assert!(w.changed_since(before), "made before the change");
+        let after = Instant::now();
+        assert!(!w.changed_since(after), "made after the change");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

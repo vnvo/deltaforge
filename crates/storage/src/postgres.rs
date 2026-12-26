@@ -288,6 +288,12 @@ impl PostgresStorageBackend {
         cfg.url = Some(dsn);
         let fence = Arc::new(GateFence::default());
         let (on_create, on_recycle) = (Arc::clone(&fence), Arc::clone(&fence));
+        // A connection made before a certificate file changed is replaced
+        // when it returns to the pool.
+        let certs = df_tls::reload::FileWatch::new(
+            tls.files(),
+            df_tls::reload::CLIENT_CHECK_EVERY,
+        );
         let pool = cfg
             .builder(tls)
             .map_err(|e| anyhow!("pool config: {e}"))?
@@ -306,6 +312,10 @@ impl PostgresStorageBackend {
                 if on_recycle.stale(metrics.created) {
                     Err(HookError::message(
                         "the connection predates the store gate fence",
+                    ))
+                } else if certs.changed_since(metrics.created) {
+                    Err(HookError::message(
+                        "the connection predates a certificate file change",
                     ))
                 } else {
                     Ok(())
