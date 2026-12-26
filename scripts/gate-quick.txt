@@ -91,3 +91,35 @@
 # Harnesses.
 ^crates/fleet-harness/(src/|Cargo\.toml$)                    ^fleet-harness/
 ^crates/scale-harness/(src/|Cargo\.toml$)                    ^scale-harness/
+
+# Shared source code (outside the postgres, mysql and mariadb folders):
+# its dependents are sources, runner, fleet-harness and scale-harness.
+^crates/sources/(src/[^/]+\.rs$|src/failover/|Cargo\.toml$)   ^sources/|^runner/|^fleet-harness/|^scale-harness/
+# The vendored binlog parser: the MySQL and MariaDB suites (the vendor step
+# runs because vendor/ changed).
+^vendor/mysql-binlog-connector-rust/                          ^sources/(mysql_|mariadb_|failover_e2e$|txn_coordinator_e2e$|snapshot_structure_e2e$|snapshot_connection_cap_e2e$|source_credentials$|lib$|lib-perf-phases$)|^runner/(mysql_|mariadb_pipeline_e2e|capture_boundary_e2e$|snapshot_restart_e2e$|kafka_outage_restart_e2e$)|^fleet-harness/(harness_smoke|neighbour_live)$
+# Crates whose dependents are the pipeline crates only (cargo tree -i).
+^crates/(processors|schema-sensing)/(src/|Cargo\.toml$)       ^runner/|^fleet-harness/|^scale-harness/
+^crates/schema-registry/(src/|Cargo\.toml$)                   ^sources/|^storage/|^runner/|^fleet-harness/|^scale-harness/
+# The S3 test server: the suites that start it (a dev dependency).
+^crates/s3-test-server/(src/|Cargo\.toml$)                    ^sinks/(lib-s3-server|lib-s3-server-it|s3_server_test)$|^runner/(s3_e2e_tests|mariadb_pipeline_e2e|type_parity_e2e)$
+# Core sink-side modules: envelopes, JSON output and routing.
+^crates/deltaforge-core/src/(envelope/|json_out\.rs$|routing\.rs$) ^sinks/|^runner/|^fleet-harness/
+# Shared test helpers.
+^crates/sinks/tests/sink_test_common\.rs$                     ^sinks/(kafka_tls_e2e|nats_sink_tests|kafka_exactly_once|http_tls_e2e|http_sink_tests|redis_nats_tls_e2e|kafka_sink_tests|avro_encoding_tests|redis_sink_tests)$
+^crates/runner/tests/ministack/                               ^runner/s3_ministack_(canary|durable_canary)$
+^crates/fleet-harness/(qualification|configs)/                ^fleet-harness/
+# No suites: benchmarks, test data and build scripts (clippy and the
+# workspace step compile and run them), examples, local dev files, licences
+# and report tools. checkpoints, common, gate-ownership, deltaforge-core
+# (other files), the workspace Cargo.toml, rust-toolchain.toml, Dockerfiles
+# and .githooks keep the core gate: every suite depends on them.
+^crates/[a-z0-9-]+/benches/                                   -
+^crates/deltaforge-core/tests/                                -
+^crates/(runner|fleet-harness|scale-harness)/build\.rs$       -
+^crates/(perf-harness|fleet-harness|scale-harness)/README\.md$ -
+^crates/perf-harness/                                         -
+^(examples|init-scripts|assets)/                              -
+^(LICENSE(-APACHE|-MIT)?|cliff\.toml|dev\.sh|docker-compose\.dev\.yml|\.env\.example|\.gitignore|\.dockerignore|rustfmt\.toml)$ -
+^scripts/(proof-trace-report|type-probe-report)\.py$          -
+^scripts/gate-suites\.txt$                                    -
