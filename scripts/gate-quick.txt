@@ -69,8 +69,21 @@
 # Sinks.
 ^crates/sinks/(src/|Cargo\.toml$)                            ^sinks/|^runner/(s3_e2e_tests|kafka_outage_restart_e2e|kafka_exactly_once_e2e|transaction_processor_e2e|incidents_e2e|ha_takeover_e2e|preflight_e2e|mariadb_pipeline_e2e)$
 
+# Core encodings. The rest of deltaforge-core (events, checkpoints, the
+# canonical model) is used by every suite and has no rule: the core gate.
+# Its own tests are in the workspace step.
+^crates/deltaforge-core/src/encoding/avro(_[a-z]+)?\.rs$      ^runner/(mysql_unsigned_avro_e2e|mariadb_pipeline_e2e|s3_e2e_tests|type_parity_e2e)$|^sinks/(protobuf_encoding_tests|http_tls_e2e|lib-s3-server|lib-s3-server-it)$
+^crates/deltaforge-core/src/encoding/proto_[a-z]+\.rs$        ^sinks/protobuf_encoding_tests$|^runner/type_parity_e2e$
+^crates/deltaforge-core/src/encoding/arrow_[a-z]+\.rs$        ^sinks/(lib-s3-server|lib-s3-server-it)$|^runner/(s3_e2e_tests|type_parity_e2e)$
+^crates/deltaforge-core/src/encoding/mod\.rs$                 ^runner/(mysql_unsigned_avro_e2e|mariadb_pipeline_e2e|s3_e2e_tests|type_parity_e2e)$|^sinks/(protobuf_encoding_tests|http_tls_e2e|lib-s3-server|lib-s3-server-it)$
+
 # Runner.
 ^crates/runner/(src/|Cargo\.toml$)                           ^runner/
+
+# REST API: the suites that call its router, handlers, auth, listener,
+# recovery or startup code. Suites that only import the PipelineController
+# trait run runner code; clippy compiles them.
+^crates/rest-api/(src/|Cargo\.toml$)                         ^runner/(api_auth_e2e|startup_api_e2e|store_gate_cli|store_gate_pg_cli|snapshot_restart_e2e|ha_takeover_e2e|incidents_e2e|publication_contract_e2e|mariadb_pipeline_e2e)$|^fleet-harness/(harness_smoke|postgres_smoke|pg_qualify_smoke)$
 
 # Metrics recorder: the suites that scrape /metrics from a running process.
 ^crates/o11y/(src/|Cargo\.toml$)                             ^runner/(metric_cardinality_e2e|type_parity_e2e|otlp_export_e2e)$|^fleet-harness/(harness_smoke|postgres_smoke)$
