@@ -1287,6 +1287,63 @@ pub struct BatchConfig {
     /// every batch to end at a source transaction (exactly-once Kafka,
     /// durable S3, replay capture).
     pub oversized_tx: Option<OversizedTxPolicy>,
+    /// Items the queue between the source and the coordinator holds.
+    /// Unset: [`DEFAULT_SOURCE_QUEUE_EVENTS`].
+    pub source_queue_events: Option<usize>,
+    /// Decoded memory (`Event::size_bytes`) the queue between the source and
+    /// the coordinator holds. Unset: two batches at `max_bytes` (clamped to
+    /// [`MAX_SOURCE_QUEUE_BYTES`]), or [`DEFAULT_SOURCE_QUEUE_BYTES`] when
+    /// `max_bytes` is unset.
+    pub source_queue_bytes: Option<usize>,
+}
+
+/// Default item bound of the source queue.
+pub const DEFAULT_SOURCE_QUEUE_EVENTS: usize =
+    deltaforge_core::SOURCE_QUEUE_ITEMS;
+/// Default byte bound of the source queue: two batches at the default
+/// `max_bytes`.
+pub const DEFAULT_SOURCE_QUEUE_BYTES: usize =
+    deltaforge_core::SOURCE_QUEUE_BYTES;
+/// Largest byte bound of the source queue (it counts bytes in a `u32`).
+pub const MAX_SOURCE_QUEUE_BYTES: usize = u32::MAX as usize;
+/// Largest item bound of the source queue.
+pub const MAX_SOURCE_QUEUE_EVENTS: usize = u32::MAX as usize;
+
+impl BatchConfig {
+    /// The (items, bytes) bounds of the source queue, or why a setting is
+    /// refused.
+    pub fn source_queue_bounds(&self) -> Result<(usize, usize), String> {
+        let events = self
+            .source_queue_events
+            .unwrap_or(DEFAULT_SOURCE_QUEUE_EVENTS);
+        if events == 0 {
+            return Err("batch.source_queue_events must be at least 1".into());
+        }
+        if events > MAX_SOURCE_QUEUE_EVENTS {
+            return Err(format!(
+                "batch.source_queue_events is {events}, above the largest \
+                 queue bound {MAX_SOURCE_QUEUE_EVENTS}"
+            ));
+        }
+        let bytes = match self.source_queue_bytes {
+            Some(0) => {
+                return Err(
+                    "batch.source_queue_bytes must be at least 1".into()
+                );
+            }
+            Some(b) if b > MAX_SOURCE_QUEUE_BYTES => {
+                return Err(format!(
+                    "batch.source_queue_bytes is {b}, above the largest \
+                     queue bound {MAX_SOURCE_QUEUE_BYTES}"
+                ));
+            }
+            Some(b) => b,
+            None => self.max_bytes.map_or(DEFAULT_SOURCE_QUEUE_BYTES, |m| {
+                m.saturating_mul(2).clamp(1, MAX_SOURCE_QUEUE_BYTES)
+            }),
+        };
+        Ok((events, bytes))
+    }
 }
 
 impl Default for BatchConfig {
@@ -1301,6 +1358,8 @@ impl Default for BatchConfig {
             max_tx_events: None,
             max_tx_bytes: None,
             oversized_tx: None,
+            source_queue_events: None,
+            source_queue_bytes: None,
         }
     }
 }
@@ -1790,5 +1849,105 @@ spec:
             .unwrap_or_else(|| panic!("{option} must be refused"));
             assert!(err.to_string().contains(field), "{option}: {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod source_queue_tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    #[test]
+    fn the_defaults_are_unchanged() {
+        assert_eq!(
+            BatchConfig::default().source_queue_bounds(),
+            Ok((8_192, 32 * MIB))
+        );
+    }
+
+    #[test]
+    fn the_byte_bound_follows_max_bytes() {
+        let b = BatchConfig {
+            max_bytes: Some(64 * MIB),
+            ..Default::default()
+        };
+        assert_eq!(b.source_queue_bounds(), Ok((8_192, 128 * MIB)));
+    }
+
+    #[test]
+    fn unbounded_batches_keep_the_default_queue() {
+        let b = BatchConfig {
+            max_bytes: None,
+            ..Default::default()
+        };
+        assert_eq!(b.source_queue_bounds(), Ok((8_192, 32 * MIB)));
+    }
+
+    #[test]
+    fn a_derived_bound_is_clamped_to_the_queue_limit() {
+        let b = BatchConfig {
+            max_bytes: Some(3 * 1024 * MIB),
+            ..Default::default()
+        };
+        assert_eq!(b.source_queue_bounds(), Ok((8_192, 4_294_967_295)));
+    }
+
+    #[test]
+    fn explicit_settings_win() {
+        let b = BatchConfig {
+            source_queue_events: Some(100),
+            source_queue_bytes: Some(MIB),
+            ..Default::default()
+        };
+        assert_eq!(b.source_queue_bounds(), Ok((100, MIB)));
+    }
+
+    #[test]
+    fn bad_settings_are_refused_by_name() {
+        for (b, name) in [
+            (
+                BatchConfig {
+                    source_queue_events: Some(0),
+                    ..Default::default()
+                },
+                "batch.source_queue_events",
+            ),
+            (
+                BatchConfig {
+                    source_queue_events: Some(4_294_967_296),
+                    ..Default::default()
+                },
+                "batch.source_queue_events",
+            ),
+            (
+                BatchConfig {
+                    source_queue_bytes: Some(0),
+                    ..Default::default()
+                },
+                "batch.source_queue_bytes",
+            ),
+            (
+                BatchConfig {
+                    source_queue_bytes: Some(4_294_967_296),
+                    ..Default::default()
+                },
+                "batch.source_queue_bytes",
+            ),
+        ] {
+            let e = b.source_queue_bounds().expect_err(name);
+            assert!(e.contains(name), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_settings_parse() {
+        let b: BatchConfig = serde_yaml::from_str(
+            "source_queue_events: 100\nsource_queue_bytes: 1048576\n",
+        )
+        .unwrap();
+        assert_eq!(b.source_queue_events, Some(100));
+        assert_eq!(b.source_queue_bytes, Some(MIB));
+        assert_eq!(b.max_bytes, Some(16 * MIB));
     }
 }

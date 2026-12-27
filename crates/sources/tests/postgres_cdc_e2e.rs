@@ -37,16 +37,38 @@ fn cleanup() {
     }
 }
 
-/// Drop a replication slot if it exists (inactive). Best-effort; used to force a
-/// snapshot source to recreate its own owned slot on a subsequent run.
+/// Drop a replication slot if it exists, so that a snapshot source creates
+/// its own owned slot on the next run. A stopped source can keep the slot
+/// active for a short time after `join` returns (the server ends the
+/// walsender later), and PostgreSQL refuses to drop an active slot. So this
+/// waits until the slot is inactive, then drops it, and panics if the slot
+/// is still there: a slot left behind makes the next run fail closed.
 async fn drop_repl_slot(client: &tokio_postgres::Client, slot: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let active = client
+            .query_opt(
+                "SELECT active FROM pg_replication_slots WHERE slot_name = $1",
+                &[&slot],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("read slot {slot}: {e:?}"));
+        match active {
+            None => return,
+            Some(row) if !row.get::<_, bool>(0) => break,
+            Some(_) if Instant::now() < deadline => {
+                sleep(Duration::from_millis(100)).await;
+            }
+            Some(_) => panic!("slot {slot} is still active after 30 s"),
+        }
+    }
     client
         .batch_execute(&format!(
             "SELECT pg_drop_replication_slot('{slot}') WHERE EXISTS \
              (SELECT 1 FROM pg_replication_slots WHERE slot_name='{slot}')"
         ))
         .await
-        .ok();
+        .unwrap_or_else(|e| panic!("drop slot {slot}: {e:?}"));
 }
 
 /// Create only the publication (and clear any stale slot). Snapshot-mode sources
@@ -2548,7 +2570,7 @@ async fn postgres_cdc_publication_missing_then_created() -> Result<()> {
 
     // The source retries its startup check while the publication is missing:
     // wait (bounded) for two attempts, each a session on the test database.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let n = db_sessions(&admin, &db).await?;
         if n >= sessions_before + 2 {
@@ -2959,7 +2981,7 @@ async fn pg_idle_captured_tables_do_not_retain_other_wal() -> Result<()> {
                     WHERE slot_name = 'slot_idle_wal'";
     // The sink acknowledges whatever the source hands over: row-less idle
     // boundaries carry the checkpoint that releases the WAL.
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut idle_boundaries = 0;
     loop {
         while let Ok(item) = rx.try_recv() {

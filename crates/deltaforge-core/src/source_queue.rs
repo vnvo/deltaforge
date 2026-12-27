@@ -21,11 +21,11 @@ use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError, mpsc};
 
 use crate::SourceItem;
 
-/// Items the queue of a pipeline holds.
+/// Default items the queue of a pipeline holds (`batch.source_queue_events`).
 pub const SOURCE_QUEUE_ITEMS: usize = 8_192;
 
-/// Decoded memory of the events the queue of a pipeline holds: two batches at
-/// the default `batch.max_bytes`.
+/// Default decoded memory of the events the queue of a pipeline holds
+/// (`batch.source_queue_bytes`): two batches at the default `batch.max_bytes`.
 pub const SOURCE_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The byte bound shared by the two ends.

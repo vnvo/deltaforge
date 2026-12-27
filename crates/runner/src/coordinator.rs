@@ -1672,6 +1672,12 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 max_tx_events: c.max_tx_events.or(defaults.max_tx_events),
                 max_tx_bytes: c.max_tx_bytes.or(defaults.max_tx_bytes),
                 oversized_tx: c.oversized_tx.or(defaults.oversized_tx),
+                source_queue_events: c
+                    .source_queue_events
+                    .or(defaults.source_queue_events),
+                source_queue_bytes: c
+                    .source_queue_bytes
+                    .or(defaults.source_queue_bytes),
             },
             None => defaults,
         }
