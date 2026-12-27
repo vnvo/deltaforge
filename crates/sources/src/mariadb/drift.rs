@@ -58,16 +58,41 @@ const FORMAT_VERSION: u32 = 1;
 pub(crate) struct ServerIdentity {
     pub server_id: u64,
     pub hostname: String,
+    /// The Galera node's profile (none for a server that is not one, and
+    /// in records written before Galera support: those servers were not
+    /// Galera nodes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub galera: Option<super::server::GaleraProfile>,
+}
+
+impl ServerIdentity {
+    /// The server's profile as the reconnect checks compare it.
+    pub(crate) fn profile(&self) -> super::server::ServerProfile {
+        super::server::ServerProfile {
+            galera: self.galera.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for ServerIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "server_id {} on {}", self.server_id, self.hostname)
+        write!(f, "server_id {} on {}", self.server_id, self.hostname)?;
+        if let Some(g) = &self.galera {
+            write!(
+                f,
+                " (Galera node {} of cluster {})",
+                g.node, g.cluster_uuid
+            )?;
+        }
+        Ok(())
     }
 }
 
-/// The identity of the server `conn` reaches.
-pub(crate) async fn identity(conn: &mut Conn) -> SourceResult<ServerIdentity> {
+/// The identity of the server `conn` reaches, whose profile is `profile`.
+pub(crate) async fn identity(
+    conn: &mut Conn,
+    profile: &super::server::ServerProfile,
+) -> SourceResult<ServerIdentity> {
     let row: Option<(u64, String)> = conn
         .query_first("SELECT @@server_id, @@hostname")
         .await
@@ -80,6 +105,7 @@ pub(crate) async fn identity(conn: &mut Conn) -> SourceResult<ServerIdentity> {
     Ok(ServerIdentity {
         server_id,
         hostname,
+        galera: profile.galera.clone(),
     })
 }
 
@@ -244,10 +270,13 @@ fn storage_error(what: &str, e: anyhow::Error) -> SourceError {
 
 impl Drift {
     /// The checks of a run whose first connection reaches `current`: a
-    /// server other than the recorded one is a failover.
+    /// server other than the recorded one is a failover. `guard` checks the
+    /// recorded server against `current` before the failover is recorded:
+    /// a refused server never becomes the recorded one.
     pub(crate) async fn open(
         cfg: DriftCfg<'_>,
         current: ServerIdentity,
+        guard: impl FnOnce(&ServerIdentity) -> SourceResult<()>,
     ) -> SourceResult<Arc<Self>> {
         let stream = format!(
             "{}servers",
@@ -291,6 +320,7 @@ impl Drift {
                 drift.state.lock().expect("drift state").record = r;
             }
             Some(r) => {
+                guard(&r.current)?;
                 drift.transition(r, current, None).await?;
             }
         }

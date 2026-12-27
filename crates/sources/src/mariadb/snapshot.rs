@@ -149,6 +149,39 @@ fn server_code(e: &mysql_async::Error) -> Option<u16> {
     }
 }
 
+/// The server a connection reaches: `@@server_id` and `@@hostname`.
+type ServerAt = (u64, String);
+
+async fn server_at(c: &mut Conn) -> SourceResult<ServerAt> {
+    c.query_first("SELECT @@server_id, @@hostname")
+        .await
+        .map_err(sql("read the snapshot connection's server"))?
+        .ok_or_else(|| SourceError::Connect {
+            details: "the server returned no server_id".into(),
+        })
+}
+
+/// Every worker is on the commit block's server: the block holds commits
+/// on its own server only, so a worker on another server (an address that
+/// spreads connections over servers, for example a load-balancing proxy in
+/// front of a Galera cluster) would open its snapshot at another point.
+fn same_server(lock: &ServerAt, workers: &[ServerAt]) -> SourceResult<()> {
+    match workers.iter().find(|w| *w != lock) {
+        None => Ok(()),
+        Some(other) => Err(SourceError::Incompatible {
+            details: format!(
+                "snapshot.strategy point_in_time: the commit block is on \
+                 server_id {} on {}, a snapshot worker on server_id {} on {}. \
+                 The source's address spreads connections over servers (for \
+                 example a load-balancing proxy). Point the source at one \
+                 server, or use snapshot.strategy online.",
+                lock.0, lock.1, other.0, other.1
+            )
+            .into(),
+        }),
+    }
+}
+
 /// Block commits on a connection of its own (`BACKUP STAGE BLOCK_COMMIT`),
 /// open every worker's consistent snapshot, read the anchor
 /// (`@@gtid_binlog_pos`: the binlog prefix every snapshot sees), and end
@@ -166,6 +199,14 @@ async fn snapshots_under_commit_block(
                 details: format!("connect the snapshot commit block: {e}")
                     .into(),
             })?;
+    // Checked before the block, so that it holds commits for no query.
+    let at = server_at(&mut lock).await?;
+    let mut workers = workers;
+    let mut servers = Vec::with_capacity(workers.len());
+    for w in workers.iter_mut() {
+        servers.push(server_at(w).await?);
+    }
+    same_server(&at, &servers)?;
     let block = [
         format!(
             "SET SESSION lock_wait_timeout = {}",
@@ -745,5 +786,20 @@ mod tests {
             floor_refusal(&p("0-7-15,1-7-5"), &anchor, &p("0-7-16")),
             Some("sinks_position_purged")
         );
+    }
+
+    /// A load-balancing address can give the workers other servers than
+    /// the commit block's: their snapshots would not be at the anchor.
+    #[test]
+    fn workers_on_another_server_are_refused() {
+        let lock = (1u64, "node-a".to_string());
+        same_server(&lock, &[lock.clone(), lock.clone()]).unwrap();
+        match same_server(&lock, &[lock.clone(), (1, "node-b".to_string())]) {
+            Err(SourceError::Incompatible { details }) => {
+                assert!(details.contains("node-b"), "{details}");
+                assert!(details.contains("online"), "{details}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

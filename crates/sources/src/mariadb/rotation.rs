@@ -31,6 +31,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::gtid_position::MariadbGtidPosition;
+use super::server::ServerProfile;
 use crate::credentials::{ProtectedDsn, SharedDsn};
 use crate::mysql::mysql_rotation::{CONFIRM_TIMEOUT, confirm_first_event};
 use crate::rotation::{DbKind, RotationReject, apply_two_stage};
@@ -75,12 +76,18 @@ pub(crate) async fn preflight(
     dsn: &str,
     position: &MariadbGtidPosition,
     lower_case_table_names: u8,
+    profile: &ServerProfile,
 ) -> Result<Conn, RotationReject> {
     let opts = crate::mysql::connect_opts(dsn)
         .map_err(|_| RotationReject::PreflightFailed)?;
-    super::server::connect_checked(opts, position, lower_case_table_names)
-        .await
-        .map_err(|e| reject_of(&e))
+    super::server::connect_checked(
+        opts,
+        position,
+        lower_case_table_names,
+        profile,
+    )
+    .await
+    .map_err(|e| reject_of(&e))
 }
 
 /// What a Stage B leaves the run loop.
@@ -126,14 +133,19 @@ impl MariadbRotation {
         &mut self,
         position: &MariadbGtidPosition,
         lower_case_table_names: u8,
+        profile: ServerProfile,
     ) {
         let position = position.clone();
         self.mgr.drive_preflight(|candidate| {
             let dsn = candidate.dsn.clone();
             tokio::spawn(async move {
-                let conn =
-                    preflight(dsn.expose(), &position, lower_case_table_names)
-                        .await?;
+                let conn = preflight(
+                    dsn.expose(),
+                    &position,
+                    lower_case_table_names,
+                    &profile,
+                )
+                .await?;
                 let _ = conn.disconnect().await;
                 Ok(())
             })
@@ -161,6 +173,7 @@ impl MariadbRotation {
         stream: BinlogStream,
         position: &MariadbGtidPosition,
         lower_case_table_names: u8,
+        profile: ServerProfile,
     ) -> SourceResult<Applied> {
         let Some(ready) = self.mgr.take_ready() else {
             return Ok(Applied {
@@ -202,6 +215,7 @@ impl MariadbRotation {
                     new_dsn.expose(),
                     &position,
                     lower_case_table_names,
+                    &profile,
                 )
                 .await?;
                 *catalog.lock().await = Some(conn);

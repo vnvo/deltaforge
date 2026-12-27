@@ -1,3 +1,4 @@
+pub mod auth_ed25519_command;
 pub mod auth_native_password_command;
 pub mod auth_plugin;
 pub mod auth_sha2_password_command;

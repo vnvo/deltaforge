@@ -76,6 +76,8 @@ impl Server {
                 )
                 .into(),
                 server_id: 9002,
+                // Not a Galera node.
+                profile: Default::default(),
             },
             start.clone(),
             0,
