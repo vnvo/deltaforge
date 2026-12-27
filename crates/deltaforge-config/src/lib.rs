@@ -1259,7 +1259,8 @@ impl OversizedTxPolicy {
 pub struct BatchConfig {
     /// Flush when this many events have been accumulated.
     pub max_events: Option<usize>,
-    /// Flush when total serialized size reaches this threshold (bytes).
+    /// Flush when the decoded memory of the batch (`Event::size_bytes`)
+    /// reaches this threshold (bytes).
     pub max_bytes: Option<usize>,
     /// Flush when this much time has elapsed since batch start (ms).
     pub max_ms: Option<u64>,
@@ -1276,7 +1277,7 @@ pub struct BatchConfig {
     /// `oversized_tx` policy fires. Only consulted when `respect_source_tx`.
     /// Unset: [`OversizedTxPolicy::default_max_tx_events`] of the policy.
     pub max_tx_events: Option<usize>,
-    /// Hard cap on accumulated serialized bytes for one source transaction
+    /// Hard cap on the decoded memory (`Event::size_bytes`) of one source transaction
     /// before the `oversized_tx` policy fires. Only consulted when
     /// `respect_source_tx`. Unset: [`OversizedTxPolicy::default_max_tx_bytes`]
     /// of the policy.

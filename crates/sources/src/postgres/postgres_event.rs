@@ -1329,7 +1329,7 @@ async fn handle_insert(
         Some(after),
         ctx.type_mapping,
         timestamp_ms,
-        payload.len(),
+        0, // sized by the source queue
     )
     .with_tenant(ctx.tenant.clone())
     .with_checkpoint(chkpt);
@@ -1484,7 +1484,7 @@ async fn handle_update(
         Some(after),
         ctx.type_mapping,
         timestamp_ms,
-        payload.len(),
+        0, // sized by the source queue
     )
     .with_tenant(ctx.tenant.clone())
     .with_checkpoint(chkpt);
@@ -1587,7 +1587,7 @@ async fn handle_delete(
         None,
         ctx.type_mapping,
         timestamp_ms,
-        payload.len(),
+        0, // sized by the source queue
     )
     .with_tenant(ctx.tenant.clone())
     .with_checkpoint(chkpt);

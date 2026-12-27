@@ -117,7 +117,7 @@ pub fn to_event(
         Some(after),
         type_mapping,
         ts_ms,
-        content.len(),
+        0, // sized by the source queue
     );
     // A transactional message occurs inside a BEGIN/COMMIT, so stamp it with the
     // transaction id (like DML/DDL rows). Without this the coordinator treats it as

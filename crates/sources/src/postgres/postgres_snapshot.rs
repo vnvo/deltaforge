@@ -1267,7 +1267,6 @@ impl RowBuilder {
                 &e.reason,
             ))
         })?;
-        let size = after.approx_size();
         let ts_ms = chrono::Utc::now().timestamp_millis();
         let source = SourceInfo {
             version: concat!("deltaforge-", env!("CARGO_PKG_VERSION"))
@@ -1292,7 +1291,7 @@ impl RowBuilder {
             Some(after),
             self.type_mapping,
             ts_ms,
-            size,
+            0, // sized by the source queue
         )
         .with_tenant(self.tenant.to_string());
         if let Some((fingerprint, sequence)) = &self.version {

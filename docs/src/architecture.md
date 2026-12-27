@@ -104,7 +104,7 @@ pub struct Event {
     pub ddl: Option<Value>,         // DDL payload if op == Ddl
     pub timestamp: DateTime<Utc>,   // Event timestamp
     pub checkpoint: Option<CheckpointMeta>,  // Position info
-    pub size_bytes: usize,          // For batching
+    pub size_bytes: usize,          // Decoded memory, for the byte caps
 }
 ```
 
@@ -221,7 +221,7 @@ The coordinator orchestrates event flow between source and sinks:
 Events are accumulated until a threshold triggers flush:
 
 - `max_events`: Event count limit
-- `max_bytes`: Total serialized size limit
+- `max_bytes`: Decoded memory limit
 - `max_ms`: Time since batch started
 - `respect_source_tx`: Never split source transactions
 

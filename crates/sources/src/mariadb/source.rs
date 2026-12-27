@@ -1340,8 +1340,6 @@ impl Run<'_> {
         }
         // Inside a transaction a row's checkpoint is the boundary before it.
         let checkpoint = self.checkpoint();
-        let event_len = header.event_length as usize;
-        let n = images.rows().max(1);
         let group = self.group.as_mut().expect("checked above");
         let transaction_gtid = group.gtid;
         let transaction = Transaction {
@@ -1357,7 +1355,7 @@ impl Run<'_> {
                 .outbox_tables
                 .matches(&tm.database_name, &tm.table_name);
         let mut shells = Vec::with_capacity(images.rows());
-        for i in 0..images.rows() {
+        for _ in 0..images.rows() {
             let ordinal = group.rows;
             group.rows += 1;
             let source = SourceInfo {
@@ -1384,7 +1382,6 @@ impl Run<'_> {
                 group.gtid.sequence,
                 ordinal,
             );
-            let size = event_len / n + usize::from(i < event_len % n);
             let mut ev = Event::new_row(
                 id,
                 source,
@@ -1393,7 +1390,7 @@ impl Run<'_> {
                 None,
                 self.src.type_mapping,
                 ts_ms(header),
-                size,
+                0, // sized after decode (`RowsJob::fill`)
             )
             .with_tenant(self.src.tenant.clone())
             .with_checkpoint(checkpoint.clone());

@@ -115,7 +115,7 @@ impl BuildingBatch {
         self.raw.len() - self.committed_len
     }
 
-    /// Serialized bytes accumulated for the currently-open transaction.
+    /// Decoded memory accumulated for the currently-open transaction.
     fn open_bytes(&self) -> usize {
         self.bytes - self.committed_bytes
     }
@@ -185,8 +185,9 @@ fn push_tx_event(
     ev: Event,
     max_tx_events: usize,
     max_tx_bytes: usize,
+    replay_on: bool,
 ) -> Result<(), OversizedTx> {
-    b.bytes += event_size_hint(&ev);
+    b.bytes += held_size(&ev, replay_on);
     b.raw.push(ev);
     let events = b.open_events();
     let bytes = b.open_bytes();
@@ -501,6 +502,13 @@ struct FrozenBatch {
 
 fn event_size_hint(ev: &Event) -> usize {
     ev.size_bytes
+}
+
+/// The memory a held event takes: twice its size with replay capture on,
+/// which keeps a copy of each event until its commit, so the byte caps
+/// keep meaning memory.
+fn held_size(ev: &Event, replay_on: bool) -> usize {
+    event_size_hint(ev) * if replay_on { 2 } else { 1 }
 }
 
 fn is_tx_boundary(ev: &Event) -> bool {
@@ -2181,6 +2189,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                 *ev,
                                 max_tx_events,
                                 max_tx_bytes,
+                                replay_on,
                             ) {
                                 if *split_oversized {
                                     let tx_id = tx_tracker
@@ -2279,7 +2288,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             // watermark).
                             let open_chunk_row = ev.source.snapshot.is_some()
                                 && ev.boundary.is_none();
-                            b.bytes += event_size_hint(&ev);
+                            b.bytes += held_size(&ev, replay_on);
                             b.raw.push(*ev);
                             if !open_chunk_row {
                                 commit_standalone(b);
@@ -4677,6 +4686,60 @@ mod tests {
         assert_eq!(oversized.exceeded, OversizedLimit::Events);
         let cp = store.get_raw("src::sink::kafka").await.unwrap();
         assert!(cp.is_none(), "oversized tx must not advance the checkpoint");
+    }
+
+    /// The event count at which one open transaction of 10-byte events
+    /// breaches `max_tx_bytes = 100`, with or without replay capture.
+    async fn breach_at(capture: bool) -> usize {
+        use checkpoints::MemCheckpointStore;
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let sink = MockSink::new("kafka", true);
+        let cfg = BatchConfig {
+            max_ms: Some(60_000),
+            respect_source_tx: Some(true),
+            max_inflight: Some(1),
+            max_tx_events: Some(1_000),
+            max_tx_bytes: Some(100),
+            ..BatchConfig::default()
+        };
+        let coord = if capture {
+            let be: storage::ArcStorageBackend =
+                Arc::new(storage::MemoryStorageBackend::new());
+            let journal =
+                Arc::new(crate::replay_journal::BackendJournalLog::new(
+                    be,
+                    deltaforge_core::replay::PipelineIdentity {
+                        pipeline: "p".into(),
+                        incarnation: "inc-1".into(),
+                        source_lineage: None,
+                    },
+                ));
+            cap_coord(store, Arc::clone(&sink), cfg, journal, 0)
+        } else {
+            tx_coord(store, Arc::clone(&sink), cfg)
+        };
+        let mut items = vec![SourceItem::TxBegin {
+            tx_id: "gtid:1".into(),
+        }];
+        for i in 0..20 {
+            items.push(SourceItem::event(tx_event(i, "gtid:1", b"row")));
+        }
+        let err = feed_and_run(coord, items)
+            .await
+            .expect_err("the transaction passes the byte cap");
+        let o = err
+            .downcast_ref::<OversizedTxError>()
+            .unwrap_or_else(|| panic!("expected OversizedTxError, got: {err}"));
+        assert_eq!(o.exceeded, OversizedLimit::Bytes);
+        o.observed_events
+    }
+
+    /// With replay capture on, the coordinator holds a copy of each event,
+    /// so a held event counts twice: the byte cap keeps meaning memory.
+    #[tokio::test]
+    async fn replay_capture_reaches_the_byte_cap_at_half_the_events() {
+        assert_eq!(breach_at(false).await, 11);
+        assert_eq!(breach_at(true).await, 6);
     }
 
     /// `oversized_tx: split` with pieces of 2 and a cap of 3 events.
