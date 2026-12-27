@@ -28,6 +28,7 @@ Everything else is detailed below.
 DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte budget** [code-derived - confirmed absent]. Resident memory is bounded only indirectly by the levers below, so you must provision headroom rather than rely on a cap.
 
 - **Source→coordinator queue: 8,192 items and 32 MiB of decoded memory** by default [operator]: `batch.source_queue_events` and `batch.source_queue_bytes`. When `source_queue_bytes` is not set, it is two batches at `batch.max_bytes` (32 MiB at the default 16 MiB; at most 4,294,967,295 bytes). A backlog that the source reads faster than the sinks write fills the queue to one of the two bounds: the item bound limits narrow rows, the byte bound (the decoded memory of the events, as the batch settings count it) limits wide rows. An event larger than the byte bound passes alone, once the queue holds no other event bytes. This is the primary backpressure lever. A smaller queue holds less memory, but a queue smaller than one batch can slow the drain.
+- **PostgreSQL replication client buffer: 1,024 messages** [code-derived]. Before the source decodes a change, the replication client holds up to 1,024 received messages. The byte caps do not count them and they have no byte bound: their memory is about 1,024 times the message size of a row (about 4 MiB for rows with 2 KB of text, about 100 MiB for 100 KB rows). MySQL and MariaDB sources have no such buffer.
 - **In-flight batch bytes**: bounded per batch by `batch.max_bytes` (default **16 MiB** [operator]) and per source transaction by `batch.max_tx_bytes` (default **16 MiB** with `oversized_tx: split`, **128 MiB** with `fail` [operator], only when `respect_source_tx = true`), and by `batch.max_tx_events` (default **10,000** with `split`, **250,000** with `fail`). The byte settings count the decoded memory of the events: see [Memory of a held transaction](#memory-of-a-held-transaction).
 - **Schema cache**: only the latest version of tables in use is cached, process-wide, bounded by `--schema-cache-max-bytes` (default **64 MiB**, a conservative estimate of resident bytes) and `--schema-cache-max-entries` (default **50,000**) [operator]. Older versions and unused tables stay in the state store and are read on demand. See [Schema registry at scale](#schema-registry-at-scale).
 - **Guidance**: budget ≈ the memory of a full source queue plus one held transaction at the caps (measured below) per active pipeline + the schema cache budget, with generous headroom. There is no backstop if you under-provision. Actual RSS under load is **[unknown]** pending a soak in your environment.
@@ -61,11 +62,11 @@ Measured peak memory of one pipeline (Kafka JSON sink, release build) holding on
 | Rows | Policy, caps | MySQL | PostgreSQL |
 |---|---|---|---|
 | 85,000 narrow | `fail`, 250,000 / 128 MiB | 231 MB | 218 MB |
-| 37,000 wide (2 KB text) | `fail`, 250,000 / 128 MiB | 186 MB | 259 MB |
+| 37,000 wide (2 KB text) | `fail`, 250,000 / 128 MiB | 186 MB | 188 MB |
 | 9,900 narrow | `split`, 10,000 / 16 MiB (held whole) | 43 MB | 29 MB |
-| 4,500 wide | `split`, 10,000 / 16 MiB (held whole) | 41 MB | 61 MB |
+| 4,500 wide | `split`, 10,000 / 16 MiB (held whole) | 41 MB | 52 MB |
 | 300,000 narrow | `split`, 10,000 / 16 MiB (in pieces) | 109 MB | 106 MB |
-| 100,000 wide | `split`, 10,000 / 16 MiB (in pieces) | 135 MB | 342 MB |
+| 100,000 wide | `split`, 10,000 / 16 MiB (in pieces) | 135 MB | 189 MB |
 
 A held transaction takes about 1.5 to 4 times its counted bytes, so `max_tx_bytes` sets its memory for narrow and wide rows. Before the caps counted decoded memory, a narrow transaction at the `fail` event cap (249,000 rows) took 686 MB (MySQL) and 625 MB (PostgreSQL).
 
