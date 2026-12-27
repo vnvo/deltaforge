@@ -44,7 +44,10 @@ use super::lookback::{LOOKBACK, Lookback, MAX_KEYS};
 use super::online;
 use super::prover::{Proof, ProofLimits, prove};
 use super::schema_cache::SchemaCache;
-use super::server::{check_position, check_server, connect_checked};
+use super::server::{
+    ServerProfile, check_local_domain, check_position, check_server,
+    connect_checked, read_profile, same_cluster,
+};
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::mysql::mysql_ddl_attribution::{
     BarrierScopeOf, DdlEffect, classify_mariadb, parse_server_version,
@@ -140,6 +143,8 @@ struct Run<'a> {
     lineage: String,
     allow: AllowList,
     lower_case_table_names: u8,
+    /// The server profile of the start: every reconnect must match it.
+    profile: ServerProfile,
     /// After the last whole transaction.
     position: MariadbGtidPosition,
     file: String,
@@ -243,29 +248,20 @@ impl MariadbSource {
         boundary: CaptureBoundary,
     ) -> SourceResult<()> {
         let mut catalog = self.conn().await?;
-        check_server(&mut catalog).await?;
+        let profile = check_server(&mut catalog).await?;
+        if let Some(g) = &profile.galera
+            && !g.disallow_local_gtid
+        {
+            warn!(
+                source_id = %self.id,
+                cluster_domain = g.gtid_domain_id,
+                "Galera node without wsrep_mode=DISALLOW_LOCAL_GTID: node-local \
+                 transactions (DDL in RSU mode, DML with wsrep_on=OFF) get GTIDs \
+                 of a domain only this node has, and a later failover to another \
+                 node is then refused"
+            );
+        }
         let (lineage, topology) = self.lineage().await?;
-        let server = super::drift::identity(&mut catalog).await?;
-        let drift = super::drift::Drift::open(
-            super::drift::DriftCfg {
-                backend: Arc::clone(&self.backend),
-                registry: Arc::clone(&self.registry),
-                scope: self.registry_scope.clone(),
-                tenant: &self.tenant,
-                pipeline: &self.pipeline,
-                source_id: &self.id,
-                lineage: &lineage,
-                halt: self.on_schema_drift
-                    == deltaforge_config::OnSchemaDrift::Halt,
-            },
-            server,
-        )
-        .await?;
-        let lower_case_table_names: u8 = catalog
-            .query_first("SELECT @@lower_case_table_names")
-            .await
-            .map_err(sql_error)?
-            .unwrap_or(0);
 
         // The committed stream position, if the sinks hold one (a snapshot
         // position is the generation driver's).
@@ -292,6 +288,40 @@ impl MariadbSource {
             }
             _ => None,
         };
+
+        let server = super::drift::identity(&mut catalog, &profile).await?;
+        // A restart on another server: the same checks as a reconnect,
+        // against the recorded server (a restart with another DSN is the
+        // usual failover).
+        let guard = |recorded: &super::drift::ServerIdentity| {
+            let before = recorded.profile();
+            same_cluster(&before, &profile)?;
+            if let Some(p) = &stream_resume {
+                check_local_domain(&before, &profile, p)?;
+            }
+            Ok(())
+        };
+        let drift = super::drift::Drift::open(
+            super::drift::DriftCfg {
+                backend: Arc::clone(&self.backend),
+                registry: Arc::clone(&self.registry),
+                scope: self.registry_scope.clone(),
+                tenant: &self.tenant,
+                pipeline: &self.pipeline,
+                source_id: &self.id,
+                lineage: &lineage,
+                halt: self.on_schema_drift
+                    == deltaforge_config::OnSchemaDrift::Halt,
+            },
+            server,
+            guard,
+        )
+        .await?;
+        let lower_case_table_names: u8 = catalog
+            .query_first("SELECT @@lower_case_table_names")
+            .await
+            .map_err(sql_error)?
+            .unwrap_or(0);
 
         // The snapshot decision is the generation driver's: an incomplete
         // generation is replaced, never resumed as a stream; a completed one
@@ -339,6 +369,7 @@ impl MariadbSource {
                         inputs.as_ref().expect("a generation has its inputs"),
                         &lineage,
                         lower_case_table_names,
+                        profile.clone(),
                         &cancel,
                     )
                     .await?;
@@ -358,6 +389,7 @@ impl MariadbSource {
                         inputs.as_ref().expect("a generation has its inputs"),
                         &lineage,
                         lower_case_table_names,
+                        profile.clone(),
                         &tx,
                         &cancel,
                         &drift,
@@ -376,6 +408,7 @@ impl MariadbSource {
                         inputs.as_ref().expect("a generation has its inputs"),
                         &lineage,
                         lower_case_table_names,
+                        profile.clone(),
                         &tx,
                         &cancel,
                         &drift,
@@ -396,7 +429,7 @@ impl MariadbSource {
             .map_err(|e| SourceError::Checkpoint {
                 details: format!("initialize the sink checkpoints: {e}").into(),
             })?;
-        check_position(&mut catalog, &position).await?;
+        check_position(&mut catalog, &position, &profile).await?;
 
         let dump = self.dsn.clone();
         let reader = match (&generation_run, &online_prep) {
@@ -406,6 +439,7 @@ impl MariadbSource {
                 ReaderTarget {
                     url: dump.clone(),
                     server_id: self.server_id + 1,
+                    profile: profile.clone(),
                 },
                 position.clone(),
                 lower_case_table_names,
@@ -499,6 +533,7 @@ impl MariadbSource {
             lineage,
             allow: AllowList::new(&self.tables),
             lower_case_table_names,
+            profile,
             position,
             file: String::new(),
             group: None,
@@ -576,7 +611,11 @@ impl MariadbSource {
                 // transactions, with nothing held, so the new stream
                 // resumes exactly after what was sent.
                 if let Some(rt) = rotation.as_mut() {
-                    rt.drive_preflight(&run.position, run.lower_case_table_names);
+                    rt.drive_preflight(
+                        &run.position,
+                        run.lower_case_table_names,
+                        run.profile.clone(),
+                    );
                     if run.group.is_none() && handed.is_none() && rt.has_ready() {
                         run.flush().await?;
                         let applied = rt
@@ -585,6 +624,7 @@ impl MariadbSource {
                                 stream,
                                 &run.position,
                                 run.lower_case_table_names,
+                                run.profile.clone(),
                             )
                             .await?;
                         stream = applied.stream;
@@ -709,6 +749,7 @@ impl MariadbSource {
                             self.connect_opts()?,
                             &run.position,
                             run.lower_case_table_names,
+                            &run.profile,
                         )
                         .await
                         {
@@ -1097,7 +1138,11 @@ impl Run<'_> {
     /// (after a reconnect or a rotation): another server is a failover,
     /// and every schema the stream holds is proven again on it.
     async fn observe_server(&mut self) -> SourceResult<()> {
-        let server = super::drift::identity(&mut self.catalog).await?;
+        // The server the stream is on from now: the next reconnect is
+        // checked against it.
+        self.profile = read_profile(&mut self.catalog).await?;
+        let server =
+            super::drift::identity(&mut self.catalog, &self.profile).await?;
         if self.drift.observe(server, &self.position).await? {
             self.schemas.clear();
         }

@@ -207,6 +207,27 @@ untrusted CA, name mismatch, client certificate, plaintext refused at
 authentication) and by every MySQL source suite running its replication
 sessions over TLS against the shared test server.
 
+## MariaDB ed25519 authentication (DeltaForge patch)
+
+The upstream connector knows `mysql_native_password` and
+`caching_sha2_password` only. Added, for MariaDB accounts
+`IDENTIFIED VIA ed25519`:
+
+- `command/auth_ed25519_command.rs`: `ed25519_response(password, nonce)`,
+  the 64-byte signature MariaDB's `client_ed25519` plugin sends (Ed25519 with
+  the password in place of the seed). It uses `curve25519-dalek` 4.1.3 and
+  `sha2`, because the pinned mysql_common 0.32 has no ed25519 code; DeltaForge
+  checks it byte for byte against mysql_common 0.35's implementation.
+- `command/auth_plugin.rs`: `AuthPlugin::ClientEd25519` (`client_ed25519`).
+- `network/auth_plugin_switch_packet.rs`: `plugin_data`, the switch data as
+  sent. The ed25519 nonce is 32 random bytes; the upstream text field reads
+  it to the first zero byte and replaces bytes that are not UTF-8.
+- `command/authenticator.rs`: on a switch to `client_ed25519`, the response
+  to the first 32 bytes of the plugin data; a greeting that names it gets a
+  native response, so that the server switches with its nonce; after the
+  response, only OK, an error or another switch is accepted. The error for
+  an unknown plugin names the plugin.
+
 ## Row images
 
 - **Partial row images** (`binlog_row_image` MINIMAL or NOBLOB):

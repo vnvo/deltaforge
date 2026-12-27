@@ -67,7 +67,7 @@ recorded field is refused before anything is claimed or written. See
 Not validated for this release. They may work, but they are outside the supported envelope until qualified; validate them in a disposable environment first:
 
 - Source versions other than PostgreSQL 17, MySQL 8.4 and MariaDB 10.11, 11.4 and 11.8 (MySQL 8.0.19 or later is accepted by the code; the `mysql` source refuses MariaDB), and managed database services.
-- MariaDB Galera clusters and the `ed25519` authentication plugin (not available), and MariaDB catalogs larger than the MariaDB test suites use (the MySQL qualification run does not apply to MariaDB).
+- MariaDB Galera clusters other than the one the Galera live suite runs (three nodes, MariaDB 11.4), and MariaDB catalogs larger than the MariaDB test suites use (the MySQL qualification run does not apply to MariaDB).
 - MySQL catalogs, active sets and fleets larger than the MySQL qualification run (one server, 40,000 tables, one pipeline); more than a few pipelines per instance.
 - The PostgreSQL state store (beta). Its qualification is deferred: the release's qualification runs use the SQLite state store and do not cover it.
 - Live credential rotation and dynamic Vault database credentials.

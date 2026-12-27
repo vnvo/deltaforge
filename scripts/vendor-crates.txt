@@ -25,6 +25,9 @@ patched vendor/mysql-binlog-connector-rust src/binlog_error.rs
 patched vendor/mysql-binlog-connector-rust src/binlog_parser.rs
 patched vendor/mysql-binlog-connector-rust src/binlog_stream.rs
 patched vendor/mysql-binlog-connector-rust src/column/column_value.rs
+patched vendor/mysql-binlog-connector-rust src/command/auth_ed25519_command.rs
+patched vendor/mysql-binlog-connector-rust src/command/auth_plugin.rs
+patched vendor/mysql-binlog-connector-rust src/command/authenticator.rs
 patched vendor/mysql-binlog-connector-rust src/command/command_util.rs
 patched vendor/mysql-binlog-connector-rust src/command/dump_binlog_gtid_command.rs
 patched vendor/mysql-binlog-connector-rust src/event/delete_rows_event.rs
@@ -41,5 +44,6 @@ patched vendor/mysql-binlog-connector-rust src/event/transaction_payload_event.r
 patched vendor/mysql-binlog-connector-rust src/event/update_rows_event.rs
 patched vendor/mysql-binlog-connector-rust src/event/write_rows_event.rs
 patched vendor/mysql-binlog-connector-rust src/lib.rs
+patched vendor/mysql-binlog-connector-rust src/network/auth_plugin_switch_packet.rs
 patched vendor/mysql-binlog-connector-rust src/mariadb_fixture_tests.rs
 patched vendor/mysql-binlog-connector-rust src/network/packet_channel.rs

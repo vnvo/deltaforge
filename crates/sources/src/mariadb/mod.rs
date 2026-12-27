@@ -61,4 +61,27 @@ mod tests {
             assert_eq!(super::topology_bytes(bad), None, "{bad}");
         }
     }
+
+    /// The binlog stream's ed25519 response (vendored client) is the one
+    /// the catalog connection's driver sends.
+    #[test]
+    fn vendored_ed25519_matches_mysql_common() {
+        use mysql_binlog_connector_rust::command::auth_ed25519_command::ed25519_response;
+        for pass in [
+            &b""[..],
+            b"p",
+            b"a much longer password, with UTF-8: \xc3\xa9",
+        ] {
+            for nonce in
+                [[0u8; 32], [0xff; 32], core::array::from_fn(|i| i as u8)]
+            {
+                assert_eq!(
+                    ed25519_response(pass, &nonce),
+                    mysql_common::scramble::create_response_for_ed25519(
+                        pass, &nonce
+                    ),
+                );
+            }
+        }
+    }
 }

@@ -43,6 +43,23 @@ impl Server {
     }
 
     async fn start_with(compressed: bool, full: bool) -> Self {
+        Self::start_opts(compressed, full, false).await
+    }
+
+    /// A server with TLS (the shared test CA's certificate for
+    /// `127.0.0.1`) and the ed25519 account `ed` (password `edpw`).
+    async fn start_tls_ed25519() -> Self {
+        let s = Self::start_opts(false, false, true).await;
+        s.run(&[
+            "INSTALL SONAME 'auth_ed25519'",
+            "CREATE USER 'ed'@'%' IDENTIFIED VIA ed25519 USING PASSWORD('edpw')",
+            "GRANT ALL PRIVILEGES ON *.* TO 'ed'@'%'",
+        ])
+        .await;
+        s
+    }
+
+    async fn start_opts(compressed: bool, full: bool, tls: bool) -> Self {
         let mut cmd = vec![
             "--log-bin=mysql-bin".to_string(),
             "--binlog-format=ROW".into(),
@@ -56,14 +73,30 @@ impl Server {
             cmd.push("--log-bin-compress=ON".into());
             cmd.push("--log-bin-compress-min-len=10".into());
         }
-        let c = GenericImage::new("mariadb", test_common::mariadb_tag())
-            // The init script first runs a temporary server without TCP
-            // (`port: 0`) that logs the same readiness line.
-            .with_wait_for(WaitFor::message_on_stderr(
-                "port: 3306  mariadb.org binary distribution",
-            ))
-            .with_exposed_port(3306.tcp())
-            .with_env_var("MARIADB_ROOT_PASSWORD", "pw")
+        let mut image =
+            GenericImage::new("mariadb", test_common::mariadb_tag())
+                // The init script first runs a temporary server without TCP
+                // (`port: 0`) that logs the same readiness line.
+                .with_wait_for(WaitFor::message_on_stderr(
+                    "port: 3306  mariadb.org binary distribution",
+                ))
+                .with_exposed_port(3306.tcp())
+                .with_env_var("MARIADB_ROOT_PASSWORD", "pw");
+        if tls {
+            let t = test_common::test_tls();
+            cmd.push("--ssl-cert=/tls/server.pem".into());
+            cmd.push("--ssl-key=/tls/server.key".into());
+            image = image
+                .with_copy_to(
+                    "/tls/server.pem",
+                    t.server_cert.clone().into_bytes(),
+                )
+                .with_copy_to(
+                    "/tls/server.key",
+                    t.server_key.clone().into_bytes(),
+                );
+        }
+        let c = image
             .with_cmd(cmd)
             .gate_owned()
             .start()
@@ -99,6 +132,8 @@ impl Server {
 struct Fixture {
     backend: ArcStorageBackend,
     ckpt: Arc<dyn CheckpointStore>,
+    /// The source's DSN, when not the server's root DSN.
+    dsn: Option<String>,
 }
 
 impl Fixture {
@@ -106,6 +141,14 @@ impl Fixture {
         Self {
             backend: Arc::new(MemoryStorageBackend::new()),
             ckpt: Arc::new(MemCheckpointStore::new().unwrap()),
+            dsn: None,
+        }
+    }
+
+    fn with_dsn(dsn: String) -> Self {
+        Self {
+            dsn: Some(dsn),
+            ..Self::new()
         }
     }
 
@@ -113,7 +156,7 @@ impl Fixture {
         MariadbSource {
             on_schema_drift: Default::default(),
             id: "maria".into(),
-            dsn: s.dsn().into(),
+            dsn: self.dsn.clone().unwrap_or_else(|| s.dsn()).into(),
             tables: vec!["db.t".into()],
             tenant: "acme".into(),
             pipeline: "test".into(),
@@ -658,4 +701,42 @@ async fn the_stream_resumes_after_its_connection_is_killed() {
     );
     assert!(!handle.join.is_finished());
     handle.cancel.cancel();
+}
+
+/// An account with MariaDB's ed25519 plugin reads the catalog (the
+/// catalog connection) and the binlog stream (the vendored client's auth
+/// switch with the raw nonce), in plaintext and over verified TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires docker"]
+async fn an_ed25519_account_reads_the_catalog_and_the_stream() {
+    let s = Server::start_tls_ed25519().await;
+    let opts = sources::mysql::connect_opts(&s.dsn()).unwrap();
+    let mut c = mysql_async::Conn::new(opts).await.unwrap();
+    let plugin: Option<String> = c
+        .query_first("SELECT plugin FROM mysql.user WHERE user = 'ed'")
+        .await
+        .unwrap();
+    assert_eq!(plugin.as_deref(), Some("ed25519"));
+    c.disconnect().await.unwrap();
+    let ca = &test_common::test_tls().ca_file;
+    for (n, query) in [
+        (1, "ssl-mode=DISABLED".to_string()),
+        (2, format!("ssl-mode=VERIFY_IDENTITY&ssl-ca={ca}")),
+    ] {
+        let f = Fixture::with_dsn(format!(
+            "mysql://ed:edpw@127.0.0.1:{}/?{query}",
+            s.port
+        ));
+        let (handle, mut rx) = f.start(&s).await;
+        s.run(&[&format!("INSERT INTO db.t VALUES ({n}, 'ed{n}')")])
+            .await;
+        let rows = rows_of(read(&mut rx, 1).await);
+        assert_eq!(
+            rows,
+            [serde_json::json!({"id": n, "s": format!("ed{n}")})],
+            "{query}"
+        );
+        handle.cancel.cancel();
+        let _ = handle.join.await;
+    }
 }

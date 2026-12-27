@@ -456,6 +456,7 @@ impl MariadbSource {
         inputs: &Inputs,
         lineage: &str,
         lower_case_table_names: u8,
+        profile: super::server::ServerProfile,
         tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
         drift: &super::drift::Drift,
@@ -543,6 +544,7 @@ impl MariadbSource {
             ReaderTarget {
                 url: self.dsn.clone(),
                 server_id: self.server_id + 1,
+                profile,
             },
             floor.clone().unwrap_or_else(|| now.clone()),
             lower_case_table_names,
@@ -847,6 +849,7 @@ impl MariadbSource {
         inputs: &Inputs,
         lineage: &str,
         lower_case_table_names: u8,
+        profile: super::server::ServerProfile,
         tx: &deltaforge_core::SourceTx,
         cancel: &CancellationToken,
         drift: &super::drift::Drift,
@@ -864,6 +867,7 @@ impl MariadbSource {
             ReaderTarget {
                 url: self.dsn.clone(),
                 server_id: self.server_id + 1,
+                profile,
             },
             start.clone(),
             lower_case_table_names,
@@ -949,6 +953,7 @@ impl MariadbSource {
         inputs: &Inputs,
         lineage: &str,
         lower_case_table_names: u8,
+        profile: super::server::ServerProfile,
         cancel: &CancellationToken,
     ) -> SourceResult<OnlinePrep> {
         let resume =
@@ -1016,6 +1021,7 @@ impl MariadbSource {
             ReaderTarget {
                 url: self.dsn.clone(),
                 server_id: self.server_id + 1,
+                profile,
             },
             start.clone(),
             lower_case_table_names,

@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::{
+    auth_ed25519_command::ed25519_response,
     auth_native_password_command::AuthNativePasswordCommand, auth_plugin::AuthPlugin,
     auth_sha2_password_command::AuthSha2PasswordCommand,
     auth_sha2_rsa_password_command::AuthSha2RsaPasswordCommand, command_util::CommandUtil,
@@ -148,14 +149,19 @@ impl Authenticator {
         sequence: u8,
     ) -> Result<(), BinlogError> {
         let command_buf = match AuthPlugin::from_name(auth_plugin_name) {
-            AuthPlugin::MySqlNativePassword => AuthNativePasswordCommand {
-                schema: self.schema.clone(),
-                username: self.username.clone(),
-                password: self.password.clone(),
-                scramble: self.scramble.clone(),
-                collation: self.collation,
+            // DeltaForge patch: the ed25519 nonce comes only in an auth
+            // switch, so a greeting that names `client_ed25519` gets a
+            // native response and the server switches with its nonce.
+            AuthPlugin::MySqlNativePassword | AuthPlugin::ClientEd25519 => {
+                AuthNativePasswordCommand {
+                    schema: self.schema.clone(),
+                    username: self.username.clone(),
+                    password: self.password.clone(),
+                    scramble: self.scramble.clone(),
+                    collation: self.collation,
+                }
+                .to_bytes()?
             }
-            .to_bytes()?,
 
             AuthPlugin::CachingSha2Password => AuthSha2PasswordCommand {
                 schema: self.schema.clone(),
@@ -167,7 +173,9 @@ impl Authenticator {
             .to_bytes()?,
 
             AuthPlugin::Unsupported => {
-                return Err(BinlogError::ConnectError("unsupported auth plugin".into()));
+                return Err(BinlogError::ConnectError(format!(
+                    "unsupported auth plugin: {auth_plugin_name}"
+                )));
             }
         };
 
@@ -215,6 +223,15 @@ impl Authenticator {
                         .await;
                 }
 
+                // DeltaForge patch: after the ed25519 response only OK, an
+                // error or a switch is valid.
+                AuthPlugin::ClientEd25519 => {
+                    return Err(BinlogError::ConnectError(format!(
+                        "unexpected auth result for client_ed25519: {}",
+                        auth_res[0]
+                    )));
+                }
+
                 // won't happen
                 _ => {}
             },
@@ -252,6 +269,13 @@ impl Authenticator {
                 collation: self.collation,
             }
             .encrypted_password()?,
+
+            // DeltaForge patch: the signature of the raw 32-byte nonce.
+            AuthPlugin::ClientEd25519 => {
+                let nonce = &switch_packet.plugin_data;
+                let nonce = &nonce[..nonce.len().min(32)];
+                ed25519_response(self.password.as_bytes(), nonce).to_vec()
+            }
 
             _ => {
                 return Err(BinlogError::ConnectError(format!(

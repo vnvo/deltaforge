@@ -345,8 +345,8 @@ pub static PG_CONTAINER: OnceCell<(ContainerAsync<GenericImage>, u16)> =
 pub struct TestTls {
     pub ca_file: String,
     ca_pem: String,
-    server_cert: String,
-    server_key: String,
+    pub server_cert: String,
+    pub server_key: String,
 }
 
 static TEST_TLS: std::sync::OnceLock<TestTls> = std::sync::OnceLock::new();

@@ -1459,6 +1459,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3522,6 +3523,7 @@ dependencies = [
  "async-std",
  "base64 0.22.1",
  "byteorder",
+ "curve25519-dalek",
  "dotenv",
  "flate2",
  "futures-rustls",
@@ -3661,6 +3663,7 @@ dependencies = [
  "byteorder",
  "bytes",
  "crc32fast",
+ "curve25519-dalek",
  "flate2",
  "getrandom 0.3.4",
  "mysql-common-derive 0.32.1",

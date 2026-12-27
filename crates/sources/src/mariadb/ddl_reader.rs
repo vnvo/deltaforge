@@ -114,6 +114,8 @@ impl Framer {
     }
 }
 
+pub use super::server::{GaleraProfile, ServerProfile};
+
 /// Where the reader connects (the binlog dump of a MariaDB server).
 #[derive(Debug, Clone)]
 pub struct ReaderTarget {
@@ -122,6 +124,9 @@ pub struct ReaderTarget {
     pub url: crate::credentials::SharedDsn,
     /// The replica server id of the dump (unique on the server).
     pub server_id: u64,
+    /// The server profile of the stream's start: every dump's server must
+    /// match it ([`super::server::same_cluster`]).
+    pub profile: ServerProfile,
 }
 
 /// Dump connections that fail in a row before the reader stops.
@@ -295,7 +300,7 @@ async fn read_loop(
         let dsn = target.url.current();
         let opts = crate::mysql::connect_opts(dsn.expose())?;
         let checked = tokio::select! {
-            r = super::server::connect_checked(opts, &start, lower_case) => r,
+            r = super::server::connect_checked(opts, &start, lower_case, &target.profile) => r,
             _ = cancel.cancelled() => return Ok(()),
         };
         match checked {

@@ -69,6 +69,20 @@ The first two grants are enough for the online snapshot and the stream;
 grants). Without `RELOAD`, a `point_in_time` snapshot stops at once with
 an authentication error that names the privilege.
 
+### Authentication
+
+The source authenticates with a password: `mysql_native_password` or
+`ed25519` accounts. Both the SQL connection and the binlog dumps support
+`ed25519`, with and without TLS. The server needs the plugin installed:
+
+```sql
+INSTALL SONAME 'auth_ed25519';
+CREATE USER 'deltaforge'@'%' IDENTIFIED VIA ed25519 USING PASSWORD('your_password');
+```
+
+A connection to an account with another plugin (for example PARSEC,
+`unix_socket` or GSSAPI) fails with an error that names the plugin.
+
 ### Connections
 
 While it streams, each MariaDB source holds three connections to the
@@ -215,6 +229,67 @@ A changed `@@hostname` (for example, a container that is created again
 with a new default hostname) also counts as a failover. The only effect is
 one more schema comparison per table.
 
+## Galera clusters
+
+A Galera node is a supported source. The source reads the binlog of one
+node. After a failover to another node of the same cluster (a restart with
+the node's DSN, or a failover behind the same address), it continues at the
+committed position, as on a replica: nothing is missed or sent again, and
+each row keeps its event id.
+
+```ini
+# Required on every node (with the settings of "Server configuration")
+wsrep_gtid_mode       = ON
+wsrep_gtid_domain_id  = 100   # the same value on every node
+gtid_domain_id        = 11    # a different value on each node, not the
+                              # wsrep_gtid_domain_id (not needed with
+                              # DISALLOW_LOCAL_GTID)
+
+# Recommended
+wsrep_mode            = DISALLOW_LOCAL_GTID
+```
+
+- **`wsrep_gtid_mode = ON` is required.** Without it, each node writes its
+  own GTIDs for the same write set, so a position of one node is not valid
+  on another. The source refuses a Galera node (`wsrep_on = ON`) without it,
+  at startup and before every reconnect.
+- **A different `gtid_domain_id` on each node is required** (unless
+  `wsrep_mode = DISALLOW_LOCAL_GTID`). Both settings default to 0. When a
+  node's `gtid_domain_id` equals `wsrep_gtid_domain_id`, a node-local
+  transaction takes a GTID of the cluster domain that only this node has,
+  and the positions of the nodes no longer match: the source refuses such a
+  node. When two nodes share a `gtid_domain_id`, the same node-local GTID
+  can be another transaction on each: a failover between them with
+  node-local GTIDs in the position is refused.
+- **One cluster.** The source records the server it reads from with the
+  cluster's history (`wsrep_cluster_state_uuid`, which a new bootstrap
+  changes) and domain (`wsrep_gtid_domain_id`). A restart or a reconnect on
+  a node of another cluster, or between a Galera node and a server that is
+  not one, stops the source before any event: it is another topology. A
+  refused server is not recorded.
+- **`server_id`.** The nodes give a write set the same GTID also when their
+  `server_id` values are different (a live test checks this), so the source
+  sets no rule for it.
+- **Node-local transactions.** DDL in RSU mode and DML with
+  `wsrep_on = OFF` stay on one node. Their GTIDs use that node's
+  `gtid_domain_id`, a domain that the other nodes do not have. The source
+  captures them from its node, and its position then holds that domain. A
+  failover to a node that does not have the domain is then refused: the
+  source stops with an error that names the domain and
+  `DISALLOW_LOCAL_GTID`. Point the source back to the node that wrote them. With `wsrep_mode = DISALLOW_LOCAL_GTID` the
+  server refuses node-local transactions, so this cannot occur. Without it,
+  the source logs a warning at startup.
+- **Snapshot.** The `online` snapshot takes no lock and is the
+  recommendation for a loaded cluster. `point_in_time` also works: its
+  commit block stops commits on the source's node for a moment. Write sets
+  from the other nodes then wait on that node, and if the block lasts long
+  enough, Galera flow control stops writes on the whole cluster for that
+  moment. In the live test (three nodes, a writer on another node), the
+  writer's longest commit during the snapshot was 5 to 15 ms (two runs). `point_in_time`
+  needs every connection on one node: through an address that spreads
+  connections over nodes (a load-balancing proxy), the snapshot is
+  refused before it reads a row. Use a node's own address, or `online`.
+
 ## Snapshot
 
 Both strategies of the MySQL source are available:
@@ -317,4 +392,3 @@ hold. Positions of another topology are never ordered.
 
 - Dynamic Vault database credentials (also not available for the MySQL
   source).
-- Galera clusters and the `ed25519` authentication plugin.
