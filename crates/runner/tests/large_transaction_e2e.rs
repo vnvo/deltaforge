@@ -369,17 +369,7 @@ fn large_tx(db: &Db) -> String {
 
 /// One transaction inserting rows 1..=`n` of `shop.big`.
 fn insert_tx(db: &Db, n: i64) -> String {
-    match db {
-        Db::Mysql(_) => db.tx(&[&format!(
-            "SET SESSION cte_max_recursion_depth = {n}; \
-             INSERT INTO shop.big WITH RECURSIVE s(n) AS \
-             (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < {n}) \
-             SELECT n, n FROM s"
-        )]),
-        Db::Postgres(_) => db.tx(&[&format!(
-            "INSERT INTO shop.big SELECT n, n FROM generate_series(1, {n}) n"
-        )]),
-    }
+    insert_range_tx(db, 1, n)
 }
 
 /// The `id` and `transaction.split` of each record.
@@ -503,39 +493,64 @@ async fn a_large_transaction_is_delivered_in_pieces(db: Db, name: &str) {
     mgr.stop(name).await.unwrap();
 }
 
-/// A transaction below `max_tx_events` with narrow rows stays whole under a
-/// small `max_tx_bytes`: each row counts its own bytes, not the length of
-/// the whole binlog rows event that holds it.
-async fn a_narrow_transaction_counts_its_own_bytes(db: Db, name: &str) {
-    const NARROW: i64 = 1_500;
+/// The byte cap counts the decoded memory of the held events, not their
+/// source bytes: under a 1 MiB cap a transaction of 100 narrow rows stays
+/// whole, one of 5,000 narrow rows (about 100 KB of source bytes) is split.
+async fn a_narrow_transaction_counts_its_memory(db: Db, name: &str) {
+    const SMALL: i64 = 100;
+    const LARGE: i64 = 5_000;
     kafka().await;
     db.setup().await;
     let backend: storage::ArcStorageBackend =
         Arc::new(storage::MemoryStorageBackend::new());
     let mgr = PipelineManager::with_backend(backend).await.unwrap();
     let mut s = spec(name, &db.source_yaml(&format!("src-{name}")).await, "");
-    s.spec.batch.as_mut().unwrap().max_tx_bytes = Some(1 << 20);
+    let batch = s.spec.batch.as_mut().unwrap();
+    batch.max_tx_bytes = Some(1 << 20);
+    batch.max_tx_events = Some(100_000);
     mgr.start_pipeline(s).await.expect("create pipeline");
     until_status(&mgr, name, "running").await;
 
-    db.sql(&[&insert_tx(&db, NARROW)]).await;
-    let got = rows(&records(&format!("{name}_rows"), NARROW as usize).await);
-    let expected: Vec<(i64, bool)> = (1..=NARROW).map(|n| (n, false)).collect();
-    assert_eq!(got, expected, "one whole transaction, not split");
+    db.sql(&[&insert_tx(&db, SMALL)]).await;
+    let got = rows(&records(&format!("{name}_rows"), SMALL as usize).await);
+    let whole: Vec<(i64, bool)> = (1..=SMALL).map(|n| (n, false)).collect();
+    assert_eq!(got, whole, "a small transaction stays whole");
+
+    db.sql(&[&insert_range_tx(&db, SMALL + 1, SMALL + LARGE)])
+        .await;
+    let want = (SMALL + LARGE) as usize;
+    let got = rows(&records(&format!("{name}_rows"), want).await);
+    let mut expected = whole;
+    expected.extend((SMALL + 1..=SMALL + LARGE).map(|n| (n, true)));
+    assert_eq!(got, expected, "a large narrow transaction is split");
     mgr.stop(name).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires docker"]
-async fn mysql_a_narrow_transaction_is_not_split_by_bytes() {
-    a_narrow_transaction_counts_its_own_bytes(Db::mysql().await, "ltnmy").await;
+/// One transaction inserting rows `from..=to` of `shop.big`.
+fn insert_range_tx(db: &Db, from: i64, to: i64) -> String {
+    match db {
+        Db::Mysql(_) => db.tx(&[&format!(
+            "SET SESSION cte_max_recursion_depth = {to}; \
+             INSERT INTO shop.big WITH RECURSIVE s(n) AS \
+             (SELECT {from} UNION ALL SELECT n + 1 FROM s WHERE n < {to}) \
+             SELECT n, n FROM s"
+        )]),
+        Db::Postgres(_) => db.tx(&[&format!(
+            "INSERT INTO shop.big SELECT n, n FROM generate_series({from}, {to}) n"
+        )]),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
-async fn postgres_a_narrow_transaction_is_not_split_by_bytes() {
-    a_narrow_transaction_counts_its_own_bytes(Db::postgres().await, "ltnpg")
-        .await;
+async fn mysql_a_narrow_transaction_is_split_by_memory() {
+    a_narrow_transaction_counts_its_memory(Db::mysql().await, "ltnmy").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn postgres_a_narrow_transaction_is_split_by_memory() {
+    a_narrow_transaction_counts_its_memory(Db::postgres().await, "ltnpg").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

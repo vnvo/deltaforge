@@ -66,6 +66,7 @@ pub mod replay;
 
 pub mod table_metrics;
 
+mod memory_size;
 pub mod source_queue;
 pub use source_queue::{
     SOURCE_QUEUE_BYTES, SOURCE_QUEUE_ITEMS, SourcePermit, SourceRx, SourceTx,
@@ -499,7 +500,8 @@ pub struct Event {
     /// when a boundary is required and absent. Internal - never serialized.
     pub boundary: Option<SourceBoundary>,
 
-    /// Estimated event size in bytes for batching
+    /// Decoded memory of the event (`Event::memory_size`), counted by the
+    /// byte caps. 0 until the source queue stamps it.
     pub size_bytes: usize,
 
     /// Wall-clock time (ms since epoch) when this event was first parsed by

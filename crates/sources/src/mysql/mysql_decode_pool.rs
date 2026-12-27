@@ -130,6 +130,10 @@ impl RowsJob {
                 }
             }
         }
+        // Sized here, in the worker, not on the serial source task.
+        for ev in &mut shells {
+            ev.stamp_memory_size();
+        }
         Ok(shells)
     }
 
@@ -483,6 +487,15 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
+    }
+
+    /// Decoded rows carry their decoded memory size.
+    #[test]
+    fn decoded_rows_are_stamped() {
+        for ev in insert(&[Some(1), Some(2)]).fill().unwrap() {
+            assert_eq!(ev.size_bytes, ev.memory_size());
+            assert!(ev.size_bytes > std::mem::size_of::<Event>());
+        }
     }
 
     /// A worker fills the same events the source task does inline.

@@ -3,8 +3,9 @@
 //!
 //! A source reads faster than its sinks write during any backlog, so the
 //! queue fills to its bounds. An item bound alone does not bound memory for
-//! wide rows (8,192 rows of 1 MB each), so the queue also bounds the source
-//! bytes of the events it holds (`Event::size_bytes`). An event larger than
+//! wide rows (8,192 rows of 1 MB each), so the queue also bounds the decoded
+//! memory of the events it holds (`Event::size_bytes`, set here for an event
+//! a source did not size). An event larger than
 //! the byte bound passes alone: it waits until the queue holds no bytes, so a
 //! source never stalls on it.
 //!
@@ -23,7 +24,7 @@ use crate::SourceItem;
 /// Items the queue of a pipeline holds.
 pub const SOURCE_QUEUE_ITEMS: usize = 8_192;
 
-/// Source bytes of the events the queue of a pipeline holds: two batches at
+/// Decoded memory of the events the queue of a pipeline holds: two batches at
 /// the default `batch.max_bytes`.
 pub const SOURCE_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -47,7 +48,18 @@ impl Budget {
     }
 }
 
-/// A queue of at most `items` items and `bytes` source bytes.
+/// Give an event that has no size yet (`size_bytes == 0`) its decoded
+/// memory size, before the queue weighs it. A real event is never 0 (its
+/// struct counts), so a set size is kept.
+fn stamp(item: &mut SourceItem) {
+    if let SourceItem::Event(ev) = item
+        && ev.size_bytes == 0
+    {
+        ev.stamp_memory_size();
+    }
+}
+
+/// A queue of at most `items` items and `bytes` bytes of decoded memory.
 pub fn source_queue(items: usize, bytes: usize) -> (SourceTx, SourceRx) {
     let limit = bytes.clamp(1, Semaphore::MAX_PERMITS.min(u32::MAX as usize));
     let budget = Budget {
@@ -86,9 +98,9 @@ impl SourceTx {
     /// receiver is gone.
     pub async fn send(
         &self,
-        item: SourceItem,
+        mut item: SourceItem,
     ) -> Result<(), SendError<SourceItem>> {
-        match self.reserve_for(&item).await {
+        match self.reserve_for(&mut item).await {
             Ok(room) => {
                 room.send(item);
                 Ok(())
@@ -100,8 +112,9 @@ impl SourceTx {
     /// Send `item` if the queue has room for it now.
     pub fn try_send(
         &self,
-        item: SourceItem,
+        mut item: SourceItem,
     ) -> Result<(), TrySendError<SourceItem>> {
+        stamp(&mut item);
         let bytes = match &self.budget {
             Some(b) => match b.weight(&item) {
                 0 => None,
@@ -133,11 +146,15 @@ impl SourceTx {
 
     /// Wait for room for `item` without taking it: the caller keeps the item
     /// until the room is in hand, so a cancelled wait loses nothing. The
-    /// room is for this item only ([`SourcePermit::send`]).
+    /// room is for this item only ([`SourcePermit::send`]). An event with no
+    /// size yet gets its decoded memory size here, so its weight does not
+    /// change before the send.
     pub async fn reserve_for(
         &self,
-        item: &SourceItem,
+        item: &mut SourceItem,
     ) -> Result<SourcePermit<'_>, SendError<()>> {
+        stamp(item);
+        let item = &*item;
         let (bytes, weight) = match &self.budget {
             Some(b) => match b.weight(item) {
                 0 => (None, 0),
@@ -331,10 +348,10 @@ mod tests {
     async fn a_cancelled_wait_keeps_no_bytes() {
         let (tx, mut rx) = source_queue(100, 1_000);
         tx.try_send(event(900)).unwrap();
-        let item = event(500);
+        let mut item = event(500);
         let wait = tokio::time::timeout(
             Duration::from_millis(20),
-            tx.reserve_for(&item),
+            tx.reserve_for(&mut item),
         )
         .await;
         assert!(wait.is_err(), "no room yet");
@@ -362,5 +379,68 @@ mod tests {
         tx.try_send(event(usize::MAX / 2)).unwrap();
         tx.try_send(event(usize::MAX / 2)).unwrap();
         assert!(rx.recv().await.is_some());
+    }
+
+    fn size(item: &SourceItem) -> usize {
+        match item {
+            SourceItem::Event(ev) => ev.size_bytes,
+            _ => panic!("not an event"),
+        }
+    }
+
+    fn memory(item: &SourceItem) -> usize {
+        match item {
+            SourceItem::Event(ev) => ev.memory_size(),
+            _ => panic!("not an event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unstamped_event_is_stamped_on_send() {
+        let (tx, mut rx) = source_queue(8, 1 << 20);
+        tx.send(event(0)).await.unwrap();
+        let got = rx.recv().await.unwrap();
+        assert!(size(&got) > 0);
+        assert_eq!(size(&got), memory(&got));
+    }
+
+    #[tokio::test]
+    async fn a_stamped_event_keeps_its_size() {
+        let (tx, mut rx) = source_queue(8, 1 << 20);
+        tx.try_send(event(123)).unwrap();
+        assert_eq!(size(&rx.recv().await.unwrap()), 123);
+    }
+
+    #[tokio::test]
+    async fn a_plain_channel_also_stamps() {
+        let (raw, rx) = mpsc::channel(8);
+        let tx = SourceTx::from(raw);
+        let mut rx = SourceRx::from(rx);
+        tx.try_send(event(0)).unwrap();
+        let got = rx.recv().await.unwrap();
+        assert!(size(&got) > 0);
+        assert_eq!(size(&got), memory(&got));
+    }
+
+    #[tokio::test]
+    async fn reserve_then_send_keeps_the_weight() {
+        let (tx, mut rx) = source_queue(8, 1 << 20);
+        let mut item = event(0);
+        let want = memory(&item);
+        let room = tx.reserve_for(&mut item).await.unwrap();
+        room.send(item);
+        let budget = tx.budget.as_ref().unwrap();
+        assert_eq!(budget.permits.available_permits(), (1 << 20) - want);
+        let got = rx.recv().await.unwrap();
+        assert_eq!(size(&got), want);
+    }
+
+    #[tokio::test]
+    async fn an_event_above_the_bound_still_passes_when_stamped() {
+        let (tx, mut rx) = source_queue(8, 64);
+        let item = event(0);
+        assert!(memory(&item) > 64);
+        tx.send(item).await.unwrap();
+        assert!(size(&rx.recv().await.unwrap()) > 64);
     }
 }

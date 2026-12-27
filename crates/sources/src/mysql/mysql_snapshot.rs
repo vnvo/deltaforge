@@ -1376,7 +1376,6 @@ impl RowShape {
         after: deltaforge_core::CanonicalRow,
         event_id: EventId,
     ) -> Event {
-        let size = after.approx_size();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1404,7 +1403,7 @@ impl RowShape {
             Some(after),
             self.type_mapping,
             now,
-            size,
+            0, // sized by the source queue
         );
         ev.tenant_id = Some(self.tenant.clone());
         if let Some((fingerprint, sequence)) = &self.version {

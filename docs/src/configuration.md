@@ -686,12 +686,12 @@ batch:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `max_events` | int | `2000` | Flush after this many events |
-| `max_bytes` | int | `16777216` | Flush after size reaches limit (16 MiB) |
+| `max_bytes` | int | `16777216` | Flush after the decoded memory of the batch reaches this limit (16 MiB) |
 | `max_ms` | int | `50` | Flush after time (ms) |
 | `respect_source_tx` | bool | `true` | Never split source transactions (except by `oversized_tx: split`) |
 | `max_inflight` | int | `1` | Max concurrent batches |
 | `max_tx_events` | int | `10000` (`split`), `250000` (`fail`) | Events of one source transaction before `oversized_tx` applies |
-| `max_tx_bytes` | int | 16 MiB (`split`), 128 MiB (`fail`) | Source bytes of one source transaction before `oversized_tx` applies (not the decoded memory: see [Capacity envelope](capacity-envelope.md#memory-of-a-held-transaction)) |
+| `max_tx_bytes` | int | 16 MiB (`split`), 128 MiB (`fail`) | Decoded memory of one source transaction before `oversized_tx` applies (see [Capacity envelope](capacity-envelope.md#memory-of-a-held-transaction)) |
 | `oversized_tx` | `split` \| `fail` | `split`; `fail` with an optional exactly-once Kafka sink, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of the batch size (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
 
 </td>

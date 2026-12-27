@@ -262,7 +262,7 @@ async fn send_held(tx: &deltaforge_core::SourceTx, out: &mut Outbox) -> bool {
             Ok(()) => {}
             Err(TrySendError::Full(item)) => {
                 out.held.push_front(item);
-                let front = out.held.front().expect("the item put back");
+                let front = out.held.front_mut().expect("the item put back");
                 let Ok(room) = tx.reserve_for(front).await else {
                     out.held.clear();
                     return false;
@@ -797,13 +797,6 @@ async fn handle_rows(
 
     // Shared by every row of this event.
     let ts_ms = ts_sec_to_ms(header.timestamp);
-    // The rows share the event's length (the remainder goes to the first
-    // rows), so the batch and transaction byte caps count the event once.
-    let event_len = header.event_length as usize;
-    let rows = images.rows().max(1);
-    let row_len = |ordinal: usize| {
-        event_len / rows + usize::from(ordinal < event_len % rows)
-    };
     // Inside a transaction a row's checkpoint is the last proven boundary:
     // a resume from it re-reads the transaction, never starts inside it.
     let checkpoint = ctx.row_checkpoint();
@@ -855,7 +848,7 @@ async fn handle_rows(
             None,
             ctx.type_mapping,
             ts_ms,
-            row_len(row_ordinal),
+            0, // sized after decode (`RowsJob::fill`)
         )
         .with_tenant(ctx.tenant.clone())
         .with_checkpoint(checkpoint.clone());
@@ -2298,10 +2291,10 @@ pub(crate) mod tests {
         );
     }
 
-    /// The rows of one binlog rows event share its length: the batch and
-    /// transaction byte caps see the event once, not once per row.
+    /// Each row arrives sized by its decoded memory: the batch and
+    /// transaction byte caps count what the pipeline holds.
     #[tokio::test]
-    async fn the_rows_of_one_event_share_its_length() {
+    async fn rows_arrive_with_their_memory_size() {
         let (tx, mut rx) = mpsc::channel::<SourceItem>(8);
         let mut ctx = make_runctx(tx);
         let rows = (1..=3)
@@ -2323,12 +2316,11 @@ pub(crate) mod tests {
             .await
             .expect("write rows should succeed");
 
-        let mut sizes = Vec::new();
         for _ in 0..3 {
-            sizes.push(recv_event(&mut rx).await.expect("row").size_bytes);
+            let ev = recv_event(&mut rx).await.expect("row");
+            assert_eq!(ev.size_bytes, ev.memory_size());
+            assert!(ev.size_bytes > std::mem::size_of::<Event>());
         }
-        // 100 bytes over 3 rows: the remainder goes to the first rows.
-        assert_eq!(sizes, vec![34, 33, 33]);
     }
 
     #[tokio::test]

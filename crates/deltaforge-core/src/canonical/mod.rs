@@ -135,24 +135,36 @@ impl CanonicalValue {
         matches!(self, CanonicalValue::Null)
     }
 
-    /// An estimate of the value's size in bytes (for batching).
-    pub fn approx_size(&self) -> usize {
+    /// Heap bytes this value owns (its inline part is counted by the row
+    /// that holds it). Strings and lists count their capacity.
+    pub fn heap_size(&self) -> usize {
+        use std::mem::size_of;
         match self {
-            CanonicalValue::Null | CanonicalValue::Unchanged => 4,
-            CanonicalValue::Opaque(o) => o.text.len(),
-            CanonicalValue::Document(d) => d.canonical_bytes().len(),
-            CanonicalValue::Bytes(b) => b.len(),
+            CanonicalValue::Null | CanonicalValue::Unchanged => 0,
+            CanonicalValue::Opaque(o) => {
+                o.text.capacity() + o.source_type.name.capacity()
+            }
+            CanonicalValue::Document(d) => {
+                crate::memory_size::json_heap_size(&d.0)
+            }
+            CanonicalValue::Bytes(b) => b.capacity(),
             CanonicalValue::Db(db) => match db {
-                DbValue::Text(s) => s.len(),
-                DbValue::Binary(b) => b.len(),
-                DbValue::Json(j) => j.as_str().len(),
-                DbValue::Decimal(Decimal::Finite(s)) => s.len(),
-                DbValue::Set(s) => s.members().iter().map(String::len).sum(),
-                DbValue::Enum(e) => e.label.len(),
-                DbValue::Array(a) => {
-                    a.items().iter().map(Self::approx_size).sum()
+                DbValue::Text(s) => s.capacity(),
+                DbValue::Binary(b) => b.capacity(),
+                DbValue::Json(j) => j.0.capacity(),
+                DbValue::Decimal(Decimal::Finite(s)) => s.capacity(),
+                DbValue::Bits(b) => b.bytes.capacity(),
+                DbValue::Enum(e) => e.label.capacity(),
+                DbValue::Set(s) => {
+                    s.members.capacity() * size_of::<String>()
+                        + s.members.iter().map(String::capacity).sum::<usize>()
                 }
-                _ => 8,
+                DbValue::Array(a) => {
+                    a.element_type.name.capacity()
+                        + a.items.capacity() * size_of::<CanonicalValue>()
+                        + a.items.iter().map(Self::heap_size).sum::<usize>()
+                }
+                _ => 0,
             },
         }
     }
@@ -1011,16 +1023,24 @@ impl CanonicalRow {
         self.extensions.remove(name)
     }
 
-    /// An estimate of the row's size in bytes (for batching).
-    pub fn approx_size(&self) -> usize {
-        self.columns
-            .iter()
-            .map(|(n, v)| n.len() + v.approx_size())
-            .sum::<usize>()
+    /// Heap bytes this row owns: its column list (by capacity), the
+    /// names and the values, and its extensions.
+    pub fn heap_size(&self) -> usize {
+        use std::mem::size_of;
+        self.columns.capacity() * size_of::<(String, CanonicalValue)>()
+            + self
+                .columns
+                .iter()
+                .map(|(n, v)| n.capacity() + v.heap_size())
+                .sum::<usize>()
             + self
                 .extensions
                 .iter()
-                .map(|(n, d)| n.len() + d.canonical_bytes().len())
+                .map(|(n, d)| {
+                    size_of::<(String, Document)>()
+                        + n.capacity()
+                        + crate::memory_size::json_heap_size(&d.0)
+                })
                 .sum::<usize>()
     }
 
