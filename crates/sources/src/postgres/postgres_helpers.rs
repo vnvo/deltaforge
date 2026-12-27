@@ -38,7 +38,13 @@ use super::{
 
 pub const STATUS_INTERVAL_SECS: u64 = 1;
 pub const IDLE_WAKEUP_INTERVAL_SECS: u64 = 30;
-pub const BUFFER_EVENTS: usize = 8192;
+/// Messages the replication client holds between its read task and the
+/// source loop. The byte caps do not count them, and the client has no byte
+/// bound of its own, so this sets their memory: about 1,024 times the
+/// message size of a row (a message of about 2 KB holds a 4 KB block, so
+/// about 4 MiB for 2 KB rows). The source queue after the source loop is
+/// the main backpressure point.
+pub const BUFFER_EVENTS: usize = 1024;
 
 // ----------------------------- Public Helpers -----------------------------
 
