@@ -676,6 +676,7 @@ fn effective_batch(
         (None, Some(_)) => Some(OversizedTxPolicy::Fail),
         (None, None) => Some(OversizedTxPolicy::Split),
     };
+    batch.source_queue_bounds().map_err(anyhow::Error::msg)?;
     Ok(batch)
 }
 
@@ -1555,12 +1556,14 @@ impl PipelineManager {
         )
         .await?;
 
-        // Bounded by items and by source bytes: a backlog fills it, so the
-        // bounds are the memory it may hold (see `source_queue`).
-        let (event_tx, event_rx) = deltaforge_core::source_queue(
-            deltaforge_core::SOURCE_QUEUE_ITEMS,
-            deltaforge_core::SOURCE_QUEUE_BYTES,
-        );
+        // Bounded by items and by decoded bytes: a backlog fills it, so the
+        // bounds are the memory it may hold (see `source_queue`). The batch
+        // settings set them (`batch.source_queue_events` / `_bytes`).
+        let (queue_items, queue_bytes) = effective_batch(&spec)?
+            .source_queue_bounds()
+            .map_err(anyhow::Error::msg)?;
+        let (event_tx, event_rx) =
+            deltaforge_core::source_queue(queue_items, queue_bytes);
         // Signal the source (change-driven) after each per-sink commit so it refreshes
         // WAL feedback from the newly persisted durable minimum instead of polling.
         let checkpoint_generation = checkpoints::CheckpointGeneration::new();
@@ -3221,6 +3224,8 @@ impl PipelineController for PipelineManager {
             .map_err(PipelineAPIError::BadRequest)?;
         crate::pipeline_metrics::check(&new_spec)
             .map_err(PipelineAPIError::BadRequest)?;
+        effective_batch(&new_spec)
+            .map_err(|e| PipelineAPIError::BadRequest(format!("{e:#}")))?;
         #[cfg(test)]
         let _ = crate::pipeline_metrics::run_patch_hook(name);
 
@@ -4136,6 +4141,18 @@ spec:
         .unwrap_err()
         .to_string();
         assert!(e.contains("replay capture"), "{e}");
+
+        // The source queue bounds are checked with the other batch settings.
+        let e = effective_batch(&spec("", "  batch: {source_queue_bytes: 0}"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("batch.source_queue_bytes"), "{e}");
+        let ok = effective_batch(&spec(
+            "",
+            "  batch: {source_queue_events: 100, max_bytes: 1048576}",
+        ))
+        .unwrap();
+        assert_eq!(ok.source_queue_bounds(), Ok((100, 2 * 1048576)));
     }
 
     /// An exactly-once Kafka sink that a quorum commit policy can pass
@@ -5432,6 +5449,38 @@ spec:
         );
         let info = mgr.get_pipeline("pb").expect("still registered");
         assert_ne!(info.status, "stopped", "never stopped");
+    }
+
+    /// PATCH refuses a batch setting that cannot start before it saves the
+    /// spec or stops the pipeline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn patch_refuses_a_bad_queue_bound_before_stopping() {
+        let mgr = PipelineManager::for_testing();
+        mgr.start_pipeline(spec_dead("pq")).await.expect("starts");
+        let err = mgr
+            .patch(
+                "pq",
+                serde_json::json!({"spec": {"batch": {"source_queue_bytes": 0}}}),
+                Default::default(),
+            )
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            matches!(&err, PipelineAPIError::BadRequest(m)
+                if m.contains("batch.source_queue_bytes")),
+            "{err:?}"
+        );
+        let info = mgr.get_pipeline("pq").expect("still registered");
+        assert_ne!(info.status, "stopped", "never stopped");
+        assert!(
+            info.spec
+                .spec
+                .batch
+                .as_ref()
+                .is_none_or(|b| b.source_queue_bytes.is_none()),
+            "the spec is unchanged"
+        );
     }
 
     /// A source that exits on its own fails the pipeline with its blocking
