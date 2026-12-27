@@ -1115,8 +1115,9 @@ pub enum ReplayCaptureError {
 #[derive(Debug, thiserror::Error)]
 #[error(
     "replay envelope is {bytes} bytes ({events} events), over the {max}-byte cap; a \
-     source commit unit is never split - raise journal.replay.max_envelope_bytes or \
-     reduce the source transaction/snapshot-chunk size, then restart to replay the unit"
+     source commit unit is never split - set journal.replay.max_envelope_bytes above \
+     {bytes}, then resume the pipeline (for a snapshot chunk, a smaller chunk size also \
+     works)"
 )]
 pub struct OversizedReplayEnvelopeError {
     pub bytes: usize,
@@ -4310,6 +4311,10 @@ mod tests {
         assert!(
             err.downcast_ref::<OversizedReplayEnvelopeError>().is_some(),
             "expected OversizedReplayEnvelopeError: {err}"
+        );
+        assert_eq!(
+            crate::incidents::classify_coordinator_exit(&err, 0).cause_code,
+            deltaforge_core::incident::CauseCode::OversizedReplayEnvelope
         );
         assert!(store.get_raw("src::sink::kafka").await.unwrap().is_none());
         assert!(

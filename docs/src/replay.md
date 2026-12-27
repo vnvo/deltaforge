@@ -163,6 +163,24 @@ already received.
   (untyped JSON, written before typed values) is refused there, before any event is
   delivered or the cursor moves: start a new capture.
 
+## Envelope size limit
+
+Capture writes each source commit unit (a source transaction, or one snapshot chunk) as one
+envelope, and never splits a commit unit. `max_envelope_bytes` (default 8 MiB; 0 = no
+limit) is the largest envelope. A larger commit unit stops the pipeline before its checkpoint moves:
+
+- the incident is `unclassified_failure` with cause `oversized_replay_envelope`;
+- the log has one `error` line, `pipeline coordinator failed`, with the envelope size in
+  bytes, the event count and the cap;
+- the counter `deltaforge_replay_capture_oversized_total` increases.
+
+To continue, set `max_envelope_bytes` above the logged size, then resume the pipeline. For
+a snapshot chunk, a smaller chunk size also works. Smaller source transactions prevent
+later failures, but they do not change a transaction that is already in the source log:
+the pipeline reads that transaction again at resume. The pipeline does not restart by
+itself, and a process restart fails again on the same commit unit. Replay capture
+cannot run with `oversized_tx: split`, so a large transaction must fit in one envelope.
+
 ## Limitations (current release)
 
 - **Encoder schema policy.** Only the default `current` policy is honored (the sink API

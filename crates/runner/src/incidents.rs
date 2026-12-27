@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::coordinator::{
-    OversizedTxError, SinkDeliveryError, TxProtocolError,
+    OversizedReplayEnvelopeError, OversizedTxError, SinkDeliveryError,
+    TxProtocolError,
 };
 pub use storage::adapters::incidents::*;
 
@@ -175,6 +176,16 @@ pub fn classify_coordinator_exit(
                 epoch,
             );
         }
+        if cause
+            .downcast_ref::<OversizedReplayEnvelopeError>()
+            .is_some()
+        {
+            return unclassified(
+                Component::Coordinator,
+                CauseCode::OversizedReplayEnvelope,
+                epoch,
+            );
+        }
         if cause.downcast_ref::<TxProtocolError>().is_some() {
             return unclassified(
                 Component::Coordinator,
@@ -184,6 +195,22 @@ pub fn classify_coordinator_exit(
         }
     }
     unclassified(Component::Coordinator, CauseCode::CoordinatorOther, epoch)
+}
+
+/// Log a failed coordinator once, with its cause and its full error chain.
+/// The incident keeps only allow-listed evidence, so the log line is where
+/// the operator reads the error text.
+pub fn log_coordinator_failure(
+    pipeline: &str,
+    error: &anyhow::Error,
+    draft: &IncidentDraft,
+) {
+    error!(
+        pipeline = %pipeline,
+        cause = draft.cause_code.as_str(),
+        error = %format!("{error:#}"),
+        "pipeline coordinator failed"
+    );
 }
 
 /// The deterministic order in which one of several concurrent failures is
@@ -703,6 +730,83 @@ mod tests {
             classify_coordinator_exit(&anyhow::anyhow!("x"), 0).cause_code,
             CauseCode::CoordinatorOther
         );
+    }
+
+    #[test]
+    fn an_oversized_replay_envelope_has_its_own_cause() {
+        let err = anyhow::Error::from(
+            crate::coordinator::OversizedReplayEnvelopeError {
+                bytes: 9,
+                max: 8,
+                events: 1,
+            },
+        )
+        .context("capture");
+        let d = classify_coordinator_exit(&err, 0);
+        assert_eq!(d.cause_code, CauseCode::OversizedReplayEnvelope);
+        assert_eq!(d.component, Component::Coordinator);
+        assert_eq!(d.retryability, Retryability::OperatorAction);
+        assert_eq!(d.cause_code.as_str(), "oversized_replay_envelope");
+    }
+
+    #[test]
+    fn the_envelope_error_names_the_fix_that_clears_the_unit() {
+        let msg = crate::coordinator::OversizedReplayEnvelopeError {
+            bytes: 9_000_000,
+            max: 8_388_608,
+            events: 40_000,
+        }
+        .to_string();
+        // The unit is already in the source log: smaller later
+        // transactions do not clear it, a larger cap does.
+        assert!(msg.contains("above 9000000"), "{msg}");
+        assert!(msg.contains("resume"), "{msg}");
+        assert!(!msg.contains("reduce the source transaction"), "{msg}");
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_coordinator_failure_logs_its_error_chain() {
+        let buf = LogBuf::default();
+        let writer = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let err = anyhow::Error::from(
+            crate::coordinator::OversizedReplayEnvelopeError {
+                bytes: 9,
+                max: 8,
+                events: 1,
+            },
+        )
+        .context("outer context");
+        let draft = classify_coordinator_exit(&err, 0);
+        tracing::subscriber::with_default(sub, || {
+            log_coordinator_failure("pipe-x", &err, &draft);
+        });
+        let out = String::from_utf8(buf.0.lock().clone()).unwrap();
+        for want in [
+            "ERROR",
+            "pipe-x",
+            "oversized_replay_envelope",
+            "outer context",
+            "set journal.replay.max_envelope_bytes above",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in {out}");
+        }
     }
 
     // ---- supervision -------------------------------------------------------

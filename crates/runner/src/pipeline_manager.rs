@@ -2036,12 +2036,16 @@ impl PipelineManager {
                 cancel_check.is_cancelled(),
             ) {
                 match &result {
-                    Err(e) => crate::incidents::TaskExit::Failed(
-                        crate::incidents::classify_coordinator_exit(
+                    Err(e) => {
+                        let draft = crate::incidents::classify_coordinator_exit(
                             e,
                             health_for_task.epoch(),
-                        ),
-                    ),
+                        );
+                        crate::incidents::log_coordinator_failure(
+                            &pname, e, &draft,
+                        );
+                        crate::incidents::TaskExit::Failed(draft)
+                    }
                     // A clean stop nobody asked for: the source closed the
                     // event channel; its own exit attributes the failure.
                     Ok(()) => crate::incidents::TaskExit::ChannelClosed,

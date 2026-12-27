@@ -409,6 +409,8 @@ pub enum CauseCode {
     SinkFatal,
     SinkOther,
     OversizedTransaction,
+    /// A replay-capture envelope over `journal.replay.max_envelope_bytes`.
+    OversizedReplayEnvelope,
     TransactionProtocol,
     CoordinatorOther,
     /// The coordinator stopped on its own without an error.
@@ -443,6 +445,7 @@ impl CauseCode {
             Self::SinkFatal => "sink_fatal",
             Self::SinkOther => "sink_other",
             Self::OversizedTransaction => "oversized_transaction",
+            Self::OversizedReplayEnvelope => "oversized_replay_envelope",
             Self::TransactionProtocol => "transaction_protocol",
             Self::CoordinatorOther => "coordinator_other",
             Self::CoordinatorEnded => "coordinator_ended",
