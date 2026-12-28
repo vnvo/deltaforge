@@ -26,6 +26,9 @@ pub use filter::FilterProcessor;
 mod transaction;
 pub use transaction::TransactionProcessor;
 
+mod wasm;
+pub use wasm::WasmProcessor;
+
 pub fn build_processors(
     ps: &PipelineSpec,
     pipeline: &str,
@@ -57,6 +60,18 @@ pub fn build_processors(
                     pipeline.to_string(),
                 )?) as ArcDynProcessor
             }
+            ProcessorCfg::Wasm {
+                id,
+                module,
+                sha256,
+                limits,
+            } => Arc::new(WasmProcessor::new(
+                id.clone(),
+                pipeline.to_string(),
+                module,
+                sha256,
+                limits.clone().unwrap_or_default(),
+            )?) as ArcDynProcessor,
         };
         out.push(SyntheticMarkingProcessor::wrap(proc));
     }

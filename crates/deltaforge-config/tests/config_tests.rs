@@ -1,7 +1,7 @@
 use deltaforge_config::{
     CollisionPolicy, CommitPolicy, ConfigError, EmptyListPolicy,
     EmptyObjectPolicy, EncodingCfg, EnvelopeCfg, ListPolicy, ProcessorCfg,
-    SinkCfg, SourceCfg, load_from_path,
+    SinkCfg, SourceCfg, WasmLimits, load_from_path, validate_wasm_sha256,
 };
 use pretty_assertions::assert_eq;
 use serial_test::serial;
@@ -1590,4 +1590,163 @@ fn value_at(v: &serde_json::Value, path: &str) -> String {
         rest = tail;
     }
     cur.to_string()
+}
+
+// ============================================================================
+// WASM processor
+// ============================================================================
+
+const WASM_HASH: &str =
+    "9f2c4b1e0a7d3f6c8e5b2a9d4c7f1e3b6a8d0c2e4f6a8b0d2c4e6f8a0b2c4e41";
+
+fn wasm_pipeline(processor: &str) -> String {
+    format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{ name: wasm_test, tenant: t }}
+spec:
+  source:
+    type: postgres
+    config:
+      id: pg
+      dsn: postgres://u:p@localhost/db
+      publication: pub
+      slot: slot
+      tables: [t1]
+  processors:
+{processor}
+  sinks: []
+"#
+    )
+}
+
+fn load_wasm(processor: &str) -> Result<ProcessorCfg, String> {
+    let path = write_temp(&wasm_pipeline(processor));
+    load_from_path(path.to_str().unwrap())
+        .map(|spec| spec.spec.processors.into_iter().next().unwrap())
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[test]
+fn wasm_processor_parses() {
+    let p = load_wasm(&format!(
+        r#"    - type: wasm
+      id: mask-pii
+      module: /etc/deltaforge/processors/mask_pii.wasm
+      sha256: {WASM_HASH}
+      limits:
+        fuel: 2000
+        mem_mb: 32
+        timeout_ms: 700"#
+    ))
+    .expect("parse ok");
+    let ProcessorCfg::Wasm {
+        id,
+        module,
+        sha256,
+        limits,
+    } = p
+    else {
+        panic!("not a wasm processor: {p:?}");
+    };
+    assert_eq!(id, "mask-pii");
+    assert_eq!(
+        module,
+        std::path::PathBuf::from("/etc/deltaforge/processors/mask_pii.wasm")
+    );
+    assert_eq!(sha256, WASM_HASH);
+    let limits = limits.expect("limits");
+    assert_eq!(
+        (limits.fuel(), limits.mem_mb(), limits.timeout_ms()),
+        (2000, 32, 700)
+    );
+    assert_eq!(limits.validate(), Ok(()));
+
+    // Without `limits`, the defaults of the design apply.
+    let p = load_wasm(&format!(
+        r#"    - type: wasm
+      id: m
+      module: m.wasm
+      sha256: {WASM_HASH}"#
+    ))
+    .expect("parse ok");
+    let ProcessorCfg::Wasm { limits: None, .. } = p else {
+        panic!("limits present: {p:?}");
+    };
+    let d = WasmLimits::default();
+    assert_eq!(
+        (d.fuel(), d.mem_mb(), d.timeout_ms()),
+        (1_000_000_000, 64, 5000)
+    );
+}
+
+#[test]
+fn wasm_limits_refuse_zero() {
+    for field in ["fuel", "mem_mb", "timeout_ms"] {
+        let err = load_wasm(&format!(
+            r#"    - type: wasm
+      id: m
+      module: m.wasm
+      sha256: {WASM_HASH}
+      limits:
+        {field}: 0"#
+        ))
+        .expect_err(field);
+        assert!(err.contains(field), "{field}: {err}");
+        let mut limits = WasmLimits::default();
+        match field {
+            "fuel" => limits.fuel = Some(0),
+            "mem_mb" => limits.mem_mb = Some(0),
+            _ => limits.timeout_ms = Some(0),
+        }
+        assert!(limits.validate().unwrap_err().contains(field), "{field}");
+    }
+}
+
+#[test]
+fn wasm_sha256_must_be_64_hex() {
+    for bad in ["abc", &"g".repeat(64), &"a".repeat(63)] {
+        let err = load_wasm(&format!(
+            r#"    - type: wasm
+      id: m
+      module: m.wasm
+      sha256: "{bad}""#
+        ))
+        .expect_err(bad);
+        assert!(err.contains("sha256"), "{bad}: {err}");
+        assert!(validate_wasm_sha256(bad).is_err(), "{bad}");
+    }
+    assert_eq!(validate_wasm_sha256(WASM_HASH), Ok(()));
+    let err = load_wasm(
+        r#"    - type: wasm
+      id: m
+      module: m.wasm"#,
+    )
+    .expect_err("missing sha256");
+    assert!(err.contains("sha256"), "{err}");
+}
+
+#[test]
+fn partial_wasm_limits_survive_a_save_and_reload() {
+    let p = load_wasm(&format!(
+        r#"    - type: wasm
+      id: m
+      module: m.wasm
+      sha256: {WASM_HASH}
+      limits:
+        mem_mb: 32"#
+    ))
+    .expect("parse ok");
+    // The pipeline store saves the spec as JSON and reads it back.
+    let saved = serde_json::to_string(&p).unwrap();
+    let back: ProcessorCfg =
+        serde_json::from_str(&saved).unwrap_or_else(|e| panic!("{saved}: {e}"));
+    let ProcessorCfg::Wasm {
+        limits: Some(l), ..
+    } = back
+    else {
+        panic!("{back:?}");
+    };
+    assert_eq!((l.fuel, l.mem_mb, l.timeout_ms), (None, Some(32), None));
 }

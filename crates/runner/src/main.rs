@@ -1382,6 +1382,7 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
             ProcessorCfg::Flatten { .. } => "flatten",
             ProcessorCfg::Filter { .. } => "filter",
             ProcessorCfg::Transaction { .. } => "transaction",
+            ProcessorCfg::Wasm { id, .. } => id.as_str(),
         })
         .collect();
 

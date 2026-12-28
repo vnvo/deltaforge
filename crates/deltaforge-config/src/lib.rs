@@ -45,6 +45,9 @@ pub use outbox_capture::{
 mod transaction_cfg;
 pub use transaction_cfg::*;
 
+mod wasm_cfg;
+pub use wasm_cfg::*;
+
 mod filter_cfg;
 pub use filter_cfg::{
     FieldOp, FieldPredicate, FilterProcessorCfg, MatchMode, OpFilter,
@@ -1186,6 +1189,17 @@ pub enum ProcessorCfg {
     Transaction {
         #[serde(flatten)]
         config: Box<TransactionProcessorCfg>,
+    },
+    /// A WASM component run on each batch (`docs/src/processors.md`).
+    #[serde(rename = "wasm")]
+    Wasm {
+        id: String,
+        /// The component file.
+        module: std::path::PathBuf,
+        /// The SHA-256 of the component file, in hex.
+        #[serde(deserialize_with = "wasm_cfg::sha256_hex")]
+        sha256: String,
+        limits: Option<WasmLimits>,
     },
 }
 

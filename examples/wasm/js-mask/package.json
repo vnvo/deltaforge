@@ -1,0 +1,12 @@
+{
+  "name": "js-mask",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "jco componentize mask.js --wit ../../../crates/processors/wit/processor.wit --world-name processor --disable all --out mask.wasm"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "0.25.0",
+    "@bytecodealliance/jco": "1.43.0"
+  }
+}

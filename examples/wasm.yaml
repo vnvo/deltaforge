@@ -1,0 +1,40 @@
+# WASM processor
+#
+# Runs a WASM component on each batch. Build a component from
+# examples/wasm/rust-mask or examples/wasm/js-mask, copy it to the same path
+# on every node that can run this pipeline, and put its sha256 here.
+
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata:
+  name: wasm-mask-example
+  tenant: acme
+
+spec:
+  source:
+    type: postgres
+    config:
+      id: users-pg
+      dsn: ${POSTGRES_DSN}
+      publication: users_pub
+      slot: deltaforge_users
+      tables:
+        - public.users
+
+  processors:
+    - type: wasm
+      id: mask-email
+      module: /etc/deltaforge/processors/rust_mask.wasm
+      # sha256sum /etc/deltaforge/processors/rust_mask.wasm
+      sha256: ${MASK_WASM_SHA256}
+      limits:
+        fuel: 1000000000
+        mem_mb: 64
+        timeout_ms: 5000
+
+  sinks:
+    - type: kafka
+      config:
+        id: users-kafka
+        brokers: ${KAFKA_BROKERS}
+        topic: users

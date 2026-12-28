@@ -1,0 +1,44 @@
+# Test guests for the `wasm` processor. Not a workspace member: built for
+# wasm32-wasip2 by scripts/build-wasm-fixtures.sh, one feature per guest.
+[package]
+name = "deltaforge-test-guests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+wit-bindgen = "=0.64.0"
+serde_json = "=1.0.149"
+getrandom = { version = "=0.4.4", optional = true }
+
+[features]
+passthrough = []
+mask = []
+filter = []
+derive = []
+dup = []
+err = []
+trap = []
+spin = []
+alloc = []
+state = []
+clock = ["dep:getrandom"]
+fs = []
+log = []
+extra_import = []
+sleep = []
+bigerr = []
+greedy = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
