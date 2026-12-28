@@ -107,8 +107,9 @@ processors:
 | `limits.mem_mb` | int | 64 | The cap of the guest's linear memory, in MiB (4096 at most) |
 | `limits.timeout_ms` | int | 5000 | Wall time per batch (see "Timeout") |
 
-All three limits are enforced. `0` is not "unlimited": the config is
-refused.
+All limits are enforced. For `fuel`, `mem_mb` and `timeout_ms`, `0` is not
+"unlimited": the config is refused. `fuel_per_kib: 0` gives each call only
+the base `fuel`.
 
 ### Fuel
 
@@ -289,6 +290,27 @@ Metrics:
 - `deltaforge_processor_chunk_splits_total{pipeline, processor}`: chunks
   cut in halves after a `memory` failure. A value that is not 0 means the
   guest uses more than 4 times its input; each cut costs one failed call.
+
+### Costs
+
+Measured with `cargo bench -p processors --bench wasm_processor_bench` on
+one core of an Intel Core Ultra 9 285HX, with row events of 4 columns
+(about 100 bytes of row data). Your guest and your rows give other numbers;
+measure with your own guest before you set the limits.
+
+| Guest | Events per second (1000 per batch) | One call of 1 event | Fuel per event (mask) |
+|-------|------------------------------------|---------------------|-----------------------|
+| Rust (`wasm32-wasip2`) | 55,000 to 77,000 | 0.03 to 0.04 ms | about 70,000 |
+| JavaScript (`jco`, componentize-js 0.25.0) | about 13,000 | about 0.45 ms | about 1,500,000 |
+
+- Each call starts a new instance; "one call of 1 event" is mostly that
+  cost. Larger batches spread it.
+- A call's fuel grows with its input (see "Fuel"). The fuel per event
+  above, divided by the JSON size of your events in KiB, gives the
+  `fuel_per_kib` a guest needs; add a margin. A JavaScript guest needs a
+  much larger `fuel_per_kib` than the default.
+- `mem_mb`: a Rust guest uses about 1 MiB before any input. The JavaScript
+  guest ran with the default 64 MiB on batches of 1000 events.
 
 ### Logs
 
