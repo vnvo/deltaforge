@@ -9,13 +9,17 @@ use anyhow::Result;
 use criterion::{
     Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
-use deltaforge_core::canonical::fixture;
+use deltaforge_core::canonical::schema::{
+    ColumnType, ColumnTypes, ResolvedSchemas, SchemaRef,
+};
+use deltaforge_core::canonical::{IntWidth, fixture};
 use deltaforge_core::{
     BatchContext, Event, Op, Processor, SourceInfo, SourcePosition, TypeMapping,
 };
 use once_cell::sync::Lazy;
 use processors::JsProcessor;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Runtime;
 
@@ -36,7 +40,7 @@ fn make_source_info() -> SourceInfo {
 }
 
 fn make_small_event() -> Event {
-    Event::new_row(
+    with_schema(Event::new_row(
         deltaforge_core::EventId::mysql_row_server(1, "t", 1, 0),
         make_source_info(),
         Op::Create,
@@ -45,7 +49,7 @@ fn make_small_event() -> Event {
         TypeMapping::V2,
         1_700_000_000_000,
         64,
-    )
+    ))
 }
 
 fn make_large_event(bytes: usize) -> Event {
@@ -70,7 +74,7 @@ fn make_large_event(bytes: usize) -> Event {
 fn make_batch(size: usize) -> Vec<Event> {
     (0..size)
         .map(|i| {
-            Event::new_row(
+            with_schema(Event::new_row(
                 // Distinct ids: a JS 1:1 output retains exactly one input id.
                 deltaforge_core::EventId::mysql_row_server(1, "t", 1, i as u32),
                 make_source_info(),
@@ -80,9 +84,43 @@ fn make_batch(size: usize) -> Vec<Event> {
                 TypeMapping::V2,
                 1_700_000_000_000,
                 64,
-            )
+            ))
         })
         .collect()
+}
+
+/// The schema version of the bench events: a script that changes a column
+/// needs the column's type.
+const ORDERS_V1: &str = "orders-v1";
+
+fn with_schema(mut ev: Event) -> Event {
+    ev.schema_version = Some(ORDERS_V1.into());
+    ev.schema_sequence = Some(1);
+    ev
+}
+
+/// The batch context with the resolved schema of the bench events.
+fn ctx(events: &[Event]) -> BatchContext {
+    let int = ColumnType::Int {
+        width: IntWidth::W64,
+        unsigned: false,
+    };
+    let columns = Arc::new(ColumnTypes::new(
+        ORDERS_V1.into(),
+        Some(1),
+        vec![
+            ("id".into(), int.clone()),
+            ("sku".into(), ColumnType::Text),
+            ("qty".into(), int),
+        ],
+    ));
+    let versions: Vec<_> = events
+        .iter()
+        .filter_map(SchemaRef::of)
+        .map(|r| (r, columns.clone()))
+        .collect();
+    BatchContext::from_batch(events)
+        .with_schemas(Arc::new(ResolvedSchemas::from_versions(versions)))
 }
 
 // ============================================================================
@@ -125,7 +163,7 @@ fn bench_rust_noop_baseline(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = vec![ev.clone()];
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let _ =
                         black_box(proc.process(events, &ctx).await).unwrap();
                 }
@@ -157,7 +195,7 @@ fn bench_js_passthrough(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = vec![ev.clone()];
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let _ =
                         black_box(proc.process(events, &ctx).await).unwrap();
                 }
@@ -195,7 +233,7 @@ fn bench_js_mutation(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = vec![ev.clone()];
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let _ =
                         black_box(proc.process(events, &ctx).await).unwrap();
                 }
@@ -235,7 +273,7 @@ fn bench_js_expansion(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = vec![ev.clone()];
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let v =
                         black_box(proc.process(events, &ctx).await).unwrap();
 
@@ -269,7 +307,7 @@ fn bench_js_filtering(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = batch.clone();
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let _ =
                         black_box(proc.process(events, &ctx).await).unwrap();
                 }
@@ -301,7 +339,7 @@ fn bench_js_large_payload(c: &mut Criterion) {
                 let start = Instant::now();
                 for _ in 0..iters {
                     let events = vec![ev.clone()];
-                    let ctx = BatchContext::from_batch(&events);
+                    let ctx = ctx(&events);
                     let _ =
                         black_box(proc.process(events, &ctx).await).unwrap();
                 }
@@ -338,7 +376,7 @@ fn bench_js_batch_sizes(c: &mut Criterion) {
                     let start = Instant::now();
                     for _ in 0..iters {
                         let events = batch.clone();
-                        let ctx = BatchContext::from_batch(&events);
+                        let ctx = ctx(&events);
                         let _ = black_box(proc.process(events, &ctx).await)
                             .unwrap();
                     }
