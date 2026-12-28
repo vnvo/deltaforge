@@ -48,6 +48,9 @@ changed_pkg() { perl -0pi -e 's/(name = "memchr"\nversion = ")[^"]+/${1}9.9.9/' 
 selects() { # description, suite
   if grep -qxF "$2" <<< "$LIST"; then echo "ok    $1"; else echo "FAIL  $1 ($2 not selected)"; fails=1; fi
 }
+not_selects() { # description, suite
+  if grep -qxF "$2" <<< "$LIST"; then echo "FAIL  $1 ($2 selected)"; fails=1; else echo "ok    $1"; fi
+}
 probe() { mkdir -p crates/o11y/tests && echo '#[test] fn probe() {}' > crates/o11y/tests/selftest_probe.rs; }
 add_line() { echo "$1" >> scripts/gate-suites.txt; }
 
@@ -59,6 +62,18 @@ case_tier "a new parallel suite runs the core gate" core \
   eval 'probe; add_line "parallel   o11y/selftest_probe  -p o11y --test selftest_probe"'
 case_tier "reclassifying an entry runs the core gate" core \
   sed -i 's#^workspace  deltaforge-core/avro_golden$#excluded   deltaforge-core/avro_golden  self-test#' scripts/gate-suites.txt
+
+# The `wasm` processor's own files select its live suite, not every
+# pipeline suite; shared processor code keeps them all.
+case_tier "a WASM processor change stays quick" quick \
+  eval 'echo "// self-test" >> crates/processors/src/wasm.rs'
+selects "a WASM processor change selects the WASM live suite" runner/wasm_processor_e2e
+not_selects "a WASM processor change does not select the type parity suite" runner/type_parity_e2e
+case_tier "a JavaScript processor change stays quick" quick \
+  eval 'echo "// self-test" >> crates/processors/src/js.rs'
+selects "a JavaScript processor change selects the pipeline suites" runner/type_parity_e2e
+case_tier "a new processor file runs the core gate" core \
+  eval 'echo "// self-test" > crates/processors/src/selftest_new.rs'
 
 export STUB_TREE STUB_RC
 # cargo tree would name a dependent: an added package must not ask it.
