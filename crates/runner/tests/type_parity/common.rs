@@ -1,44 +1,50 @@
-//! Type parity: every value a source table holds reaches each sink
-//! identically whether the snapshot or CDC read it.
-//!
-//! Each probed table runs through three real pipelines per run, built by the
-//! pipeline manager from a live source: Kafka JSON (native envelope), Kafka
-//! Avro and Kafka Protobuf (Schema Registry, DDL-derived schemas) and S3
-//! Parquet (RustFS, durable sink). One pipeline per (sink, table), so a refusal hides nothing
-//! else. MySQL and MariaDB run under `binlog_row_metadata` MINIMAL and
-//! FULL, every source under snapshot modes `initial` and `never`. MariaDB
-//! probes the MySQL tables it has and its own types (`UUID`, `INET4`,
-//! `INET6`). Rows are inserted
-//! (ids 1.., read by the snapshot), inserted again by CDC (ids 101..),
-//! updated to the next row's values and deleted. Per sink and table:
-//!
-//! - a snapshot row's after image equals the CDC insert of the same values;
-//! - an update's before image equals the row it changed and its after image
-//!   the insert of the values it set; a delete's before image equals the
-//!   update's after image;
-//! - CDC output is identical across row-metadata settings and snapshot
-//!   modes;
-//! - no event is missing, duplicated or unexpected, and nothing is refused.
-//!
-//! Tables of values that must be refused assert the refusal instead:
-//!
-//! - a MySQL ENUM index 0 and a PostgreSQL array whose lower bound is not 1
-//!   stop the source (`source_decode_failed`) with no event for the row;
-//! - MySQL zero dates, PostgreSQL infinities and `24:00:00` keep parity in
-//!   native JSON and are refused by Avro, Protobuf and Parquet
-//!   (`sink_conversion_failed`);
-//! - a PostgreSQL update that leaves a TOASTed value unchanged omits it from
-//!   native JSON (listed in `unchanged_columns`) and is refused by Avro and
-//!   Parquet.
-//!
-//! Raw output goes to `$TYPE_PROBE_OUT` (default `target/type-probe/<ts>`)
-//! for `scripts/type-probe-report.py`: `env.json`, `schema-<run>.json`,
-//! `records-<run>.jsonl` (one line per sink record), `sql-<run>.jsonl` and
-//! `pipelines-<run>.json` (final status and incidents).
-//!
-//! ```bash
-//! cargo test -p runner --test type_parity_e2e -- --include-ignored --nocapture --test-threads=1
-//! ```
+// The shared code of the type parity suites (`type_parity_*_e2e.rs`): each
+// suite file sets `KAFKA_HOST_PORT` and pastes this file in with
+// `include!`, so each suite is its own test binary with its own containers
+// and the suites run in parallel. The suite description is in
+// `type_parity_mysql_e2e.rs`.
+//
+// Type parity: every value a source table holds reaches each sink
+// identically whether the snapshot or CDC read it.
+//
+// Each probed table runs through three real pipelines per run, built by the
+// pipeline manager from a live source: Kafka JSON (native envelope), Kafka
+// Avro and Kafka Protobuf (Schema Registry, DDL-derived schemas) and S3
+// Parquet (RustFS, durable sink). One pipeline per (sink, table), so a refusal hides nothing
+// else. MySQL and MariaDB run under `binlog_row_metadata` MINIMAL and
+// FULL, every source under snapshot modes `initial` and `never`. MariaDB
+// probes the MySQL tables it has and its own types (`UUID`, `INET4`,
+// `INET6`). Rows are inserted
+// (ids 1.., read by the snapshot), inserted again by CDC (ids 101..),
+// updated to the next row's values and deleted. Per sink and table:
+//
+// - a snapshot row's after image equals the CDC insert of the same values;
+// - an update's before image equals the row it changed and its after image
+//   the insert of the values it set; a delete's before image equals the
+//   update's after image;
+// - CDC output is identical across row-metadata settings and snapshot
+//   modes;
+// - no event is missing, duplicated or unexpected, and nothing is refused.
+//
+// Tables of values that must be refused assert the refusal instead:
+//
+// - a MySQL ENUM index 0 and a PostgreSQL array whose lower bound is not 1
+//   stop the source (`source_decode_failed`) with no event for the row;
+// - MySQL zero dates, PostgreSQL infinities and `24:00:00` keep parity in
+//   native JSON and are refused by Avro, Protobuf and Parquet
+//   (`sink_conversion_failed`);
+// - a PostgreSQL update that leaves a TOASTed value unchanged omits it from
+//   native JSON (listed in `unchanged_columns`) and is refused by Avro and
+//   Parquet.
+//
+// Raw output goes to `$TYPE_PROBE_OUT` (default `target/type-probe/<ts>`)
+// for `scripts/type-probe-report.py`: `env.json`, `schema-<run>.json`,
+// `records-<run>.jsonl` (one line per sink record), `sql-<run>.jsonl` and
+// `pipelines-<run>.json` (final status and incidents).
+//
+// ```bash
+// cargo test -p runner --test type_parity_mysql_e2e -- --include-ignored --nocapture --test-threads=1
+// ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -69,9 +75,10 @@ use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::sync::OnceCell;
 
 const NETWORK: &str = "df-type-probe-net";
-const KAFKA_NAME: &str = "df-type-probe-kafka";
+// Each part (test file) has its own Kafka container and host port, so the
+// parts run in parallel.
+const KAFKA_NAME: &str = concat!("df-type-probe-kafka-", env!("CARGO_CRATE_NAME"));
 const KAFKA_INTERNAL_PORT: u16 = 29092;
-const KAFKA_HOST_PORT: u16 = 9396;
 const ROOT_PW: &str = "pw";
 const BUCKET: &str = "type-probe";
 const TENANT: &str = "t";
@@ -2976,9 +2983,11 @@ fn out_dir() -> PathBuf {
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../target/type-probe")
-                    .join(
-                        chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
-                    )
+                    .join(format!(
+                        "{}-{}",
+                        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+                        env!("CARGO_CRATE_NAME")
+                    ))
             });
         std::fs::create_dir_all(&dir).unwrap();
         let log =
@@ -3021,375 +3030,6 @@ async fn assert_parity(engine: Engine, names: &[&str]) {
         out.display(),
         failures.join("\n")
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "live: MySQL, Kafka, Schema Registry and RustFS"]
-async fn mysql_values_keep_parity_across_snapshot_cdc_and_sinks() {
-    let out = out_dir();
-    mysql_env(&out, Engine::Mysql).await;
-    assert_parity(
-        Engine::Mysql,
-        &[
-            "MINIMAL_initial",
-            "FULL_initial",
-            "MINIMAL_never",
-            "FULL_never",
-        ],
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "live: MariaDB, Kafka, Schema Registry and RustFS"]
-async fn mariadb_values_keep_parity_across_snapshot_cdc_and_sinks() {
-    let out = out_dir();
-    mysql_env(&out, Engine::Mariadb).await;
-    // Run names keep MariaDB topics and S3 prefixes apart from MySQL's.
-    assert_parity(
-        Engine::Mariadb,
-        &[
-            "mdb_MINIMAL_initial",
-            "mdb_FULL_initial",
-            "mdb_MINIMAL_never",
-            "mdb_FULL_never",
-        ],
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "live: PostgreSQL, Kafka, Schema Registry and RustFS"]
-async fn postgres_values_keep_parity_across_snapshot_cdc_and_sinks() {
-    let out = out_dir();
-    pg_env(&out).await;
-    assert_parity(Engine::Postgres, &["pg_initial", "pg_never"]).await;
-}
-
-/// Two schemas of one database hold identically named tables with the same
-/// DDL. Snapshot and CDC events keep them apart everywhere: `source.db` is
-/// the database and `source.schema` the schema; each table has its own
-/// schema versions; routing (Kafka topics templated by schema), Avro record
-/// names and subjects, and S3 partitions and objects never mix them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "live: PostgreSQL, Kafka, Schema Registry and RustFS"]
-async fn postgres_same_named_tables_in_two_schemas_keep_separate_identities() {
-    let _ = out_dir();
-    let i = infra().await;
-    let schemas = ["ident_a", "ident_b"];
-    let mut sql = Sql::new(Engine::Postgres).await;
-    for s in schemas {
-        sql.run(&format!("CREATE SCHEMA {s}"), false).await;
-        sql.run(
-            &format!("CREATE TABLE {s}.t (id BIGINT PRIMARY KEY, v TEXT)"),
-            false,
-        )
-        .await;
-        // `v` is TOAST-capable; the Avro and Parquet sinks need complete
-        // rows.
-        sql.run(&format!("ALTER TABLE {s}.t REPLICA IDENTITY FULL"), false)
-            .await;
-        sql.run(&format!("INSERT INTO {s}.t VALUES (1, '{s}')"), false)
-            .await;
-    }
-    sql.run(
-        "CREATE PUBLICATION pub_ident FOR TABLE ident_a.t, ident_b.t",
-        false,
-    )
-    .await;
-    sources::postgres::postgres_publication::register(
-        &pg_client().await,
-        &["pub_ident".to_string()],
-    )
-    .await
-    .expect("register");
-
-    let backend: storage::ArcStorageBackend =
-        Arc::new(storage::MemoryStorageBackend::new());
-    let mgr = Arc::new(PipelineManager::with_backend(backend).await.unwrap());
-    let topic_of = |sink: Sink, schema: &str| {
-        format!("probe-ident-{}-{schema}-t", sink.name())
-    };
-    let prefix_of = |sink: Sink| format!("probe/ident/{}", sink.name());
-    for sink in SINKS {
-        let name = format!("p-ident-{}", sink.name());
-        let sinks = sink_yaml(
-            i,
-            sink,
-            &format!(
-                "probe-ident-{}-${{source.schema}}-${{source.table}}",
-                sink.name()
-            ),
-            &prefix_of(sink),
-        )
-        .await;
-        let yaml = format!(
-            r#"
-apiVersion: deltaforge/v1
-kind: Pipeline
-metadata: {{name: {name}, tenant: {TENANT}}}
-spec:
-  source:
-    type: postgres
-    config:
-      id: {name}
-      dsn: "{dsn}"
-      slot: {slot}
-      publication: pub_ident
-      tables: ["ident_a.t", "ident_b.t"]
-      snapshot: {{mode: initial}}
-  processors: []
-  sinks:{sinks}
-"#,
-            dsn = pg_dsn().await,
-            slot = name.replace('-', "_"),
-        );
-        mgr.start_pipeline(serde_yaml::from_str(&yaml).unwrap())
-            .await
-            .expect("create");
-    }
-
-    // Snapshot rows (id 1) first, then CDC rows (id 2).
-    let records_of = async |sink: Sink, schema: &str| -> Vec<Value> {
-        match sink {
-            Sink::Json | Sink::Avro | Sink::Protobuf => {
-                kafka_records(i, &topic_of(sink, schema), sink).await
-            }
-            _ => parquet_records(i, &prefix_of(sink))
-                .await
-                .0
-                .into_iter()
-                .filter(|r| r["source"]["schema"] == schema)
-                .collect(),
-        }
-    };
-    let deadline = Instant::now() + Duration::from_secs(240);
-    let mut inserted = false;
-    let mut failures = Vec::new();
-    'wait: loop {
-        let mut complete = true;
-        for sink in SINKS {
-            for schema in schemas {
-                let ids: BTreeSet<i64> = records_of(sink, schema)
-                    .await
-                    .iter()
-                    .filter_map(rec_id)
-                    .collect();
-                complete &= ids.contains(&1) && (!inserted || ids.contains(&2));
-            }
-        }
-        if complete && inserted {
-            break 'wait;
-        }
-        if complete {
-            for s in schemas {
-                sql.run(&format!("INSERT INTO {s}.t VALUES (2, '{s}')"), false)
-                    .await;
-            }
-            inserted = true;
-        }
-        if Instant::now() > deadline {
-            failures.push(format!(
-                "not every sink delivered both schemas' rows (inserted: {inserted})"
-            ));
-            break 'wait;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-
-    let mut refs: BTreeMap<&str, BTreeSet<(String, u64)>> = BTreeMap::new();
-    for sink in SINKS {
-        for schema in schemas {
-            let ctx = format!("{} {schema}", sink.name());
-            for r in records_of(sink, schema).await {
-                // Every row is its own schema's.
-                let v = r["images"]
-                    .as_array()
-                    .and_then(|imgs| imgs.iter().find(|img| img[0] == "after"))
-                    .map(|img| img[1]["v"]["value"].clone());
-                if v != Some(json!(schema)) {
-                    failures
-                        .push(format!("{ctx}: a row of another table: {v:?}"));
-                }
-                match sink {
-                    Sink::Json => {
-                        let src = &r["raw"]["source"];
-                        if src["db"] != "postgres" || src["schema"] != schema {
-                            failures.push(format!(
-                                "{ctx}: source.db {} source.schema {}, expected \
-                                 postgres and {schema}",
-                                src["db"], src["schema"]
-                            ));
-                        }
-                        let fp =
-                            r["raw"]["schema_version"].as_str().unwrap_or("");
-                        let seq =
-                            r["raw"]["schema_sequence"].as_u64().unwrap_or(0);
-                        refs.entry(schema)
-                            .or_default()
-                            .insert((fp.into(), seq));
-                    }
-                    Sink::Avro => {
-                        // The relation's escaped database, schema and table.
-                        let (path, table) =
-                            deltaforge_core::relation::avro_path(
-                                "postgres", schema, "t",
-                            );
-                        let want = format!(".{path}.{table}");
-                        let ns =
-                            r["schema"]["namespace"].as_str().unwrap_or("");
-                        if !ns.ends_with(&want) {
-                            failures.push(format!(
-                                "{ctx}: Avro namespace {ns} does not end with {want}"
-                            ));
-                        }
-                    }
-                    Sink::Protobuf => {
-                        // The Avro namespace is the Protobuf package.
-                        let (path, table) =
-                            deltaforge_core::relation::avro_path(
-                                "postgres", schema, "t",
-                            );
-                        let want = format!(".{path}.{table}");
-                        let package =
-                            r["schema"]["package"].as_str().unwrap_or("");
-                        if !package.ends_with(&want) {
-                            failures.push(format!(
-                                "{ctx}: Protobuf package {package} does not end with {want}"
-                            ));
-                        }
-                    }
-                    Sink::Parquet | Sink::ParquetLegacy => {
-                        if r["source"]["db"] != "postgres" {
-                            failures.push(format!(
-                                "{ctx}: source_db {}",
-                                r["source"]["db"]
-                            ));
-                        }
-                        let object = r["object"].as_str().unwrap_or("");
-                        if sink == Sink::ParquetLegacy
-                            && !object.contains(&format!(
-                                "database=postgres/namespace={schema}/table=t/"
-                            ))
-                        {
-                            failures.push(format!(
-                                "{ctx}: object {object} outside its namespace partition"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Same DDL, separate tables: never one schema version.
-    if let (Some(a), Some(b)) = (refs.get("ident_a"), refs.get("ident_b"))
-        && !a.is_disjoint(b)
-    {
-        failures.push(format!(
-            "the two tables share a schema version: {a:?} {b:?}"
-        ));
-    }
-    if refs.len() != 2 {
-        failures.push(format!("schema references of {} tables", refs.len()));
-    }
-    // A durable object holds one table: its rows share one schema.
-    let mut by_object: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for r in parquet_records(i, &prefix_of(Sink::Parquet)).await.0 {
-        by_object
-            .entry(r["object"].as_str().unwrap_or("").to_string())
-            .or_default()
-            .insert(r["source"]["schema"].to_string());
-    }
-    for (object, schemas) in by_object {
-        if schemas.len() != 1 {
-            failures.push(format!("object {object} mixes tables: {schemas:?}"));
-        }
-    }
-    for sink in SINKS {
-        mgr.delete(&format!("p-ident-{}", sink.name())).await.ok();
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-/// A snapshot larger than one batch (5,000 rows; default batching cuts at
-/// 2,000 events, snapshot chunks hold 10,000 rows) reaches the durable S3
-/// sink whole: a batch limit never cuts a chunk, so every batch ends at the
-/// chunk's boundary and carries its watermark.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "live: PostgreSQL and RustFS"]
-async fn a_snapshot_larger_than_a_batch_reaches_durable_s3() {
-    let _ = out_dir();
-    let i = infra().await;
-    let rows = 5_000;
-    let mut sql = Sql::new(Engine::Postgres).await;
-    sql.run("CREATE SCHEMA big_snap", false).await;
-    sql.run(
-        "CREATE TABLE big_snap.t (id BIGINT PRIMARY KEY, v TEXT)",
-        false,
-    )
-    .await;
-    // `v` is TOAST-capable; the Parquet sink needs complete rows.
-    sql.run("ALTER TABLE big_snap.t REPLICA IDENTITY FULL", false)
-        .await;
-    sql.run(
-        &format!(
-            "INSERT INTO big_snap.t SELECT g, 'v' || g FROM generate_series(1, {rows}) g"
-        ),
-        false,
-    )
-    .await;
-    sql.run(
-        "CREATE PUBLICATION pub_big_snap FOR TABLE big_snap.t",
-        false,
-    )
-    .await;
-    sources::postgres::postgres_publication::register(
-        &pg_client().await,
-        &["pub_big_snap".to_string()],
-    )
-    .await
-    .expect("register");
-    let backend: storage::ArcStorageBackend =
-        Arc::new(storage::MemoryStorageBackend::new());
-    let mgr = Arc::new(PipelineManager::with_backend(backend).await.unwrap());
-    let prefix = "probe/big-snap";
-    let sinks = sink_yaml(i, Sink::Parquet, "", prefix).await;
-    let yaml = format!(
-        r#"
-apiVersion: deltaforge/v1
-kind: Pipeline
-metadata: {{name: p-big-snap, tenant: {TENANT}}}
-spec:
-  source:
-    type: postgres
-    config:
-      id: p-big-snap
-      dsn: "{dsn}"
-      slot: p_big_snap
-      publication: pub_big_snap
-      tables: ["big_snap.t"]
-      snapshot: {{mode: initial}}
-  processors: []
-  sinks:{sinks}
-"#,
-        dsn = pg_dsn().await,
-    );
-    mgr.start_pipeline(serde_yaml::from_str(&yaml).unwrap())
-        .await
-        .expect("create");
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let delivered = loop {
-        let n = parquet_records(i, prefix).await.0.len();
-        let failed = !reasons(&mgr, "p-big-snap").await.is_empty();
-        if n >= rows || failed || Instant::now() > deadline {
-            break n;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    let incidents = reasons(&mgr, "p-big-snap").await;
-    mgr.delete("p-big-snap").await.ok();
-    assert!(incidents.is_empty(), "incidents: {incidents:?}");
-    assert_eq!(delivered, rows);
 }
 
 // ---------------------------------------------------------------------------

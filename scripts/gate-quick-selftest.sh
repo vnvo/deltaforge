@@ -68,10 +68,10 @@ case_tier "reclassifying an entry runs the core gate" core \
 case_tier "a WASM processor change stays quick" quick \
   eval 'echo "// self-test" >> crates/processors/src/wasm.rs'
 selects "a WASM processor change selects the WASM live suite" runner/wasm_processor_e2e
-not_selects "a WASM processor change does not select the type parity suite" runner/type_parity_e2e
+not_selects "a WASM processor change does not select the type parity suite" runner/type_parity_mysql_e2e
 case_tier "a JavaScript processor change stays quick" quick \
   eval 'echo "// self-test" >> crates/processors/src/js.rs'
-selects "a JavaScript processor change selects the pipeline suites" runner/type_parity_e2e
+selects "a JavaScript processor change selects the pipeline suites" runner/type_parity_mysql_e2e
 case_tier "a new processor file runs the core gate" core \
   eval 'echo "// self-test" > crates/processors/src/selftest_new.rs'
 

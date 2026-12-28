@@ -46,7 +46,11 @@ serial     scale-harness/live_ttfce         -p scale-harness --test live_ttfce
 # Type parity first: the longest suite (about 60 min) starts at once. Its
 # Kafka host port (9396) is used by no other suite; its other containers
 # use free ports.
-parallel   runner/type_parity_e2e           -p runner --test type_parity_e2e
+parallel   runner/type_parity_mysql_e2e        -p runner --test type_parity_mysql_e2e
+parallel   runner/type_parity_mariadb_e2e      -p runner --test type_parity_mariadb_e2e
+parallel   runner/type_parity_postgres_e2e     -p runner --test type_parity_postgres_e2e
+parallel   runner/type_parity_pg_schemas_e2e   -p runner --test type_parity_pg_schemas_e2e
+parallel   runner/type_parity_s3_snapshot_e2e  -p runner --test type_parity_s3_snapshot_e2e
 # The measurement build's selection-cache override and instrumentation
 # (`perf-phases`; default builds are covered by the workspace step).
 parallel   sources/lib-perf-phases          -p sources --lib --features perf-phases -- --test-threads=1 perf_
