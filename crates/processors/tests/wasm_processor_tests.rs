@@ -598,7 +598,6 @@ async fn the_timeout_covers_the_whole_batch() {
                 fuel: Some(1_000_000_000_000),
                 mem_mb: Some(8),
                 timeout_ms: Some(timeout_ms),
-                ..Default::default()
             },
         )
     };
