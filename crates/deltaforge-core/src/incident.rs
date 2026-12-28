@@ -139,11 +139,14 @@ pub enum ReasonCode {
     /// An exactly-once Kafka sink could not commit a source transaction
     /// delivered in pieces as one Kafka transaction.
     SplitTransactionFailed,
+    /// A processor failed on a batch: nothing of the batch was delivered and
+    /// the checkpoint stays before it.
+    ProcessorFailed,
 }
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 35] = [
+    pub const ALL: [ReasonCode; 36] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -179,6 +182,7 @@ impl ReasonCode {
         Self::MariadbSnapshotAnchorRefused,
         Self::SnapshotRequirementUnmet,
         Self::SplitTransactionFailed,
+        Self::ProcessorFailed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -228,6 +232,7 @@ impl ReasonCode {
             }
             Self::SnapshotRequirementUnmet => "snapshot_requirement_unmet",
             Self::SplitTransactionFailed => "split_transaction_failed",
+            Self::ProcessorFailed => "processor_failed",
         }
     }
 }
@@ -412,6 +417,8 @@ pub enum CauseCode {
     /// A replay-capture envelope over `journal.replay.max_envelope_bytes`.
     OversizedReplayEnvelope,
     TransactionProtocol,
+    /// A processor failed on a batch.
+    ProcessorFailed,
     CoordinatorOther,
     /// The coordinator stopped on its own without an error.
     CoordinatorEnded,
@@ -447,6 +454,7 @@ impl CauseCode {
             Self::OversizedTransaction => "oversized_transaction",
             Self::OversizedReplayEnvelope => "oversized_replay_envelope",
             Self::TransactionProtocol => "transaction_protocol",
+            Self::ProcessorFailed => "processor_failed",
             Self::CoordinatorOther => "coordinator_other",
             Self::CoordinatorEnded => "coordinator_ended",
             Self::IncidentLimit => "incident_limit",
@@ -538,6 +546,8 @@ pub enum EvidenceKey {
     TransactionId,
     /// How many pieces of a split source transaction were delivered.
     Pieces,
+    /// A processor's id (as in the pipeline's `processors`).
+    ProcessorId,
 }
 
 impl EvidenceKey {
@@ -597,6 +607,7 @@ impl EvidenceKey {
             Self::RequiredValue => "required_value",
             Self::TransactionId => "transaction_id",
             Self::Pieces => "pieces",
+            Self::ProcessorId => "processor_id",
         }
     }
 }
@@ -1085,6 +1096,14 @@ pub fn explain(
             ev.show(K::RequiredValue),
             ev.show(K::SettingValue),
         ),
+        ReasonCode::ProcessorFailed => format!(
+            "Processor {} failed on a batch ({}). Nothing of the batch was \
+             delivered and the checkpoint stays before it, so a restart \
+             processes it again. The log has the processor's error; fix the \
+             processor, its input or its limits, then resume the pipeline.",
+            ev.show(K::ProcessorId),
+            ev.show(K::ReasonClass),
+        ),
         ReasonCode::SplitTransactionFailed => format!(
             "{component} could not deliver source transaction {} (delivered \
              in {} pieces so far): {}. The checkpoint stays before it, so a \
@@ -1218,6 +1237,26 @@ pub fn split_transaction_failed(
     })
     .with_actions(&[ActionCode::InspectLogs]);
     crate::SinkError::incident(draft, cause)
+}
+
+/// The `processor_failed` incident of `failure`: halted safe (a processor
+/// runs before any sink, so nothing of the batch was delivered), for an
+/// operator. The error text stays in the log.
+pub fn processor_failed(failure: &crate::ProcessorFailure) -> IncidentDraft {
+    IncidentDraft::new(
+        ReasonCode::ProcessorFailed,
+        Component::Coordinator,
+        Retryability::OperatorAction,
+        SafetyState::HaltedSafe,
+        CauseCode::ProcessorFailed,
+    )
+    .discriminate("processor", failure.processor_id.as_str())
+    .discriminate("cause", failure.class.as_str())
+    .with_evidence(|e| {
+        e.text(EvidenceKey::ProcessorId, &failure.processor_id)
+            .text(EvidenceKey::ReasonClass, &failure.class);
+    })
+    .with_actions(&[ActionCode::InspectLogs])
 }
 
 #[cfg(test)]

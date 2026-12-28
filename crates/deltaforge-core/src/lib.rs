@@ -24,7 +24,7 @@ pub use capture::{CaptureBoundary, CaptureOrigin, CaptureStart};
 pub mod encoding;
 pub mod envelope;
 pub mod errors;
-pub use errors::{SinkError, SourceError};
+pub use errors::{ProcessorError, ProcessorFailure, SinkError, SourceError};
 
 pub mod incident;
 pub use incident::{IncidentDraft, IncidentId};

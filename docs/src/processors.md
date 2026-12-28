@@ -262,8 +262,10 @@ Memory:
 ### Failures
 
 A failed call fails the batch. The coordinator does not save the checkpoint
-and the pipeline reports the error, as for a JavaScript processor failure.
-The error text is `wasm processor <id>: <class>: <detail>`.
+and the pipeline stops with incident `processor_failed` (evidence:
+`processor_id` and the class below as `reason_class`), as for a JavaScript
+processor failure. The error text, `wasm processor <id>: <class>:
+<detail>`, is in the log only.
 
 | Class | Cause |
 |-------|-------|

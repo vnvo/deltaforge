@@ -3613,9 +3613,10 @@ pub fn build_batch_processor_with_schemas(
                             "processor" => pid.to_string(),
                         )
                         .increment(1);
-                        return Err(e).with_context(|| {
-                            format!("processor {pid} failed")
-                        });
+                        // The incident names the processor and its class.
+                        let failure =
+                            deltaforge_core::ProcessorFailure::of(pid, &e);
+                        return Err(e.context(failure));
                     }
                 };
 

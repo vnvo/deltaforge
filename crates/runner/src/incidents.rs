@@ -146,11 +146,20 @@ pub fn classify_source_exit(
 }
 
 /// The draft for a coordinator that failed: a sink's own draft when the
-/// failure came from one, otherwise unclassified from the error's type.
+/// failure came from one, `processor_failed` when a processor failed,
+/// otherwise unclassified from the error's type.
 pub fn classify_coordinator_exit(
     error: &anyhow::Error,
     epoch: u64,
 ) -> IncidentDraft {
+    // A context value (as the coordinator attaches it) is found through the
+    // error, not through its `chain()` items.
+    if let Some(f) = error.downcast_ref::<deltaforge_core::ProcessorFailure>() {
+        return bind_epoch(
+            deltaforge_core::incident::processor_failed(f),
+            epoch,
+        );
+    }
     for cause in error.chain() {
         if let Some(sd) = cause.downcast_ref::<SinkDeliveryError>() {
             return match sd.error.draft() {
@@ -729,6 +738,37 @@ mod tests {
         assert_eq!(
             classify_coordinator_exit(&anyhow::anyhow!("x"), 0).cause_code,
             CauseCode::CoordinatorOther
+        );
+    }
+
+    /// A processor failure is its own incident: the processor and its
+    /// class, never the error text; safe, since nothing was delivered.
+    #[test]
+    fn a_processor_failure_names_the_processor_and_its_class() {
+        let err = anyhow::anyhow!("the guest used all fuel")
+            .context(deltaforge_core::ProcessorFailure {
+                processor_id: "mask".into(),
+                class: "fuel".into(),
+            })
+            .context("process the batch");
+        let d = classify_coordinator_exit(&err, 7);
+        assert_eq!(d.reason_code, ReasonCode::ProcessorFailed);
+        assert_eq!(d.reason_code.as_str(), "processor_failed");
+        assert_eq!(d.cause_code, CauseCode::ProcessorFailed);
+        assert_eq!(d.component, Component::Coordinator);
+        assert_eq!(d.safety_state, SafetyState::HaltedSafe);
+        assert_eq!(d.retryability, Retryability::OperatorAction);
+        assert_eq!(d.evidence.text_of(EvidenceKey::ProcessorId), Some("mask"));
+        assert_eq!(d.evidence.text_of(EvidenceKey::ReasonClass), Some("fuel"));
+        assert!(
+            !format!("{d:?}").contains("all fuel"),
+            "no error text in the incident"
+        );
+        // Bound to the recovery epoch: settled by a verified start.
+        assert_eq!(d, bind_epoch(d.clone(), 7));
+        assert_ne!(
+            classify_coordinator_exit(&err, 8).discriminator,
+            d.discriminator
         );
     }
 

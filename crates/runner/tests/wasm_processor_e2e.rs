@@ -8,9 +8,9 @@
 //!   and the position write), the replayed rows give the same derived ids.
 //!   A PostgreSQL slot refuses such a rollback, so the replay is checked on
 //!   MySQL.
-//! - PostgreSQL: `err.wasm` fails each batch. The pipeline fails with a
-//!   blocking incident, delivers nothing and its sink position does not
-//!   move.
+//! - PostgreSQL: `err.wasm` fails each batch. The pipeline fails with the
+//!   blocking incident `processor_failed` (class `err`), delivers nothing
+//!   and its sink position does not move.
 //!
 //! `#[ignore]`d: requires docker.
 
@@ -536,12 +536,19 @@ async fn a_failing_guest_stops_without_a_checkpoint() {
 
     db.sql(&["INSERT INTO shop.users VALUES (1, 'a@x')"]).await;
     let shown = until_status(&mgr, name, "failed").await;
-    // The guest's error text is in the log; the pipeline shows a blocking
-    // incident of the coordinator.
+    // The pipeline shows a blocking `processor_failed` incident: the
+    // processor and its class, never the guest's error text.
     let info: Value = serde_json::from_str(&shown).unwrap();
     let blocking = &info["incidents"]["blocking"][0];
+    assert_eq!(blocking["reason_code"], "processor_failed", "{shown}");
+    assert_eq!(blocking["safety_state"], "halted_safe", "{shown}");
     assert_eq!(blocking["component"]["kind"], "coordinator", "{shown}");
     assert_eq!(blocking["blocking"], true, "{shown}");
+    let evidence = &blocking["evidence"];
+    assert_eq!(evidence["processor_id"]["value"], "guest", "{shown}");
+    assert_eq!(evidence["reason_class"]["value"], "err", "{shown}");
+    // The guest's error text stays in the log.
+    assert!(!shown.contains("bad batch"), "{shown}");
     assert_eq!(
         store.get_raw(&key).await.unwrap(),
         start,
