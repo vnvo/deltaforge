@@ -21,6 +21,7 @@
 //! | `sleep.wasm` | sleeps for a day, then returns the input |
 //! | `bigerr.wasm` | returns an error text of 1 MiB |
 //! | `greedy.wasm` | holds 5 copies of its input, then returns it |
+//! | `slow.wasm` | makes 64 passes over its input, then returns it |
 //! | `extra_import.wasm` | imports an interface outside the `processor` world |
 //! | `core.wasm` | a core module, not a component |
 
@@ -80,5 +81,5 @@ fn fixture_bytes_match_their_hashes() {
         .filter(|f| f.ends_with(".wasm"))
         .collect();
     assert_eq!(listed, on_disk, "every .wasm fixture is listed");
-    assert_eq!(listed.len(), 18);
+    assert_eq!(listed.len(), 19);
 }

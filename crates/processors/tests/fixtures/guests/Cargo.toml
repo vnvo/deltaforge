@@ -35,6 +35,7 @@ extra_import = []
 sleep = []
 bigerr = []
 greedy = []
+slow = []
 
 [profile.release]
 opt-level = "s"

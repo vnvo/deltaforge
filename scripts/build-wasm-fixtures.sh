@@ -16,7 +16,7 @@ set -euo pipefail
 ROOT=$(git rev-parse --show-toplevel)
 FIX="$ROOT/crates/processors/tests/fixtures"
 GUESTS="$FIX/guests"
-GUEST_LIST="passthrough mask filter derive dup err trap spin alloc state clock fs log extra_import sleep bigerr greedy"
+GUEST_LIST="passthrough mask filter derive dup err trap spin alloc state clock fs log extra_import sleep bigerr greedy slow"
 T=$(mktemp -d)
 trap 'rm -rf -- "$T"' EXIT
 

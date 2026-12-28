@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub const DEFAULT_WASM_FUEL: u64 = 1_000_000_000;
 /// Default cap of the guest's linear memory, in MiB.
 pub const DEFAULT_WASM_MEM_MB: u64 = 64;
-/// Default wall time per call, in milliseconds.
+/// Default wall time per batch, in milliseconds.
 pub const DEFAULT_WASM_TIMEOUT_MS: u64 = 5000;
 
 /// The limits of one `wasm` processor. All are enforced; `0` is refused.
@@ -27,7 +27,7 @@ pub struct WasmLimits {
         skip_serializing_if = "Option::is_none"
     )]
     pub mem_mb: Option<u64>,
-    /// Wall time per call, in milliseconds.
+    /// Wall time per batch (one deadline for all its calls), in milliseconds.
     #[serde(
         default,
         deserialize_with = "nonzero_timeout_ms",

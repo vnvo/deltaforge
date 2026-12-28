@@ -131,6 +131,19 @@ impl Guest for G {
             return Ok(batch);
         }
 
+        #[cfg(feature = "slow")]
+        {
+            // Work in proportion to the input: 64 passes over its bytes.
+            let mut sum = 0u64;
+            for _ in 0..64 {
+                for b in batch.bytes() {
+                    sum = sum.wrapping_mul(31).wrapping_add(u64::from(b));
+                }
+            }
+            std::hint::black_box(sum);
+            return Ok(batch);
+        }
+
         #[cfg(feature = "state")]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
