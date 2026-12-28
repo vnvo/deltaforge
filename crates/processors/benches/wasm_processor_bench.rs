@@ -261,6 +261,8 @@ fn mask_fuel(rt: &Runtime, path: &Path) -> u64 {
             path,
             WasmLimits {
                 fuel: Some(fuel),
+                // All the fuel of the call in `fuel`: the measured value.
+                fuel_per_kib: Some(0),
                 timeout_ms: Some(60_000),
                 ..Default::default()
             },
