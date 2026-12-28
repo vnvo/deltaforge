@@ -428,9 +428,15 @@ mod tests {
         (cert, key)
     }
 
+    /// A PEM file with a name of its own. Tests run in parallel: the clock
+    /// alone can give two files the same name (one test then reads the
+    /// other's CA), so a counter makes each name unique in the process.
     fn pem_file(tag: &str, pem: &str) -> String {
+        static NEXT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "df-tls-probe-{}-{tag}-{}.pem",
+            "df-tls-probe-{}-{tag}-{n}-{}.pem",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -504,6 +510,17 @@ mod tests {
             key: cert_key.map(|c| c.1),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn pem_files_never_share_a_name() {
+        let names: std::collections::HashSet<String> = (0..1000)
+            .map(|_| pem_file("ca", "x"))
+            .inspect(|p| {
+                let _ = std::fs::remove_file(p);
+            })
+            .collect();
+        assert_eq!(names.len(), 1000);
     }
 
     #[tokio::test]
