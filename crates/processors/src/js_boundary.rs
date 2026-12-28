@@ -219,7 +219,7 @@ pub(crate) fn from_js_row(
         }
     }
     CanonicalRow::with_extensions(columns, extensions)
-        .map_err(|e| anyhow!("JS processor {image}: {e}"))
+        .map_err(|e| anyhow!("script processor {image}: {e}"))
 }
 
 /// Where a value the script returned belongs.
@@ -254,14 +254,14 @@ fn retype(
         SchemaCtx::Resolved(types) => types.get(name),
         _ => None,
     };
-    let changed = |e| anyhow!("JS processor changed {image}.{name}: {e}");
+    let changed = |e| anyhow!("script processor changed {image}.{name}: {e}");
     match (declared, original) {
         (Some(ty), original) => {
             if let Some(o) = original
                 && !ty.admits(o)
             {
                 bail!(
-                    "JS processor: {image}.{name} conflicts with its schema \
+                    "script processor: {image}.{name} conflicts with its schema \
                      context (the event's value is not of the declared type)"
                 );
             }
@@ -279,15 +279,15 @@ fn retype(
         }
         (None, Some(o)) if is_database_value(o) => match schema {
             SchemaCtx::Missing(why) => bail!(
-                "JS processor changed {image}.{name}, but the event's schema \
+                "script processor changed {image}.{name}, but the event's schema \
                  context is missing ({why}): the value cannot be typed"
             ),
             SchemaCtx::Resolved(_) => bail!(
-                "JS processor changed {image}.{name}, which the event's schema \
+                "script processor changed {image}.{name}, which the event's schema \
                  version does not declare (conflicting schema context)"
             ),
             SchemaCtx::NoReference => bail!(
-                "JS processor changed {image}.{name}, a database column of an \
+                "script processor changed {image}.{name}, a database column of an \
                  event that names no schema version: the value cannot be typed"
             ),
         },
@@ -307,7 +307,7 @@ fn retype(
             )),
             // Without the schema the field may be a declared column.
             SchemaCtx::Missing(why) => bail!(
-                "JS processor added {image}.{name}, but the event's schema \
+                "script processor added {image}.{name}, but the event's schema \
                  context is missing ({why}): whether it is a declared column \
                  is unknown"
             ),

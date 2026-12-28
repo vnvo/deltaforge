@@ -7,6 +7,7 @@ Processors can transform, modify or take extra action per event batch between th
 | Processor | Description |
 |-----------|-------------|
 | [`javascript`](#javascript) | Custom transformations using V8-powered JavaScript |
+| [`wasm`](#wasm) | Custom transformations in a WASM component, in any language that builds one |
 | [`outbox`](#outbox) | Transactional outbox pattern - extracts payload, resolves topic, sets routing headers |
 | [`flatten`](#flatten) | Flatten nested JSON objects into conmbined keys |
 | [`filter`](#filter) | Drop events by op type, table pattern, or field value |
@@ -74,6 +75,189 @@ each returned row is typed again:
 
 If the event's schema version cannot be resolved, a changed or added value
 fails the batch rather than losing its type.
+
+## WASM
+
+Run a WASM component on each batch. Write the processor in any language
+that builds a WASM component (for example Rust, JavaScript with `jco`,
+Python with `componentize-py`, Go with TinyGo). The runtime is wasmtime. The
+processor has the JavaScript processor's event contract, and its limits are
+enforced.
+
+```yaml
+processors:
+  - type: wasm
+    id: mask-pii
+    module: /etc/deltaforge/processors/mask_pii.wasm
+    sha256: 9f2c4b1e0a7d3f6c8e5b2a9d4c7f1e3b6a8d0c2e4f6a8b0d2c4e6f8a0b2c4e41
+    limits:
+      fuel: 1000000000
+      mem_mb: 64
+      timeout_ms: 5000
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `id` | string | *(required)* | Processor identifier |
+| `module` | path | *(required)* | The component file |
+| `sha256` | string | *(required)* | The SHA-256 of the component file (64 hex digits) |
+| `limits.fuel` | int | 1000000000 | Fuel per call: approximate WASM instructions (about 1 s of CPU) |
+| `limits.mem_mb` | int | 64 | The cap of the guest's linear memory, in MiB (4096 at most) |
+| `limits.timeout_ms` | int | 5000 | Wall time per call |
+
+All three limits are enforced. `0` is not "unlimited": the config is
+refused.
+
+Examples: `examples/wasm.yaml`, `examples/wasm/rust-mask` (Rust) and
+`examples/wasm/js-mask` (JavaScript).
+
+### The component file
+
+DeltaForge reads the file once when the pipeline starts, checks its hash and
+compiles it. The pipeline does not start when:
+
+- the file is missing;
+- its SHA-256 is not `sha256` (the error gives both hashes);
+- it is a core module, not a component;
+- it imports an interface other than `deltaforge:processor/host` and WASI.
+
+Every node that can run the pipeline (the HA standby too) must have the same
+file at the path. Then a restart or a takeover runs the same bytes, and the
+ids of events that the processor creates stay the same.
+
+### The contract
+
+The contract is the WIT file `crates/processors/wit/processor.wit`:
+
+```wit
+package deltaforge:processor@0.1.0;
+
+interface host {
+    enum level { debug, info, warn, error }
+    /// A log line from the guest (rate limited by the host).
+    log: func(level: level, message: string);
+}
+
+interface process {
+    /// One batch: a JSON array of events in, a JSON array of events out.
+    /// An error fails the batch with its text.
+    process-batch: func(batch: string) -> result<string, string>;
+}
+
+world processor {
+    import host;
+    export process;
+}
+```
+
+The input is a JSON array of events, the same objects that `processBatch`
+gets in the JavaScript processor (see [Values and types](#values-and-types)):
+each event's native rendering, with 64-bit integers as decimal strings. The
+output is a JSON array of events. Returned rows are typed again as in the
+JavaScript processor. Reserved fields:
+
+| Field | In the input | In the output |
+|-------|--------------|---------------|
+| `__df_id` | The event's stable id | Keep it: the output is a changed copy of that input event. Each input id can be kept by one output only. |
+| `__df_parent` | - | Set it to an input's `__df_id`: the output is a new event derived from that input, with a stable id of its own. |
+| `__routing` | The event's routing, when it has routing | Sets the output's routing (`topic`, `key`, `headers`). |
+
+An output without `__df_id` or `__df_parent` fails the batch. The JavaScript
+helpers `route()` and `derive()` only write these fields; a guest writes them
+directly.
+
+### No state, the same output on a replay
+
+- Each call runs in a new instance. No guest state stays from one batch to
+  the next. (The JavaScript processor keeps its globals between batches.)
+- The guest has no access to files, the network, the environment or
+  arguments. Its stdin is empty. Its stdout and stderr go to the log.
+- The clocks and random values come from the batch, so a replay of the same
+  batch gives the same output: the wall clock is the `ts_ms` of the first
+  event of the call and does not move; the monotonic clock starts at 0 and
+  moves only with the fuel used (1 ns per unit); random values come from a
+  ChaCha20 stream with a seed from the processor and the input ids. Do not
+  use them for secrets, salts or tokens: they are predictable.
+- A sleep in the guest returns at once. Guest time is fuel time, so the
+  guest cannot wait in real time.
+
+### Chunks
+
+The guest holds its input, the parsed events and its output at the same
+time. Thus DeltaForge sends a batch to the guest in chunks of at most
+`mem_mb / 4` bytes of input JSON (16 MiB for `mem_mb: 64`). The batch is
+still the commit unit; only the guest sees parts of it.
+
+- Events stay in batch order. A source transaction stays in one chunk when
+  it fits in one chunk; a larger transaction is split between events.
+- Each chunk is a call of its own, in a new instance, with its own limits.
+  The outputs are joined in order.
+- `__df_parent` must name an event of the same chunk.
+- The chunks depend only on the batch and `mem_mb`, so a replay makes the
+  same chunks.
+- One event larger than a chunk fails the batch with class `memory`. The
+  error gives the `mem_mb` that the event needs.
+- A chunk of more than one event that fails with class `memory` is cut in
+  two halves (by event count), and each half is a call of its own. This
+  continues until the calls succeed or one event fails alone. The cuts
+  depend only on the batch and the guest, so a replay makes the same calls.
+
+Thus a guest does not see a whole batch, and does not see a whole
+transaction when the transaction is larger than a chunk or its chunk is
+cut after a `memory` failure. A guest that must see whole transactions
+needs a `mem_mb` of at least 4 times `batch.max_tx_bytes`, and must stay
+below 4 times its input at peak.
+
+Memory:
+
+- `mem_mb` includes the guest's own memory before any input: about 1 MiB for
+  a small Rust guest, and much more for a guest with a language runtime (a
+  JavaScript or Python component).
+- A guest that stays below 4 times its input at peak processes a full
+  chunk in one call. A guest that keeps its input while it writes the
+  output, or that writes a larger output (for example two events for each
+  input event), can go above that. Then each full chunk fails once and is
+  cut in halves: the batch succeeds, but with more calls. Free the input
+  after parsing it, and reserve the output buffer from the input size (see
+  `examples/wasm/rust-mask`).
+
+### Failures
+
+A failed call fails the batch. The coordinator does not save the checkpoint
+and the pipeline reports the error, as for a JavaScript processor failure.
+The error text is `wasm processor <id>: <class>: <detail>`.
+
+| Class | Cause |
+|-------|-------|
+| `err` | `process-batch` returned `err(text)` |
+| `trap` | The guest trapped (for example a panic) |
+| `fuel` | The guest used all its fuel |
+| `memory` | The guest needed more than `mem_mb`, or one event is larger than a chunk |
+| `timeout` | The call took longer than `timeout_ms` |
+| `host` | The host refused the call without a guest fault, for example because all 256 instance slots of the process are in use |
+
+An output that is not a JSON array, a broken lineage, or a value that does
+not parse as its column's type also fails the batch. The error keeps the
+first 8 KiB of a guest's error text.
+
+One DeltaForge process runs at most 256 WASM calls at the same time (all
+pipelines together). A call past that fails with class `host`.
+
+Metrics:
+
+- `deltaforge_processor_failures_total{pipeline, processor, class}`: failed
+  calls by class.
+- `deltaforge_processor_chunks_total{pipeline, processor}`: calls. More
+  calls than batches means that batches are split.
+- `deltaforge_processor_chunk_splits_total{pipeline, processor}`: chunks
+  cut in halves after a `memory` failure. A value that is not 0 means the
+  guest uses more than 4 times its input; each cut costs one failed call.
+
+### Logs
+
+`log` lines from the guest, and its stdout and stderr lines, go to the
+DeltaForge log with the processor id. The log keeps 100 lines per call (each
+cut at 8 KiB), then writes one line with the number of lines it dropped.
 
 ## Transaction
 

@@ -1,0 +1,18 @@
+package deltaforge:processor@0.1.0;
+
+interface host {
+    enum level { debug, info, warn, error }
+    /// A log line from the guest (rate limited by the host).
+    log: func(level: level, message: string);
+}
+
+interface process {
+    /// One batch: a JSON array of events in, a JSON array of events out.
+    /// An error fails the batch with its text.
+    process-batch: func(batch: string) -> result<string, string>;
+}
+
+world processor {
+    import host;
+    export process;
+}

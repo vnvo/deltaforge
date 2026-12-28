@@ -4,6 +4,7 @@
 //! derives from, with its lineage and routing.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +15,7 @@ use deltaforge_core::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::js_boundary::{Authority, SchemaCtx, from_js_row, to_js};
+use crate::js_boundary::{Authority, JsInput, SchemaCtx, from_js_row, to_js};
 
 /// Reserved field carrying an input event's stable id (injected by the
 /// bridge, stripped before the output becomes a Rust `Event`).
@@ -110,6 +111,70 @@ pub(crate) fn prepare(batch: Vec<(Event, SchemaCtx)>) -> Result<Prepared> {
     })
 }
 
+/// Each input's typed rows by its id: the authority an output that retains
+/// or derives from that input is re-typed against.
+pub(crate) fn authorities(
+    p: &Prepared,
+) -> std::collections::HashMap<EventId, Authority> {
+    p.events
+        .iter()
+        .zip(&p.typed)
+        .filter_map(|(ev, authority)| {
+            ev.event_id.map(|id| (id, authority.clone()))
+        })
+        .collect()
+}
+
+/// Append input `i` of `p` to `out` as the script sees it: its rendering
+/// with `__df_id`, and `__routing` when the event has routing.
+fn render_input(p: &Prepared, i: usize, out: &mut Vec<u8>) -> Result<()> {
+    let input = JsInput {
+        event: &p.events[i],
+        authority: &p.typed[i],
+    };
+    serde_json::to_writer(&mut *out, &input)
+        .context("render an event for the script")?;
+    let routing = &p.routing[i];
+    if !routing.is_null() {
+        // The rendering is a non-empty object: its closing brace becomes
+        // the routing member's.
+        debug_assert_eq!(out.last(), Some(&b'}'));
+        out.pop();
+        out.extend_from_slice(b",\"");
+        out.extend_from_slice(DF_ROUTING.as_bytes());
+        out.extend_from_slice(b"\":");
+        serde_json::to_writer(&mut *out, routing)
+            .context("render an event's routing for the script")?;
+        out.push(b'}');
+    }
+    Ok(())
+}
+
+/// The events `range` of `p` as one JSON array, as a guest receives them.
+pub(crate) fn input_json(p: &Prepared, range: Range<usize>) -> Result<String> {
+    let mut out = Vec::with_capacity(256 * range.len());
+    out.push(b'[');
+    for (n, i) in range.enumerate() {
+        if n > 0 {
+            out.push(b',');
+        }
+        render_input(p, i, &mut out)?;
+    }
+    out.push(b']');
+    String::from_utf8(out).context("the script input is not UTF-8")
+}
+
+/// The byte length of each input's rendering in [`input_json`].
+pub(crate) fn input_sizes(p: &Prepared) -> Result<Vec<usize>> {
+    let mut buf = Vec::new();
+    (0..p.events.len())
+        .map(|i| {
+            buf.clear();
+            render_input(p, i, &mut buf).map(|()| buf.len())
+        })
+        .collect()
+}
+
 /// Resolve explicit lineage on each output, deserialize, and stamp the
 /// provisional stable id. Fails closed on missing / cross-batch / duplicate
 /// parentage.
@@ -122,7 +187,7 @@ pub(crate) fn finalize_output(
     let lineage = resolve_output_lineage(&mut val, input_ids, digest)?;
     let routings = extract_routing(&mut val);
     let Value::Array(outputs) = val else {
-        bail!("JS processor output must be an array of events");
+        bail!("script processor output must be an array of events");
     };
     let mut events = Vec::with_capacity(outputs.len());
     for (i, out) in outputs.into_iter().enumerate() {
@@ -172,7 +237,7 @@ pub(crate) fn event_from_js(
     authority: Option<&Authority>,
 ) -> Result<Event> {
     let Value::Object(mut obj) = out else {
-        bail!("JS processor output must be objects");
+        bail!("script processor output must be objects");
     };
     normalize_event_fields(&mut obj);
     let row =
@@ -282,7 +347,7 @@ pub(crate) fn resolve_output_lineage(
     for out in arr.iter_mut() {
         let obj = match out {
             Value::Object(o) => o,
-            _ => bail!("JS processor output must be objects"),
+            _ => bail!("script processor output must be objects"),
         };
         let parent = obj.remove(DF_PARENT);
         let retained_id = obj.remove(DF_ID);
@@ -313,7 +378,7 @@ pub(crate) fn resolve_output_lineage(
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| {
                         anyhow!(
-                            "JS processor produced a new event without lineage; \
+                            "script processor produced a new event without lineage; \
                              use derive(parent, output) to create derived events"
                         )
                     })?;
@@ -427,7 +492,108 @@ pub(crate) fn value_type_name(v: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deltaforge_core::TypeMapping;
+    use deltaforge_core::canonical::{
+        CanonicalValue, DbValue, IntWidth, fixture,
+    };
+    use deltaforge_core::{EventRouting as Routing, SourcePosition};
     use serde_json::json;
+
+    /// Two events: one with a wide integer and an unchanged TOAST column,
+    /// one with routing.
+    fn batch() -> Vec<(Event, SchemaCtx)> {
+        let source = SourceInfo {
+            version: "v".into(),
+            connector: "postgresql".into(),
+            name: "src".into(),
+            ts_ms: 5,
+            db: "db".into(),
+            schema: Some("public".into()),
+            table: "t".into(),
+            snapshot: None,
+            position: SourcePosition::default(),
+        };
+        let mut before = fixture::row(json!({"id": 1, "name": "a"}));
+        before.set(
+            "big",
+            CanonicalValue::Db(DbValue::int(i64::MAX, IntWidth::W64).unwrap()),
+        );
+        let mut after = before.clone();
+        after.set("doc", CanonicalValue::Unchanged);
+        let wide = Event::new_row(
+            EventId::mysql_row_server(1, "f", 9, 0),
+            source.clone(),
+            Op::Update,
+            Some(before),
+            Some(after),
+            TypeMapping::V2,
+            7,
+            64,
+        );
+        let mut routed = Event::new_row(
+            EventId::mysql_row_server(1, "f", 9, 1),
+            source,
+            Op::Create,
+            None,
+            Some(fixture::row(json!({"id": 2, "name": "b"}))),
+            TypeMapping::V2,
+            7,
+            64,
+        );
+        routed.routing = Some(Routing {
+            topic: Some("custom".into()),
+            ..Default::default()
+        });
+        vec![
+            (wide, SchemaCtx::NoReference),
+            (routed, SchemaCtx::NoReference),
+        ]
+    }
+
+    #[test]
+    fn input_json_matches_the_script_view() {
+        let p = prepare(batch()).unwrap();
+        let got: Value =
+            serde_json::from_str(&input_json(&p, 0..p.events.len()).unwrap())
+                .unwrap();
+        let want: Vec<Value> = p
+            .events
+            .iter()
+            .zip(&p.typed)
+            .zip(&p.routing)
+            .map(|((event, authority), routing)| {
+                let mut v =
+                    serde_json::to_value(JsInput { event, authority }).unwrap();
+                if !routing.is_null() {
+                    v.as_object_mut()
+                        .unwrap()
+                        .insert(DF_ROUTING.into(), routing.clone());
+                }
+                v
+            })
+            .collect();
+        assert_eq!(got, Value::Array(want));
+        assert_eq!(got[0]["after"]["big"], json!(i64::MAX.to_string()));
+        assert_eq!(got[0]["unchanged_columns"], json!(["doc"]));
+        assert!(got[0].get(DF_ROUTING).is_none());
+        assert_eq!(got[1][DF_ROUTING]["topic"], json!("custom"));
+        // A range renders only its events.
+        let one: Value =
+            serde_json::from_str(&input_json(&p, 1..2).unwrap()).unwrap();
+        assert_eq!(one, Value::Array(vec![got[1].clone()]));
+    }
+
+    #[test]
+    fn input_sizes_sum_to_the_rendering() {
+        let p = prepare(batch()).unwrap();
+        let n = p.events.len();
+        let sizes = input_sizes(&p).unwrap();
+        assert_eq!(sizes.len(), n);
+        assert_eq!(
+            sizes.iter().sum::<usize>() + (n - 1) + 2,
+            input_json(&p, 0..n).unwrap().len()
+        );
+    }
 
     #[test]
     fn normalize_to_i64_converts_only_whole_in_range_numbers() {
@@ -438,7 +604,7 @@ mod tests {
         assert!(whole.is_i64(), "whole float must become i64");
         assert_eq!(whole.as_i64(), Some(42));
 
-        // Fractional float must be left untouched — pins the `&&` (a `||`
+        // Fractional float must be left untouched: it pins the `&&` (a `||`
         // mutation would truncate 1.5 to 1).
         let mut frac = json!(1.5);
         normalize_to_i64(&mut frac);
