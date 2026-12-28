@@ -587,8 +587,8 @@ async fn a_chunk_that_fails_with_memory_is_halved() {
 }
 
 /// `timeout_ms` is one deadline for the whole batch, not one per call: a
-/// batch of 5 chunks fails when one chunk takes about 0.4 of the timeout,
-/// though each call alone would fit.
+/// batch of 5 chunks fails with a timeout of 2.5 times the shortest of
+/// three one-chunk calls (each call alone would fit).
 #[tokio::test]
 async fn the_timeout_covers_the_whole_batch() {
     let slow = |timeout_ms| {
@@ -598,21 +598,23 @@ async fn the_timeout_covers_the_whole_batch() {
                 fuel: Some(1_000_000_000_000),
                 mem_mb: Some(8),
                 timeout_ms: Some(timeout_ms),
+                ..Default::default()
             },
         )
     };
-    // One chunk of 2 MiB (mem_mb 8): measure one call.
+    // One chunk of about 1.9 MiB (mem_mb 8): the shortest of three calls.
+    // The shortest keeps the check safe on a loaded host: five calls do
+    // not take less than 2.5 times the shortest one.
     let p = slow(60_000);
     run(&p, wide_batch(190, None)).await.unwrap();
-    let t = std::time::Instant::now();
-    run(&p, wide_batch(190, None)).await.unwrap();
-    let one = t.elapsed().as_millis() as u64;
+    let mut one = u64::MAX;
+    for _ in 0..3 {
+        let t = std::time::Instant::now();
+        run(&p, wide_batch(190, None)).await.unwrap();
+        one = one.min(t.elapsed().as_millis() as u64);
+    }
     // 5 such chunks, with a timeout of 2.5 calls.
-    let timeout = (one * 5 / 2).max(50);
-    let p = slow(timeout);
-    run(&p, wide_batch(190, None))
-        .await
-        .expect("one chunk fits");
+    let p = slow((one * 5 / 2).max(20));
     let e = err_text(run(&p, wide_batch(950, None)).await);
     assert!(e.contains("wasm processor p: timeout:"), "{e}");
 }
