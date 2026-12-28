@@ -537,7 +537,15 @@ impl Inner {
             "class" => class.class(),
         )
         .increment(1);
-        anyhow!("wasm processor {}: {}: {detail}", self.id, class.class())
+        // The class goes into the incident (`processor_failed`).
+        anyhow::Error::new(deltaforge_core::ProcessorError {
+            class: class.class(),
+            message: format!(
+                "wasm processor {}: {}: {detail}",
+                self.id,
+                class.class()
+            ),
+        })
     }
 
     /// One call on the events `range` of `p`; outputs go to `out`. A chunk

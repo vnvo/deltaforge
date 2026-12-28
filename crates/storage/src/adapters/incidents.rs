@@ -351,6 +351,11 @@ pub fn verified_start_check(
         (ReasonCode::SplitTransactionFailed, Component::Sink { .. }) => {
             Some(PIPELINE_RECOVERED)
         }
+        // A failed processor (an operator fixes the processor, its input or
+        // its limits, then restarts): the same rule.
+        (ReasonCode::ProcessorFailed, Component::Coordinator) => {
+            Some(PIPELINE_RECOVERED)
+        }
         // A value the source could not decode (an operator fixes the data
         // or the schema, then restarts): the same rule.
         (
@@ -1990,6 +1995,17 @@ mod tests {
     /// A failed split transaction is settled when the restarted pipeline is
     /// verified running, so readiness does not stay blocked after a
     /// successful restart.
+    #[test]
+    fn a_processor_failure_is_settled_by_a_verified_start() {
+        assert_eq!(
+            verified_start_check(
+                ReasonCode::ProcessorFailed,
+                &Component::Coordinator,
+            ),
+            Some(PIPELINE_RECOVERED)
+        );
+    }
+
     #[test]
     fn a_split_transaction_failure_is_settled_by_a_verified_start() {
         assert_eq!(

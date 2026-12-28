@@ -227,3 +227,72 @@ impl From<serde_json::Error> for SinkError {
         }
     }
 }
+
+/// A processor's own failure class (for example `fuel` for a `wasm`
+/// processor that used all its fuel), carried in its error. The coordinator
+/// reads it into [`ProcessorFailure`]; a processor without one has class
+/// `error`.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ProcessorError {
+    pub class: &'static str,
+    pub message: String,
+}
+
+/// A failed processor and its failure class: the coordinator puts it into
+/// the error chain of a failed batch, and the incident
+/// (`processor_failed`) is built from it. Not the error text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("processor {processor_id} failed ({class})")]
+pub struct ProcessorFailure {
+    pub processor_id: String,
+    pub class: String,
+}
+
+impl ProcessorFailure {
+    /// The failure of processor `processor_id` with `error`: the class of a
+    /// [`ProcessorError`] in its chain, otherwise `error`.
+    pub fn of(processor_id: &str, error: &anyhow::Error) -> Self {
+        // As an error or as a context value.
+        let class = error
+            .downcast_ref::<ProcessorError>()
+            .or_else(|| {
+                error
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<ProcessorError>())
+            })
+            .map_or("error", |e| e.class);
+        Self {
+            processor_id: processor_id.to_string(),
+            class: class.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod processor_failure_tests {
+    use super::*;
+
+    #[test]
+    fn the_class_comes_from_the_processors_own_error() {
+        let own = anyhow::Error::new(ProcessorError {
+            class: "fuel",
+            message: "the guest used all fuel".into(),
+        })
+        .context("process the batch");
+        assert_eq!(
+            ProcessorFailure::of("mask", &own),
+            ProcessorFailure {
+                processor_id: "mask".into(),
+                class: "fuel".into(),
+            }
+        );
+        let as_context = anyhow::anyhow!("x").context(ProcessorError {
+            class: "trap",
+            message: "y".into(),
+        });
+        assert_eq!(ProcessorFailure::of("w", &as_context).class, "trap");
+        let plain = anyhow::anyhow!("JS processor threw");
+        assert_eq!(ProcessorFailure::of("js", &plain).class, "error");
+    }
+}

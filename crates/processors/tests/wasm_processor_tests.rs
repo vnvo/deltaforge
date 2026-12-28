@@ -217,6 +217,25 @@ async fn a_spin_fails_with_timeout() {
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
+/// The failure class reaches the incident through the error chain.
+#[tokio::test]
+async fn a_failure_carries_its_class() {
+    let e = run(
+        &wasm_with(
+            "spin.wasm",
+            WasmLimits {
+                fuel: Some(1_000_000),
+                ..Default::default()
+            },
+        ),
+        batch(),
+    )
+    .await
+    .unwrap_err();
+    let failure = deltaforge_core::ProcessorFailure::of("p", &e);
+    assert_eq!(failure.class, "fuel", "{e:#}");
+}
+
 #[tokio::test]
 async fn a_guest_past_its_memory_cap_fails_with_memory() {
     let limits = WasmLimits {
