@@ -232,6 +232,21 @@ async fn collect_until(
     events
 }
 
+/// The events still in `rx` after its source stopped. The test sink
+/// commits an item when it hands it to `rx`, before the test reads it, so
+/// a committed item is either read already or still here: a test that
+/// models the sink must apply these too.
+async fn drain(mut rx: Receiver<SourceItem>) -> Vec<Event> {
+    let mut events = Vec::new();
+    while let Ok(Some(item)) = timeout(Duration::from_secs(10), rx.recv()).await
+    {
+        if let SourceItem::Event(e) = item {
+            events.push(*e);
+        }
+    }
+    events
+}
+
 /// Whether the last event is of `table`'s key `id` ([`collect_until`] asks
 /// after each event, so this is whether any is; the last alone keeps the
 /// check cheap on long runs).
@@ -975,12 +990,12 @@ async fn an_interrupted_online_copy_resumes_where_its_sinks_are() {
     s.table("t", 3_000).await;
     let f = Fixture::new(&["t"]);
     let (handle, mut rx) = f.start(&s, online(), 64).await;
-    let first = collect_until(&mut rx, Duration::from_secs(60), |e| {
+    let mut first = collect_until(&mut rx, Duration::from_secs(60), |e| {
         reads(e, "t").len() >= 400
     })
     .await;
     stop(handle).await;
-    drop(rx);
+    first.extend(drain(rx).await);
     let generation = f.state().await.map(|(_, g)| g);
     s.run(&[
         "DELETE FROM db.t WHERE id = 1",
@@ -1197,7 +1212,7 @@ async fn an_interrupted_table_job_resumes_at_its_progress() {
         .await,
     );
     stop(handle).await;
-    drop(rx);
+    first.extend(drain(rx).await);
     assert_eq!(
         jobs.get(job.id).await.unwrap().unwrap().1.state,
         JobState::Running

@@ -12,6 +12,8 @@ pub use synthetic::SyntheticMarkingProcessor;
 mod js;
 mod js_boundary;
 mod script_boundary;
+#[doc(hidden)]
+pub mod script_io;
 pub use js::JsProcessor;
 
 mod outbox;
