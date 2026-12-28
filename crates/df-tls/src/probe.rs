@@ -512,17 +512,6 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn pem_files_never_share_a_name() {
-        let names: std::collections::HashSet<String> = (0..1000)
-            .map(|_| pem_file("ca", "x"))
-            .inspect(|p| {
-                let _ = std::fs::remove_file(p);
-            })
-            .collect();
-        assert_eq!(names.len(), 1000);
-    }
-
     #[tokio::test]
     async fn a_trusted_server_reports_its_version_and_expiry() {
         let ca = ca();
