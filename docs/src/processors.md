@@ -92,6 +92,7 @@ processors:
     sha256: 9f2c4b1e0a7d3f6c8e5b2a9d4c7f1e3b6a8d0c2e4f6a8b0d2c4e6f8a0b2c4e41
     limits:
       fuel: 1000000000
+      fuel_per_kib: 1000000
       mem_mb: 64
       timeout_ms: 5000
 ```
@@ -101,12 +102,29 @@ processors:
 | `id` | string | *(required)* | Processor identifier |
 | `module` | path | *(required)* | The component file |
 | `sha256` | string | *(required)* | The SHA-256 of the component file (64 hex digits) |
-| `limits.fuel` | int | 1000000000 | Fuel per call: approximate WASM instructions (about 1 s of CPU) |
+| `limits.fuel` | int | 1000000000 | Base fuel per call: approximate WASM instructions (10^9 is about 0.25 s of a compiled guest) |
+| `limits.fuel_per_kib` | int | 1000000 | Fuel added per KiB of the call's input JSON (see "Fuel"); `0` gives only the base |
 | `limits.mem_mb` | int | 64 | The cap of the guest's linear memory, in MiB (4096 at most) |
 | `limits.timeout_ms` | int | 5000 | Wall time per batch (see "Timeout") |
 
 All three limits are enforced. `0` is not "unlimited": the config is
 refused.
+
+### Fuel
+
+Each guest call gets `fuel + fuel_per_kib × KiB of its input JSON`. A
+larger chunk (a larger batch or `mem_mb`) gets more fuel, and the same
+batch gets the same fuel on every replay, so a fuel failure is the same
+on every node.
+
+- The defaults give a full 16 MiB chunk about 1.7 × 10^10 fuel, about
+  4.5 s of work of a compiled guest on the benchmark host.
+- A guest with a language runtime (a JavaScript component) uses much more
+  fuel per byte than a compiled guest: raise `fuel_per_kib` for it.
+  Measure your guest with `cargo bench -p processors --bench
+  wasm_processor_bench` before you set it.
+- When a call runs out, the batch fails with class `fuel`, and the error
+  gives the fuel the call had.
 
 ### Timeout
 

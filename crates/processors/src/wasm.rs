@@ -119,14 +119,15 @@ fn engine() -> Result<&'static Engine> {
 }
 
 /// The processor's identity digest: `sha256("wasm" || component bytes ||
-/// fuel LE || mem_mb LE)`. The timeout is not in it: it does not change a
-/// successful output.
-pub(crate) fn wasm_digest(bytes: &[u8], fuel: u64, mem_mb: u64) -> String {
+/// fuel LE || mem_mb LE || fuel_per_kib LE)`. The timeout is not in it: it
+/// does not change a successful output.
+pub(crate) fn wasm_digest(bytes: &[u8], limits: &WasmLimits) -> String {
     let mut h = Sha256::new();
     h.update(b"wasm");
     h.update(bytes);
-    h.update(fuel.to_le_bytes());
-    h.update(mem_mb.to_le_bytes());
+    h.update(limits.fuel().to_le_bytes());
+    h.update(limits.mem_mb().to_le_bytes());
+    h.update(limits.fuel_per_kib().to_le_bytes());
     format!("wasm:{}", hex::encode(h.finalize()))
 }
 
@@ -190,7 +191,8 @@ struct Inner {
     id: Arc<str>,
     pipeline: String,
     digest: String,
-    fuel: u64,
+    /// The fuel of a call comes from its input size.
+    limits: WasmLimits,
     mem_mb: u64,
     timeout_ms: u64,
     pre: bindings::ProcessorPre<HostState>,
@@ -295,13 +297,13 @@ impl WasmProcessor {
             .with_context(|| {
                 format!("wasm processor {id}: the component does not export the processor world")
             })?;
-        let digest = wasm_digest(&bytes, limits.fuel(), limits.mem_mb());
+        let digest = wasm_digest(&bytes, &limits);
         Ok(Self {
             inner: Arc::new(Inner {
                 id: id.into(),
                 pipeline,
                 digest,
-                fuel: limits.fuel(),
+                limits: limits.clone(),
                 mem_mb: limits.mem_mb(),
                 timeout_ms: limits.timeout_ms(),
                 pre,
@@ -442,6 +444,8 @@ impl Inner {
         if left.is_zero() {
             return Err((Failure::Timeout, self.timed_out()));
         }
+        // The fuel of this call: the base plus its input size.
+        let fuel = self.limits.call_fuel(input.len());
         let engine = self.pre.engine();
         let log = GuestLog::shared(self.id.clone());
         let fuel_used = Arc::new(AtomicU64::new(0));
@@ -466,10 +470,9 @@ impl Inner {
         let mem_refused =
             |store: &Store<HostState>| store.data().limiter.refused;
         store
-            .set_fuel(self.fuel)
+            .set_fuel(fuel)
             .map_err(|e| (Failure::Trap, format!("{e:#}")))?;
         // The monotonic clock: fuel used, read at each host call.
-        let fuel = self.fuel;
         store.call_hook(move |s, kind| {
             if matches!(kind, CallHook::CallingHost) {
                 fuel_used.store(
@@ -503,8 +506,11 @@ impl Inner {
                     ),
                     Failure::Fuel => {
                         format!(
-                            "the guest used all fuel ({}): {e:#}",
-                            self.fuel
+                            "the guest used all fuel ({fuel}: fuel {} + \
+                             fuel_per_kib {} x {} KiB of input): {e:#}",
+                            self.limits.fuel(),
+                            self.limits.fuel_per_kib(),
+                            (input.len() as u64).div_ceil(1024)
                         )
                     }
                     Failure::Timeout => format!("{}: {e:#}", self.timed_out()),

@@ -1682,6 +1682,31 @@ fn wasm_processor_parses() {
 }
 
 #[test]
+fn wasm_fuel_per_kib_defaults_and_allows_zero() {
+    let parse = |extra: &str| {
+        let p = load_wasm(&format!(
+            r#"    - type: wasm
+      id: m
+      module: m.wasm
+      sha256: {WASM_HASH}
+      limits:
+        fuel: 10{extra}"#
+        ))
+        .expect("parse ok");
+        let ProcessorCfg::Wasm { limits, .. } = p else {
+            panic!("not wasm");
+        };
+        limits.expect("limits")
+    };
+    assert_eq!(parse("").fuel_per_kib(), 1_000_000);
+    // 0: only the base fuel (no fuel for the input size).
+    let zero = parse("\n        fuel_per_kib: 0");
+    assert_eq!(zero.fuel_per_kib(), 0);
+    assert!(zero.validate().is_ok());
+    assert_eq!(parse("\n        fuel_per_kib: 5").fuel_per_kib(), 5);
+}
+
+#[test]
 fn wasm_limits_refuse_zero() {
     for field in ["fuel", "mem_mb", "timeout_ms"] {
         let err = load_wasm(&format!(
