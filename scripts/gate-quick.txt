@@ -122,4 +122,3 @@
 ^(examples|init-scripts|assets)/                              -
 ^(LICENSE(-APACHE|-MIT)?|cliff\.toml|dev\.sh|docker-compose\.dev\.yml|\.env\.example|\.gitignore|\.dockerignore|rustfmt\.toml)$ -
 ^scripts/(proof-trace-report|type-probe-report)\.py$          -
-^scripts/gate-suites\.txt$                                    -
