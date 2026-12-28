@@ -586,9 +586,11 @@ async fn a_chunk_that_fails_with_memory_is_halved() {
     assert_eq!(counter_of("deltaforge_processor_chunks_total", "phalf"), 4);
 }
 
-/// `timeout_ms` is one deadline for the whole batch, not one per call: a
-/// batch of 5 chunks fails with a timeout of 2.5 times the shortest of
-/// three one-chunk calls (each call alone would fit).
+/// `timeout_ms` is one deadline for the whole batch, not one per call. The
+/// smallest timeout with which one chunk passes (t1) is found by bisection,
+/// so it is the time the deadline covers for one chunk. A batch of 5 such
+/// chunks needs about 5 x t1 and fails with a timeout of 2 x t1; with one
+/// deadline per call it would pass.
 #[tokio::test]
 async fn the_timeout_covers_the_whole_batch() {
     let slow = |timeout_ms| {
@@ -601,20 +603,21 @@ async fn the_timeout_covers_the_whole_batch() {
             },
         )
     };
-    // One chunk of about 1.9 MiB (mem_mb 8): the shortest of three calls.
-    // The shortest keeps the check safe on a loaded host: five calls do
-    // not take less than 2.5 times the shortest one.
-    let p = slow(60_000);
-    run(&p, wide_batch(190, None)).await.unwrap();
-    let mut one = u64::MAX;
-    for _ in 0..3 {
-        let t = std::time::Instant::now();
-        run(&p, wide_batch(190, None)).await.unwrap();
-        one = one.min(t.elapsed().as_millis() as u64);
+    // One chunk of about 1.9 MiB (mem_mb 8).
+    let passes =
+        |t| async move { run(&slow(t), wide_batch(190, None)).await.is_ok() };
+    let (mut lo, mut hi) = (1u64, 60_000u64);
+    assert!(passes(hi).await, "one chunk passes with 60 s");
+    while hi - lo > (hi / 10).max(10) {
+        let mid = lo + (hi - lo) / 2;
+        if passes(mid).await {
+            hi = mid
+        } else {
+            lo = mid
+        }
     }
-    // 5 such chunks, with a timeout of 2.5 calls.
-    let p = slow((one * 5 / 2).max(20));
-    let e = err_text(run(&p, wide_batch(950, None)).await);
+    // 5 such chunks, with a timeout of 2 chunks.
+    let e = err_text(run(&slow(hi * 2), wide_batch(950, None)).await);
     assert!(e.contains("wasm processor p: timeout:"), "{e}");
 }
 
