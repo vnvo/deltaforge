@@ -53,6 +53,7 @@ pub(crate) enum SchemaCtx {
 
 /// One input event's typed rows, the renderings the script saw, and its
 /// schema context.
+#[derive(Clone)]
 pub(crate) struct Authority {
     pub mapping: TypeMapping,
     pub schema: SchemaCtx,
@@ -102,7 +103,7 @@ impl Serialize for JsInput<'_> {
         let mut m = s.serialize_map(None)?;
         payload.serialize_entries(&mut m)?;
         if let Some(id) = self.event.event_id {
-            m.serialize_entry(crate::js::DF_ID, &id.to_string())?;
+            m.serialize_entry(crate::script_boundary::DF_ID, &id.to_string())?;
         }
         m.end()
     }
@@ -368,7 +369,7 @@ mod tests {
             Value::Object(authority.before.as_ref().unwrap().1.clone());
         o["after"] = Value::Object(authority.after.as_ref().unwrap().1.clone());
         o.insert(
-            crate::js::DF_ID.into(),
+            crate::script_boundary::DF_ID.into(),
             Value::String(event.event_id.unwrap().to_string()),
         );
         assert_eq!(seen, expected);
