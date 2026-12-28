@@ -584,9 +584,31 @@ fi
 
 # ---- build every gated test binary once
 # The suites run concurrently: `parallel`, plus `release` in the release tier.
+# The concurrent suites, longest first by the previous run of this gate on
+# this host (its summary), so a long suite does not start last; a suite
+# without a previous time starts first.
+LAST_SUMMARY=$(ls -t "$BASE"/*/summary 2>/dev/null | grep -vxF "$OUT/summary" | head -1)
+longest_first() {
+  awk -v last="$LAST_SUMMARY" '
+    BEGIN {
+      if (last != "")
+        while ((getline l < last) > 0)
+          if (l ~ /^[^ ]+ rc=[0-9]+ .*\[\+[0-9]+ s, [0-9]+ s\]$/) {
+            split(l, f, " ")
+            d = l
+            sub(/.*, /, "", d)
+            sub(/ s\]$/, "", d)
+            t[f[1]] = d
+          }
+    }
+    { printf "%d\t%s\n", ($1 in t ? t[$1] : 999999), $0 }' |
+    sort -t "$(printf '\t')" -k1,1nr -s | cut -f2-
+}
 concurrent() {
-  lane parallel
-  if [ "$TIER" = release ]; then lane release; fi
+  {
+    lane parallel
+    if [ "$TIER" = release ]; then lane release; fi
+  } | longest_first
 }
 lane serial-pg >  "$OUT/suites"
 lane serial    >> "$OUT/suites"
@@ -594,10 +616,32 @@ concurrent     >> "$OUT/suites"
 if [ "$TIER" = quick ]; then
   echo "quick: $(wc -l < "$OUT/suites") suites selected (enough to merge an ordinary PR; releases need the core and release gates)" >> "$OUT/summary"
 fi
-while read -r _ args; do
-  cargo test ${args%% -- *} --no-run >> "$OUT/build.log" 2>&1 &
-  wait $!
-done < "$OUT/suites"
+# Build the suites' test binaries before the lanes start: one cargo run per
+# set of package and feature arguments, with all its test targets, so cargo
+# builds them in parallel (one cargo run per suite built them one by one).
+# A build failure is not fatal here: the suite builds and fails on its own.
+build_suites() {
+  local -A groups=()
+  local args rest sel
+  while read -r _ args; do
+    rest="" sel=""
+    set -- ${args%% -- *}
+    while [ $# -gt 0 ]; do
+      case $1 in
+        --test | --bench | --example) sel+="$1 $2"$'\n'; shift 2 ;;
+        --lib | --bins | --tests) sel+="$1"$'\n'; shift ;;
+        *) rest+=" $1"; shift ;;
+      esac
+    done
+    groups["$rest"]+="$sel"
+  done < "$OUT/suites"
+  for rest in "${!groups[@]}"; do
+    # shellcheck disable=SC2046 # word splitting of the targets is wanted
+    cargo test $rest $(sort -u <<<"${groups[$rest]}") --no-run >> "$OUT/build.log" 2>&1 &
+    wait $!
+  done
+}
+build_suites
 
 # PostgreSQL for the `serial-pg` suites: this run's own container, on a free
 # local port.
