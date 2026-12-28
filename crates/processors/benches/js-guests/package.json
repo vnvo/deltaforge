@@ -1,0 +1,12 @@
+{
+  "name": "wasm-bench-js-guests",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "for g in passthrough mask filter; do jco componentize $g.js --wit ../../wit/processor.wit --world-name processor --disable all --out $g.wasm || exit 1; done"
+  },
+  "devDependencies": {
+    "@bytecodealliance/componentize-js": "0.25.0",
+    "@bytecodealliance/jco": "1.43.0"
+  }
+}
