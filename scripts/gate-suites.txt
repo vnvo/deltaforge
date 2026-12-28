@@ -114,6 +114,7 @@ parallel   sources/source_credentials       -p sources --test source_credentials
 parallel   sources/txn_coordinator_e2e      -p sources --test txn_coordinator_e2e
 parallel   runner/incidents_e2e             -p runner --test incidents_e2e
 parallel   runner/metric_cardinality_e2e    -p runner --test metric_cardinality_e2e
+parallel   runner/wasm_processor_e2e        -p runner --test wasm_processor_e2e
 parallel   runner/otlp_export_e2e           -p runner --test otlp_export_e2e
 # The fleet qualification harness's own machinery, at toy scale.
 parallel   fleet-harness/harness_smoke      -p fleet-harness --test harness_smoke
@@ -185,3 +186,4 @@ release    runner/s3_ministack_durable_canary -p runner --test s3_ministack_dura
 parallel   sources/mysql_proof_amplification -p sources --test mysql_proof_amplification -- --include-ignored --test-threads=1 bounded
 excluded   sources/snapshot_scale_measure   1K/10K acceptance measurement (about 20 min, asserts the scale gates): run once on the final candidate, not per gate
 excluded   gate-ownership/gate_probe        the gate self-test probe: run inside a real gate by scripts/gate-selftest.sh, fails or hangs on purpose
+excluded   processors/quickjs_viability     QuickJS viability check, not a product path: run by hand
