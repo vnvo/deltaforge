@@ -103,10 +103,29 @@ processors:
 | `sha256` | string | *(required)* | The SHA-256 of the component file (64 hex digits) |
 | `limits.fuel` | int | 1000000000 | Fuel per call: approximate WASM instructions (about 0.25 s of CPU for a compiled guest; see "Costs") |
 | `limits.mem_mb` | int | 64 | The cap of the guest's linear memory, in MiB (4096 at most) |
-| `limits.timeout_ms` | int | 5000 | Wall time per call |
+| `limits.timeout_ms` | int | 5000 | Wall time per batch (see "Timeout") |
 
 All three limits are enforced. `0` is not "unlimited": the config is
 refused.
+
+### Timeout
+
+`timeout_ms` is the longest real time the processor can hold one batch.
+One deadline starts when the processor begins its work on the batch, and
+every guest call of the batch (each chunk, and each half after a `memory`
+cut) must end before it. A call gets only the time that is left. When the
+deadline passes, the batch fails with class `timeout`: nothing of it is
+delivered, the checkpoint does not move, and the pipeline stops.
+
+- The time includes the host's JSON work between the calls.
+- The precision is about 10 ms.
+- `fuel` and `mem_mb` apply to each call; only the timeout applies to the
+  whole batch.
+- The timeout is a safety net for real time (a slow or loaded host).
+  `fuel` is the limit that gives the same result on every replay.
+- The default of 5000 ms is the same as the JavaScript processor's reply
+  wait. Set it above the time your largest batch takes: a
+  larger `batch.max_bytes` or a slower guest needs more.
 
 Examples: `examples/wasm.yaml`, `examples/wasm/rust-mask` (Rust) and
 `examples/wasm/js-mask` (JavaScript).
@@ -233,7 +252,7 @@ The error text is `wasm processor <id>: <class>: <detail>`.
 | `trap` | The guest trapped (for example a panic) |
 | `fuel` | The guest used all its fuel |
 | `memory` | The guest needed more than `mem_mb`, or one event is larger than a chunk |
-| `timeout` | The call took longer than `timeout_ms` |
+| `timeout` | The batch took longer than `timeout_ms` |
 | `host` | The host refused the call without a guest fault, for example because all 256 instance slots of the process are in use |
 
 An output that is not a JSON array, a broken lineage, or a value that does

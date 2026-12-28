@@ -10,7 +10,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -429,13 +429,19 @@ fn wasmparser_is_core_module(bytes: &[u8]) -> bool {
 
 impl Inner {
     /// One call of the guest on `input` (a JSON array): its wall clock is
-    /// `first_ts_ms`, its random stream comes from `seed`.
+    /// `first_ts_ms`, its random stream comes from `seed`. It must end
+    /// before `deadline`, the batch's deadline.
     fn call(
         &self,
         input: &str,
         first_ts_ms: i64,
         seed: [u8; 32],
+        deadline: Instant,
     ) -> Result<String, (Failure, String)> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err((Failure::Timeout, self.timed_out()));
+        }
         let engine = self.pre.engine();
         let log = GuestLog::shared(self.id.clone());
         let fuel_used = Arc::new(AtomicU64::new(0));
@@ -473,7 +479,9 @@ impl Inner {
             }
             Ok(())
         });
-        let ticks = self.timeout_ms.div_ceil(EPOCH_TICK.as_millis() as u64);
+        // The time left of the batch, in ticks.
+        let ticks =
+            (left.as_millis() as u64).div_ceil(EPOCH_TICK.as_millis() as u64);
         store.set_epoch_deadline(ticks.max(1));
         store.epoch_deadline_trap();
         let result = self.pre.instantiate(&mut store).and_then(|p| {
@@ -499,15 +507,20 @@ impl Inner {
                             self.fuel
                         )
                     }
-                    Failure::Timeout => format!(
-                        "the guest ran longer than timeout_ms {}: {e:#}",
-                        self.timeout_ms
-                    ),
+                    Failure::Timeout => format!("{}: {e:#}", self.timed_out()),
                     _ => format!("{e:?}"),
                 };
                 Err((class, detail))
             }
         }
+    }
+
+    fn timed_out(&self) -> String {
+        format!(
+            "the batch took longer than timeout_ms {} (one deadline for all \
+             its calls)",
+            self.timeout_ms
+        )
     }
 
     fn fail(&self, class: Failure, detail: &str) -> anyhow::Error {
@@ -530,6 +543,7 @@ impl Inner {
         p: &Prepared,
         range: Range<usize>,
         authorities: &HashMap<EventId, crate::js_boundary::Authority>,
+        deadline: Instant,
         out: &mut Vec<Event>,
     ) -> Result<()> {
         let labels = || {
@@ -544,8 +558,12 @@ impl Inner {
             &self.digest,
             p.events[range.clone()].iter().map(|e| e.event_id.as_ref()),
         );
-        let output = match self.call(&input, p.events[range.start].ts_ms, seed)
-        {
+        let output = match self.call(
+            &input,
+            p.events[range.start].ts_ms,
+            seed,
+            deadline,
+        ) {
             Ok(output) => output,
             Err((Failure::Memory, detail)) if range.len() > 1 => {
                 drop(input);
@@ -557,8 +575,20 @@ impl Inner {
                     "wasm chunk failed with memory, cut in two: {detail}"
                 );
                 let mid = range.start + range.len() / 2;
-                self.run_chunk(p, range.start..mid, authorities, out)?;
-                return self.run_chunk(p, mid..range.end, authorities, out);
+                self.run_chunk(
+                    p,
+                    range.start..mid,
+                    authorities,
+                    deadline,
+                    out,
+                )?;
+                return self.run_chunk(
+                    p,
+                    mid..range.end,
+                    authorities,
+                    deadline,
+                    out,
+                );
             }
             Err((class, detail)) => return Err(self.fail(class, &detail)),
         };
@@ -586,6 +616,8 @@ impl Inner {
     }
 
     fn process_prepared(&self, p: Prepared) -> Result<Vec<Event>> {
+        // One deadline for every call of the batch (chunks and halves).
+        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms);
         let sizes = script_boundary::input_sizes(&p)?;
         let tx: Vec<Option<&str>> = p
             .events
@@ -607,7 +639,7 @@ impl Inner {
         let authorities = script_boundary::authorities(&p);
         let mut out = Vec::with_capacity(p.events.len());
         for range in ranges {
-            self.run_chunk(&p, range, &authorities, &mut out)?;
+            self.run_chunk(&p, range, &authorities, deadline, &mut out)?;
         }
         Ok(out)
     }
