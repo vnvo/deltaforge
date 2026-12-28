@@ -356,6 +356,13 @@ fn digest_changes_with_bytes_fuel_and_memory_not_timeout() {
             ..Default::default()
         })
     );
+    assert_ne!(
+        base,
+        with(WasmLimits {
+            fuel_per_kib: Some(7),
+            ..Default::default()
+        })
+    );
     assert_eq!(
         base,
         with(WasmLimits {
@@ -363,12 +370,14 @@ fn digest_changes_with_bytes_fuel_and_memory_not_timeout() {
             ..Default::default()
         })
     );
-    // The value of the design: sha256("wasm" || bytes || fuel LE || mem_mb LE).
+    // The value of the design: sha256("wasm" || bytes || fuel LE || mem_mb
+    // LE || fuel_per_kib LE).
     let mut h = Sha256::new();
     h.update(b"wasm");
     h.update(std::fs::read(fixture_path("mask.wasm")).unwrap());
     h.update(1_000_000_000u64.to_le_bytes());
     h.update(64u64.to_le_bytes());
+    h.update(1_000_000u64.to_le_bytes());
     assert_eq!(base, format!("wasm:{}", hex::encode(h.finalize())));
 }
 
@@ -586,6 +595,28 @@ async fn a_chunk_that_fails_with_memory_is_halved() {
     assert_eq!(counter_of("deltaforge_processor_chunks_total", "phalf"), 4);
 }
 
+/// The fuel of a call grows with its input (`fuel_per_kib`): the same
+/// chunk that fails with only the base fuel succeeds with fuel per KiB.
+#[tokio::test]
+async fn the_fuel_of_a_call_grows_with_its_input() {
+    let slow = |fuel_per_kib| {
+        wasm_with(
+            "slow.wasm",
+            WasmLimits {
+                fuel: Some(1_000_000),
+                fuel_per_kib: Some(fuel_per_kib),
+                mem_mb: Some(8),
+                timeout_ms: Some(60_000),
+            },
+        )
+    };
+    // One chunk of about 1.9 MiB; the guest makes 64 passes over it.
+    let e = err_text(run(&slow(0), wide_batch(190, None)).await);
+    assert!(e.contains("wasm processor p: fuel:"), "{e}");
+    let out = run(&slow(10_000_000), wide_batch(190, None)).await.unwrap();
+    assert_eq!(out.len(), 190);
+}
+
 /// `timeout_ms` is one deadline for the whole batch, not one per call. The
 /// smallest timeout with which one chunk passes (t1) is found by bisection,
 /// so it is the time the deadline covers for one chunk. A batch of 5 such
@@ -600,6 +631,7 @@ async fn the_timeout_covers_the_whole_batch() {
                 fuel: Some(1_000_000_000_000),
                 mem_mb: Some(8),
                 timeout_ms: Some(timeout_ms),
+                ..Default::default()
             },
         )
     };
