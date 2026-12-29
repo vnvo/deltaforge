@@ -6,7 +6,7 @@ Processors can transform, modify or take extra action per event batch between th
 
 | Processor | Description |
 |-----------|-------------|
-| [`javascript`](#javascript) | Custom transformations using V8-powered JavaScript |
+| [`javascript`](#javascript) | Custom transformations in JavaScript (QuickJS) |
 | [`wasm`](#wasm) | Custom transformations in a WASM component, in any language that builds one |
 | [`outbox`](#outbox) | Transactional outbox pattern - extracts payload, resolves topic, sets routing headers |
 | [`flatten`](#flatten) | Flatten nested JSON objects into conmbined keys |
@@ -16,7 +16,8 @@ Processors can transform, modify or take extra action per event batch between th
 
 ## JavaScript
 
-Run arbitrary JavaScript against each event batch. Uses the V8 engine via `deno_core` for near-native speed.
+Run JavaScript against each event batch. The engine is QuickJS
+(QuickJS-NG, ECMAScript 2023), embedded in DeltaForge.
 
 ```yaml
 processors:
@@ -30,8 +31,7 @@ processors:
         });
       }
     limits:
-      cpu_ms: 50
-      mem_mb: 128
+      mem_mb: 64
       timeout_ms: 500
 ```
 
@@ -39,15 +39,65 @@ processors:
 |-------|------|---------|-------------|
 | `id` | string | *(required)* | Processor identifier |
 | `inline` | string | *(required)* | JavaScript source code |
-| `limits.cpu_ms` | int | – | ⚠️ Accepted by the parser but **not yet enforced** |
-| `limits.mem_mb` | int | – | ⚠️ Accepted by the parser but **not yet enforced** |
-| `limits.timeout_ms` | int | – | ⚠️ Accepted by the parser but **not yet enforced** |
+| `limits.mem_mb` | int | 64 | The cap of the script's heap per call, in MiB |
+| `limits.timeout_ms` | int | 5000 | Wall time per batch (one deadline for all its calls) |
 
-> ⚠️ **`limits` are not currently enforced.** The fields deserialize but the JS runtime applies only a fixed ~5s reply timeout per batch — there is no CPU-time or heap limiting yet.
+Both limits are enforced. `0` is refused (it does not mean "unlimited"),
+and so is any other field (there is no `cpu_ms`: `timeout_ms` bounds a
+call). The script is evaluated when the pipeline starts: a syntax error or
+a missing `processBatch` function fails the start.
+
+### No state, the same output for the same call
+
+- Each call runs in a new QuickJS runtime: the script is evaluated again,
+  and no global stays from one batch to the next.
+- `Date.now()` and `new Date()` give the `ts_ms` of the first event of the
+  call, and time does not move during the call. `performance.now()` is 0.
+- `Math.random()` comes from a ChaCha20 stream with a seed from the
+  processor and the input event ids. It is predictable: do not use it for
+  secrets, salts or tokens.
+- `console.log`, `info`, `debug`, `warn` and `error` go to the log (at most
+  100 lines per call). There is no access to files, the network or timers.
+- Thus the output of a call depends only on its input. It does not make the
+  result for one event stable when that event is in another batch: batches
+  close by `max_events`, `max_bytes` or `max_ms`, so after a restart or a
+  replay an event can share a call with other events, and then its
+  `Date.now()` value and random seed change. For the same result per event
+  in every case, use only the event's own fields (for example `ts_ms`
+  instead of `Date.now()`).
+- Methods that use local time (for example `getHours()`) depend on the time
+  zone of the host. Use the UTC methods.
+- A batch goes to the script in chunks, as for the [`wasm`](#chunks)
+  processor (at most `mem_mb / 4` bytes of input JSON per call).
+
+### Failures
+
+A failed call fails the batch, and the pipeline stops with incident
+`processor_failed` (evidence: `processor_id` and the class as
+`reason_class`). The error text is in the log only.
+
+| Class | Cause |
+|-------|-------|
+| `err` | The script threw, or returned a value that is not an array, an object or `null` |
+| `memory` | The script needed more than `mem_mb`, or one event is larger than a chunk |
+| `timeout` | The batch took longer than `timeout_ms` |
 
 ### Performance
 
-JavaScript processing adds a fixed overhead per batch plus linear scaling per event. Benchmarks show ~70K+ events/sec throughput with typical transforms — roughly 61× slower than native Rust processors, but sufficient for most workloads. If you need higher throughput, keep transform logic simple or move heavy processing downstream.
+Each call costs a fixed time (a new runtime and the script evaluated
+again: about 0.2 ms on the test host) plus a time per event. Measured on
+one core, events of 4 columns:
+
+| Script | 1 event per batch | 100 per batch | 1000 per batch |
+|--------|-------------------|---------------|----------------|
+| pass-through | 4,600 events/s | 49,500 events/s | 62,000 events/s |
+| mask a field | 4,600 | 49,500 | 61,600 |
+| filter | 4,700 | 51,600 | 64,300 |
+| string work and a count per table | 4,300 | 47,200 | 57,600 |
+
+Small batches occur at low rates, where the fixed time is small in total.
+For higher throughput, keep the script simple, or use a [`wasm`](#wasm)
+processor with a compiled guest.
 
 ### Tips
 
@@ -81,8 +131,7 @@ fails the batch rather than losing its type.
 Run a WASM component on each batch. Write the processor in any language
 that builds a WASM component (for example Rust, JavaScript with `jco`,
 Python with `componentize-py`, Go with TinyGo). The runtime is wasmtime. The
-processor has the JavaScript processor's event contract, and its limits are
-enforced.
+processor has the JavaScript processor's event contract.
 
 ```yaml
 processors:
@@ -207,7 +256,7 @@ directly.
 ### No state, the same output on a replay
 
 - Each call runs in a new instance. No guest state stays from one batch to
-  the next. (The JavaScript processor keeps its globals between batches.)
+  the next.
 - The guest has no access to files, the network, the environment or
   arguments. Its stdin is empty. Its stdout and stderr go to the log.
 - The clocks and random values come from the batch, so a replay of the same
@@ -263,8 +312,8 @@ Memory:
 
 A failed call fails the batch. The coordinator does not save the checkpoint
 and the pipeline stops with incident `processor_failed` (evidence:
-`processor_id` and the class below as `reason_class`), as for a JavaScript
-processor failure. The error text, `wasm processor <id>: <class>:
+`processor_id` and the class below as `reason_class`), as for the
+JavaScript processor. The error text, `wasm processor <id>: <class>:
 <detail>`, is in the log only.
 
 | Class | Cause |

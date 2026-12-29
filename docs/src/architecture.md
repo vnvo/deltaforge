@@ -245,7 +245,7 @@ Processors run in declared order, transforming batches:
 events ──▶ Processor 1 ──▶ Processor 2 ──▶ ... ──▶ transformed events
 ```
 
-Each processor can filter, transform, or enrich events. The JavaScript processor uses `deno_core` for sandboxed execution.
+Each processor can filter, transform, or enrich events. The JavaScript processor runs each batch in a new QuickJS runtime with enforced time and memory limits.
 
 ### Hot Paths
 

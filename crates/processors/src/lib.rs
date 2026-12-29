@@ -14,6 +14,7 @@ mod js_boundary;
 mod script_boundary;
 #[doc(hidden)]
 pub mod script_io;
+mod script_run;
 pub use js::JsProcessor;
 
 mod outbox;
@@ -39,10 +40,14 @@ pub fn build_processors(
 
     for p in &ps.spec.processors {
         let proc: ArcDynProcessor = match p {
-            ProcessorCfg::Javascript { id, inline, limits } => Arc::new(
-                JsProcessor::new(id.clone(), inline.clone(), limits.clone())?,
-            )
-                as ArcDynProcessor,
+            ProcessorCfg::Javascript { id, inline, limits } => {
+                Arc::new(JsProcessor::for_pipeline(
+                    id.clone(),
+                    pipeline.to_string(),
+                    inline.clone(),
+                    limits.clone(),
+                )?) as ArcDynProcessor
+            }
             ProcessorCfg::Outbox { config } => Arc::new(OutboxProcessor::new(
                 config.as_ref().clone(),
                 pipeline.to_string(),

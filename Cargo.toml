@@ -26,8 +26,6 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 shellexpand = "3"
 rdkafka = { version = "0.38", features = ["tokio", "cmake-build", "ssl-vendored", "curl-static"] }
 redis = { version = "0.32", features = ["tokio-comp"] }
-deno_core = "0.357"
-serde_v8 = "0.266"
 wasmtime = { version = "=51.0.1", default-features = false, features = ["anyhow", "runtime", "cranelift", "component-model", "pooling-allocator", "call-hook", "std", "backtrace", "addr2line", "demangle", "parallel-compilation"] }
 wasmtime-wasi = { version = "=51.0.1", default-features = false, features = ["p2"] }
 axum = { version = "0.8", features = ["macros", "json"] }

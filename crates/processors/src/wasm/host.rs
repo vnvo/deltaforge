@@ -9,10 +9,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use deltaforge_core::EventId;
 use rand_chacha::ChaCha20Rng;
 use rand_chacha::rand_core::SeedableRng;
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 use tracing::{debug, error, info, warn};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
@@ -241,24 +239,6 @@ impl Pollable for Ready {
     async fn ready(&mut self) {}
 }
 
-/// The random seed of a call: sha256 of the processor digest, then each
-/// input id in order (each followed by a NUL byte).
-pub(crate) fn batch_seed<'a>(
-    digest: &str,
-    ids: impl IntoIterator<Item = Option<&'a EventId>>,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(digest.as_bytes());
-    h.update([0]);
-    for id in ids {
-        if let Some(id) = id {
-            h.update(id.to_string().as_bytes());
-        }
-        h.update([0]);
-    }
-    h.finalize().into()
-}
-
 /// The WASI context of one call. No host access: no directories, no
 /// network, no environment, no arguments, an empty stdin; stdout and
 /// stderr go to the guest log. The clocks and random values come from the
@@ -300,6 +280,8 @@ pub(crate) fn wasi_for_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script_run::batch_seed;
+    use deltaforge_core::EventId;
 
     #[test]
     fn a_long_text_is_cut_at_a_character_boundary() {

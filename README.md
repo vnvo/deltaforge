@@ -155,7 +155,7 @@ Output: `{"schema":null,"payload":{...}}`
   - Built on existing storage backend — no additional infrastructure
 
 - **Processors**
-  - JavaScript processor using `deno_core`:
+  - JavaScript processor on QuickJS, with enforced time and memory limits:
     - Run user defined functions (UDFs) in JS to transform batches of events
   - Outbox processor:
     - Transactional outbox pattern with routing and raw payload delivery support
@@ -373,8 +373,7 @@ spec:
           return events;
         }
       limits:
-        cpu_ms: 50
-        mem_mb: 128
+        mem_mb: 64
         timeout_ms: 500
 
   sinks:

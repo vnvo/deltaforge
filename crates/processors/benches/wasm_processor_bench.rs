@@ -1,10 +1,9 @@
 //! Script processor engines on the same batches and scripts: the
-//! JavaScript processor (V8), the `wasm` processor with a Rust guest and
-//! with a JavaScript guest (`jco`), and QuickJS (viability check only,
-//! `tests/support/quickjs.rs`).
+//! JavaScript processor (QuickJS) and the `wasm` processor with a Rust
+//! guest and with a JavaScript guest (`jco`).
 //!
-//! For each engine, script (pass-through, mask, filter, and for V8 and
-//! QuickJS a heavier script) and batch size (1, 100, 1000 events) it
+//! For each engine, script (pass-through, mask, filter, and for the
+//! JavaScript processor a heavier script) and batch size (1, 100, 1000 events) it
 //! prints one JSON line: events per second and the p50 and p99 batch time.
 //! Then the fuel that the mask guests use for 1000 events, and the resident
 //! memory of one engine with the script loaded.
@@ -13,11 +12,6 @@
 //! The JavaScript guests are built from `benches/js-guests` and found
 //! through `DF_BENCH_JS_GUESTS` (skipped without it). `DF_BENCH_SECS` is
 //! the time per case (default 3).
-
-// `run_on_quickjs` is for the viability test only.
-#[allow(dead_code)]
-#[path = "../tests/support/quickjs.rs"]
-mod quickjs;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,17 +129,15 @@ fn ctx(events: &[Event]) -> BatchContext {
 
 enum Engine {
     Proc(Box<dyn Processor>),
-    Quick(quickjs::QuickJs),
 }
 
 impl Engine {
     fn run(&self, rt: &Runtime, events: Vec<Event>) -> usize {
         let c = ctx(&events);
-        let out = match self {
-            Engine::Proc(p) => rt.block_on(p.process(events, &c)),
-            Engine::Quick(q) => q.process(events, &c),
-        };
-        out.unwrap_or_else(|e| panic!("{e:#}")).len()
+        let Engine::Proc(p) = self;
+        rt.block_on(p.process(events, &c))
+            .unwrap_or_else(|e| panic!("{e:#}"))
+            .len()
     }
 }
 
@@ -178,20 +170,10 @@ fn script(name: &str) -> &'static str {
 fn engine(kind: &str, name: &str) -> Option<Engine> {
     let limits = WasmLimits::default();
     Some(match kind {
-        "v8" => Engine::Proc(Box::new(
+        "javascript" => Engine::Proc(Box::new(
             JsProcessor::new("bench".into(), script(name).into(), None)
                 .unwrap(),
         )),
-        "quickjs" => Engine::Quick(
-            quickjs::QuickJs::new(
-                script(name),
-                quickjs::Limits {
-                    memory: None,
-                    timeout: None,
-                },
-            )
-            .unwrap(),
-        ),
         "wasm-rust" if name != "heavy" => {
             Engine::Proc(Box::new(wasm(&rust_guest(name), limits)))
         }
@@ -316,11 +298,9 @@ fn main() {
     let rt = Runtime::new().unwrap();
     // Memory first, while the process holds no other engine.
     if !smoke {
-        for kind in ["quickjs", "v8"] {
-            memory(&rt, kind);
-        }
+        memory(&rt, "javascript");
     }
-    for kind in ["v8", "wasm-rust", "wasm-js", "quickjs"] {
+    for kind in ["javascript", "wasm-rust", "wasm-js"] {
         for name in ["passthrough", "mask", "filter", "heavy"] {
             for size in SIZES {
                 if smoke && size > 100 {

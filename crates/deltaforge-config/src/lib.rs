@@ -1167,7 +1167,7 @@ pub enum ProcessorCfg {
     Javascript {
         id: String,
         inline: String,
-        limits: Option<Limits>,
+        limits: Option<JsLimits>,
     },
     #[serde(rename = "outbox")]
     Outbox {
@@ -1208,13 +1208,6 @@ pub struct Sharding {
     pub mode: String,
     pub count: Option<u32>,
     pub key: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Limits {
-    pub cpu_ms: Option<u64>,
-    pub mem_mb: Option<u64>,
-    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

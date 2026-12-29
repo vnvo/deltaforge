@@ -5,8 +5,6 @@
 //! Each call runs in a fresh instance from an `InstancePre`, with a memory
 //! cap, fuel and a wall-time deadline. No guest state survives a call.
 
-use std::collections::{HashMap, HashSet};
-use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -15,11 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use deltaforge_config::{WasmLimits, validate_wasm_sha256};
-use deltaforge_core::{BatchContext, Event, EventId, Processor};
-use metrics::counter;
-use serde_json::Value;
+use deltaforge_core::{BatchContext, Event, Processor};
 use sha2::{Digest, Sha256};
-use tracing::debug;
 use wasmtime::StoreContextMut;
 use wasmtime::component::{
     Component, HasSelf, Linker, Resource, ResourceTable,
@@ -31,10 +26,13 @@ use wasmtime::{
 use wasmtime_wasi::p2::{DynPollable, subscribe};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-use crate::script_boundary::{self, Prepared};
+use crate::script_boundary;
+use crate::script_run::{Failure, ScriptRun, timed_out};
+#[cfg(test)]
+use crate::script_run::{Oversized, chunk_input_ids, chunks};
 use host::{GuestLog, SharedLog};
 
-mod host;
+pub(crate) mod host;
 
 mod bindings {
     wasmtime::component::bindgen!({
@@ -43,7 +41,7 @@ mod bindings {
     });
 }
 
-use bindings::deltaforge::processor::host::Level;
+pub(crate) use bindings::deltaforge::processor::host::Level;
 
 /// The host import of the `processor` world.
 const HOST_IMPORT: &str = "deltaforge:processor/host@0.1.0";
@@ -53,33 +51,6 @@ const MONOTONIC_CLOCK: &str = "wasi:clocks/monotonic-clock@0.2.12";
 const MAX_MEM_MB: u64 = 4096;
 /// The epoch ticker period: the precision of `timeout_ms`.
 const EPOCH_TICK: Duration = Duration::from_millis(10);
-
-/// Why a call failed. The class is the `class` label of
-/// `deltaforge_processor_failures_total` and part of the error text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Failure {
-    Err,
-    Trap,
-    Fuel,
-    Memory,
-    Timeout,
-    /// The host refused the call without a guest fault (for example no
-    /// free instance in the process pool).
-    Host,
-}
-
-impl Failure {
-    pub(crate) fn class(&self) -> &'static str {
-        match self {
-            Failure::Err => "err",
-            Failure::Trap => "trap",
-            Failure::Fuel => "fuel",
-            Failure::Memory => "memory",
-            Failure::Timeout => "timeout",
-            Failure::Host => "host",
-        }
-    }
-}
 
 /// The engine all `wasm` processors share, and its epoch ticker (one per
 /// process).
@@ -312,95 +283,6 @@ impl WasmProcessor {
     }
 }
 
-/// An event whose JSON alone is larger than a chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Oversized {
-    pub index: usize,
-    pub bytes: usize,
-}
-
-/// The JSON array bytes of `n` inputs of `sum` bytes in total.
-fn array_bytes(sum: usize, n: usize) -> usize {
-    sum + n.saturating_sub(1) + 2
-}
-
-/// Splits a batch into chunks whose JSON array is at most `limit` bytes
-/// (spec 6.3a). `sizes[i]` is the JSON size of input `i`; `tx[i]` its source
-/// transaction (an event without one is a unit of its own). Events stay in
-/// order; consecutive events of one transaction stay in one chunk when they
-/// fit in an empty chunk, and are split at event boundaries when they do
-/// not. The ranges depend only on the input.
-pub(crate) fn chunks(
-    sizes: &[usize],
-    tx: &[Option<&str>],
-    limit: usize,
-) -> Result<Vec<Range<usize>>, Oversized> {
-    let mut out = Vec::new();
-    // The open chunk `start..i` and its JSON bytes without the brackets
-    // (inputs and the commas between them).
-    let mut start = 0;
-    let mut used = 0usize;
-    // The bytes of the open chunk after appending `inner` bytes.
-    let with = |start: usize, i: usize, used: usize, inner: usize| {
-        if i > start { used + 1 + inner } else { inner }
-    };
-    let mut i = 0;
-    while i < sizes.len() {
-        // The unit: one event, or the run of events of one transaction.
-        let mut end = i + 1;
-        if let Some(t) = tx[i] {
-            while end < sizes.len() && tx[end] == Some(t) {
-                end += 1;
-            }
-        }
-        let unit = array_bytes(sizes[i..end].iter().sum(), end - i) - 2;
-        if with(start, i, used, unit) + 2 <= limit {
-            used = with(start, i, used, unit);
-            i = end;
-            continue;
-        }
-        if i > start {
-            out.push(start..i);
-            start = i;
-            used = 0;
-        }
-        if unit + 2 <= limit {
-            used = unit;
-            i = end;
-            continue;
-        }
-        // A transaction larger than a chunk: split it at event boundaries.
-        for (j, &size) in sizes.iter().enumerate().take(end).skip(i) {
-            if array_bytes(size, 1) > limit {
-                return Err(Oversized {
-                    index: j,
-                    bytes: size,
-                });
-            }
-            if with(start, j, used, size) + 2 > limit {
-                out.push(start..j);
-                start = j;
-                used = 0;
-            }
-            used = with(start, j, used, size);
-        }
-        i = end;
-    }
-    if start < sizes.len() {
-        out.push(start..sizes.len());
-    }
-    Ok(out)
-}
-
-/// The input ids of the events `range` of `p`: the only valid parents and
-/// retained ids of that chunk's outputs.
-pub(crate) fn chunk_input_ids(
-    p: &Prepared,
-    range: Range<usize>,
-) -> HashSet<EventId> {
-    p.events[range].iter().filter_map(|e| e.event_id).collect()
-}
-
 fn host_ready(
     table: &mut ResourceTable,
 ) -> wasmtime::Result<Resource<DynPollable>> {
@@ -442,7 +324,7 @@ impl Inner {
     ) -> Result<String, (Failure, String)> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err((Failure::Timeout, self.timed_out()));
+            return Err((Failure::Timeout, timed_out(self.timeout_ms)));
         }
         // The fuel of this call: the base plus its input size.
         let fuel = self.limits.call_fuel(input.len());
@@ -513,149 +395,14 @@ impl Inner {
                             (input.len() as u64).div_ceil(1024)
                         )
                     }
-                    Failure::Timeout => format!("{}: {e:#}", self.timed_out()),
+                    Failure::Timeout => {
+                        format!("{}: {e:#}", timed_out(self.timeout_ms))
+                    }
                     _ => format!("{e:?}"),
                 };
                 Err((class, detail))
             }
         }
-    }
-
-    fn timed_out(&self) -> String {
-        format!(
-            "the batch took longer than timeout_ms {} (one deadline for all \
-             its calls)",
-            self.timeout_ms
-        )
-    }
-
-    fn fail(&self, class: Failure, detail: &str) -> anyhow::Error {
-        counter!(
-            "deltaforge_processor_failures_total",
-            "pipeline" => self.pipeline.clone(),
-            "processor" => self.id.to_string(),
-            "class" => class.class(),
-        )
-        .increment(1);
-        // The class goes into the incident (`processor_failed`).
-        anyhow::Error::new(deltaforge_core::ProcessorError {
-            class: class.class(),
-            message: format!(
-                "wasm processor {}: {}: {detail}",
-                self.id,
-                class.class()
-            ),
-        })
-    }
-
-    /// One call on the events `range` of `p`; outputs go to `out`. A chunk
-    /// of more than one event that fails with `memory` is cut in two halves
-    /// (by event count), and each half is called in order. The cuts depend
-    /// only on the input and the guest, so a replay makes the same calls.
-    fn run_chunk(
-        &self,
-        p: &Prepared,
-        range: Range<usize>,
-        authorities: &HashMap<EventId, crate::js_boundary::Authority>,
-        deadline: Instant,
-        out: &mut Vec<Event>,
-    ) -> Result<()> {
-        let labels = || {
-            [
-                ("pipeline", self.pipeline.clone()),
-                ("processor", self.id.to_string()),
-            ]
-        };
-        counter!("deltaforge_processor_chunks_total", &labels()).increment(1);
-        let input = script_boundary::input_json(p, range.clone())?;
-        let seed = host::batch_seed(
-            &self.digest,
-            p.events[range.clone()].iter().map(|e| e.event_id.as_ref()),
-        );
-        let output = match self.call(
-            &input,
-            p.events[range.start].ts_ms,
-            seed,
-            deadline,
-        ) {
-            Ok(output) => output,
-            Err((Failure::Memory, detail)) if range.len() > 1 => {
-                drop(input);
-                counter!("deltaforge_processor_chunk_splits_total", &labels())
-                    .increment(1);
-                debug!(
-                    processor = &*self.id,
-                    events = range.len(),
-                    "wasm chunk failed with memory, cut in two: {detail}"
-                );
-                let mid = range.start + range.len() / 2;
-                self.run_chunk(
-                    p,
-                    range.start..mid,
-                    authorities,
-                    deadline,
-                    out,
-                )?;
-                return self.run_chunk(
-                    p,
-                    mid..range.end,
-                    authorities,
-                    deadline,
-                    out,
-                );
-            }
-            Err((class, detail)) => return Err(self.fail(class, &detail)),
-        };
-        drop(input);
-        let value: Value =
-            serde_json::from_str(&output).with_context(|| {
-                format!("wasm processor {}: the output is not JSON", self.id)
-            })?;
-        if !value.is_array() {
-            bail!(
-                "wasm processor {}: the output must be a JSON array of events",
-                self.id
-            );
-        }
-        out.extend(
-            script_boundary::finalize_output(
-                value,
-                &chunk_input_ids(p, range),
-                authorities,
-                &self.digest,
-            )
-            .with_context(|| format!("wasm processor {}", self.id))?,
-        );
-        Ok(())
-    }
-
-    fn process_prepared(&self, p: Prepared) -> Result<Vec<Event>> {
-        // One deadline for every call of the batch (chunks and halves).
-        let deadline = Instant::now() + Duration::from_millis(self.timeout_ms);
-        let sizes = script_boundary::input_sizes(&p)?;
-        let tx: Vec<Option<&str>> = p
-            .events
-            .iter()
-            .map(|e| e.transaction.as_ref().map(|t| t.id.as_str()))
-            .collect();
-        let limit = ((self.mem_mb << 20) / 4) as usize;
-        let ranges = chunks(&sizes, &tx, limit).map_err(|o| {
-            let needed = (array_bytes(o.bytes, 1) * 4).div_ceil(1 << 20);
-            self.fail(
-                Failure::Memory,
-                &format!(
-                    "event {} is {} bytes of JSON, more than one chunk \
-                     ({limit} bytes, mem_mb / 4); it needs mem_mb of at least {needed}",
-                    o.index, o.bytes
-                ),
-            )
-        })?;
-        let authorities = script_boundary::authorities(&p);
-        let mut out = Vec::with_capacity(p.events.len());
-        for range in ranges {
-            self.run_chunk(&p, range, &authorities, deadline, &mut out)?;
-        }
-        Ok(out)
     }
 }
 
@@ -681,7 +428,17 @@ impl Processor for WasmProcessor {
         let inner = self.inner.clone();
         tokio::task::spawn_blocking(move || {
             let prepared = script_boundary::prepare(batch)?;
-            inner.process_prepared(prepared)
+            let run = ScriptRun {
+                kind: "wasm",
+                id: &inner.id,
+                pipeline: &inner.pipeline,
+                digest: &inner.digest,
+                mem_mb: inner.mem_mb,
+                timeout_ms: inner.timeout_ms,
+            };
+            run.process_prepared(prepared, &|input, ts, seed, deadline| {
+                inner.call(input, ts, seed, deadline)
+            })
         })
         .await
         .context("wasm processor task failed")?
@@ -692,6 +449,8 @@ impl Processor for WasmProcessor {
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+    use std::ops::Range;
 
     fn ch(
         sizes: &[usize],

@@ -1,7 +1,8 @@
 use deltaforge_config::{
     CollisionPolicy, CommitPolicy, ConfigError, EmptyListPolicy,
-    EmptyObjectPolicy, EncodingCfg, EnvelopeCfg, ListPolicy, ProcessorCfg,
-    SinkCfg, SourceCfg, WasmLimits, load_from_path, validate_wasm_sha256,
+    EmptyObjectPolicy, EncodingCfg, EnvelopeCfg, JsLimits, ListPolicy,
+    ProcessorCfg, SinkCfg, SourceCfg, WasmLimits, load_from_path,
+    validate_wasm_sha256,
 };
 use pretty_assertions::assert_eq;
 use serial_test::serial;
@@ -1774,4 +1775,34 @@ fn partial_wasm_limits_survive_a_save_and_reload() {
         panic!("{back:?}");
     };
     assert_eq!((l.fuel, l.mem_mb, l.timeout_ms), (None, Some(32), None));
+}
+
+#[test]
+fn javascript_limits_parse_and_cpu_ms_is_refused() {
+    let js = |limits: &str| {
+        load_wasm(&format!(
+            r#"    - type: javascript
+      id: j
+      inline: "function processBatch(e) {{ return e; }}"
+      limits:
+{limits}"#
+        ))
+    };
+    let p =
+        js("        mem_mb: 32\n        timeout_ms: 700").expect("parse ok");
+    let ProcessorCfg::Javascript { limits, .. } = p else {
+        panic!("not a javascript processor: {p:?}");
+    };
+    let limits = limits.expect("limits");
+    assert_eq!((limits.mem_mb(), limits.timeout_ms()), (32, 700));
+    let d = JsLimits::default();
+    assert_eq!((d.mem_mb(), d.timeout_ms()), (64, 5000));
+
+    // QuickJS has no CPU-time limit: `cpu_ms` is refused, not ignored.
+    let err = js("        cpu_ms: 50").unwrap_err();
+    assert!(err.contains("cpu_ms"), "{err}");
+    for zero in ["mem_mb: 0", "timeout_ms: 0"] {
+        let err = js(&format!("        {zero}")).unwrap_err();
+        assert!(err.contains("must be greater than 0"), "{zero}: {err}");
+    }
 }
