@@ -81,6 +81,85 @@ fn resolver(key: bool) -> PgTableResolver {
     })
 }
 
+/// `users` of a MySQL source by version: `v1` is `id`, `email`, `born`;
+/// `v2` adds `age int` (default 7); `v3` drops `born`; `v4` widens `age`
+/// to `bigint`; `v5` renames `email` to `mail`; `v6` adds `nick` without
+/// a default.
+fn versioned_resolver() -> PgTableResolver {
+    Arc::new(|r: SchemaRef| {
+        Box::pin(async move {
+            let int = |w| ColumnType::Int {
+                width: w,
+                unsigned: false,
+            };
+            let mut cols: Vec<(String, ColumnType, &str)> = vec![
+                ("id".into(), int(IntWidth::W64), "bigint"),
+                ("email".into(), ColumnType::Text, "varchar(64)"),
+                ("born".into(), ColumnType::Date, "date"),
+            ];
+            let age = |w| {
+                (
+                    "age".to_string(),
+                    int(w),
+                    if w == IntWidth::W64 { "bigint" } else { "int" },
+                )
+            };
+            // `k<n>`: version `v<n>` of a table without a primary key.
+            let keyless = r.fingerprint.as_str().starts_with('k');
+            let v = r.fingerprint.as_str().replacen('k', "v", 1);
+            match v.as_str() {
+                "v1" | "" => {}
+                "v2" => cols.push(age(IntWidth::W32)),
+                "v3" => {
+                    cols.remove(2);
+                    cols.push(age(IntWidth::W32));
+                }
+                "v4" => {
+                    cols.remove(2);
+                    cols.push(age(IntWidth::W64));
+                }
+                "v5" => {
+                    cols[1].0 = "mail".into();
+                    cols.remove(2);
+                    cols.push(age(IntWidth::W64));
+                }
+                "v6" => {
+                    cols.push(("nick".into(), ColumnType::Text, "varchar(20)"))
+                }
+                other => panic!("no version {other}"),
+            }
+            let mut defaults = std::collections::BTreeMap::new();
+            defaults.insert("age".to_string(), Some("7".to_string()));
+            defaults.insert("nick".to_string(), None);
+            Ok(TableAtVersion {
+                declared: cols
+                    .iter()
+                    .map(|(n, _, d)| (n.clone(), d.to_string()))
+                    .collect(),
+                types: Arc::new(ColumnTypes::new(
+                    r.fingerprint.as_str().into(),
+                    r.sequence,
+                    cols.into_iter().map(|(n, t, _)| (n, t)).collect(),
+                )),
+                primary_key: if keyless { vec![] } else { vec!["id".into()] },
+                defaults,
+            })
+        })
+    })
+}
+
+fn at(version: &str, row: serde_json::Value, boundary: Option<u64>) -> Event {
+    let mut e = event(Op::Create, None, Some(fixture::row(row)));
+    e.schema_version = Some(version.into());
+    e.boundary = boundary.map(|w| deltaforge_core::SourceBoundary {
+        checkpoint: CheckpointMeta::from_slice(format!("cp-{w}").as_bytes()),
+        durable_watermark: Some(Arc::from(
+            w.to_string().into_bytes().as_slice(),
+        )),
+    });
+    e
+}
+
 /// `items` of a PostgreSQL source: `id` uuid key, `at` timestamptz(6),
 /// `v` double precision.
 fn pg_resolver() -> PgTableResolver {
@@ -496,4 +575,210 @@ async fn values_are_kept_exactly_or_refused() {
         .await
         .unwrap_err();
     assert_eq!(reason(&err), Some(ReasonCode::SinkConversionFailed));
+}
+
+/// Schema changes on MySQL: a column added in the middle of a batch is
+/// added after the rows of the old version (the batch is cut at the
+/// transaction boundary before the change: those rows get the default
+/// like the source's rows did); a dropped column and a widening are
+/// applied; a possible rename stops until the operator changes the table;
+/// a change with a default inside one source transaction with old rows
+/// stops.
+#[tokio::test]
+#[ignore]
+async fn exact_schema_changes_are_applied_and_others_stop() {
+    let (_c, url) = start_mysql().await;
+    let (s, _) = sink_with(&url, cfg(&url), versioned_resolver()).await;
+    s.send_batch_with_context(
+        &[at("v1", json!({"id": 1, "email": "a", "born": null}), None)],
+        &ctx(1),
+    )
+    .await
+    .unwrap();
+    // Row 2 (v1, its transaction ends at position 5), then row 3 of v2.
+    s.send_batch_with_context(
+        &[
+            at("v1", json!({"id": 2, "email": "b", "born": null}), Some(5)),
+            at(
+                "v2",
+                json!({"id": 3, "email": "c", "born": null, "age": 30}),
+                None,
+            ),
+        ],
+        &ctx(9),
+    )
+    .await
+    .unwrap();
+    let ages: Vec<(i64, Option<i64>)> = conn(&url)
+        .await
+        .query("SELECT id, age FROM mirror.users ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ages, vec![(1, Some(7)), (2, Some(7)), (3, Some(30))]);
+    let wm: Option<Vec<u8>> = conn(&url)
+        .await
+        .query_first("SELECT watermark FROM deltaforge.deltaforge_progress WHERE sink = 'a'")
+        .await
+        .unwrap();
+    assert_eq!(wm.as_deref(), Some(b"9".as_slice()));
+    // v3 drops `born`; v4 widens `age`.
+    s.send_batch_with_context(
+        &[at("v3", json!({"id": 4, "email": "d", "age": 1}), None)],
+        &ctx(10),
+    )
+    .await
+    .unwrap();
+    s.send_batch_with_context(
+        &[at(
+            "v4",
+            json!({"id": 5, "email": "e", "age": 9_000_000_000i64}),
+            None,
+        )],
+        &ctx(11),
+    )
+    .await
+    .unwrap();
+    let cols: Vec<(String, String)> = conn(&url)
+        .await
+        .query(
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = 'mirror' AND TABLE_NAME = 'users' ORDER BY ORDINAL_POSITION",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cols,
+        vec![
+            ("id".into(), "bigint".into()),
+            ("email".into(), "varchar(64)".into()),
+            ("age".into(), "bigint".into()),
+        ]
+    );
+    // v5 renames `email`: refused; the operator renames; the resume applies.
+    let v5 = || at("v5", json!({"id": 6, "mail": "f", "age": 1}), None);
+    let err = s
+        .send_batch_with_context(&[v5()], &ctx(12))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(ReasonCode::TargetSchemaChange));
+    conn(&url)
+        .await
+        .query_drop("ALTER TABLE mirror.users RENAME COLUMN email TO mail")
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[v5()], &ctx(12)).await.unwrap();
+    let n: Option<i64> = conn(&url)
+        .await
+        .query_first("SELECT COUNT(*) FROM mirror.users")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(6));
+}
+
+/// A change inside one source transaction that also has rows of the old
+/// version: a new nullable column without a default is exact there; a
+/// column with a default is refused.
+#[tokio::test]
+#[ignore]
+async fn a_change_inside_a_transaction_is_applied_only_when_exact() {
+    let (_c, url) = start_mysql().await;
+    let (s, _) = sink_with(&url, cfg(&url), versioned_resolver()).await;
+    s.send_batch_with_context(
+        &[at("v1", json!({"id": 1, "email": "a", "born": null}), None)],
+        &ctx(1),
+    )
+    .await
+    .unwrap();
+    let err = s
+        .send_batch_with_context(
+            &[
+                at("v1", json!({"id": 2, "email": "b", "born": null}), None),
+                at(
+                    "v2",
+                    json!({"id": 3, "email": "c", "born": null, "age": 30}),
+                    None,
+                ),
+            ],
+            &ctx(2),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(ReasonCode::TargetSchemaChange));
+    let n: Option<i64> = conn(&url)
+        .await
+        .query_first("SELECT COUNT(*) FROM mirror.users")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1));
+    let (s, _) = sink_with(
+        &url,
+        {
+            let mut c = cfg(&url);
+            c.table = "other.${table}".into();
+            c
+        },
+        versioned_resolver(),
+    )
+    .await;
+    s.send_batch_with_context(
+        &[at("v1", json!({"id": 1, "email": "a", "born": null}), None)],
+        &ctx(3),
+    )
+    .await
+    .unwrap();
+    s.send_batch_with_context(
+        &[
+            at("v1", json!({"id": 2, "email": "b", "born": null}), None),
+            at(
+                "v6",
+                json!({"id": 3, "email": "c", "born": null, "nick": "z"}),
+                None,
+            ),
+        ],
+        &ctx(4),
+    )
+    .await
+    .unwrap();
+    let nicks: Vec<(i64, Option<String>)> = conn(&url)
+        .await
+        .query("SELECT id, nick FROM other.users ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(nicks, vec![(1, None), (2, None), (3, Some("z".into()))]);
+}
+
+/// A batch cut in two whose second part fails: the retry does not write the
+/// committed first part again (a table without a key would get its rows
+/// twice).
+#[tokio::test]
+#[ignore]
+async fn a_retry_after_a_cut_skips_the_committed_part() {
+    let (_c, url) = start_mysql().await;
+    let mut c = cfg(&url);
+    c.keyless_full_row = vec!["app.users".into()];
+    let (s, _) = sink_with(&url, c, versioned_resolver()).await;
+    let batch = [
+        at("k1", json!({"id": 1, "email": "a", "born": null}), Some(5)),
+        at("k5", json!({"id": 2, "mail": "b", "age": 1}), None),
+    ];
+    let err = s
+        .send_batch_with_context(&batch, &ctx(9))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(ReasonCode::TargetSchemaChange));
+    conn(&url)
+        .await
+        .query_drop(
+            "ALTER TABLE mirror.users RENAME COLUMN email TO mail, \
+             DROP COLUMN born, ADD COLUMN age bigint",
+        )
+        .await
+        .unwrap();
+    s.send_batch_with_context(&batch, &ctx(9)).await.unwrap();
+    let ids: Vec<i64> = conn(&url)
+        .await
+        .query("SELECT id FROM mirror.users ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![1, 2]);
 }
