@@ -92,6 +92,7 @@ fn versioned_resolver() -> PgTableResolver {
                 )),
                 primary_key: vec!["id".into()],
                 defaults,
+                declared: Default::default(),
             })
         })
     })
@@ -119,6 +120,7 @@ fn resolver() -> PgTableResolver {
                 )),
                 primary_key: vec!["id".into()],
                 defaults: Default::default(),
+                declared: Default::default(),
             })
         })
     })
@@ -835,6 +837,7 @@ fn keyless_resolver() -> PgTableResolver {
                 )),
                 primary_key: vec![],
                 defaults: Default::default(),
+                declared: Default::default(),
             })
         })
     })

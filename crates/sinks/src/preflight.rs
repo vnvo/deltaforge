@@ -147,6 +147,17 @@ pub async fn check_sink(
         SinkCfg::Elasticsearch(c) => {
             out.push(http(&component, &c.url, c.tls.as_ref()).await)
         }
+        SinkCfg::Mysql(c) => {
+            let mut check = EndpointCheck::new(&component, "mysql".into());
+            check = match crate::mysql_target::probe(c, creds).await {
+                Ok(v) => {
+                    check.transport = Some(v);
+                    check
+                }
+                Err(e) => check.fail(e),
+            };
+            out.push(check);
+        }
         SinkCfg::Postgres(c) => {
             let mut check = EndpointCheck::new(&component, "postgres".into());
             check = match crate::postgres::probe(c, creds).await {
@@ -231,7 +242,8 @@ fn schema_registry(sink: &SinkCfg) -> Option<(&str, Option<&TlsCfg>)> {
         SinkCfg::S3(_)
         | SinkCfg::ClickHouse(_)
         | SinkCfg::Elasticsearch(_)
-        | SinkCfg::Postgres(_) => {
+        | SinkCfg::Postgres(_)
+        | SinkCfg::Mysql(_) => {
             return None;
         }
     };

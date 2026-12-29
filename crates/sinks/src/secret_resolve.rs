@@ -92,6 +92,7 @@ pub async fn resolve_sink_secrets(
             }
             SinkCfg::S3(c) => resolve_s3(c, resolver).await?,
             SinkCfg::Postgres(c) => resolve_postgres(c, resolver).await?,
+            SinkCfg::Mysql(c) => resolve_mysql(c, resolver).await?,
         };
         by_sink.insert(sink.sink_id().to_string(), creds);
     }
@@ -129,6 +130,48 @@ async fn resolve_postgres(
         resolve_field(
             &mut creds,
             "postgres",
+            &cfg.id,
+            "password",
+            &None,
+            &c.password,
+            resolver,
+        )
+        .await?;
+    }
+    Ok(creds)
+}
+
+/// The MySQL sink's whole URL (`dsn_secret`) or the username and password
+/// that complete a `dsn` without credentials.
+async fn resolve_mysql(
+    cfg: &deltaforge_config::MysqlSinkCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<ResolvedSinkCreds> {
+    let mut creds = ResolvedSinkCreds::default();
+    resolve_field(
+        &mut creds,
+        "mysql",
+        &cfg.id,
+        "dsn",
+        &None,
+        &cfg.dsn_secret,
+        resolver,
+    )
+    .await?;
+    if let Some(c) = &cfg.credentials {
+        resolve_field(
+            &mut creds,
+            "mysql",
+            &cfg.id,
+            "username",
+            &None,
+            &c.username,
+            resolver,
+        )
+        .await?;
+        resolve_field(
+            &mut creds,
+            "mysql",
             &cfg.id,
             "password",
             &None,

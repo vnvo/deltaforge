@@ -360,7 +360,7 @@ fn build_avro_provider(
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
             SinkCfg::ClickHouse(_) => return None,
             // The PostgreSQL sink writes typed columns, not an encoding.
-            SinkCfg::Postgres(_) => return None,
+            SinkCfg::Postgres(_) | SinkCfg::Mysql(_) => return None,
         };
         encoding.registry().map(|(c, _)| {
             (
@@ -579,7 +579,11 @@ fn check_exactly_once_batching(spec: &PipelineSpec) -> Result<()> {
     let eos = spec.spec.sinks.iter().any(|s| {
         matches!(s, deltaforge_config::SinkCfg::Kafka(k)
             if k.exactly_once == Some(true))
-            || matches!(s, deltaforge_config::SinkCfg::Postgres(_))
+            || matches!(
+                s,
+                deltaforge_config::SinkCfg::Postgres(_)
+                    | deltaforge_config::SinkCfg::Mysql(_)
+            )
     });
     if eos
         && spec.spec.batch.as_ref().and_then(|b| b.respect_source_tx)
@@ -649,6 +653,9 @@ fn whole_transactions_needed(spec: &PipelineSpec) -> Option<&'static str> {
     if sinks.iter().any(|s| matches!(s, SinkCfg::Postgres(_))) {
         return Some("a PostgreSQL sink");
     }
+    if sinks.iter().any(|s| matches!(s, SinkCfg::Mysql(_))) {
+        return Some("a MySQL sink");
+    }
     if sinks.iter().any(|s| {
         matches!(s, SinkCfg::S3(c) if c.durability == S3Durability::DurableV2)
     }) {
@@ -713,6 +720,42 @@ async fn build_exactly_once_sinks(
     let mut built = Vec::new();
     let mut committed = Vec::new();
     for s in &spec.spec.sinks {
+        if let deltaforge_config::SinkCfg::Mysql(cfg) = s {
+            check_exactly_once_batching(spec)?;
+            let loader = schema_loader.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "mysql sink {}: the source keeps no schema versions, which \
+                     the sink needs for its target tables",
+                    cfg.id
+                )
+            })?;
+            // The source's TLS rules apply to the target URL too; the
+            // connection counts found rows (the fence and row checks).
+            let dsn =
+                sinks::mysql_target::final_dsn(cfg, secrets.for_sink(&cfg.id))?;
+            let opts = sources::mysql::connect_opts(&dsn)
+                .map_err(|e| anyhow::anyhow!("mysql sink {}: {e}", cfg.id))?;
+            let opts: sinks::mysql_target::Opts =
+                sinks::mysql_target::OptsBuilder::from_opts(opts)
+                    .client_found_rows(true)
+                    .into();
+            let comparator: Arc<dyn deltaforge_core::CheckpointComparator> =
+                Arc::new(
+                    sources::durable_checkpoint::SourceCheckpointComparator,
+                );
+            let (sink, record) = sinks::mysql_target::MySqlSink::start(
+                cfg,
+                pipeline,
+                opts,
+                crate::schema_context::build_pg_table_resolver(loader),
+                comparator,
+            )
+            .await
+            .with_context(|| format!("start mysql sink {}", cfg.id))?;
+            built.push(sink as deltaforge_core::ArcDynSink);
+            committed.push((cfg.id.clone(), record));
+            continue;
+        }
         if let deltaforge_config::SinkCfg::Postgres(cfg) = s {
             check_exactly_once_batching(spec)?;
             let loader = schema_loader.clone().ok_or_else(|| {

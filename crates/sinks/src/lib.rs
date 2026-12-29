@@ -101,6 +101,7 @@ pub mod http;
 pub(crate) mod incident;
 pub mod kafka;
 pub mod kafka_progress;
+pub mod mysql_target;
 pub mod nats;
 pub mod postgres;
 pub mod preflight;
@@ -276,6 +277,17 @@ fn build_sinks_impl(
                     )));
                 }
             }
+            // A MySQL sink is exactly-once: the runner builds it.
+            if let SinkCfg::Mysql(cfg) = s {
+                if defer_durable_s3 {
+                    return None;
+                }
+                return Some(Err(anyhow::anyhow!(
+                    "MySQL sink '{}' is exactly-once; it must be built via \
+                     the runner's exactly-once path, not build_sinks*",
+                    cfg.id
+                )));
+            }
             // A PostgreSQL sink is exactly-once: the runner builds it.
             if let SinkCfg::Postgres(cfg) = s {
                 if defer_durable_s3 {
@@ -381,6 +393,10 @@ fn build_sinks_impl(
                         "PostgreSQL sink '{}' is built by the runner",
                         cfg.id
                     ),
+                    SinkCfg::Mysql(cfg) => anyhow::bail!(
+                        "MySQL sink '{}' is built by the runner",
+                        cfg.id
+                    ),
                 };
                 // Only wrap when filter has actual conditions - zero overhead otherwise
                 let sink = match filter {
@@ -473,6 +489,10 @@ pub fn build_sink(
         )?) as ArcDynSink,
         SinkCfg::Postgres(cfg) => anyhow::bail!(
             "PostgreSQL sink '{}' is exactly-once and is built by the runner",
+            cfg.id
+        ),
+        SinkCfg::Mysql(cfg) => anyhow::bail!(
+            "MySQL sink '{}' is exactly-once and is built by the runner",
             cfg.id
         ),
     };

@@ -123,6 +123,43 @@ impl SchemaContext for LoaderSchemaContext {
     }
 }
 
+/// Each column's declared type text in a schema (MySQL `column_type`,
+/// PostgreSQL catalog `data_type`).
+fn declared_types(
+    schema_json: &serde_json::Value,
+) -> std::collections::BTreeMap<String, String> {
+    schema_json["columns"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    let name = c["name"].as_str()?;
+                    // MySQL: the full column type. PostgreSQL: the type
+                    // name with its length or precision and scale.
+                    if let Some(t) = c["column_type"].as_str() {
+                        return Some((name.to_string(), t.to_string()));
+                    }
+                    let base = c["data_type"].as_str()?;
+                    let t = match (
+                        c["char_max_length"].as_i64(),
+                        c["numeric_precision"].as_i64(),
+                        c["numeric_scale"].as_i64(),
+                    ) {
+                        (Some(n), _, _) if !base.contains('(') => {
+                            format!("{base}({n})")
+                        }
+                        (_, Some(p), Some(s)) if base == "numeric" => {
+                            format!("numeric({p},{s})")
+                        }
+                        _ => base.to_string(),
+                    };
+                    Some((name.to_string(), t))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Each column's default expression in a catalog schema (`default_value`).
 fn catalog_defaults(
     schema_json: &serde_json::Value,
@@ -223,6 +260,7 @@ pub fn build_pg_table_resolver(
                     types: Arc::new(types),
                     primary_key: latest.primary_key.clone(),
                     defaults: catalog_defaults(&latest.schema_json),
+                    declared: declared_types(&latest.schema_json),
                 });
             }
             let types = context
@@ -270,10 +308,18 @@ pub fn build_pg_table_resolver(
                     defaults.entry(k).or_insert(v);
                 }
             }
+            // Declared types: the version's own (MySQL), else the catalog's.
+            let mut declared = declared_types(&loaded.schema_json);
+            if declared.is_empty()
+                && let Ok(latest) = loader.load(&r.namespace, &r.table).await
+            {
+                declared = declared_types(&latest.schema_json);
+            }
             Ok(sinks::postgres::TableAtVersion {
                 types,
                 primary_key,
                 defaults,
+                declared,
             })
         })
     })
