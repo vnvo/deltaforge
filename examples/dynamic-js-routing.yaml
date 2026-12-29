@@ -62,8 +62,7 @@ spec:
           return events;
         }
       limits:
-        cpu_ms: 50
-        mem_mb: 128
+        mem_mb: 64
         timeout_ms: 500
 
   sinks:

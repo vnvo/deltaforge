@@ -6,8 +6,7 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 metrics.workspace = true
-deno_core.workspace = true
-serde_v8.workspace = true
+rquickjs = "=0.15.0"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 bytes.workspace = true
@@ -15,7 +14,9 @@ rand_chacha = "=0.10.0"
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `preserve_order`: the key order production builds have had (V8's crate
+# turned it on before); output JSON maps keep insertion order.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tracing.workspace = true
 deltaforge-core = { path = "../deltaforge-core" }
 deltaforge-config = { path = "../deltaforge-config" }
@@ -37,8 +38,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 once_cell = "1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
-# QuickJS viability check only (tests/support/quickjs.rs), not a product path.
-rquickjs = "=0.15.0"
 serde_yaml.workspace = true
 
 [[bench]]

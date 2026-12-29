@@ -527,7 +527,7 @@ async fn js_throw_propagates_error() {
 // ============================================================================
 
 #[tokio::test(flavor = "current_thread")]
-async fn js_runtime_persists_state_across_batches() {
+async fn js_runtime_keeps_no_state_between_batches() {
     let js = r#"
         let batchCount = 0;
         function processBatch(events) {
@@ -553,23 +553,28 @@ async fn js_runtime_persists_state_across_batches() {
     let ctx = ctx_for(&events).await;
     let out3 = proc.process(events, &ctx).await.expect("batch3 ok");
 
-    // A new field is a document holding the number V8 handed back.
+    // Each batch runs in a new runtime: the counter starts again, so a
+    // replay of any batch gives the same output.
     assert_eq!(after(&out1[0])["batch_number"], 1.0);
-    assert_eq!(after(&out2[0])["batch_number"], 2.0);
-    assert_eq!(after(&out3[0])["batch_number"], 3.0);
+    assert_eq!(after(&out2[0])["batch_number"], 1.0);
+    assert_eq!(after(&out3[0])["batch_number"], 1.0);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn js_calls_rust_op_log() {
+async fn js_console_goes_to_the_log() {
     let js = r#"
         function processBatch(events) {
-            Deno.core.ops.op_log("hello-from-js");
+            console.log("hello-from-js", { n: 1 }, [2]);
+            console.warn("w");
+            console.error("e");
+            console.debug("d");
+            console.info(undefined, null);
             return events;
         }
     "#;
 
     let proc =
-        JsProcessor::new("op_log".into(), js.into(), None).expect("init ok");
+        JsProcessor::new("console".into(), js.into(), None).expect("init ok");
     let events = vec![new_event()];
     let ctx = ctx_for(&events).await;
     let out = proc.process(events, &ctx).await.expect("ok");
@@ -656,44 +661,22 @@ async fn js_payload_numbers_round_trip_exactly() {
 // Initialization Errors
 // ============================================================================
 
-/// Wait until the processor's worker thread has exited (it crashes on an
-/// invalid script), polling instead of assuming a fixed delay is enough.
-fn worker_exits(proc: &JsProcessor) -> bool {
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while std::time::Instant::now() < deadline {
-        if !proc.is_alive() {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    false
-}
-
 #[test]
 fn js_syntax_error_fails_initialization() {
     let js = "function processBatch(events { return events; }"; // missing )
-    let result = JsProcessor::new("syntax".into(), js.into(), None);
-    // May fail at init or when worker thread validates - either is acceptable
-    // Worker thread crash makes is_alive() return false
-    if let Ok(proc) = result {
-        assert!(
-            worker_exits(&proc),
-            "processor should have crashed from syntax error"
-        );
-    }
+    let err = JsProcessor::new("syntax".into(), js.into(), None)
+        .err()
+        .expect("a syntax error fails at start");
+    assert!(format!("{err:#}").contains("script: "), "{err:#}");
 }
 
 #[test]
 fn js_missing_process_batch_fails_initialization() {
     let js = "function wrongName(events) { return events; }";
-    let result = JsProcessor::new("missing".into(), js.into(), None);
-    if let Ok(proc) = result {
-        assert!(
-            worker_exits(&proc),
-            "processor should have crashed from missing function"
-        );
-    }
+    let err = JsProcessor::new("missing".into(), js.into(), None)
+        .err()
+        .expect("a script without processBatch fails at start");
+    assert!(format!("{err:#}").contains("processBatch"), "{err:#}");
 }
 
 // ============================================================================
@@ -944,10 +927,13 @@ fn parent_id(row: u32) -> EventId {
     EventId::mysql_row_server(1, "mysql-bin.000001", 100, row)
 }
 
+/// The batch through `js`; an error carries its whole chain in its text.
 async fn run(js: &str, events: Vec<Event>) -> anyhow::Result<Vec<Event>> {
     let proc = JsProcessor::new("t".into(), js.into(), None).unwrap();
     let ctx = ctx_for(&events).await;
-    proc.process(events, &ctx).await
+    proc.process(events, &ctx)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:#}"))
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1047,8 +1033,10 @@ async fn js_interleaved_parents_attributed_correctly() {
     let from_p0 = out[1].event_id.unwrap();
     // Each derived id is tied to its DECLARED parent (not output position):
     // recompute the exact synthetic id from that parent + the processor digest.
-    let digest =
-        processors::digest::js_digest(js, &None::<deltaforge_config::Limits>);
+    let digest = JsProcessor::new("j".into(), js.into(), None)
+        .unwrap()
+        .identity_digest()
+        .to_string();
     assert_eq!(from_p0, EventId::synthetic(&p0, &digest, 0));
     assert_eq!(from_p1, EventId::synthetic(&p1, &digest, 0));
     assert_ne!(from_p0, from_p1);
@@ -1427,7 +1415,7 @@ async fn js_missing_or_conflicting_schema_context_fails_explicitly() {
     let events = vec![new_event()];
     let ctx = BatchContext::from_batch(&events);
     let err = proc.process(events, &ctx).await.unwrap_err();
-    assert!(err.to_string().contains("no schema context"), "{err}");
+    assert!(format!("{err:#}").contains("no schema context"), "{err:#}");
     // The event's value is not of the declared type.
     let ev = event_with_after(vec![("id", db(DbValue::Text("x".into())))]);
     let err = run(script, vec![ev]).await.unwrap_err();
@@ -1602,4 +1590,113 @@ async fn js_transactions_groups_the_batch_by_source_transaction() {
         ]
         .map(|t| t.map(String::from).to_vec())
     );
+}
+
+// ============================================================================
+// Limits, determinism and failure classes
+// ============================================================================
+
+fn limited(js: &str, limits: deltaforge_config::JsLimits) -> JsProcessor {
+    JsProcessor::new("lim".into(), js.into(), Some(limits)).expect("init ok")
+}
+
+async fn class_of(proc: &JsProcessor, events: Vec<Event>) -> String {
+    let ctx = ctx_for(&events).await;
+    let err = proc.process(events, &ctx).await.unwrap_err();
+    deltaforge_core::ProcessorFailure::of("lim", &err).class
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_an_endless_loop_stops_at_timeout_ms_and_the_next_batch_runs() {
+    let js = r#"function processBatch(e) {
+        if (e[0].after.note === "loop") { while (true) {} }
+        return e;
+    }"#;
+    let proc = limited(
+        js,
+        deltaforge_config::JsLimits {
+            timeout_ms: Some(200),
+            ..Default::default()
+        },
+    );
+    let mut ev = new_event();
+    ev.after = Some(fixture::row(json!({ "id": 1, "note": "loop" })));
+    let start = std::time::Instant::now();
+    assert_eq!(class_of(&proc, vec![ev]).await, "timeout");
+    let took = start.elapsed();
+    assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+    assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    let events = vec![new_event()];
+    let ctx = ctx_for(&events).await;
+    assert_eq!(proc.process(events, &ctx).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_a_growing_heap_stops_at_mem_mb_and_the_next_batch_runs() {
+    let js = r#"function processBatch(e) {
+        if (e[0].after.note === "grow") {
+            const keep = [];
+            for (;;) keep.push(new Array(100000).fill(keep.length));
+        }
+        return e;
+    }"#;
+    let proc = limited(
+        js,
+        deltaforge_config::JsLimits {
+            mem_mb: Some(16),
+            ..Default::default()
+        },
+    );
+    let mut ev = new_event();
+    ev.after = Some(fixture::row(json!({ "id": 1, "note": "grow" })));
+    assert_eq!(class_of(&proc, vec![ev]).await, "memory");
+    let events = vec![new_event()];
+    let ctx = ctx_for(&events).await;
+    assert_eq!(proc.process(events, &ctx).await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn js_a_thrown_error_is_class_err() {
+    let proc = limited(
+        "function processBatch(e) { throw new Error('boom'); }",
+        Default::default(),
+    );
+    assert_eq!(class_of(&proc, vec![new_event()]).await, "err");
+}
+
+/// `Date`, `performance.now` and `Math.random` come from the batch: the
+/// same batch gives the same values, on another processor too; other
+/// input ids give other random values.
+#[tokio::test(flavor = "current_thread")]
+async fn js_clock_and_random_come_from_the_batch() {
+    let js = r#"function processBatch(e) {
+        e[0].after.now = Date.now();
+        e[0].after.made = new Date().getTime();
+        e[0].after.called = Date();
+        e[0].after.parsed = new Date(86400000).getTime();
+        e[0].after.perf = performance.now();
+        e[0].after.r1 = Math.random();
+        e[0].after.r2 = Math.random();
+        e[0].after.is_date = new Date() instanceof Date;
+        return e;
+    }"#;
+    let values = |out: Vec<Event>| after(&out[0]).clone();
+    let ev = new_event();
+    let first = values(run(js, vec![ev.clone()]).await.unwrap());
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let again = values(run(js, vec![ev.clone()]).await.unwrap());
+    assert_eq!(first, again);
+    assert_eq!(first["now"], json!(1700000000000_i64));
+    assert_eq!(first["made"], json!(1700000000000_i64));
+    assert_eq!(first["parsed"], json!(86400000));
+    assert_eq!(first["perf"], json!(0));
+    assert_eq!(first["is_date"], json!(true));
+    let called = first["called"].as_str().unwrap();
+    assert!(called.contains("2023"), "{called}");
+    let r1 = first["r1"].as_f64().unwrap();
+    let r2 = first["r2"].as_f64().unwrap();
+    assert!((0.0..1.0).contains(&r1) && (0.0..1.0).contains(&r2));
+    assert_ne!(r1, r2);
+    let other = values(run(js, vec![new_event()]).await.unwrap());
+    assert_ne!(other["r1"], first["r1"], "another input id, another seed");
 }

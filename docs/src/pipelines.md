@@ -24,12 +24,12 @@ The state store saves the pipelines that the API creates or changes, and the run
 
 ## Processors
 
-Processors run in the declared order for each batch. The built-in processor type is JavaScript, powered by `deno_core`.
+Processors run in the declared order for each batch. See [Processors](processors.md) for the types.
 
 - `type: javascript`
   - `id`: processor label.
   - `inline`: JS source. Export a `processBatch(events)` function that returns the transformed batch.
-  - `limits` (optional): resource guardrails (`cpu_ms`, `mem_mb`, `timeout_ms`).
+  - `limits` (optional): enforced guardrails (`mem_mb`, `timeout_ms`).
 
 ## Batching
 

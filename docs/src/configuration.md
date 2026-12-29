@@ -218,8 +218,7 @@ processors:
         });
       }
     limits:
-      cpu_ms: 50
-      mem_mb: 128
+      mem_mb: 64
       timeout_ms: 500
 ```
 
@@ -230,9 +229,8 @@ processors:
 |-------|------|-------------|
 | `id` | string | Processor identifier |
 | `inline` | string | JavaScript code |
-| `limits.cpu_ms` | int | CPU time limit |
-| `limits.mem_mb` | int | Memory limit |
-| `limits.timeout_ms` | int | Execution timeout |
+| `limits.mem_mb` | int | Heap cap per call, in MiB (default 64) |
+| `limits.timeout_ms` | int | Wall time per batch, in ms (default 5000) |
 
 </td>
 </tr>
@@ -841,8 +839,7 @@ spec:
           });
         }
       limits:
-        cpu_ms: 50
-        mem_mb: 128
+        mem_mb: 64
         timeout_ms: 500
 
   sinks:
