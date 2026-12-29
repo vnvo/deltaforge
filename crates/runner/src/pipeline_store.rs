@@ -698,8 +698,10 @@ impl PipelineManager {
             RunState::Running => {
                 self.start_pipeline_locked_in(r.spec.clone(), false).await
             }
+            // Paused: registered without tasks, so it connects nothing (no
+            // source connection, no slot, no sink) until it is resumed.
             RunState::Paused => {
-                self.start_pipeline_locked_in(r.spec.clone(), true).await
+                Ok(self.dormant_paused_runtime(name.clone(), r.spec.clone()))
             }
             RunState::Stopped => {
                 Ok(self.held_runtime(name.clone(), r.spec.clone()))
@@ -721,6 +723,20 @@ impl PipelineManager {
         }
     }
 
+    /// Register `spec` paused, without tasks: a resume starts it (see
+    /// [`PipelineRuntime::is_dormant`]).
+    fn dormant_paused_runtime(
+        &self,
+        name: String,
+        spec: PipelineSpec,
+    ) -> PipeInfo {
+        let incidents =
+            crate::incidents::IncidentStore::new(self.backend.clone(), &name);
+        let mut runtime = PipelineRuntime::held(spec, incidents);
+        runtime.status = crate::pipeline_manager::PipelineStatus::Paused;
+        self.register(name, runtime)
+    }
+
     /// Register `spec` stopped, without tasks.
     fn held_runtime(&self, name: String, spec: PipelineSpec) -> PipeInfo {
         let incidents =
@@ -730,7 +746,7 @@ impl PipelineManager {
 
     /// Stop `name` and bring `spec` up in `state` (stopped = registered
     /// without tasks). Clears its hold and restore error.
-    async fn restart_in(
+    pub(crate) async fn restart_in(
         &self,
         name: &str,
         spec: PipelineSpec,
@@ -744,7 +760,7 @@ impl PipelineManager {
                 self.start_pipeline_locked_in(spec.clone(), false).await
             }
             RunState::Paused => {
-                self.start_pipeline_locked_in(spec.clone(), true).await
+                return Ok(self.dormant_paused_runtime(name.to_string(), spec));
             }
             RunState::Stopped => {
                 return Ok(self.held_runtime(name.to_string(), spec));

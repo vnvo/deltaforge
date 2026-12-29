@@ -1003,6 +1003,12 @@ impl PipelineRuntime {
 
     /// Whether a task of this run (its coordinator or a source) has not
     /// ended yet.
+    /// Registered without tasks (stopped or paused after a restore): a
+    /// resume must start it, not only lift the pause.
+    pub(crate) fn is_dormant(&self) -> bool {
+        self.join.is_none() && self.sources.is_empty()
+    }
+
     fn tasks_running(&self) -> bool {
         self.join.as_ref().is_some_and(|j| !j.is_finished())
             || self.sources.iter().any(|s| !s.join.is_finished())
@@ -3265,17 +3271,36 @@ impl PipelineController for PipelineManager {
         let _lifecycle = self.lifecycle.lock().await;
         self.refuse_while_recovering(name).await?;
 
-        let (status, failed) = {
+        let (status, failed, dormant) = {
             let guard = self.pipelines.read();
             let rt = guard
                 .get(name)
                 .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
-            (rt.status, rt.is_failed())
+            (rt.status, rt.is_failed(), rt.is_dormant())
         };
         self.refuse_held(name)?;
         if status != PipelineStatus::Deleting {
             self.save_state(name, crate::pipeline_store::RunState::Running)
                 .await?;
+        }
+        // A paused pipeline restored without tasks starts now, with the
+        // checks of a start (recovery hold, binding, source claim); a
+        // failed start keeps it registered with the error.
+        if status == PipelineStatus::Paused && dormant {
+            let spec = self
+                .pipelines
+                .read()
+                .get(name)
+                .expect("runtime was not removed")
+                .spec
+                .clone();
+            return self
+                .restart_in(
+                    name,
+                    spec,
+                    crate::pipeline_store::RunState::Running,
+                )
+                .await;
         }
 
         // A failed pipeline is restarted like a stopped one: its tasks are
