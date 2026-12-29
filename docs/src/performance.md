@@ -32,7 +32,7 @@ These results show the impact of a small `max_bytes` (3MB) with `max_events=8000
 | MySQL | at-least-once | **110K** | **122K** |
 | MySQL | transactional | **48K** | **57K** |
 
-A 3MB byte limit caps batches at ~6,000 events regardless of `max_events`, making transaction commits proportionally expensive. The default `max_bytes` is 16MB — sufficient for batches up to ~32K events at typical event sizes.
+A 3MB byte limit caps batches at ~6,000 events regardless of `max_events`, making transaction commits proportionally expensive. The default `max_bytes` is 16 MiB: in the measurement below (narrow rows) it capped batches at about 16,000 events.
 
 Your numbers will differ based on hardware, network latency, event size, and Kafka/database configuration.
 
@@ -42,20 +42,36 @@ Your numbers will differ based on hardware, network latency, event size, and Kaf
 
 The single most impactful setting. Larger batches amortize per-batch overhead (Kafka produce, transaction commit, checkpoint write, metrics recording) across more events.
 
-**Important:** `max_events` and `max_bytes` both cap batch size — whichever triggers first wins. If you set `max_bytes` too low, it will silently cap your batches regardless of `max_events`. The default (16MB) accommodates batch sizes up to ~32K events at typical event sizes.
+**Important:** `max_events` and `max_bytes` both cap batch size: whichever triggers first wins. If you set `max_bytes` too low, it will silently cap your batches regardless of `max_events`. With the default (16 MiB), narrow rows cap at about 16,000 events per batch; wider rows at fewer.
 
 Recommended for high-throughput drain/catch-up:
 
 ```yaml
 spec:
   batch:
-    max_events: 16000
-    max_bytes: 16777216   # 16MB — room for 16K events
+    max_events: 32000
+    max_bytes: 33554432   # 32 MiB
     max_ms: 100
     max_inflight: 4
 ```
 
-For steady-state pipelines with lower latency requirements, the defaults (`max_events=2000`, `max_bytes=16MB`) are fine.
+The defaults (`max_events=16000`, `max_bytes=16MB`, `max_ms=50`) suit both
+steady state and catch-up: a batch still flushes after 50 ms at low rates.
+Measured on one host (MySQL to Kafka, 500 rows per transaction, 3,000,000
+rows, median of 3 runs):
+
+| `max_events` | `max_bytes` | Rows/s | Peak memory |
+|---|---|---|---|
+| 2,000 | 16 MiB | 183,000 | 197 MiB |
+| 16,000 (default) | 16 MiB | 321,000 | 284 MiB |
+| 16,000 | 32 MiB | 335,000 | 350 MiB |
+| 32,000 | 32 MiB | 377,000 | 433 MiB |
+| 32,000 | 64 MiB | 387,000 | 504 MiB |
+
+Above 16,000 events at 16 MiB the byte cap decides the batch size: raise
+`max_bytes` with `max_events`. A larger `max_bytes` also raises the source
+queue (`source_queue_bytes`, 2 x `max_bytes` by default) and each batch's
+memory.
 
 ### Kafka Linger (`linger.ms`)
 

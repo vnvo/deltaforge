@@ -685,7 +685,7 @@ batch:
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `max_events` | int | `2000` | Flush after this many events |
+| `max_events` | int | `16000` | Flush after this many events (the `max_bytes` cap usually binds first for wide rows) |
 | `max_bytes` | int | `16777216` | Flush after the decoded memory of the batch reaches this limit (16 MiB) |
 | `max_ms` | int | `50` | Flush after time (ms) |
 | `respect_source_tx` | bool | `true` | Never split source transactions (except by `oversized_tx: split`) |
