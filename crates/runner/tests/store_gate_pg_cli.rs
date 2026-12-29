@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use storage::ArcStorageBackend;
@@ -98,8 +98,8 @@ fn start_pg_server_with(dsn: &str, log: &Path, extra: &[&str]) -> Child {
             "--storage-dsn",
             dsn,
         ])
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(log).unwrap())
+        .stdout(log_file(log))
+        .stderr(log_file(log))
         .spawn()
         .expect("spawn server")
 }
@@ -253,6 +253,16 @@ struct Ha {
     log: std::path::PathBuf,
 }
 
+/// The server's log file: stdout (the log) and stderr (the banner) both
+/// append to it, so a failure shows what the server did.
+fn log_file(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+}
+
 impl Ha {
     fn start(dsn: &str, dir: &Path, name: &str, extra: &[&str]) -> Self {
         let (api, metrics) = (free_port(), free_port());
@@ -270,8 +280,8 @@ impl Ha {
                 "--storage-dsn",
                 dsn,
             ])
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(log_file(&log))
+            .stderr(log_file(&log))
             .spawn()
             .expect("spawn server");
         Self {
@@ -634,14 +644,25 @@ async fn pg_saved_pipelines_survive_a_takeover() {
     wait_for_server_gate(&b, standby.child.id()).await;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let (code, status) = pipeline_status(&standby, "p").await;
+        let (code, body) = standby.get("/pipelines/p").await;
         if code == 200 {
-            assert_eq!(status, "paused", "{}", standby.log());
+            assert_eq!(body["status"], "paused", "{body}\n{}", standby.log());
             break;
         }
         assert!(Instant::now() < deadline, "no pipeline:\n{}", standby.log());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // Restored paused, it connects nothing: its source (which cannot
+    // decode logically here) does not run, so it is still paused after the
+    // source's 5 s retry wait.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let (_, body) = standby.get("/pipelines/p").await;
+    assert_eq!(body["status"], "paused", "{body}\n{}", standby.log());
+    // A resume starts it.
+    let (status, body) =
+        post(format!("{}/pipelines/p/resume", standby.api), None).await;
+    assert_eq!(status, 200, "{body}\n{}", standby.log());
+    assert_ne!(body["status"], "paused", "{body}\n{}", standby.log());
 
     // An API pipeline can be deleted in HA mode, and stays deleted.
     let r = http()
@@ -682,8 +703,8 @@ fn start_single(db: &Path, dir: &Path, name: &str, extra: &[&str]) -> Ha {
             "--storage-path",
             db.to_str().unwrap(),
         ])
-        .stdout(Stdio::null())
-        .stderr(std::fs::File::create(&log).unwrap())
+        .stdout(log_file(&log))
+        .stderr(log_file(&log))
         .spawn()
         .expect("spawn server");
     Ha {

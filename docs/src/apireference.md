@@ -204,7 +204,7 @@ Returns a single pipeline by name with operational status.
 
 ### Saved pipelines
 
-The server saves each pipeline that the API creates or changes in the state store (`pipelines.v1`), with its run state (running, paused or stopped). It also saves the run state of the pipelines from the config file (`--config`), but not their spec: the config file holds it. At each start, and on a standby that takes over, the server starts the config file's pipelines and then the saved pipelines, each in its saved run state. A paused pipeline starts paused and delivers nothing until it is resumed. A stopped pipeline is registered without starting.
+The server saves each pipeline that the API creates or changes in the state store (`pipelines.v1`), with its run state (running, paused or stopped). It also saves the run state of the pipelines from the config file (`--config`), but not their spec: the config file holds it. At each start, and on a standby that takes over, the server starts the config file's pipelines and then the saved pipelines, each in its saved run state. A paused pipeline is registered paused without starting: it makes no connection to its source or sinks (no replication slot is created) until it is resumed, and a resume starts it, so a source or sink problem shows then. A stopped pipeline is registered without starting.
 
 - A change is saved before it is applied. If the state store cannot save it, the call fails and nothing changes.
 - A saved pipeline that cannot start (for example, a secret that does not resolve) stays stopped. Its `restore_error` field says why. Resume it after the cause is fixed, or delete it.
@@ -353,7 +353,7 @@ POST /pipelines/{name}/resume
 
 Resumes a paused or stopped pipeline.
 
-- **From paused** — restarts event processing immediately; source connection was kept alive.
+- **From paused**: restarts event processing immediately; the source connection was kept alive. A pipeline restored paused after a restart or takeover has no connection yet: the resume starts it like a stopped pipeline.
 - **From stopped** — reconnects to the source and replays from the last saved checkpoint; any events written to the binlog/WAL while stopped are replayed in order.
 - **From failed**: restarts it like a stopped pipeline. A resume never acknowledges or resolves its incidents: an `unclassified_failure` is resolved (`pipeline_recovered`) only once the restarted pipeline has reached verified running (the source finished its startup checks and opened its stream while the coordinator runs and nothing has failed).
 
