@@ -33,7 +33,11 @@ impl std::fmt::Display for ValueRefused {
     }
 }
 
-fn refused(def: &TableDef, column: &str, why: Unmappable) -> ValueRefused {
+pub(crate) fn refused(
+    def: &TableDef,
+    column: &str,
+    why: Unmappable,
+) -> ValueRefused {
     let target_type = def
         .columns
         .iter()
@@ -134,7 +138,7 @@ fn key_text(
 }
 
 /// The columns a step writes.
-fn column_set(def: &TableDef, step: &Step<'_>) -> Vec<usize> {
+pub(crate) fn column_set(def: &TableDef, step: &Step<'_>) -> Vec<usize> {
     let Some(row) = step.row else {
         return Vec::new();
     };

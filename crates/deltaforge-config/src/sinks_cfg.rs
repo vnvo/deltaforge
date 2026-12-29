@@ -364,6 +364,8 @@ pub enum SinkCfg {
     Elasticsearch(ElasticsearchSinkCfg),
     /// A PostgreSQL database as target (`docs/src/sinks/postgres.md`).
     Postgres(PostgresSinkCfg),
+    /// A MySQL or MariaDB database as target (`docs/src/sinks/mysql.md`).
+    Mysql(MysqlSinkCfg),
 }
 
 impl SinkCfg {
@@ -379,6 +381,7 @@ impl SinkCfg {
             Self::ClickHouse(c) => c.required,
             Self::Elasticsearch(c) => c.required,
             Self::Postgres(c) => c.required,
+            Self::Mysql(c) => c.required,
         }
         .unwrap_or(true)
     }
@@ -393,6 +396,7 @@ impl SinkCfg {
             Self::ClickHouse(c) => &c.id,
             Self::Elasticsearch(c) => &c.id,
             Self::Postgres(c) => &c.id,
+            Self::Mysql(c) => &c.id,
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
@@ -410,7 +414,7 @@ impl SinkCfg {
             Self::ClickHouse(_) => true,
             // An unchanged TOAST value is left out of the update: the
             // target row keeps it.
-            Self::Postgres(_) => false,
+            Self::Postgres(_) | Self::Mysql(_) => false,
             Self::Http(_) | Self::Elasticsearch(_) => false,
         }
     }
@@ -2225,6 +2229,117 @@ impl std::fmt::Debug for PostgresSinkCfg {
             .field("progress_table", &self.progress_table)
             .field("send_timeout_secs", &self.send_timeout_secs)
             .field("zero_dates", &self.zero_dates)
+            .field("keyless_full_row", &self.keyless_full_row)
+            .field("required", &self.required)
+            .finish()
+    }
+}
+
+// ============================================================================
+// MySQL sink configuration
+// ============================================================================
+
+fn default_mysql_progress_table() -> String {
+    "deltaforge.deltaforge_progress".to_string()
+}
+
+/// MySQL or MariaDB sink configuration (`type: mysql`): keeps each target
+/// table equal to its source table, exactly once (`docs/src/sinks/mysql.md`).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MysqlSinkCfg {
+    /// Unique identifier for this sink.
+    pub id: String,
+    /// Connection URL (`mysql://user:pass@host:3306/`). TLS follows its
+    /// settings (`ssl-mode`, `ssl-ca`), as for the source. Exactly one of
+    /// `dsn` or `dsn_secret` must be set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn: Option<String>,
+    /// Reference to a secret holding the entire URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn_secret: Option<secrets::SecretReference>,
+    /// Referenced username/password for a `dsn` without credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<super::SourceCredentialsCfg>,
+    /// The target table of a source table, `database.table`: `${db}`,
+    /// `${schema}` and `${table}` are the source's names (`${schema}` is the
+    /// source schema of a PostgreSQL source and the database of a MySQL
+    /// source). Must contain `${table}`.
+    #[serde(default = "default_pg_sink_table")]
+    pub table: String,
+    /// Create a missing target table (and its database) (default true).
+    #[serde(default = "default_true")]
+    pub create_tables: bool,
+    /// The table of the progress rows, as `database.table` (created when
+    /// missing).
+    #[serde(default = "default_mysql_progress_table")]
+    pub progress_table: String,
+    /// Per-batch timeout of the target transaction, in seconds.
+    #[serde(default = "default_send_timeout_secs")]
+    pub send_timeout_secs: u64,
+    /// Source tables without a primary key that the sink takes anyway
+    /// (patterns): an update or delete changes one row whose old values
+    /// all match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyless_full_row: Vec<String>,
+    /// Must stay required (the default).
+    #[serde(default)]
+    pub required: Option<bool>,
+}
+
+impl MysqlSinkCfg {
+    /// Refuses a configuration the sink cannot keep exact.
+    pub fn validate(&self) -> Result<(), String> {
+        let id = &self.id;
+        match (&self.dsn, &self.dsn_secret) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(format!(
+                    "mysql sink {id}: set exactly one of `dsn` or `dsn_secret`"
+                ));
+            }
+            _ => {}
+        }
+        if self.dsn_secret.is_some() && self.credentials.is_some() {
+            return Err(format!(
+                "mysql sink {id}: `credentials` cannot be used with `dsn_secret`"
+            ));
+        }
+        if self.required == Some(false) {
+            return Err(format!(
+                "mysql sink {id}: `required: false` is not supported (the \
+                 target must stay exactly equal to the source)"
+            ));
+        }
+        if !self.table.contains("${table}") {
+            return Err(format!(
+                "mysql sink {id}: `table` must contain `${{table}}`"
+            ));
+        }
+        if self.send_timeout_secs == 0 {
+            return Err(format!(
+                "mysql sink {id}: `send_timeout_secs` must be greater than 0"
+            ));
+        }
+        if !self.progress_table.contains('.') {
+            return Err(format!(
+                "mysql sink {id}: `progress_table` must be database.table"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for MysqlSinkCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlSinkCfg")
+            .field("id", &self.id)
+            .field("dsn", &super::debug_dsn(&self.dsn))
+            .field("dsn_secret", &self.dsn_secret)
+            .field("credentials", &self.credentials)
+            .field("table", &self.table)
+            .field("create_tables", &self.create_tables)
+            .field("progress_table", &self.progress_table)
+            .field("send_timeout_secs", &self.send_timeout_secs)
             .field("keyless_full_row", &self.keyless_full_row)
             .field("required", &self.required)
             .finish()

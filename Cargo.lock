@@ -6096,6 +6096,7 @@ dependencies = [
  "hex",
  "metrics",
  "metrics-util 0.19.1",
+ "mysql_async",
  "object_store",
  "parquet",
  "prost-reflect",

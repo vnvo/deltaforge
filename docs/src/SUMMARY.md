@@ -27,6 +27,7 @@
     - [ClickHouse](sinks/clickhouse.md)
     - [Elasticsearch](sinks/elasticsearch.md)
     - [PostgreSQL](sinks/postgres.md)
+    - [MySQL](sinks/mysql.md)
 - [Envelopes and Encodings](envelopes.md)
 - [Data Types](types.md)
 - [Dynamic Routing](routing.md)

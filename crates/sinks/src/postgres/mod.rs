@@ -5,6 +5,7 @@ pub(crate) mod apply;
 pub(crate) mod ddl;
 pub(crate) mod progress;
 pub mod sink;
+pub(crate) mod steps;
 pub mod types;
 
 pub use sink::{PgTableResolver, PostgresSink, TableAtVersion};

@@ -281,6 +281,13 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.postgres.create_tables", Operational),
     ("sinks.postgres.zero_dates", Recorded),
     ("sinks.postgres.keyless_full_row", Recorded),
+    ("sinks.mysql.dsn", Fenced),
+    ("sinks.mysql.dsn_secret", Credential),
+    ("sinks.mysql.credentials", Credential),
+    ("sinks.mysql.table", Recorded),
+    ("sinks.mysql.progress_table", Recorded),
+    ("sinks.mysql.create_tables", Operational),
+    ("sinks.mysql.keyless_full_row", Recorded),
 ];
 
 /// The class of `path`, and whether a rule names it (an unnamed path is
@@ -700,6 +707,7 @@ fn sink_type(sink: &SinkCfg) -> &'static str {
         SinkCfg::ClickHouse(_) => "clickhouse",
         SinkCfg::Elasticsearch(_) => "elasticsearch",
         SinkCfg::Postgres(_) => "postgres",
+        SinkCfg::Mysql(_) => "mysql",
     }
 }
 

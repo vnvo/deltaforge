@@ -1400,6 +1400,7 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
                 deltaforge_config::SinkCfg::ClickHouse(_) => "clickhouse",
                 deltaforge_config::SinkCfg::Elasticsearch(_) => "elasticsearch",
                 deltaforge_config::SinkCfg::Postgres(_) => "postgres",
+                deltaforge_config::SinkCfg::Mysql(_) => "mysql",
             };
             format!("{kind}:{}", s.sink_id())
         })
