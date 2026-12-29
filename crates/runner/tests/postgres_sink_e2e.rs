@@ -237,3 +237,255 @@ async fn the_target_table_follows_the_source_exactly_once() -> Result<()> {
     mgr.delete("mirror").await?;
     Ok(())
 }
+
+async fn start_mysql() -> (ContainerAsync<GenericImage>, String) {
+    let c = GenericImage::new("mysql", "8.4")
+        // The init script first runs a temporary server without TCP that
+        // logs the same readiness line; only the real server listens on 3306.
+        .with_wait_for(WaitFor::message_on_stderr(
+            "port: 3306  MySQL Community Server",
+        ))
+        .with_env_var("MYSQL_ROOT_PASSWORD", PASS)
+        .with_cmd(vec![
+            "--server-id=71",
+            "--log-bin=mysql-bin",
+            "--binlog-format=ROW",
+            "--binlog-row-image=FULL",
+            "--gtid-mode=ON",
+            "--enforce-gtid-consistency=ON",
+        ])
+        .gate_owned()
+        .start()
+        .await
+        .expect("start mysql");
+    let port = c.get_host_port_ipv4(3306).await.unwrap();
+    (
+        c,
+        format!("mysql://root:{PASS}@127.0.0.1:{port}/?ssl-mode=DISABLED"),
+    )
+}
+
+async fn mysql(dsn: &str, stmts: &[&str]) {
+    use mysql_async::prelude::Queryable;
+    let mut c =
+        mysql_async::Conn::new(sources::mysql::connect_opts(dsn).unwrap())
+            .await
+            .unwrap();
+    for s in stmts {
+        c.query_drop(*s)
+            .await
+            .unwrap_or_else(|e| panic!("{s}: {e}"));
+    }
+    c.disconnect().await.ok();
+}
+
+fn mysql_spec(
+    mysql_dsn: &str,
+    pg_port: u16,
+) -> deltaforge_config::PipelineSpec {
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata:
+  name: mysql-mirror
+  tenant: acme
+spec:
+  source:
+    type: mysql
+    config:
+      id: my-src
+      dsn: "{mysql_dsn}"
+      tables: [shop.items]
+  processors: []
+  sinks:
+    - type: postgres
+      config:
+        id: replica
+        dsn: "host=127.0.0.1 port={pg_port} user=postgres password={PASS} dbname=mirror sslmode=disable"
+        table: "${{schema}}.${{table}}"
+  batch:
+    max_events: 100
+    max_ms: 50
+"#
+    );
+    serde_yaml::from_str(&yaml).expect("pipeline spec")
+}
+
+async fn until_rows(
+    mgr: &PipelineManager,
+    pipeline: &str,
+    dst: &tokio_postgres::Client,
+    sql: &str,
+    want: &[Vec<Option<String>>],
+) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let got: Vec<Vec<Option<String>>> = dst
+            .query(sql, &[])
+            .await
+            .map(|rows| {
+                rows.iter()
+                    .map(|r| {
+                        (0..r.len())
+                            .map(|i| r.get::<_, Option<String>>(i))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if got == want {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let info = PipelineController::get(mgr, pipeline).await.unwrap();
+            panic!(
+                "target {got:?}, want {want:?}; pipeline {} incidents {}",
+                info.status,
+                serde_json::to_string(&info.incidents).unwrap_or_default()
+            );
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn row(cols: &[Option<&str>]) -> Vec<Option<String>> {
+    cols.iter().map(|c| c.map(str::to_string)).collect()
+}
+
+/// A MySQL table into PostgreSQL: MySQL types map to target types that hold
+/// them exactly; inserts, updates, deletes, a key change, an added column
+/// with a constant default (existing rows get it) and a truncate.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn a_mysql_table_follows_into_postgres() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("warn,sinks=info")
+        .with_test_writer()
+        .try_init();
+    let (_my, my_dsn) = start_mysql().await;
+    let (_pg, pg_port) = start_postgres().await;
+    mysql(
+        &my_dsn,
+        &[
+            "CREATE DATABASE shop",
+            "CREATE TABLE shop.items (
+                id INT UNSIGNED PRIMARY KEY,
+                big BIGINT UNSIGNED,
+                dur TIME,
+                yr YEAR,
+                kind ENUM('a','b'),
+                tags SET('x','y','z'),
+                doc JSON,
+                raw VARBINARY(8),
+                at DATETIME(3),
+                ts TIMESTAMP(6) NULL,
+                price DECIMAL(10,2),
+                note TEXT)",
+        ],
+    )
+    .await;
+    let mgr = manager().await;
+    mgr.start_pipeline(mysql_spec(&my_dsn, pg_port)).await?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let info = PipelineController::get(&mgr, "mysql-mirror").await.unwrap();
+        assert_ne!(info.status, "failed", "{:?}", info.incidents);
+        if info.status == "running" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not running: {}", info.status);
+        sleep(Duration::from_millis(200)).await;
+    }
+    mysql(
+        &my_dsn,
+        &[
+            "INSERT INTO shop.items VALUES
+               (1, 18446744073709551615, '-838:59:59', 2024, 'b', 'x,z',
+                '{\"k\": [1, 2]}', X'00ff', '2026-01-02 03:04:05.123',
+                '2026-01-02 03:04:05.123456', 12.34, 'one'),
+               (2, 0, '12:00:00', 1999, 'a', '', 'null', X'', NULL, NULL, -0.50, NULL),
+               (3, 1, '00:00:01', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'gone')",
+            "UPDATE shop.items SET note = 'two' WHERE id = 2",
+            "DELETE FROM shop.items WHERE id = 3",
+            "UPDATE shop.items SET id = 7 WHERE id = 2",
+        ],
+    )
+    .await;
+    let dst = client(pg_port, "mirror").await;
+    let q = "SELECT id::text, big::text, dur::text, yr::text, kind, tags, doc::text, \
+             encode(raw, 'hex'), to_char(at, 'YYYY-MM-DD HH24:MI:SS.MS'), \
+             to_char(ts AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), price::text, note \
+             FROM shop.items ORDER BY id";
+    until_rows(
+        &mgr,
+        "mysql-mirror",
+        &dst,
+        q,
+        &[
+            row(&[
+                Some("1"),
+                Some("18446744073709551615"),
+                Some("-838:59:59"),
+                Some("2024"),
+                Some("b"),
+                Some("x,z"),
+                Some("{\"k\": [1, 2]}"),
+                Some("00ff"),
+                Some("2026-01-02 03:04:05.123"),
+                Some("2026-01-02 03:04:05.123456"),
+                Some("12.34"),
+                Some("one"),
+            ]),
+            row(&[
+                Some("7"),
+                Some("0"),
+                Some("12:00:00"),
+                Some("1999"),
+                Some("a"),
+                Some(""),
+                Some("null"),
+                Some(""),
+                None,
+                None,
+                Some("-0.50"),
+                Some("two"),
+            ]),
+        ],
+    )
+    .await;
+
+    // An added column with a constant default: existing rows get it.
+    mysql(
+        &my_dsn,
+        &[
+            "ALTER TABLE shop.items ADD COLUMN qty INT NOT NULL DEFAULT 5",
+            "INSERT INTO shop.items (id, qty) VALUES (9, 1)",
+        ],
+    )
+    .await;
+    until_rows(
+        &mgr,
+        "mysql-mirror",
+        &dst,
+        "SELECT id::text, qty::text FROM shop.items ORDER BY id",
+        &[
+            row(&[Some("1"), Some("5")]),
+            row(&[Some("7"), Some("5")]),
+            row(&[Some("9"), Some("1")]),
+        ],
+    )
+    .await;
+
+    mysql(&my_dsn, &["TRUNCATE TABLE shop.items"]).await;
+    until_rows(
+        &mgr,
+        "mysql-mirror",
+        &dst,
+        "SELECT id::text FROM shop.items",
+        &[],
+    )
+    .await;
+    mgr.delete("mysql-mirror").await?;
+    Ok(())
+}

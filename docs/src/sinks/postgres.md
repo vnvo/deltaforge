@@ -100,7 +100,7 @@ transaction as the rows, at the position of the change in the batch:
 
 | Source change | Target change |
 |---------------|---------------|
-| A column added | `ADD COLUMN`. On a table with rows, existing rows get the source column's default when it is a constant (a number, a string, `true`, `false`) or none (NULL); any other default stops the pipeline |
+| A column added | `ADD COLUMN`. On a table with rows, existing rows get the source column's default when it is a constant (a number, a string, `true`, `false`) or none (NULL); any other default, or one the sink cannot read, stops the pipeline |
 | A column dropped | `DROP COLUMN` |
 | A type widened (a wider integer, `real` to `double precision`, more fractional digits, a longer bit string, an integer, `numeric`, `uuid`, `date` or `boolean` to `text`) | `ALTER COLUMN ... TYPE` |
 | The primary key changed | The primary key is replaced (PostgreSQL refuses it when the rows break the new key) |

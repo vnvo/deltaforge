@@ -246,14 +246,30 @@ pub fn build_pg_table_resolver(
                     )
                 })?;
             let primary_key = version_key(&loader, &r, &loaded).await?;
-            // Defaults come from the current catalog (a version from the
-            // replication stream has none); they matter only for a column
-            // the version adds.
-            let defaults = loader
-                .load(&r.namespace, &r.table)
-                .await
-                .map(|latest| catalog_defaults(&latest.schema_json))
-                .unwrap_or_default();
+            // Defaults matter only for a column the version adds: the
+            // version's own schema first (a MySQL version carries them), then
+            // the catalog, read again from the source when a column of the
+            // version is missing there. A column still missing has no default
+            // information, which the sink treats as unknown.
+            let mut defaults = catalog_defaults(&loaded.schema_json);
+            let missing =
+                |d: &std::collections::BTreeMap<String, Option<String>>| {
+                    types.columns().iter().any(|(c, _)| !d.contains_key(c))
+                };
+            if missing(&defaults)
+                && let Ok(latest) = loader.load(&r.namespace, &r.table).await
+            {
+                for (k, v) in catalog_defaults(&latest.schema_json) {
+                    defaults.entry(k).or_insert(v);
+                }
+            }
+            if missing(&defaults)
+                && let Ok(fresh) = loader.reload(&r.namespace, &r.table).await
+            {
+                for (k, v) in catalog_defaults(&fresh.schema_json) {
+                    defaults.entry(k).or_insert(v);
+                }
+            }
             Ok(sinks::postgres::TableAtVersion {
                 types,
                 primary_key,

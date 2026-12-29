@@ -376,8 +376,16 @@ pub(crate) fn plan_changes(
             .find(|(n, _)| n == col)
             .expect("in def")
             .1;
-        let default = defaults.get(col).and_then(|d| d.as_deref());
-        match (has_rows, constant_default(default)) {
+        // A column without default information has an unknown default
+        // (never taken as "none").
+        let known = defaults.get(col);
+        let default = known.and_then(|d| d.as_deref());
+        let constant = if known.is_some() {
+            constant_default(default)
+        } else {
+            None
+        };
+        match (has_rows, constant) {
             (false, _) | (true, Some(None)) => out.push(format!(
                 "ALTER TABLE {} ADD COLUMN {} {ty}",
                 def.target,
@@ -402,9 +410,13 @@ pub(crate) fn plan_changes(
                     class: "unknown_default",
                     columns: vec![col.clone()],
                     change: format!(
-                        "column {col} was added with the default {:?}, whose \
+                        "column {col} was added with the default {}, whose \
                          value in the existing rows is not known",
-                        default.unwrap_or_default()
+                        match known {
+                            Some(d) =>
+                                format!("{:?}", d.as_deref().unwrap_or("NULL")),
+                            None => "the sink could not read".to_string(),
+                        }
                     ),
                     action: format!(
                         "add column {col} to the target table with the values \
@@ -614,11 +626,15 @@ mod tests {
     fn an_added_column_without_default_or_with_a_constant_is_applied() {
         let def = src_def(&[("id", "bigint"), ("n", "integer")], &["id"]);
         let e = table(&[("id", "bigint")], &["id"]);
-        let plan = plan_changes(&def, &e, true, &no_defaults(), None).unwrap();
+        let mut none = no_defaults();
+        none.insert("n".into(), None);
+        let plan = plan_changes(&def, &e, true, &none, None).unwrap();
         assert_eq!(
             plan,
             vec!["ALTER TABLE \"s\".\"t\" ADD COLUMN \"n\" integer"]
         );
+        // No default information at all is unknown, never "no default".
+        assert!(plan_changes(&def, &e, true, &no_defaults(), None).is_err());
         let mut d = no_defaults();
         d.insert("n".into(), Some("5".into()));
         let plan = plan_changes(&def, &e, true, &d, None).unwrap();
