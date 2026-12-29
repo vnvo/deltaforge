@@ -123,6 +123,114 @@ impl SchemaContext for LoaderSchemaContext {
     }
 }
 
+/// The key of a schema version. A PostgreSQL version from the replication
+/// stream (`pg_event_v2`) marks the replica identity columns: with the
+/// default identity they are the primary key, with an index identity a
+/// unique not-null key; with a full identity the primary key comes from the
+/// catalog (each of its columns must be in the version); with no identity
+/// there is none. Other versions carry their primary key.
+async fn version_key(
+    loader: &ArcSchemaLoader,
+    r: &SchemaRef,
+    loaded: &sources::schema_loader::LoadedSchema,
+) -> anyhow::Result<Vec<String>> {
+    let json = &loaded.schema_json;
+    if json["format"].as_str() != Some("pg_event_v2") {
+        return Ok(loaded.primary_key.clone());
+    }
+    let columns: Vec<(&str, bool)> = json["columns"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    Some((
+                        c["name"].as_str()?,
+                        c["key"].as_bool().unwrap_or(false),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    match json["replica_identity"].as_str() {
+        Some("d") | Some("i") => Ok(columns
+            .iter()
+            .filter(|(_, k)| *k)
+            .map(|(n, _)| n.to_string())
+            .collect()),
+        Some("f") => {
+            let catalog = loader.load(&r.namespace, &r.table).await?;
+            let in_version = |k: &String| columns.iter().any(|(n, _)| n == k);
+            if catalog.primary_key.iter().all(in_version) {
+                Ok(catalog.primary_key)
+            } else {
+                anyhow::bail!(
+                    "{}.{}: the catalog primary key {:?} is not in schema \
+                     version {}",
+                    r.namespace,
+                    r.table,
+                    catalog.primary_key,
+                    r.fingerprint
+                )
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The PostgreSQL sink's table resolver: an event's schema reference to
+/// the declared types and the primary key of exactly that version.
+pub fn build_pg_table_resolver(
+    loader: ArcSchemaLoader,
+) -> sinks::postgres::PgTableResolver {
+    let context = Arc::new(LoaderSchemaContext::new(
+        Arc::clone(&loader),
+        DEFAULT_CAPACITY,
+    ));
+    Arc::new(move |r: SchemaRef| {
+        let context = Arc::clone(&context);
+        let loader = Arc::clone(&loader);
+        Box::pin(async move {
+            if r.fingerprint.is_empty() {
+                // The table's current catalog schema (a snapshot row
+                // without a version).
+                let latest = loader.load(&r.namespace, &r.table).await?;
+                let types = sources::declared_types::column_types(
+                    &r.connector,
+                    &latest.schema_json,
+                    latest.fingerprint.as_str().into(),
+                    None,
+                )?;
+                return Ok(sinks::postgres::TableAtVersion {
+                    types: Arc::new(types),
+                    primary_key: latest.primary_key,
+                });
+            }
+            let types = context
+                .resolve(&r)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let loaded = loader
+                .load_version(
+                    &r.namespace,
+                    &r.table,
+                    &r.fingerprint,
+                    r.sequence,
+                )
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{}.{}: schema version {} is not registered",
+                        r.namespace,
+                        r.table,
+                        r.fingerprint
+                    )
+                })?;
+            let primary_key = version_key(&loader, &r, &loaded).await?;
+            Ok(sinks::postgres::TableAtVersion { types, primary_key })
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

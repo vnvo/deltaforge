@@ -1,0 +1,375 @@
+//! A batch as ordered statements.
+//!
+//! Each event becomes one or two steps (an update that changes the key is
+//! a delete of the old key and an upsert of the new row). Consecutive steps
+//! of one table, one kind and one column set, with no key twice, form a run;
+//! each run is one multi-row statement; runs execute in source order. So the
+//! target passes only through states the source had: nothing is merged or
+//! skipped, and a secondary unique key or a foreign key sees the source's
+//! order.
+
+use std::collections::HashSet;
+
+use deltaforge_core::canonical::{CanonicalRow, CanonicalValue};
+
+use super::types::{Unmappable, value_text};
+
+/// The most parameters one statement takes (PostgreSQL allows 65,535).
+pub(crate) const MAX_PARAMS: usize = 32_767;
+
+/// A target table as the sink writes it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TableDef {
+    /// `"schema"."table"`, quoted.
+    pub target: String,
+    /// Column name and target type, in source order.
+    pub columns: Vec<(String, String)>,
+    /// Primary key column names (a subset of `columns`).
+    pub key: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// Insert, or update every column of an existing row.
+    Upsert,
+    /// Update the present columns of an existing row (the row has
+    /// unchanged values); the row must exist.
+    Update,
+    Delete,
+    Truncate,
+}
+
+/// One step: a change of one row (or a whole table for `Truncate`).
+#[derive(Debug, Clone)]
+pub(crate) struct Step<'a> {
+    pub table: usize,
+    pub kind: Kind,
+    /// The row: the after image (upsert, update) or the before image
+    /// (delete); none for truncate.
+    pub row: Option<&'a CanonicalRow>,
+}
+
+/// A statement: SQL text and its text parameters (`None` = NULL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Statement {
+    pub sql: String,
+    pub params: Vec<Option<String>>,
+    /// For `Update`: the rows the statement must change.
+    pub expect_rows: Option<u64>,
+}
+
+/// A PostgreSQL identifier, always double-quoted.
+pub(crate) fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn key_text(
+    def: &TableDef,
+    row: &CanonicalRow,
+) -> Result<Vec<Option<String>>, Unmappable> {
+    def.key
+        .iter()
+        .map(|k| match row.get(k) {
+            Some(CanonicalValue::Unchanged) | None => Err(Unmappable(format!(
+                "{}: the key column {k} has no value in the row image",
+                def.target
+            ))),
+            Some(v) => value_text(v),
+        })
+        .collect()
+}
+
+/// The columns a step writes.
+fn column_set(def: &TableDef, step: &Step<'_>) -> Vec<usize> {
+    let Some(row) = step.row else {
+        return Vec::new();
+    };
+    match step.kind {
+        Kind::Update => (0..def.columns.len())
+            .filter(|&i| {
+                !matches!(
+                    row.get(&def.columns[i].0),
+                    Some(CanonicalValue::Unchanged) | None
+                )
+            })
+            .collect(),
+        Kind::Delete => def
+            .key
+            .iter()
+            .filter_map(|k| def.columns.iter().position(|(c, _)| c == k))
+            .collect(),
+        _ => (0..def.columns.len()).collect(),
+    }
+}
+
+/// The steps cut into runs (ranges of `steps`), in order.
+pub(crate) fn runs(
+    defs: &[TableDef],
+    steps: &[Step<'_>],
+) -> Result<Vec<std::ops::Range<usize>>, Unmappable> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut keys: HashSet<Vec<Option<String>>> = HashSet::new();
+    let mut cols: Vec<usize> = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let def = &defs[step.table];
+        let this_cols = column_set(def, step);
+        let key = match step.row {
+            Some(row) => Some(key_text(def, row)?),
+            None => None,
+        };
+        let params = (i - start + 1) * this_cols.len().max(1);
+        let joins = i > start && {
+            let prev = &steps[start];
+            prev.table == step.table
+                && prev.kind == step.kind
+                && step.kind != Kind::Truncate
+                && cols == this_cols
+                && key.as_ref().is_none_or(|k| !keys.contains(k))
+                && params <= MAX_PARAMS
+        };
+        if i > start && !joins {
+            out.push(start..i);
+            start = i;
+            keys.clear();
+        }
+        cols = this_cols;
+        if let Some(k) = key {
+            keys.insert(k);
+        }
+    }
+    if start < steps.len() {
+        out.push(start..steps.len());
+    }
+    Ok(out)
+}
+
+/// `$n::text::type`
+fn param(n: usize, pg_type: &str) -> String {
+    format!("${n}::text::{pg_type}")
+}
+
+/// The statement of one run.
+pub(crate) fn statement(
+    def: &TableDef,
+    steps: &[Step<'_>],
+) -> Result<Statement, Unmappable> {
+    let first = &steps[0];
+    let cols = column_set(def, first);
+    let mut params: Vec<Option<String>> = Vec::new();
+    let mut rows = Vec::with_capacity(steps.len());
+    for step in steps {
+        let Some(row) = step.row else { break };
+        let mut slots = Vec::with_capacity(cols.len());
+        for &c in &cols {
+            let (name, ty) = &def.columns[c];
+            let v = row.get(name).unwrap_or(&CanonicalValue::Null);
+            params.push(value_text(v)?);
+            slots.push(param(params.len(), ty));
+        }
+        rows.push(format!("({})", slots.join(",")));
+    }
+    let names = |idx: &[usize]| {
+        idx.iter()
+            .map(|&c| quote_ident(&def.columns[c].0))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let key_cols = def
+        .key
+        .iter()
+        .map(|k| quote_ident(k))
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = match first.kind {
+        Kind::Truncate => format!("TRUNCATE TABLE {}", def.target),
+        Kind::Upsert => {
+            let set: Vec<String> = cols
+                .iter()
+                .map(|&c| &def.columns[c].0)
+                .filter(|n| !def.key.contains(n))
+                .map(|n| format!("{0}=EXCLUDED.{0}", quote_ident(n)))
+                .collect();
+            let action = if set.is_empty() {
+                "DO NOTHING".to_string()
+            } else {
+                format!("DO UPDATE SET {}", set.join(","))
+            };
+            format!(
+                "INSERT INTO {} ({}) VALUES {} ON CONFLICT ({key_cols}) {action}",
+                def.target,
+                names(&cols),
+                rows.join(",")
+            )
+        }
+        Kind::Update => {
+            let set: Vec<String> = cols
+                .iter()
+                .map(|&c| &def.columns[c].0)
+                .filter(|n| !def.key.contains(n))
+                .map(|n| format!("{0}=v.{0}", quote_ident(n)))
+                .collect();
+            let on: Vec<String> = def
+                .key
+                .iter()
+                .map(|k| format!("t.{0}=v.{0}", quote_ident(k)))
+                .collect();
+            if set.is_empty() {
+                // Only the key is present: the row must exist, nothing
+                // changes.
+                format!(
+                    "SELECT 1 FROM {} t JOIN (VALUES {}) v ({}) ON {}",
+                    def.target,
+                    rows.join(","),
+                    names(&cols),
+                    on.join(" AND ")
+                )
+            } else {
+                format!(
+                    "UPDATE {} t SET {} FROM (VALUES {}) v ({}) WHERE {}",
+                    def.target,
+                    set.join(","),
+                    rows.join(","),
+                    names(&cols),
+                    on.join(" AND ")
+                )
+            }
+        }
+        Kind::Delete => format!(
+            "DELETE FROM {} WHERE ({key_cols}) IN (VALUES {})",
+            def.target,
+            rows.join(",")
+        ),
+    };
+    Ok(Statement {
+        sql,
+        params,
+        expect_rows: (first.kind == Kind::Update).then_some(steps.len() as u64),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaforge_core::canonical::fixture;
+
+    fn def(name: &str) -> TableDef {
+        TableDef {
+            target: format!("\"public\".\"{name}\""),
+            columns: vec![
+                ("id".into(), "bigint".into()),
+                ("email".into(), "text".into()),
+            ],
+            key: vec!["id".into()],
+        }
+    }
+
+    fn row(id: i64, email: &str) -> CanonicalRow {
+        fixture::row(serde_json::json!({ "id": id, "email": email }))
+    }
+
+    fn up<'a>(table: usize, r: &'a CanonicalRow) -> Step<'a> {
+        Step {
+            table,
+            kind: Kind::Upsert,
+            row: Some(r),
+        }
+    }
+
+    #[test]
+    fn rows_of_one_table_form_one_run() {
+        let (a, b, c) = (row(1, "a"), row(2, "b"), row(3, "c"));
+        let defs = [def("t")];
+        let steps = [up(0, &a), up(0, &b), up(0, &c)];
+        assert_eq!(runs(&defs, &steps).unwrap(), vec![0..3]);
+    }
+
+    #[test]
+    fn a_repeated_key_a_new_kind_or_a_new_table_cuts_the_run() {
+        let (a1, b, a2) = (row(1, "x"), row(2, "y"), row(1, "z"));
+        let defs = [def("t"), def("u")];
+        // The second change of key 1 starts a new run (source order).
+        let steps = [up(0, &a1), up(0, &b), up(0, &a2)];
+        assert_eq!(runs(&defs, &steps).unwrap(), vec![0..2, 2..3]);
+        let del = Step {
+            table: 0,
+            kind: Kind::Delete,
+            row: Some(&b),
+        };
+        let steps = [up(0, &a1), del.clone(), up(0, &a2)];
+        assert_eq!(runs(&defs, &steps).unwrap(), vec![0..1, 1..2, 2..3]);
+        let steps = [up(0, &a1), up(1, &b)];
+        assert_eq!(runs(&defs, &steps).unwrap(), vec![0..1, 1..2]);
+    }
+
+    /// A unique email moves from row 1 to row 2 in one transaction: the
+    /// two changes stay in source order in separate statements.
+    #[test]
+    fn a_moved_unique_value_keeps_the_source_order() {
+        let (free, take) = (row(1, "other"), row(2, "shared"));
+        let defs = [def("t")];
+        let steps = [up(0, &free), up(0, &take)];
+        let r = runs(&defs, &steps).unwrap();
+        assert_eq!(r, vec![0..2]);
+        let s = statement(&defs[0], &steps[r[0].clone()]).unwrap();
+        // One statement holds both rows in source order.
+        assert_eq!(
+            s.params,
+            vec![
+                Some("1".into()),
+                Some("other".into()),
+                Some("2".into()),
+                Some("shared".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn an_upsert_statement_casts_every_parameter() {
+        let a = row(7, "q");
+        let s = statement(&def("t"), &[up(0, &a)]).unwrap();
+        assert_eq!(
+            s.sql,
+            "INSERT INTO \"public\".\"t\" (\"id\",\"email\") VALUES \
+             ($1::text::bigint,$2::text::text) ON CONFLICT (\"id\") DO \
+             UPDATE SET \"email\"=EXCLUDED.\"email\""
+        );
+        assert_eq!(s.expect_rows, None);
+    }
+
+    #[test]
+    fn an_unchanged_value_is_left_out_and_the_row_must_exist() {
+        let mut r = row(7, "q");
+        r.set("email", CanonicalValue::Unchanged);
+        let step = Step {
+            table: 0,
+            kind: Kind::Update,
+            row: Some(&r),
+        };
+        let s = statement(&def("t"), &[step]).unwrap();
+        assert!(s.sql.starts_with("SELECT 1 FROM"), "{}", s.sql);
+        assert_eq!(s.params, vec![Some("7".into())]);
+        assert_eq!(s.expect_rows, Some(1));
+    }
+
+    #[test]
+    fn a_delete_matches_the_key() {
+        let a = row(7, "q");
+        let step = Step {
+            table: 0,
+            kind: Kind::Delete,
+            row: Some(&a),
+        };
+        let s = statement(&def("t"), &[step]).unwrap();
+        assert_eq!(
+            s.sql,
+            "DELETE FROM \"public\".\"t\" WHERE (\"id\") IN (VALUES \
+             ($1::text::bigint))"
+        );
+    }
+
+    #[test]
+    fn identifiers_are_quoted() {
+        assert_eq!(quote_ident("we\"ird"), "\"we\"\"ird\"");
+    }
+}

@@ -91,10 +91,53 @@ pub async fn resolve_sink_secrets(
                 resolve_elasticsearch(c, resolver).await?
             }
             SinkCfg::S3(c) => resolve_s3(c, resolver).await?,
+            SinkCfg::Postgres(c) => resolve_postgres(c, resolver).await?,
         };
         by_sink.insert(sink.sink_id().to_string(), creds);
     }
     Ok(ResolvedSinkSecrets { by_sink })
+}
+
+/// The PostgreSQL sink's whole DSN (`dsn_secret`) or the username and
+/// password that complete a `dsn` without credentials.
+async fn resolve_postgres(
+    cfg: &deltaforge_config::PostgresSinkCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<ResolvedSinkCreds> {
+    let mut creds = ResolvedSinkCreds::default();
+    resolve_field(
+        &mut creds,
+        "postgres",
+        &cfg.id,
+        "dsn",
+        &None,
+        &cfg.dsn_secret,
+        resolver,
+    )
+    .await?;
+    if let Some(c) = &cfg.credentials {
+        resolve_field(
+            &mut creds,
+            "postgres",
+            &cfg.id,
+            "username",
+            &None,
+            &c.username,
+            resolver,
+        )
+        .await?;
+        resolve_field(
+            &mut creds,
+            "postgres",
+            &cfg.id,
+            "password",
+            &None,
+            &c.password,
+            resolver,
+        )
+        .await?;
+    }
+    Ok(creds)
 }
 
 async fn resolve_clickhouse(

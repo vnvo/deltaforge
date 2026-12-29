@@ -59,6 +59,7 @@ parallel   sources/lib                      -p sources --lib -- --include-ignore
 # The S3 behavior DeltaForge depends on, against the pinned S3 test server.
 parallel   sinks/lib-s3-server              -p sinks --lib -- --include-ignored --test-threads=1 s3_server_contract
 parallel   sinks/kafka_exactly_once         -p sinks --test kafka_exactly_once
+parallel   sinks/postgres_sink_tests        -p sinks --test postgres_sink_tests -- --include-ignored
 parallel   sinks/kafka_tls_e2e              -p sinks --test kafka_tls_e2e
 parallel   sinks/http_tls_e2e               -p sinks --test http_tls_e2e
 parallel   sinks/redis_nats_tls_e2e         -p sinks --test redis_nats_tls_e2e
@@ -132,6 +133,7 @@ parallel   runner/snapshot_restart_e2e        -p runner --test snapshot_restart_
 parallel   runner/publication_contract_e2e  -p runner --test publication_contract_e2e
 parallel   runner/kafka_outage_restart_e2e  -p runner --test kafka_outage_restart_e2e
 parallel   runner/kafka_exactly_once_e2e    -p runner --test kafka_exactly_once_e2e
+parallel   runner/postgres_sink_e2e         -p runner --test postgres_sink_e2e -- --include-ignored
 parallel   runner/transaction_processor_e2e -p runner --test transaction_processor_e2e
 parallel   runner/large_transaction_e2e     -p runner --test large_transaction_e2e
 parallel   runner/mysql_unsigned_avro_e2e  -p runner --test mysql_unsigned_avro_e2e -- --include-ignored --test-threads=1

@@ -362,6 +362,8 @@ pub enum SinkCfg {
     S3(S3SinkCfg),
     ClickHouse(ClickHouseSinkCfg),
     Elasticsearch(ElasticsearchSinkCfg),
+    /// A PostgreSQL database as target (`docs/src/sinks/postgres.md`).
+    Postgres(PostgresSinkCfg),
 }
 
 impl SinkCfg {
@@ -376,6 +378,7 @@ impl SinkCfg {
             Self::S3(c) => c.required,
             Self::ClickHouse(c) => c.required,
             Self::Elasticsearch(c) => c.required,
+            Self::Postgres(c) => c.required,
         }
         .unwrap_or(true)
     }
@@ -389,6 +392,7 @@ impl SinkCfg {
             Self::S3(c) => &c.id,
             Self::ClickHouse(c) => &c.id,
             Self::Elasticsearch(c) => &c.id,
+            Self::Postgres(c) => &c.id,
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
@@ -404,6 +408,9 @@ impl SinkCfg {
             Self::Nats(c) => avro(&c.encoding),
             Self::S3(c) => c.format == S3FileFormat::Parquet,
             Self::ClickHouse(_) => true,
+            // An unchanged TOAST value is left out of the update: the
+            // target row keeps it.
+            Self::Postgres(_) => false,
             Self::Http(_) | Self::Elasticsearch(_) => false,
         }
     }
@@ -1952,6 +1959,46 @@ mod tests {
         }
     }
 
+    fn pg_sink(extra: &str) -> Result<PostgresSinkCfg, String> {
+        let yaml = format!("type: postgres\nconfig:\n  id: replica\n{extra}");
+        let cfg: SinkCfg =
+            serde_yaml::from_str(&yaml).map_err(|e| e.to_string())?;
+        let SinkCfg::Postgres(c) = cfg else {
+            panic!("not a postgres sink: {cfg:?}");
+        };
+        c.validate()?;
+        Ok(c)
+    }
+
+    #[test]
+    fn parses_postgres_sink_with_defaults() {
+        let c = pg_sink("  dsn: host=t dbname=d user=u\n").unwrap();
+        assert_eq!(c.table, "${schema}.${table}");
+        assert_eq!(c.progress_table, "public.deltaforge_progress");
+        assert!(c.create_tables);
+        assert_eq!(c.send_timeout_secs, 30);
+        assert!(SinkCfg::Postgres(c.clone()).required());
+        assert!(!SinkCfg::Postgres(c).needs_complete_rows());
+    }
+
+    #[test]
+    fn refuses_postgres_sink_configs_it_cannot_keep_exact() {
+        for (extra, why) in [
+            ("  table: t_${table}\n", "exactly one of"),
+            ("  dsn: d\n  required: false\n", "required: false"),
+            ("  dsn: d\n  table: public.orders\n", "${table}"),
+            ("  dsn: d\n  send_timeout_secs: 0\n", "greater than 0"),
+            ("  dsn: d\n  mode: upsert\n", "unknown field"),
+            (
+                "  dsn_secret: {provider: env, location: X}\n  credentials: {}\n",
+                "cannot be used",
+            ),
+        ] {
+            let err = pg_sink(extra).unwrap_err();
+            assert!(err.contains(why), "{extra}: {err}");
+        }
+    }
+
     #[test]
     fn clickhouse_defaults() {
         let yaml = r#"
@@ -2044,5 +2091,111 @@ mod tests {
         // An unknown value is a parse error (fail closed, no silent fallback).
         let bad = format!("{base}\n            durability: durable\n");
         assert!(serde_yaml::from_str::<S3SinkCfg>(&bad).is_err());
+    }
+}
+
+// ============================================================================
+// PostgreSQL sink configuration
+// ============================================================================
+
+fn default_pg_sink_table() -> String {
+    "${schema}.${table}".to_string()
+}
+
+fn default_pg_progress_table() -> String {
+    "public.deltaforge_progress".to_string()
+}
+
+/// PostgreSQL sink configuration (`type: postgres`): keeps each target table
+/// equal to its source table, exactly once (`docs/src/sinks/postgres.md`).
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PostgresSinkCfg {
+    /// Unique identifier for this sink.
+    pub id: String,
+    /// Inline connection string (may embed credentials). Exactly one of
+    /// `dsn` or `dsn_secret` must be set. TLS follows its libpq settings
+    /// (`sslmode`, `sslrootcert`; default `verify-full`), as for the source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn: Option<String>,
+    /// Reference to a secret holding the entire DSN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dsn_secret: Option<secrets::SecretReference>,
+    /// Referenced username/password for a `dsn` without credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<super::SourceCredentialsCfg>,
+    /// The target table of a source table: `${db}`, `${schema}` and
+    /// `${table}` are the source's names (`${schema}` is the source schema
+    /// for a PostgreSQL source and the database for a MySQL source). The
+    /// result is `schema.table` in the target database.
+    #[serde(default = "default_pg_sink_table")]
+    pub table: String,
+    /// Create a missing target table from the source table (default true).
+    #[serde(default = "default_true")]
+    pub create_tables: bool,
+    /// The table holding the sink's progress row and fence, as
+    /// `schema.table` (created when missing).
+    #[serde(default = "default_pg_progress_table")]
+    pub progress_table: String,
+    /// Per-batch timeout of the target transaction, in seconds.
+    #[serde(default = "default_send_timeout_secs")]
+    pub send_timeout_secs: u64,
+    /// Must stay required (the default): the target is kept exactly equal
+    /// to the source, and an optional sink could fall behind for good.
+    #[serde(default)]
+    pub required: Option<bool>,
+}
+
+impl PostgresSinkCfg {
+    /// Refuses a configuration the sink cannot keep exact.
+    pub fn validate(&self) -> Result<(), String> {
+        let id = &self.id;
+        match (&self.dsn, &self.dsn_secret) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(format!(
+                    "postgres sink {id}: set exactly one of `dsn` or `dsn_secret`"
+                ));
+            }
+            _ => {}
+        }
+        if self.dsn_secret.is_some() && self.credentials.is_some() {
+            return Err(format!(
+                "postgres sink {id}: `credentials` cannot be used with `dsn_secret`"
+            ));
+        }
+        if self.required == Some(false) {
+            return Err(format!(
+                "postgres sink {id}: `required: false` is not supported (the \
+                 target must stay exactly equal to the source)"
+            ));
+        }
+        if !self.table.contains("${table}") {
+            return Err(format!(
+                "postgres sink {id}: `table` must contain `${{table}}`, so that \
+                 each source table has its own target table"
+            ));
+        }
+        if self.send_timeout_secs == 0 {
+            return Err(format!(
+                "postgres sink {id}: `send_timeout_secs` must be greater than 0"
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for PostgresSinkCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresSinkCfg")
+            .field("id", &self.id)
+            .field("dsn", &super::debug_dsn(&self.dsn))
+            .field("dsn_secret", &self.dsn_secret)
+            .field("credentials", &self.credentials)
+            .field("table", &self.table)
+            .field("create_tables", &self.create_tables)
+            .field("progress_table", &self.progress_table)
+            .field("send_timeout_secs", &self.send_timeout_secs)
+            .field("required", &self.required)
+            .finish()
     }
 }

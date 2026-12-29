@@ -270,6 +270,15 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.elasticsearch.id_separator", Recorded),
     ("sinks.elasticsearch.version_source", Recorded),
     ("sinks.elasticsearch.auth", Credential),
+    // PostgreSQL. The target's progress row and fence decide whether the
+    // database is the same target (a new database has no progress row and
+    // is refused after progress was committed).
+    ("sinks.postgres.dsn", Fenced),
+    ("sinks.postgres.dsn_secret", Credential),
+    ("sinks.postgres.credentials", Credential),
+    ("sinks.postgres.table", Recorded),
+    ("sinks.postgres.progress_table", Recorded),
+    ("sinks.postgres.create_tables", Operational),
 ];
 
 /// The class of `path`, and whether a rule names it (an unnamed path is
@@ -688,6 +697,7 @@ fn sink_type(sink: &SinkCfg) -> &'static str {
         SinkCfg::S3(_) => "s3",
         SinkCfg::ClickHouse(_) => "clickhouse",
         SinkCfg::Elasticsearch(_) => "elasticsearch",
+        SinkCfg::Postgres(_) => "postgres",
     }
 }
 
