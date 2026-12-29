@@ -228,6 +228,7 @@ fn ctx(position: &str) -> SinkBatchContext {
         durable_watermark: Some(position.as_bytes().to_vec()),
         batch_id: None,
         piece: None,
+        job: None,
     }
 }
 

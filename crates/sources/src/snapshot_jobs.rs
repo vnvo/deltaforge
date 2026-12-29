@@ -73,7 +73,25 @@ pub struct JobMark {
     /// Every chunk of the job was emitted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub done: bool,
+    /// On the done mark: the copy stopped early on a cancel, so some rows
+    /// of its tables were not emitted (a resync never sweeps after it).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
     pub cursor: crate::snapshot_position::ChunkCursor,
+}
+
+/// The table-job mark of a position's checkpoint bytes (any source), if it
+/// carries one.
+pub fn job_mark(checkpoint: &[u8]) -> serde_json::Result<Option<JobMark>> {
+    #[derive(Deserialize)]
+    struct Marked {
+        #[serde(default)]
+        snapshot_job: Option<JobMark>,
+    }
+    if checkpoint.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice::<Marked>(checkpoint).map(|m| m.snapshot_job)
 }
 
 impl JobMark {
@@ -124,6 +142,10 @@ pub struct JobRecord {
     pub origin: JobOrigin,
     /// The tables to copy, `schema.table`, as asked.
     pub tables: Vec<String>,
+    /// Sinks that resync their target tables with this job: rows only the
+    /// target has are deleted once every row was copied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resync: Vec<String>,
     pub state: JobState,
     /// The run (source process run) copying it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -223,6 +245,18 @@ impl JobStore {
         origin: JobOrigin,
         tables: Vec<String>,
     ) -> Result<(JobRecord, bool)> {
+        self.create_with(request_id, origin, tables, Vec::new())
+            .await
+    }
+
+    /// [`Self::create`] with the sinks that resync their tables.
+    pub async fn create_with(
+        &self,
+        request_id: &str,
+        origin: JobOrigin,
+        tables: Vec<String>,
+        resync: Vec<String>,
+    ) -> Result<(JobRecord, bool)> {
         if request_id.is_empty() || request_id.len() > 256 {
             return Err(JobError::Invalid(
                 "a request id has 1 to 256 bytes".into(),
@@ -244,6 +278,7 @@ impl JobStore {
             request_id: request_id.to_string(),
             origin,
             tables,
+            resync,
             state: JobState::Queued,
             run: None,
             cancel_requested: false,
@@ -486,6 +521,8 @@ fn decode(raw: &[u8]) -> Result<JobRecord> {
 #[derive(Debug, Deserialize)]
 struct SnapshotData {
     tables: Vec<String>,
+    #[serde(default)]
+    resync: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,14 +543,16 @@ pub(crate) async fn on_signal(
 ) {
     match kind {
         "snapshot" => {
-            let tables = match serde_json::from_value::<SnapshotData>(data) {
-                Ok(d) => d.tables,
+            let (tables, resync) = match serde_json::from_value::<SnapshotData>(
+                data,
+            ) {
+                Ok(d) => (d.tables, d.resync),
                 Err(e) => {
                     warn!(source_id = %source_id, id = %id, error = %e, "snapshot signal without a table list; ignored");
                     return;
                 }
             };
-            match jobs.create(&id, origin, tables).await {
+            match jobs.create_with(&id, origin, tables, resync).await {
                 Ok((job, true)) => {
                     info!(source_id = %source_id, id = %id, job = job.id, "snapshot signal queued a job");
                 }

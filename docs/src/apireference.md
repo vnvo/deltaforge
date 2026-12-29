@@ -869,6 +869,8 @@ POST /pipelines/{name}/sources/{source}/snapshots
 
 Answers `202 Accepted` with the job record. Each table is `schema.table` (PostgreSQL) or `database.table` (MySQL) and must be captured by the source (its `tables` patterns); otherwise `400`. `request_id` is optional: a request repeated with the same id answers the job it created instead of queuing another.
 
+`resync` (optional) names sinks that resync their target tables with the job: `{"tables": ["public.orders"], "resync": ["replica"]}`. Each must be a `postgres` sink of the pipeline (otherwise `400`). The sink upserts the job's rows into the existing target table, records the key of every row the job and the stream write to it during the job, and, when every row was copied, deletes the target rows whose key it did not record (see [PostgreSQL sink](sinks/postgres.md#resync-a-table)). A cancelled job deletes nothing. A signal asks for the same with `resync` in its `data`.
+
 ### List Table Jobs
 
 ```

@@ -489,3 +489,69 @@ async fn a_mysql_table_follows_into_postgres() -> Result<()> {
     mgr.delete("mysql-mirror").await?;
     Ok(())
 }
+
+/// A target table drifted by hand (a wrong value, a missing row, an extra
+/// row) is exact again after a table job with `resync`, while the pipeline
+/// keeps streaming; a resync naming a sink the pipeline does not have is
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn a_resync_job_makes_a_drifted_target_exact() -> Result<()> {
+    let (_pg, port) = start_postgres().await;
+    let src = client(port, "shop").await;
+    let dst = client(port, "mirror").await;
+    let mgr = manager().await;
+    mgr.start_pipeline(spec(port)).await?;
+    until_running(&mgr).await;
+    src.batch_execute(
+        "INSERT INTO orders VALUES (1, 'a', 1, NULL), (2, 'b', 2, NULL), (3, 'c', 3, NULL)",
+    )
+    .await?;
+    until_equal(&mgr, &src, &dst).await;
+    dst.batch_execute(
+        "UPDATE public.orders SET sku = 'wrong' WHERE id = 2;
+         DELETE FROM public.orders WHERE id = 3;
+         INSERT INTO public.orders VALUES (9, 'extra', 9, NULL)",
+    )
+    .await?;
+    let refused = PipelineController::snapshot_job_create(
+        &mgr,
+        "mirror",
+        "pg-src",
+        rest_api::pipelines::SnapshotJobRequest {
+            tables: vec!["public.orders".into()],
+            request_id: None,
+            resync: vec!["nope".into()],
+        },
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(rest_api::PipelineAPIError::BadRequest(_))),
+        "{refused:?}"
+    );
+    PipelineController::snapshot_job_create(
+        &mgr,
+        "mirror",
+        "pg-src",
+        rest_api::pipelines::SnapshotJobRequest {
+            tables: vec!["public.orders".into()],
+            request_id: None,
+            resync: vec!["replica".into()],
+        },
+    )
+    .await?;
+    // The stream keeps going during the job.
+    src.batch_execute("INSERT INTO orders VALUES (4, 'd', 4, NULL)")
+        .await?;
+    until_equal(&mgr, &src, &dst).await;
+    let leftover: bool = dst
+        .query_one(
+            "SELECT to_regclass('public.orders__df_resync') IS NOT NULL",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(!leftover, "the key table is dropped");
+    mgr.delete("mirror").await?;
+    Ok(())
+}

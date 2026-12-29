@@ -436,6 +436,7 @@ async fn http_sink_acknowledges_a_barrier_after_a_batch() -> Result<()> {
         durable_watermark: None,
         batch_id: None,
         piece: None,
+        job: None,
     };
     sink.barrier(&deltaforge_core::BarrierKind::Terminal, &ctx)
         .await?;

@@ -102,6 +102,7 @@ fn ctx(lsn: u64) -> SinkBatchContext {
         durable_watermark: Some(wm),
         batch_id: None,
         piece: None,
+        job: None,
     }
 }
 
@@ -444,6 +445,7 @@ fn wm_ctx(bytes: Vec<u8>) -> SinkBatchContext {
         durable_watermark: Some(bytes),
         batch_id: None,
         piece: None,
+        job: None,
     }
 }
 

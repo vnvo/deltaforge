@@ -553,6 +553,7 @@ async fn a_certificate_change_during_a_split_waits_for_its_commit() {
             index,
             last,
         }),
+        job: None,
     };
     sink.send_batch_with_context(&[make_test_event(1)], &piece(0, false))
         .await

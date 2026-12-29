@@ -1196,7 +1196,26 @@ pub struct Coordinator<Tok> {
     /// The committed positions of exactly-once sinks that batches must end
     /// at (`None`: no exactly-once sink).
     exactly_once_cuts: std::sync::Mutex<Option<ExactlyOnceCuts>>,
+    /// The tables and resync sinks of a table job, by id (`None`: no job
+    /// lookup; batches carry no job).
+    table_jobs: Option<TableJobs>,
+    /// The last job looked up: its id, tables and resync sinks.
+    job_cache: tokio::sync::Mutex<Option<CachedJob>>,
 }
+
+/// The last table job looked up: its id, tables and resync sinks.
+type CachedJob = (u64, Arc<[String]>, Arc<[String]>);
+
+/// Looks up a table job's tables and resync sinks by its id.
+pub type TableJobs = Arc<
+    dyn Fn(
+            u64,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<Option<(Vec<String>, Vec<String>)>>,
+        > + Send
+        + Sync,
+>;
 
 /// Positions a batch must end at: each exactly-once sink's committed
 /// progress at start. The source replays from the lowest sink's position,
@@ -1274,6 +1293,7 @@ pub struct CoordinatorBuilder<Tok> {
     checkpoint_generation: Option<checkpoints::CheckpointGeneration>,
     incidents: Option<storage::adapters::incidents::IncidentStore>,
     exactly_once_cuts: Option<ExactlyOnceCuts>,
+    table_jobs: Option<TableJobs>,
 }
 
 impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
@@ -1298,6 +1318,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             checkpoint_generation: None,
             incidents: None,
             exactly_once_cuts: None,
+            table_jobs: None,
         }
     }
 
@@ -1411,6 +1432,13 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
         self
     }
 
+    /// Give each batch its table job (from its position's mark and this
+    /// lookup), for sinks that resync with a job.
+    pub fn table_jobs(mut self, jobs: TableJobs) -> Self {
+        self.table_jobs = Some(jobs);
+        self
+    }
+
     pub fn build(self) -> Coordinator<Tok> {
         let batch_cfg_eff = Coordinator::<Tok>::effective(&self.batch_config);
         assert!(
@@ -1439,6 +1467,8 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             checkpoint_generation: self.checkpoint_generation,
             incidents: self.incidents,
             exactly_once_cuts: std::sync::Mutex::new(self.exactly_once_cuts),
+            table_jobs: self.table_jobs,
+            job_cache: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -2624,6 +2654,49 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         result
     }
 
+    /// The table job of a batch whose position has checkpoint bytes
+    /// `checkpoint`: its mark, and its tables and resync sinks from the
+    /// lookup (cached for the last job).
+    async fn batch_job(
+        &self,
+        checkpoint: &[u8],
+    ) -> Result<Option<deltaforge_core::BatchJob>> {
+        let Some(lookup) = &self.table_jobs else {
+            return Ok(None);
+        };
+        let Some(mark) = sources::snapshot_jobs::job_mark(checkpoint)
+            .context("read the table-job mark of a batch position")?
+        else {
+            return Ok(None);
+        };
+        let mut cache = self.job_cache.lock().await;
+        let (tables, resync) = match &*cache {
+            Some((id, t, r)) if *id == mark.id => {
+                (Arc::clone(t), Arc::clone(r))
+            }
+            _ => {
+                let Some((t, r)) = lookup(mark.id).await? else {
+                    anyhow::bail!(
+                        "the batch position names table job {}, which has no \
+                         record",
+                        mark.id
+                    );
+                };
+                let (t, r): (Arc<[String]>, Arc<[String]>) =
+                    (t.into(), r.into());
+                *cache = Some((mark.id, Arc::clone(&t), Arc::clone(&r)));
+                (t, r)
+            }
+        };
+        Ok(Some(deltaforge_core::BatchJob {
+            id: mark.id,
+            done: mark.done,
+            cancelled: mark.cancelled,
+            tables,
+            resync,
+        }))
+    }
+
     async fn deliver_traced(
         &self,
         p: Processed<Tok>,
@@ -2833,6 +2906,10 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         // (captured at the commit marker, before processing, so it survives
         // filtering). Checkpoint and watermark are the SAME source state - the
         // single watermark authority; nothing re-derives a watermark here.
+        let job = match &boundary {
+            Some(bd) => self.batch_job(bd.checkpoint.as_bytes()).await?,
+            None => None,
+        };
         let ctx = Arc::new(deltaforge_core::SinkBatchContext {
             checkpoint: boundary
                 .as_ref()
@@ -2844,6 +2921,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .map(|w| w.to_vec()),
             batch_id: None,
             piece,
+            job,
         });
 
         let sink_futs = live_sinks.iter().map(|sink| {
@@ -3345,6 +3423,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .map(|w| w.to_vec()),
             batch_id: None,
             piece: None,
+            job: None,
         };
         let deadline = self.sink_batch_deadline;
         let outcomes = join_all(live_sinks.iter().map(|sink| {

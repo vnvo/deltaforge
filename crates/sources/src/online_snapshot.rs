@@ -130,6 +130,8 @@ pub(crate) enum Mark<'a, E: Engine> {
     },
     Job {
         id: u64,
+        /// The copy stopped early on a cancel.
+        cancelled: bool,
     },
 }
 
@@ -637,7 +639,10 @@ impl<E: Engine> ChunkDriver<E> {
                 generation: *generation,
                 anchor,
             },
-            Copy::Job { id, .. } => Mark::Job { id: *id },
+            Copy::Job { id, cancelled, .. } => Mark::Job {
+                id: *id,
+                cancelled: *cancelled,
+            },
         }
     }
 

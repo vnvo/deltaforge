@@ -373,6 +373,7 @@ async fn kafka_sink_sends_batch() -> Result<()> {
             durable_watermark: None,
             batch_id: None,
             piece: None,
+            job: None,
         },
     )
     .await?;

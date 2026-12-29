@@ -595,6 +595,7 @@ async fn mysql_a_table_job_copies_a_table_again_through_the_api() -> Result<()>
         rest_api::pipelines::SnapshotJobRequest {
             tables: tables.iter().map(|t| t.to_string()).collect(),
             request_id: id.map(str::to_string),
+            resync: vec![],
         }
     };
     let refused = mgr
@@ -1023,6 +1024,7 @@ async fn postgres_a_table_job_copies_a_table_again_through_the_api()
             rest_api::pipelines::SnapshotJobRequest {
                 tables: vec!["public.other".into()],
                 request_id: None,
+                resync: vec![],
             },
         )
         .await;
@@ -1037,6 +1039,7 @@ async fn postgres_a_table_job_copies_a_table_again_through_the_api()
             rest_api::pipelines::SnapshotJobRequest {
                 tables: vec!["public.orders".into()],
                 request_id: Some("again".into()),
+                resync: vec![],
             },
         )
         .await?;
@@ -1071,6 +1074,7 @@ async fn postgres_a_table_job_copies_a_table_again_through_the_api()
             rest_api::pipelines::SnapshotJobRequest {
                 tables: vec!["public.orders".into()],
                 request_id: Some("again".into()),
+                resync: vec![],
             },
         )
         .await?;

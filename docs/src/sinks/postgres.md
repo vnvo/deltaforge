@@ -147,10 +147,38 @@ A failed batch commits nothing in the target. After the cause is fixed,
 | `sink_conversion_failed` (a value the target cannot hold) | Set `zero_dates: null` for zero dates, or change the value with a processor, then resume |
 | `sink_destination_conflict` (a table the sink does not own) | Give the table to the sink (its comment) or change `table`, then resume |
 | A constraint violation (an extra unique key or foreign key in the target, a row changed by hand) | Remove the constraint or fix the row, then resume |
-| An update of a row the target does not have | The target differs from the source: recreate the table from a snapshot |
+| An update of a row the target does not have | The target differs from the source: [resync the table](#resync-a-table), then resume |
 | Processor-added fields | The target table has no column for them: remove them with a processor |
 | Another server claimed the progress row | None: the new server writes; this one stops |
 | A lost connection | Retried automatically |
+
+## Resync a table
+
+A target table that differs from its source table (a row changed or
+deleted by hand, a table taken over with rows) is made exact again while
+the pipeline keeps running, with a table job that names the sink:
+
+```http
+POST /pipelines/{name}/sources/{source}/snapshots
+{"tables": ["public.orders"], "resync": ["replica"]}
+```
+
+- The job copies the table again (online, chunk by chunk, while the stream
+  continues); the sink upserts its rows into the existing table, so
+  missing rows come back and wrong values are corrected. Readers always
+  see the whole table.
+- The sink records the key of every row the job and the stream write to
+  the table during the job, in a key table next to it
+  (`<table>__df_resync`, the key columns only), in the same transaction as
+  the rows. A restart continues where the job stood.
+- When every row was copied, in one transaction, the sink deletes the
+  target rows whose key it did not record (rows only the target had) and
+  drops the key table.
+- A cancelled job deletes nothing and drops the key table: the corrected
+  rows stay, and so do rows only the target had.
+
+The key table needs disk for the keys only (for example 8 bytes per row of
+a `bigint` key, plus its index).
 
 ## Metrics
 

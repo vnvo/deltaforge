@@ -91,6 +91,9 @@ struct State {
     defs: Bounded<SchemaRef, Arc<TableDef>>,
     /// Targets checked against a definition in this connection.
     verified: Bounded<(String, Arc<TableDef>), ()>,
+    /// The source of the last event seen (its database and connector name
+    /// target tables of a resync that saw no row).
+    last_source: Option<deltaforge_core::SourceInfo>,
 }
 
 /// A `type: postgres` sink.
@@ -191,6 +194,7 @@ impl PostgresSink {
                 committed: claim.watermark,
                 defs: Bounded::new(),
                 verified: Bounded::new(),
+                last_source: None,
             }),
         });
         Ok((sink, record))
@@ -555,6 +559,199 @@ impl PostgresSink {
         )
     }
 
+    /// Records, in the batch transaction, the key of every row the batch
+    /// writes to a table of resync job `job`.
+    async fn record_resync_keys(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        job: &deltaforge_core::BatchJob,
+        defs: &[Arc<TableDef>],
+        steps: &[Step<'_>],
+        first_event: &[usize],
+        events: &[Event],
+    ) -> SinkResult<()> {
+        for (t, def) in defs.iter().enumerate() {
+            if def.key.is_empty() {
+                continue; // a truncate's definition
+            }
+            let e = &events[first_event[t]];
+            let relation =
+                format!("{}.{}", e.source.schema_namespace(), e.source.table);
+            if !job.tables.iter().any(|x| x == &relation) {
+                continue;
+            }
+            let rows: Vec<&deltaforge_core::canonical::CanonicalRow> = steps
+                .iter()
+                .filter(|s| {
+                    s.table == t
+                        && matches!(s.kind, Kind::Upsert | Kind::Update)
+                })
+                .filter_map(|s| s.row)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let keys = self.key_table(tx, def, &e.source).await?;
+            let per = (apply::MAX_PARAMS / def.key.len()).max(1);
+            for chunk in rows.chunks(per) {
+                let st = apply::key_insert(def, &keys, chunk)
+                    .map_err(|e| self.conversion_incident(&e))?;
+                let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                    st.params
+                        .iter()
+                        .map(|p| {
+                            p as &(dyn tokio_postgres::types::ToSql + Sync)
+                        })
+                        .collect();
+                tx.execute(&st.sql, &params)
+                    .await
+                    .map_err(|e| db_error(&self.id, "record resync keys", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The key table of a resync of `def`'s target table, created on first
+    /// use (the target's key columns and types, primary key, marker).
+    async fn key_table(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        def: &TableDef,
+        source: &deltaforge_core::SourceInfo,
+    ) -> SinkResult<String> {
+        let (schema, name) = ddl::target_name(&self.cfg.table, source)
+            .map_err(|e| fatal(format!("postgres sink {}: {e}", self.id)))?;
+        let keys = ddl::resync_table(&schema, &name);
+        let exists: Option<String> = tx
+            .query_one("SELECT to_regclass($1)::text", &[&keys])
+            .await
+            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
+            .get(0);
+        if exists.is_none() {
+            let cols: Vec<String> =
+                def.key.iter().map(|k| apply::quote_ident(k)).collect();
+            tx.batch_execute(&format!(
+                "CREATE TABLE {keys} AS SELECT {cols} FROM {target} WITH NO DATA; \
+                 ALTER TABLE {keys} ADD PRIMARY KEY ({cols}); \
+                 COMMENT ON TABLE {keys} IS {marker}",
+                cols = cols.join(", "),
+                target = def.target,
+                marker = ddl::quote_literal(&format!("{} resync", self.marker)),
+            ))
+            .await
+            .map_err(|e| db_error(&self.id, "create the resync key table", e))?;
+            info!(sink = %self.id, table = %def.target, "resync started for the table");
+        }
+        Ok(keys)
+    }
+
+    /// At resync job `job`'s done mark, for its table `table`: unless the
+    /// copy was cancelled, delete the target rows whose key was not
+    /// recorded (all rows when nothing was recorded: the source table is
+    /// empty); then drop the key table.
+    async fn finish_resync(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        job: &deltaforge_core::BatchJob,
+        table: &str,
+        last: Option<&deltaforge_core::SourceInfo>,
+    ) -> SinkResult<()> {
+        let Some((ns, rel)) = table.split_once('.') else {
+            return Ok(());
+        };
+        let mut source =
+            last.cloned()
+                .unwrap_or_else(|| deltaforge_core::SourceInfo {
+                    version: String::new(),
+                    connector: String::new(),
+                    name: String::new(),
+                    ts_ms: 0,
+                    db: ns.to_string(),
+                    schema: None,
+                    table: String::new(),
+                    snapshot: None,
+                    position: Default::default(),
+                });
+        if source.schema.is_some() {
+            source.schema = Some(ns.to_string());
+        } else {
+            source.db = ns.to_string();
+        }
+        source.table = rel.to_string();
+        let (schema, name) = ddl::target_name(&self.cfg.table, &source)
+            .map_err(|e| fatal(format!("postgres sink {}: {e}", self.id)))?;
+        let target = format!(
+            "{}.{}",
+            apply::quote_ident(&schema),
+            apply::quote_ident(&name)
+        );
+        let keys = ddl::resync_table(&schema, &name);
+        let rows = tx
+            .query(ddl::EXISTING_SQL, &[&schema, &name])
+            .await
+            .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
+        let has_keys: Option<String> = tx
+            .query_one("SELECT to_regclass($1)::text", &[&keys])
+            .await
+            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
+            .get(0);
+        if job.cancelled || rows.is_empty() {
+            if has_keys.is_some() {
+                tx.batch_execute(&format!("DROP TABLE {keys}"))
+                    .await
+                    .map_err(|e| {
+                        db_error(&self.id, "drop the resync key table", e)
+                    })?;
+            }
+            info!(sink = %self.id, table = %target, cancelled = job.cancelled, "resync ended without a sweep");
+            return Ok(());
+        }
+        let comment: Option<String> = rows[0].get(3);
+        if comment.as_deref() != Some(self.marker.as_str()) {
+            return Err(fatal(format!(
+                "postgres sink {}: target table {target} is not owned by this \
+                 sink; its resync is refused",
+                self.id
+            )));
+        }
+        let key: Vec<String> = rows
+            .iter()
+            .filter(|r| r.get::<_, bool>(2))
+            .map(|r| apply::quote_ident(&r.get::<_, String>(0)))
+            .collect();
+        let deleted = if has_keys.is_some() {
+            let on: Vec<String> =
+                key.iter().map(|k| format!("k.{k} = t.{k}")).collect();
+            let n = tx
+                .execute(
+                    &format!(
+                        "DELETE FROM {target} t WHERE NOT EXISTS \
+                         (SELECT 1 FROM {keys} k WHERE {})",
+                        on.join(" AND ")
+                    ),
+                    &[],
+                )
+                .await
+                .map_err(|e| {
+                    db_error(&self.id, "sweep the resynced table", e)
+                })?;
+            tx.batch_execute(&format!("DROP TABLE {keys}"))
+                .await
+                .map_err(|e| {
+                    db_error(&self.id, "drop the resync key table", e)
+                })?;
+            n
+        } else {
+            tx.execute(&format!("DELETE FROM {target}"), &[])
+                .await
+                .map_err(|e| {
+                    db_error(&self.id, "sweep the resynced table", e)
+                })?
+        };
+        info!(sink = %self.id, table = %target, deleted, "resync finished: rows only the target had were deleted");
+        Ok(())
+    }
+
     /// The steps of a batch, in order.
     async fn steps<'a>(
         &self,
@@ -870,6 +1067,35 @@ impl PostgresSink {
                     want - n,
                     def.target
                 )));
+            }
+        }
+        if let Some(job) = ctx
+            .job
+            .as_ref()
+            .filter(|j| j.resync.iter().any(|s| s == &self.id))
+        {
+            if let Some(e) = events.first() {
+                state.last_source = Some(e.source.clone());
+            }
+            self.record_resync_keys(
+                &tx,
+                job,
+                &defs,
+                &steps,
+                &first_event,
+                events,
+            )
+            .await?;
+            if job.done {
+                for table in job.tables.iter() {
+                    self.finish_resync(
+                        &tx,
+                        job,
+                        table,
+                        state.last_source.as_ref(),
+                    )
+                    .await?;
+                }
             }
         }
         match progress::commit(

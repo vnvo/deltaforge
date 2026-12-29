@@ -820,13 +820,18 @@ async fn handle_replay_status(
         .map_err(pipeline_error)
 }
 
-/// A table job request: the tables (`schema.table`) and an optional
-/// request id (a retried request with the same id answers its job).
+/// A table job request: the tables (`schema.table`), an optional request
+/// id (a retried request with the same id answers its job) and the sinks
+/// that resync their target tables.
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SnapshotJobRequest {
     pub tables: Vec<String>,
     #[serde(default)]
     pub request_id: Option<String>,
+    /// Sinks that resync their target tables with this job (sinks that
+    /// support it: `postgres`).
+    #[serde(default)]
+    pub resync: Vec<String>,
 }
 
 async fn handle_snapshot_job_create(

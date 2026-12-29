@@ -670,12 +670,13 @@ impl Engine for Pg {
                 }
                 .members(),
             ),
-            Mark::Job { id } => Arc::from(format!(
+            Mark::Job { id, cancelled } => Arc::from(format!(
                 ",\"snapshot_job\":{}",
                 serde_json::to_string(&super::PgJobMark {
                     id,
                     seq,
                     done,
+                    cancelled: done && cancelled,
                     cursor,
                 })
                 .expect("a job mark serializes")
@@ -703,7 +704,7 @@ impl Engine for Pg {
                 seq,
                 completed,
             },
-            Mark::Job { id } => WmPos::PgJob {
+            Mark::Job { id, .. } => WmPos::PgJob {
                 lsn: pos.as_u64(),
                 job: id,
                 seq,
