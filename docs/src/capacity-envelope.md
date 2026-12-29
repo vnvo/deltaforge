@@ -39,7 +39,7 @@ DeltaForge has **no aggregate (pipeline-wide or process-wide) memory or byte bud
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `max_events` | 16,000 | events per batch |
+| `max_events` | 2000 | events per batch |
 | `max_bytes` | 16 MiB | decoded memory per batch |
 | `max_ms` | 50 ms | batch flush interval |
 | `min_flush_interval_ms` | 40 ms | minimum time between flushes of a drained input |

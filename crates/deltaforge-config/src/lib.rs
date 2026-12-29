@@ -1363,9 +1363,7 @@ impl BatchConfig {
 impl Default for BatchConfig {
     fn default() -> Self {
         Self {
-            // A backlog drains 75% faster than with 2,000 at 500 rows per
-            // transaction; the byte cap (unchanged) bounds the memory.
-            max_events: Some(16_000),
+            max_events: Some(2000),
             max_bytes: Some(16 * 1024 * 1024),
             max_ms: Some(50),
             min_flush_interval_ms: Some(40),

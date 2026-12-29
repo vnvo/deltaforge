@@ -55,15 +55,15 @@ spec:
     max_inflight: 4
 ```
 
-The defaults (`max_events=16000`, `max_bytes=16MB`, `max_ms=50`) suit both
-steady state and catch-up: a batch still flushes after 50 ms at low rates.
-Measured on one host (MySQL to Kafka, 500 rows per transaction, 3,000,000
-rows, median of 3 runs):
+The defaults (`max_events=2000`, `max_bytes=16MB`, `max_ms=50`) suit
+steady state and small transactions. Larger batches help a catch-up with
+large transactions. Measured on one host (MySQL to Kafka, 500 rows per
+transaction, 3,000,000 rows, median of 3 runs):
 
 | `max_events` | `max_bytes` | Rows/s | Peak memory |
 |---|---|---|---|
-| 2,000 | 16 MiB | 183,000 | 197 MiB |
-| 16,000 (default) | 16 MiB | 321,000 | 284 MiB |
+| 2,000 (default) | 16 MiB | 183,000 | 197 MiB |
+| 16,000 | 16 MiB | 321,000 | 284 MiB |
 | 16,000 | 32 MiB | 335,000 | 350 MiB |
 | 32,000 | 32 MiB | 377,000 | 433 MiB |
 | 32,000 | 64 MiB | 387,000 | 504 MiB |
@@ -72,6 +72,11 @@ Above 16,000 events at 16 MiB the byte cap decides the batch size: raise
 `max_bytes` with `max_events`. A larger `max_bytes` also raises the source
 queue (`source_queue_bytes`, 2 x `max_bytes` by default) and each batch's
 memory.
+
+With one row per transaction, larger batches do not help: on the same host
+(1,000,000 rows), 16,000 events drained about 15% slower than 2,000
+(153,000 against 177,000 rows/s) and used more memory. Measure your own
+workload before you change `max_events`.
 
 ### Kafka Linger (`linger.ms`)
 
