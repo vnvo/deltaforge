@@ -25,6 +25,11 @@ use super::progress::{self, Fenced};
 use super::types::pg_type;
 use crate::kafka_progress::ProgressRecord;
 use crate::secret_resolve::ResolvedSinkCreds;
+use deltaforge_core::IncidentDraft;
+use deltaforge_core::incident::{
+    ActionCode, CauseCode, Component, EvidenceKey as K, ReasonCode,
+    Retryability, SafetyState,
+};
 
 /// A source table at one schema version: its declared types and primary
 /// key.
@@ -32,6 +37,10 @@ use crate::secret_resolve::ResolvedSinkCreds;
 pub struct TableAtVersion {
     pub types: Arc<ColumnTypes>,
     pub primary_key: Vec<String>,
+    /// The source's default expression of each column, from its catalog
+    /// (empty when unknown): a column added to a table with rows gets a
+    /// constant default exactly, and any other default stops the pipeline.
+    pub defaults: std::collections::BTreeMap<String, Option<String>>,
 }
 
 /// Resolves an event's schema reference to its table at that version.
@@ -101,6 +110,13 @@ fn fatal(details: String) -> SinkError {
     SinkError::Fatal {
         details: details.into(),
     }
+}
+
+/// A database error's message (the server's text when it has one).
+fn db_message(e: &tokio_postgres::Error) -> String {
+    e.as_db_error()
+        .map(|d| format!("{} (SQLSTATE {})", d.message(), d.code().code()))
+        .unwrap_or_else(|| e.to_string())
 }
 
 /// A database error: a lost connection is retryable; anything the server
@@ -272,6 +288,7 @@ impl PostgresSink {
             ),
             columns,
             key: table.primary_key.clone(),
+            defaults: table.defaults.clone(),
         });
         if !reference.fingerprint.is_empty() {
             state.defs.insert(reference, Arc::clone(&def));
@@ -335,7 +352,15 @@ impl PostgresSink {
                 .map_err(|e| db_error(&self.id, "read the target table", e))?
                 .is_some()
         };
-        match ddl::compare(def, &existing, &self.marker, has_rows) {
+        let compared =
+            match ddl::compare(def, &existing, &self.marker, has_rows) {
+                Err(Mismatch::Differs { .. }) => {
+                    self.apply_schema_change(tx, def, &existing, &schema, &name)
+                        .await
+                }
+                other => other,
+            };
+        match compared {
             Ok(()) => {
                 if existing.comment.is_none() {
                     tx.batch_execute(&format!(
@@ -350,7 +375,20 @@ impl PostgresSink {
                 }
                 Ok(())
             }
-            Err(Mismatch::NotOwned { comment }) => Err(fatal(format!(
+            Err(Mismatch::Refused {
+                class,
+                columns,
+                message,
+            }) => Err(self.schema_incident(def, class, &columns, message)),
+            Err(Mismatch::NotOwned { comment }) => Err(self.conflict_incident(
+                def,
+                event,
+                if comment.is_none() {
+                    "unrecorded_destination"
+                } else {
+                    "owned_by_other"
+                },
+                format!(
                 "postgres sink {}: target table {} is not owned by this sink \
                  (comment {comment:?}{}); set its comment to {:?} to give it \
                  to this sink",
@@ -361,21 +399,160 @@ impl PostgresSink {
                 } else {
                     ""
                 },
-                self.marker
-            ))),
-            Err(Mismatch::Differs {
-                missing,
-                extra,
-                retyped,
-                key_changed,
-            }) => Err(fatal(format!(
-                "postgres sink {}: target table {} differs from the source \
-                 version (missing {missing:?}, extra {extra:?}, retyped \
-                 {retyped:?}, key changed {key_changed}); change the target \
-                 table to match, then resume",
-                self.id, def.target
-            ))),
+                    self.marker
+                ),
+            )),
+            Err(Mismatch::Differs { .. }) => unreachable!("applied or refused"),
         }
+    }
+
+    /// Changes an owned target table into the source version inside the
+    /// batch transaction, or stops with the change and what to do.
+    async fn apply_schema_change(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        def: &TableDef,
+        existing: &ddl::Existing,
+        schema: &str,
+        name: &str,
+    ) -> Result<(), Mismatch> {
+        let rows = tx
+            .query_opt(&format!("SELECT 1 FROM {} LIMIT 1", def.target), &[])
+            .await
+            .map_err(|e| {
+                self.schema_error(def, &format!("read the table: {e}"))
+            })?
+            .is_some();
+        let key_constraint: Option<String> = tx
+            .query_opt(ddl::KEY_CONSTRAINT_SQL, &[&schema, &name])
+            .await
+            .map_err(|e| self.schema_error(def, &format!("read its key: {e}")))?
+            .map(|r| r.get(0));
+        let plan = ddl::plan_changes(
+            def,
+            existing,
+            rows,
+            &def.defaults,
+            key_constraint.as_deref(),
+        )
+        .map_err(|r| Mismatch::Refused {
+            class: r.class,
+            columns: r.columns,
+            message: format!(
+                "postgres sink {}: target table {}: {}; {}",
+                self.id, def.target, r.change, r.action
+            ),
+        })?;
+        for sql in &plan {
+            tx.batch_execute(sql).await.map_err(|e| {
+                self.schema_error(def, &format!("{sql}: {}", db_message(&e)))
+            })?;
+            info!(sink = %self.id, table = %def.target, statement = %sql, "applied a schema change");
+        }
+        Ok(())
+    }
+
+    fn schema_error(&self, def: &TableDef, why: &str) -> Mismatch {
+        Mismatch::Refused {
+            class: "change_failed",
+            columns: Vec::new(),
+            message: format!(
+                "postgres sink {}: target table {}: {why}",
+                self.id, def.target
+            ),
+        }
+    }
+
+    /// The `target_schema_change` incident.
+    fn schema_incident(
+        &self,
+        def: &TableDef,
+        class: &str,
+        columns: &[String],
+        message: String,
+    ) -> SinkError {
+        let draft = IncidentDraft::new(
+            ReasonCode::TargetSchemaChange,
+            Component::Sink {
+                id: self.id.clone(),
+            },
+            Retryability::OperatorAction,
+            SafetyState::HaltedSafe,
+            CauseCode::SinkFatal,
+        )
+        .discriminate("table", plain(&def.target))
+        .discriminate("class", class.to_string())
+        .with_evidence(|e| {
+            e.text(K::SinkId, &self.id)
+                .text(K::Table, &plain(&def.target))
+                .text(K::ReasonClass, class)
+                .text(K::SchemaChange, &columns.join(","));
+        })
+        .with_actions(&[ActionCode::ReviewSchemaChange]);
+        SinkError::incident(draft, fatal(message))
+    }
+
+    /// The `sink_destination_conflict` incident of a target table this
+    /// sink does not own.
+    fn conflict_incident(
+        &self,
+        def: &TableDef,
+        event: &Event,
+        class: &str,
+        message: String,
+    ) -> SinkError {
+        let relation = format!(
+            "{}.{}",
+            event.source.schema_namespace(),
+            event.source.table
+        );
+        let draft = IncidentDraft::new(
+            ReasonCode::SinkDestinationConflict,
+            Component::Sink {
+                id: self.id.clone(),
+            },
+            Retryability::OperatorAction,
+            SafetyState::HaltedSafe,
+            CauseCode::SinkFatal,
+        )
+        .discriminate("destination", plain(&def.target))
+        .discriminate("class", class.to_string())
+        .with_evidence(|e| {
+            e.text(K::SinkId, &self.id)
+                .text(K::Destination, &plain(&def.target))
+                .text(K::Relation, &relation)
+                .text(K::ReasonClass, class);
+        })
+        .with_actions(&[ActionCode::VerifySinkState]);
+        SinkError::incident(draft, fatal(message))
+    }
+
+    /// The `sink_conversion_failed` incident of a value the target cannot
+    /// hold (the value itself is never shown).
+    fn conversion_incident(&self, r: &apply::ValueRefused) -> SinkError {
+        let draft = IncidentDraft::new(
+            ReasonCode::SinkConversionFailed,
+            Component::Sink {
+                id: self.id.clone(),
+            },
+            Retryability::OperatorAction,
+            SafetyState::HaltedSafe,
+            CauseCode::SinkSerialization,
+        )
+        .discriminate("column", r.column.clone())
+        .discriminate("target_type", r.target_type.clone())
+        .with_evidence(|e| {
+            e.text(K::SinkId, &self.id)
+                .text(K::Column, &format!("{}.{}", plain(&r.table), r.column))
+                .text(K::SourceType, "canonical")
+                .text(K::TargetType, &r.target_type);
+        });
+        SinkError::incident(
+            draft,
+            SinkError::Serialization {
+                details: format!("postgres sink {}: {r}", self.id).into(),
+            },
+        )
     }
 
     /// The steps of a batch, in order.
@@ -562,11 +739,15 @@ impl PostgresSink {
             }
         }
         let (defs, steps, first_event) = self.steps(state, events).await?;
+        let opts = super::types::ValueOpts {
+            zero_dates_null: self.cfg.zero_dates
+                == deltaforge_config::PgZeroDates::Null,
+        };
         let runs = apply::runs(
             &defs.iter().map(|d| (**d).clone()).collect::<Vec<_>>(),
             &steps,
         )
-        .map_err(|e| fatal(format!("postgres sink {}: {e}", self.id)))?;
+        .map_err(|e| self.conversion_incident(&e))?;
         self.client(state).await?;
         let fence = state.fence;
         let client = state.client.as_mut().expect("connected");
@@ -580,20 +761,24 @@ impl PostgresSink {
         ))
         .await
         .map_err(|e| db_error(&self.id, "set the timeout", e))?;
+        // Each table version is checked (and changed) right before its
+        // first run, in source order: a version that changes the table in
+        // the middle of a batch changes it after the earlier rows.
         let mut checked = Vec::new();
-        for (t, def) in defs.iter().enumerate() {
-            let key = (def.target.clone(), Arc::clone(def));
-            if state.verified.get(&key).is_none() {
-                self.ensure_table(&tx, def, &events[first_event[t]]).await?;
-                checked.push(key);
-            }
-        }
+        let mut seen = std::collections::HashSet::new();
         for run in runs {
-            let def = &defs[steps[run.start].table];
-            let st =
-                apply::statement(def, &steps[run.clone()]).map_err(|e| {
-                    fatal(format!("postgres sink {}: {e}", self.id))
-                })?;
+            let t = steps[run.start].table;
+            let def = &defs[t];
+            if seen.insert(t) {
+                let key = (def.target.clone(), Arc::clone(def));
+                if state.verified.get(&key).is_none() {
+                    self.ensure_table(&tx, def, &events[first_event[t]])
+                        .await?;
+                    checked.push(key);
+                }
+            }
+            let st = apply::statement(def, &steps[run.clone()], opts)
+                .map_err(|e| self.conversion_incident(&e))?;
             let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = st
                 .params
                 .iter()
@@ -657,6 +842,14 @@ impl PostgresSink {
         .increment(steps.len() as u64);
         Ok(())
     }
+}
+
+/// A quoted `"schema"."table"` as `schema.table` for incident evidence.
+fn plain(quoted: &str) -> String {
+    quoted
+        .replace("\"\"", "\u{0}")
+        .replace('"', "")
+        .replace('\u{0}', "\"")
 }
 
 /// A DDL event whose statement is a `TRUNCATE`.

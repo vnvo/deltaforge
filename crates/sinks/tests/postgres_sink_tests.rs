@@ -11,6 +11,7 @@ use deltaforge_core::canonical::schema::{ColumnType, ColumnTypes, SchemaRef};
 use deltaforge_core::canonical::{
     CanonicalRow, CanonicalValue, IntWidth, fixture,
 };
+use deltaforge_core::incident::ReasonCode;
 use deltaforge_core::{
     CheckpointComparator, CheckpointMeta, CheckpointOrder, Event, Op, Sink,
     SinkBatchContext, SinkError, SourceInfo, SourcePosition, TypeMapping,
@@ -26,6 +27,10 @@ use testcontainers::{
 };
 use tokio_postgres::NoTls;
 
+fn reason(e: &SinkError) -> Option<ReasonCode> {
+    e.draft().map(|d| d.reason_code)
+}
+
 /// Orders positions as decimal integers.
 struct Seq;
 
@@ -39,6 +44,57 @@ impl CheckpointComparator for Seq {
             std::cmp::Ordering::Greater => CheckpointOrder::After,
         }
     }
+}
+
+/// `users` by version: `v1` is `id`, `email`, `note`; `v2` adds `age`
+/// (default 7); `v3` drops `note`; `v4` makes `age` a bigint; `v5`
+/// renames `email` to `mail`.
+fn versioned_resolver() -> PgTableResolver {
+    Arc::new(|r: SchemaRef| {
+        Box::pin(async move {
+            let int = |w| ColumnType::Int {
+                width: w,
+                unsigned: false,
+            };
+            let mut cols = vec![
+                ("id".to_string(), int(IntWidth::W64)),
+                ("email".to_string(), ColumnType::Text),
+                ("note".to_string(), ColumnType::Text),
+            ];
+            let mut defaults = std::collections::BTreeMap::new();
+            match r.fingerprint.as_str() {
+                "v1" | "" => {}
+                "v2" => cols.push(("age".into(), int(IntWidth::W32))),
+                "v3" => {
+                    cols.remove(2);
+                    cols.push(("age".into(), int(IntWidth::W32)));
+                }
+                "v4" => {
+                    cols.remove(2);
+                    cols.push(("age".into(), int(IntWidth::W64)));
+                }
+                "v6" => {
+                    cols.push(("born".into(), ColumnType::Date));
+                }
+                "v5" => {
+                    cols[1].0 = "mail".into();
+                    cols.remove(2);
+                    cols.push(("age".into(), int(IntWidth::W64)));
+                }
+                other => panic!("no version {other}"),
+            }
+            defaults.insert("age".to_string(), Some("7".to_string()));
+            Ok(TableAtVersion {
+                types: Arc::new(ColumnTypes::new(
+                    r.fingerprint.as_str().into(),
+                    r.sequence,
+                    cols,
+                )),
+                primary_key: vec!["id".into()],
+                defaults,
+            })
+        })
+    })
 }
 
 /// `users`: `id` bigint key, `email` text (unique in some tests), `note`.
@@ -62,6 +118,7 @@ fn resolver() -> PgTableResolver {
                     ],
                 )),
                 primary_key: vec!["id".into()],
+                defaults: Default::default(),
             })
         })
     })
@@ -170,6 +227,7 @@ fn cfg(dsn: &str, id: &str) -> PostgresSinkCfg {
         create_tables: true,
         progress_table: "public.deltaforge_progress".into(),
         send_timeout_secs: 30,
+        zero_dates: Default::default(),
         required: None,
     }
 }
@@ -394,11 +452,12 @@ async fn a_foreign_or_different_table_is_refused() {
         .send_batch_with_context(&[ins(2, "b@x")], &ctx(1))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("not owned"), "{err}");
+    assert!(err.to_string().contains("mirror.users"), "{err}");
+    assert_eq!(reason(&err), Some(ReasonCode::SinkDestinationConflict));
     // Given to the sink, but with another column type.
     c.batch_execute(
         "TRUNCATE mirror.users; COMMENT ON TABLE mirror.users IS 'deltaforge:p/a'; \
-         ALTER TABLE mirror.users ALTER COLUMN note TYPE integer USING 0",
+         ALTER TABLE mirror.users ALTER COLUMN note TYPE double precision USING 0",
     )
     .await
     .unwrap();
@@ -406,7 +465,8 @@ async fn a_foreign_or_different_table_is_refused() {
         .send_batch_with_context(&[ins(2, "b@x")], &ctx(1))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("differs"), "{err}");
+    assert_eq!(reason(&err), Some(ReasonCode::TargetSchemaChange));
+    assert!(format!("{err:?}").contains("can change values"), "{err:?}");
     let n: i64 = c
         .query_one("SELECT count(*) FROM mirror.users", &[])
         .await
@@ -438,4 +498,185 @@ async fn a_truncate_empties_the_table_and_other_ddl_is_skipped() {
         .await
         .unwrap();
     assert!(rows(&dsn).await.is_empty());
+}
+
+fn at(mut e: Event, version: &str, row: serde_json::Value) -> Event {
+    e.schema_version = Some(version.into());
+    e.after = Some(fixture::row(row));
+    e
+}
+
+/// Schema changes are applied in the batch transaction: a column added to
+/// a table with rows (existing rows get the constant default), a dropped
+/// column, a widened type, and a new version in the middle of a batch. A
+/// drop and an add in one version (it can be a rename) stops the pipeline.
+#[tokio::test]
+#[ignore]
+async fn exact_schema_changes_are_applied_and_others_stop() {
+    let (_c, dsn) = start_pg().await;
+    let (s, _) = PostgresSink::start(
+        &cfg(&dsn, "a"),
+        "p",
+        &ResolvedSinkCreds::default(),
+        versioned_resolver(),
+        Arc::new(Seq),
+    )
+    .await
+    .unwrap();
+    s.send_batch_with_context(&[ins(1, "a@x")], &ctx(1))
+        .await
+        .unwrap();
+    // v2 in the middle of a batch: the column is added before the row of v2.
+    let e = event(Op::Create, None, None);
+    s.send_batch_with_context(
+        &[
+            ins(2, "b@x"),
+            at(
+                e.clone(),
+                "v2",
+                json!({"id": 3, "email": "c@x", "note": "n", "age": 30}),
+            ),
+        ],
+        &ctx(2),
+    )
+    .await
+    .unwrap();
+    let c = client(&dsn).await;
+    let ages: Vec<(i64, Option<i32>)> = c
+        .query("SELECT id, age FROM mirror.users ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(ages, vec![(1, Some(7)), (2, Some(7)), (3, Some(30))]);
+    // v3 drops `note`; v4 widens `age` to bigint.
+    s.send_batch_with_context(
+        &[at(
+            e.clone(),
+            "v3",
+            json!({"id": 4, "email": "d@x", "age": 1}),
+        )],
+        &ctx(3),
+    )
+    .await
+    .unwrap();
+    s.send_batch_with_context(
+        &[at(
+            e.clone(),
+            "v4",
+            json!({"id": 5, "email": "e@x", "age": 9_000_000_000i64}),
+        )],
+        &ctx(4),
+    )
+    .await
+    .unwrap();
+    let cols: Vec<(String, String)> = c
+        .query(
+            "SELECT column_name::text, data_type::text FROM information_schema.columns \
+             WHERE table_schema = 'mirror' AND table_name = 'users' ORDER BY ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        cols,
+        vec![
+            ("id".into(), "bigint".into()),
+            ("email".into(), "text".into()),
+            ("age".into(), "bigint".into()),
+        ]
+    );
+    // v5 renames `email` (a drop and an add): refused, nothing written.
+    let err = s
+        .send_batch_with_context(
+            &[at(e, "v5", json!({"id": 6, "mail": "f@x", "age": 1}))],
+            &ctx(5),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains("rename"), "{err:?}");
+    assert_eq!(reason(&err), Some(ReasonCode::TargetSchemaChange));
+    let n: i64 = c
+        .query_one("SELECT count(*) FROM mirror.users", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 5);
+    // The operator renames the column; the resume applies the batch.
+    c.batch_execute("ALTER TABLE mirror.users RENAME COLUMN email TO mail")
+        .await
+        .unwrap();
+    let e = event(Op::Create, None, None);
+    s.send_batch_with_context(
+        &[at(e, "v5", json!({"id": 6, "mail": "f@x", "age": 1}))],
+        &ctx(5),
+    )
+    .await
+    .unwrap();
+    let n: i64 = c
+        .query_one("SELECT count(*) FROM mirror.users", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 6);
+}
+
+/// A MySQL zero date: `zero_dates: fail` (the default) stops with
+/// `sink_conversion_failed` and writes nothing; `null` writes NULL.
+#[tokio::test]
+#[ignore]
+async fn a_zero_date_fails_or_is_null_by_the_option() {
+    use deltaforge_core::canonical::{CivilDate, DateValue, DbValue};
+    let (_c, dsn) = start_pg().await;
+    let zero = || {
+        let mut row = row(1, "a@x", "n");
+        row.set(
+            "born",
+            CanonicalValue::Db(DbValue::Date(DateValue::Civil(
+                CivilDate::mysql(2024, 0, 0).unwrap(),
+            ))),
+        );
+        let mut e = event(Op::Create, None, Some(row));
+        e.schema_version = Some("v6".into());
+        e
+    };
+    let (s, _) = PostgresSink::start(
+        &cfg(&dsn, "a"),
+        "p",
+        &ResolvedSinkCreds::default(),
+        versioned_resolver(),
+        Arc::new(Seq),
+    )
+    .await
+    .unwrap();
+    let err = s
+        .send_batch_with_context(&[zero()], &ctx(1))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&err), Some(ReasonCode::SinkConversionFailed));
+    assert!(format!("{err:?}").contains("mirror.users.born"), "{err:?}");
+    drop(s);
+    let mut c = cfg(&dsn, "a");
+    c.zero_dates = deltaforge_config::PgZeroDates::Null;
+    let (s, _) = PostgresSink::start(
+        &c,
+        "p",
+        &ResolvedSinkCreds::default(),
+        versioned_resolver(),
+        Arc::new(Seq),
+    )
+    .await
+    .unwrap();
+    s.send_batch_with_context(&[zero()], &ctx(1)).await.unwrap();
+    let born: Option<String> = client(&dsn)
+        .await
+        .query_one("SELECT born::text FROM mirror.users WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(born, None);
 }

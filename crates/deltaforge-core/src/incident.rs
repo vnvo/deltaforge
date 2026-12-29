@@ -95,6 +95,11 @@ pub enum ReasonCode {
     /// replaced since it was bound, or holds rows without a binding: nothing
     /// of the batch was delivered.
     SinkDestinationConflict,
+    /// A database sink's target table differs from the source table's
+    /// schema version in a way the sink cannot change exactly (a possible
+    /// rename, an added column whose default is not known, a type change
+    /// that can change values): nothing of the batch was written.
+    TargetSchemaChange,
     /// A PostgreSQL replication message is larger than the source's
     /// configured message limit: the stream stopped before it.
     PgMessageTooLarge,
@@ -146,7 +151,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 36] = [
+    pub const ALL: [ReasonCode; 37] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -170,6 +175,7 @@ impl ReasonCode {
         Self::PgPublicationEnforcement,
         Self::SourceDecodeFailed,
         Self::SinkDestinationConflict,
+        Self::TargetSchemaChange,
         Self::PgMessageTooLarge,
         Self::MysqlCaptureContention,
         Self::StateItemTooLarge,
@@ -214,6 +220,7 @@ impl ReasonCode {
             Self::PgPublicationEnforcement => "pg_publication_enforcement",
             Self::SourceDecodeFailed => "source_decode_failed",
             Self::SinkDestinationConflict => "sink_destination_conflict",
+            Self::TargetSchemaChange => "target_schema_change",
             Self::PgMessageTooLarge => "pg_message_too_large",
             Self::MysqlCaptureContention => "mysql_capture_contention",
             Self::StateItemTooLarge => "state_item_too_large",
@@ -1136,6 +1143,16 @@ pub fn explain(
             ev.show(K::Relation),
             ev.show(K::Destination),
             ev.show(K::ReasonClass),
+        ),
+        ReasonCode::TargetSchemaChange => format!(
+            "{component} did not change target table {} to the source's \
+             schema version ({}: {}). Nothing of the batch was written and \
+             the checkpoint was not advanced. Change the target table to \
+             match the source as the source changed it, then resume: the \
+             sink checks the table again.",
+            ev.show(K::Table),
+            ev.show(K::ReasonClass),
+            ev.show(K::SchemaChange),
         ),
         ReasonCode::SinkSchemaRejected => format!(
             "{component}'s schema registry rejected the schema for subject {} \

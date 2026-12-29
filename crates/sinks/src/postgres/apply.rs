@@ -12,7 +12,41 @@ use std::collections::HashSet;
 
 use deltaforge_core::canonical::{CanonicalRow, CanonicalValue};
 
-use super::types::{Unmappable, value_text};
+use super::types::{Unmappable, ValueOpts, value_text_with};
+
+/// A value of a column the target cannot hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValueRefused {
+    pub table: String,
+    pub column: String,
+    pub target_type: String,
+    pub why: String,
+}
+
+impl std::fmt::Display for ValueRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} column {} ({}): {}",
+            self.table, self.column, self.target_type, self.why
+        )
+    }
+}
+
+fn refused(def: &TableDef, column: &str, why: Unmappable) -> ValueRefused {
+    let target_type = def
+        .columns
+        .iter()
+        .find(|(n, _)| n == column)
+        .map(|(_, t)| t.clone())
+        .unwrap_or_default();
+    ValueRefused {
+        table: def.target.clone(),
+        column: column.to_string(),
+        target_type,
+        why: why.0,
+    }
+}
 
 /// The most parameters one statement takes (PostgreSQL allows 65,535).
 pub(crate) const MAX_PARAMS: usize = 32_767;
@@ -26,6 +60,9 @@ pub(crate) struct TableDef {
     pub columns: Vec<(String, String)>,
     /// Primary key column names (a subset of `columns`).
     pub key: Vec<String>,
+    /// The source's default expression of each column (from its catalog),
+    /// for a column added to a table that has rows.
+    pub defaults: std::collections::BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,15 +103,20 @@ pub(crate) fn quote_ident(name: &str) -> String {
 fn key_text(
     def: &TableDef,
     row: &CanonicalRow,
-) -> Result<Vec<Option<String>>, Unmappable> {
+) -> Result<Vec<Option<String>>, ValueRefused> {
     def.key
         .iter()
         .map(|k| match row.get(k) {
-            Some(CanonicalValue::Unchanged) | None => Err(Unmappable(format!(
-                "{}: the key column {k} has no value in the row image",
-                def.target
-            ))),
-            Some(v) => value_text(v),
+            Some(CanonicalValue::Unchanged) | None => Err(refused(
+                def,
+                k,
+                Unmappable(
+                    "the key column has no value in the row image".into(),
+                ),
+            )),
+            // A key value is never changed, also not by the value options.
+            Some(v) => value_text_with(v, ValueOpts::default())
+                .map_err(|e| refused(def, k, e)),
         })
         .collect()
 }
@@ -106,7 +148,7 @@ fn column_set(def: &TableDef, step: &Step<'_>) -> Vec<usize> {
 pub(crate) fn runs(
     defs: &[TableDef],
     steps: &[Step<'_>],
-) -> Result<Vec<std::ops::Range<usize>>, Unmappable> {
+) -> Result<Vec<std::ops::Range<usize>>, ValueRefused> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut keys: HashSet<Vec<Option<String>>> = HashSet::new();
@@ -153,7 +195,8 @@ fn param(n: usize, pg_type: &str) -> String {
 pub(crate) fn statement(
     def: &TableDef,
     steps: &[Step<'_>],
-) -> Result<Statement, Unmappable> {
+    opts: ValueOpts,
+) -> Result<Statement, ValueRefused> {
     let first = &steps[0];
     let cols = column_set(def, first);
     let mut params: Vec<Option<String>> = Vec::new();
@@ -164,7 +207,14 @@ pub(crate) fn statement(
         for &c in &cols {
             let (name, ty) = &def.columns[c];
             let v = row.get(name).unwrap_or(&CanonicalValue::Null);
-            params.push(value_text(v)?);
+            let opts = if def.key.contains(name) {
+                ValueOpts::default()
+            } else {
+                opts
+            };
+            params.push(
+                value_text_with(v, opts).map_err(|e| refused(def, name, e))?,
+            );
             slots.push(param(params.len(), ty));
         }
         rows.push(format!("({})", slots.join(",")));
@@ -261,6 +311,7 @@ mod tests {
                 ("email".into(), "text".into()),
             ],
             key: vec!["id".into()],
+            defaults: Default::default(),
         }
     }
 
@@ -311,7 +362,8 @@ mod tests {
         let steps = [up(0, &free), up(0, &take)];
         let r = runs(&defs, &steps).unwrap();
         assert_eq!(r, vec![0..2]);
-        let s = statement(&defs[0], &steps[r[0].clone()]).unwrap();
+        let s = statement(&defs[0], &steps[r[0].clone()], ValueOpts::default())
+            .unwrap();
         // One statement holds both rows in source order.
         assert_eq!(
             s.params,
@@ -327,7 +379,8 @@ mod tests {
     #[test]
     fn an_upsert_statement_casts_every_parameter() {
         let a = row(7, "q");
-        let s = statement(&def("t"), &[up(0, &a)]).unwrap();
+        let s =
+            statement(&def("t"), &[up(0, &a)], ValueOpts::default()).unwrap();
         assert_eq!(
             s.sql,
             "INSERT INTO \"public\".\"t\" (\"id\",\"email\") VALUES \
@@ -346,7 +399,7 @@ mod tests {
             kind: Kind::Update,
             row: Some(&r),
         };
-        let s = statement(&def("t"), &[step]).unwrap();
+        let s = statement(&def("t"), &[step], ValueOpts::default()).unwrap();
         assert!(s.sql.starts_with("SELECT 1 FROM"), "{}", s.sql);
         assert_eq!(s.params, vec![Some("7".into())]);
         assert_eq!(s.expect_rows, Some(1));
@@ -360,7 +413,7 @@ mod tests {
             kind: Kind::Delete,
             row: Some(&a),
         };
-        let s = statement(&def("t"), &[step]).unwrap();
+        let s = statement(&def("t"), &[step], ValueOpts::default()).unwrap();
         assert_eq!(
             s.sql,
             "DELETE FROM \"public\".\"t\" WHERE (\"id\") IN (VALUES \

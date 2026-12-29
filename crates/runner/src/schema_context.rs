@@ -123,6 +123,25 @@ impl SchemaContext for LoaderSchemaContext {
     }
 }
 
+/// Each column's default expression in a catalog schema (`default_value`).
+fn catalog_defaults(
+    schema_json: &serde_json::Value,
+) -> std::collections::BTreeMap<String, Option<String>> {
+    schema_json["columns"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    Some((
+                        c["name"].as_str()?.to_string(),
+                        c["default_value"].as_str().map(str::to_string),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The key of a schema version. A PostgreSQL version from the replication
 /// stream (`pg_event_v2`) marks the replica identity columns: with the
 /// default identity they are the primary key, with an index identity a
@@ -202,7 +221,8 @@ pub fn build_pg_table_resolver(
                 )?;
                 return Ok(sinks::postgres::TableAtVersion {
                     types: Arc::new(types),
-                    primary_key: latest.primary_key,
+                    primary_key: latest.primary_key.clone(),
+                    defaults: catalog_defaults(&latest.schema_json),
                 });
             }
             let types = context
@@ -226,7 +246,19 @@ pub fn build_pg_table_resolver(
                     )
                 })?;
             let primary_key = version_key(&loader, &r, &loaded).await?;
-            Ok(sinks::postgres::TableAtVersion { types, primary_key })
+            // Defaults come from the current catalog (a version from the
+            // replication stream has none); they matter only for a column
+            // the version adds.
+            let defaults = loader
+                .load(&r.namespace, &r.table)
+                .await
+                .map(|latest| catalog_defaults(&latest.schema_json))
+                .unwrap_or_default();
+            Ok(sinks::postgres::TableAtVersion {
+                types,
+                primary_key,
+                defaults,
+            })
         })
     })
 }
