@@ -137,6 +137,251 @@ pub(crate) fn compare(
     }
 }
 
+/// A MySQL type split into its base name, its arguments and its
+/// `unsigned` flag (`decimal(10,2) unsigned` -> `decimal`, `10,2`, true).
+fn parts(t: &str) -> (String, String, bool) {
+    let n = normal_type(t);
+    let unsigned = n.contains("unsigned");
+    let n = n.replace("unsigned", "").replace("zerofill", "");
+    let n = n.trim();
+    match n.split_once('(') {
+        Some((b, rest)) => (
+            b.trim().to_string(),
+            rest.rsplit_once(')')
+                .map(|(a, _)| a.trim().to_string())
+                .unwrap_or_default(),
+            unsigned,
+        ),
+        None => (n.to_string(), String::new(), unsigned),
+    }
+}
+
+/// Whether every value of MySQL type `old` converts to `new` without a
+/// change (a widening).
+pub(crate) fn widens(old: &str, new: &str) -> bool {
+    if normal_type(old) == normal_type(new) {
+        return true;
+    }
+    let (ob, oa, ou) = parts(old);
+    let (nb, na, nu) = parts(new);
+    let int_rank = |b: &str| match b {
+        "tinyint" => Some(1),
+        "smallint" => Some(2),
+        "mediumint" => Some(3),
+        "int" => Some(4),
+        "bigint" => Some(5),
+        _ => None,
+    };
+    let text_rank = |b: &str| match b {
+        "tinytext" => Some(255u64),
+        "text" => Some(65_535),
+        "mediumtext" => Some(16_777_215),
+        "longtext" => Some(u64::MAX),
+        _ => None,
+    };
+    let blob_rank = |b: &str| match b {
+        "tinyblob" => Some(255u64),
+        "blob" => Some(65_535),
+        "mediumblob" => Some(16_777_215),
+        "longblob" => Some(u64::MAX),
+        _ => None,
+    };
+    let num = |a: &str| a.parse::<u64>().ok();
+    if let (Some(a), Some(b)) = (int_rank(&ob), int_rank(&nb)) {
+        // Unsigned to signed needs a wider type; signed to unsigned never.
+        return match (ou, nu) {
+            (false, false) | (true, true) => a < b,
+            (true, false) => a < b,
+            (false, true) => false,
+        };
+    }
+    match (ob.as_str(), nb.as_str()) {
+        ("varchar", "varchar") | ("varbinary", "varbinary") => {
+            matches!((num(&oa), num(&na)), (Some(a), Some(b)) if a <= b)
+        }
+        // A VARCHAR(n) of four-byte characters fits a TEXT of that size.
+        ("varchar", t) if text_rank(t).is_some() => {
+            num(&oa).is_some_and(|n| n * 4 <= text_rank(t).unwrap_or(0))
+        }
+        ("varbinary", b) if blob_rank(b).is_some() => {
+            num(&oa).is_some_and(|n| n <= blob_rank(b).unwrap_or(0))
+        }
+        (a, b) if text_rank(a).is_some() && text_rank(b).is_some() => {
+            text_rank(a) <= text_rank(b)
+        }
+        (a, b) if blob_rank(a).is_some() && blob_rank(b).is_some() => {
+            blob_rank(a) <= blob_rank(b)
+        }
+        ("decimal", "decimal") => {
+            let ps = |a: &str| -> Option<(u64, u64)> {
+                let (p, s) = a.split_once(',').unwrap_or((a, "0"));
+                Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
+            };
+            match (ps(&oa), ps(&na)) {
+                (Some((p, s)), Some((p2, s2))) => s2 >= s && p2 - s2 >= p - s,
+                _ => false,
+            }
+        }
+        ("float", "double") => true,
+        ("datetime", "datetime")
+        | ("time", "time")
+        | ("timestamp", "timestamp") => {
+            num(&oa).unwrap_or(0) <= num(&na).unwrap_or(0)
+        }
+        ("bit", "bit") => num(&oa).unwrap_or(1) <= num(&na).unwrap_or(1),
+        // New labels only at the end keep every stored value.
+        ("enum", "enum") | ("set", "set") => na.starts_with(&oa),
+        _ => false,
+    }
+}
+
+/// Whether a MySQL type cannot take a literal default.
+fn no_literal_default(t: &str) -> bool {
+    let (b, _, _) = parts(t);
+    b.ends_with("text") || b.ends_with("blob") || b == "json" || b == "geometry"
+}
+
+/// The statements that change `existing` into `def` on MySQL, or why that
+/// cannot be exact. Each statement is a DDL statement (atomic on its own):
+/// the plan is computed from the catalog every time, so a plan applied in
+/// part before a crash continues where it stopped. `exact_anywhere` is set
+/// when the plan only adds nullable columns without a default or widens
+/// types: such a plan is exact also before rows of the old version in the
+/// same transaction.
+pub(crate) fn plan_changes(
+    def: &TableDef,
+    existing: &Existing,
+    has_rows: bool,
+) -> Result<(Vec<String>, bool), crate::postgres::ddl::Refused> {
+    use crate::postgres::ddl::{Refused, constant_default};
+    // The columns and key only (ownership is checked by the caller).
+    let mut shape = existing.clone();
+    shape.comment = Some("shape".into());
+    let Err(Mismatch::Differs {
+        missing,
+        extra,
+        retyped,
+        key_changed,
+    }) = compare(def, &shape, "shape", true)
+    else {
+        return Ok((Vec::new(), true));
+    };
+    if has_rows && !missing.is_empty() && !extra.is_empty() {
+        return Err(Refused {
+            class: "possible_rename",
+            columns: extra.iter().chain(&missing).cloned().collect(),
+            change: format!(
+                "columns {extra:?} disappeared and {missing:?} appeared in one schema \
+                 version (it can be a rename)"
+            ),
+            action: "rename or change the target columns to match the source \
+                     (for example ALTER TABLE ... RENAME COLUMN), then resume"
+                .into(),
+        });
+    }
+    let mut out = Vec::new();
+    let mut anywhere = extra.is_empty() && !key_changed;
+    for col in &extra {
+        out.push(format!(
+            "ALTER TABLE {} DROP COLUMN {}",
+            def.target,
+            quote_ident(col)
+        ));
+    }
+    for col in &missing {
+        let ty = &def
+            .columns
+            .iter()
+            .find(|(n, _)| n == col)
+            .expect("in def")
+            .1;
+        let known = def.defaults.get(col);
+        let constant = known.and_then(|d| constant_default(d.as_deref()));
+        let unknown = |why: String| Refused {
+            class: "unknown_default",
+            columns: vec![col.clone()],
+            change: why,
+            action: format!(
+                "add column {col} to the target table with the values the source \
+                 rows have, then resume"
+            ),
+        };
+        match (has_rows, known.is_some(), constant) {
+            (false, _, _) | (true, true, Some(None)) => out.push(format!(
+                "ALTER TABLE {} ADD COLUMN {} {ty}",
+                def.target,
+                quote_ident(col)
+            )),
+            (true, true, Some(Some(v))) if !no_literal_default(ty) => {
+                anywhere = false;
+                out.push(format!(
+                    "ALTER TABLE {} ADD COLUMN {} {ty} DEFAULT {}",
+                    def.target,
+                    quote_ident(col),
+                    quote_literal(&v)
+                ));
+                out.push(format!(
+                    "ALTER TABLE {} ALTER COLUMN {} DROP DEFAULT",
+                    def.target,
+                    quote_ident(col)
+                ));
+            }
+            (true, true, Some(Some(_))) => {
+                return Err(unknown(format!(
+                    "column {col} ({ty}) was added with a default, and a column of \
+                     this type takes no default on MySQL"
+                )));
+            }
+            _ => {
+                return Err(unknown(format!(
+                    "column {col} was added with a default whose value in the \
+                     existing rows is not known"
+                )));
+            }
+        }
+    }
+    let have: std::collections::HashMap<&str, &str> = existing
+        .columns
+        .iter()
+        .map(|(n, t)| (n.as_str(), t.as_str()))
+        .collect();
+    for (col, old, new) in &retyped {
+        let _ = have.get(col.as_str());
+        if !widens(old, new) {
+            return Err(Refused {
+                class: "type_change_not_exact",
+                columns: vec![col.clone()],
+                change: format!(
+                    "column {col} changed from {old} to {new}, which can change values"
+                ),
+                action: format!(
+                    "change column {col} in the target to {new} with the conversion \
+                     the source used, then resume"
+                ),
+            });
+        }
+        out.push(format!(
+            "ALTER TABLE {} MODIFY COLUMN {} {new}",
+            def.target,
+            quote_ident(col)
+        ));
+    }
+    if key_changed {
+        let key: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
+        let drop = if existing.key.is_empty() {
+            ""
+        } else {
+            "DROP PRIMARY KEY, "
+        };
+        out.push(format!(
+            "ALTER TABLE {} {drop}ADD PRIMARY KEY ({})",
+            def.target,
+            key.join(", ")
+        ));
+    }
+    Ok((out, anywhere))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +412,95 @@ mod tests {
             sql[1],
             "CREATE TABLE `shop`.`t` (`id` BIGINT, PRIMARY KEY (`id`)) ENGINE=InnoDB \
              DEFAULT CHARSET=utf8mb4 COMMENT='deltaforge:p/s'"
+        );
+    }
+
+    fn def(cols: &[(&str, &str)]) -> TableDef {
+        TableDef {
+            target: "`s`.`t`".into(),
+            columns: cols
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect(),
+            key: vec!["id".into()],
+            full_row: false,
+            defaults: Default::default(),
+        }
+    }
+
+    fn table(cols: &[(&str, &str)]) -> Existing {
+        Existing {
+            columns: cols
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect(),
+            key: vec!["id".into()],
+            comment: Some("m".into()),
+        }
+    }
+
+    #[test]
+    fn mysql_widenings_keep_every_value() {
+        assert!(widens("int", "bigint"));
+        assert!(widens("int unsigned", "bigint"));
+        assert!(!widens("int", "int unsigned"));
+        assert!(!widens("bigint", "int"));
+        assert!(widens("varchar(10)", "varchar(20)"));
+        assert!(widens("varchar(10)", "text"));
+        assert!(!widens("varchar(20000)", "text"));
+        assert!(widens("decimal(10,2)", "decimal(12,3)"));
+        assert!(!widens("decimal(10,2)", "decimal(10,3)"));
+        assert!(widens("datetime(3)", "datetime(6)"));
+        assert!(widens("enum('a','b')", "enum('a','b','c')"));
+        assert!(!widens("enum('a','b')", "enum('b','a')"));
+        assert!(widens("float", "double"));
+    }
+
+    #[test]
+    fn exact_changes_are_planned_and_others_refused() {
+        let e = table(&[("id", "bigint"), ("v", "int")]);
+        // A nullable column without default and a widening: exact anywhere.
+        let d = def(&[("id", "bigint"), ("v", "bigint"), ("n", "int")]);
+        let mut d2 = d.clone();
+        d2.defaults.insert("n".into(), None);
+        let (plan, anywhere) = plan_changes(&d2, &e, true).unwrap();
+        assert!(anywhere);
+        assert_eq!(
+            plan,
+            vec![
+                "ALTER TABLE `s`.`t` ADD COLUMN `n` int",
+                "ALTER TABLE `s`.`t` MODIFY COLUMN `v` bigint",
+            ]
+        );
+        // No default information on a table with rows: refused.
+        assert!(plan_changes(&d, &e, true).is_err());
+        // A constant default: existing rows get it; not exact anywhere.
+        let mut d3 = d.clone();
+        d3.defaults.insert("n".into(), Some("7".into()));
+        let (plan, anywhere) = plan_changes(&d3, &e, true).unwrap();
+        assert!(!anywhere);
+        assert!(
+            plan[0].ends_with("ADD COLUMN `n` int DEFAULT '7'"),
+            "{plan:?}"
+        );
+        // A drop and an add on rows: maybe a rename.
+        let r = def(&[("id", "bigint"), ("w", "int")]);
+        assert_eq!(
+            plan_changes(&r, &e, true).unwrap_err().class,
+            "possible_rename"
+        );
+        // A narrowing: refused.
+        let n = def(&[("id", "bigint"), ("v", "smallint")]);
+        assert_eq!(
+            plan_changes(&n, &e, true).unwrap_err().class,
+            "type_change_not_exact"
+        );
+        // A TEXT column with a default on rows: refused.
+        let mut t = def(&[("id", "bigint"), ("v", "int"), ("x", "text")]);
+        t.defaults.insert("x".into(), Some("'a'".into()));
+        assert_eq!(
+            plan_changes(&t, &e, true).unwrap_err().class,
+            "unknown_default"
         );
     }
 }

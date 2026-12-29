@@ -258,6 +258,7 @@ impl MySqlSink {
         conn: &mut Conn,
         def: &TableDef,
         event: &Event,
+        need_anywhere: bool,
     ) -> SinkResult<()> {
         let (db, name) = target_name(&self.cfg.table, &event.source)
             .map_err(|e| fatal(format!("mysql sink {}: {e}", self.id)))?;
@@ -331,27 +332,57 @@ impl MySqlSink {
                     self.id, def.target, self.marker
                 ),
             )),
-            Err(Mismatch::Differs {
-                missing,
-                extra,
-                retyped,
-                key_changed,
-            }) => {
-                let mut columns = missing.clone();
-                columns.extend(extra.iter().cloned());
-                columns.extend(retyped.iter().map(|(c, _, _)| c.clone()));
-                Err(self.schema_incident(
-                    def,
-                    "change_not_applied",
-                    &columns,
-                    format!(
-                        "mysql sink {}: target table {} differs from the source \
-                         version (missing {missing:?}, extra {extra:?}, retyped \
-                         {retyped:?}, key changed {key_changed}); change the target \
-                         table to match, then resume",
-                        self.id, def.target
-                    ),
-                ))
+            Err(Mismatch::Differs { .. }) => {
+                // The real row count (the marker check above may have
+                // assumed rows).
+                let rows = conn
+                    .query_first::<u8, _>(format!("SELECT 1 FROM {} LIMIT 1", def.target))
+                    .await
+                    .map_err(|e| db_error(&self.id, "read the target table", e))?
+                    .is_some();
+                let (plan, anywhere) = ddl::plan_changes(def, &existing, rows).map_err(|r| {
+                    self.schema_incident(
+                        def,
+                        r.class,
+                        &r.columns,
+                        format!(
+                            "mysql sink {}: target table {}: {}; {}",
+                            self.id, def.target, r.change, r.action
+                        ),
+                    )
+                })?;
+                if need_anywhere && !anywhere {
+                    return Err(self.schema_incident(
+                        def,
+                        "change_inside_transaction",
+                        &[],
+                        format!(
+                            "mysql sink {}: target table {}: the schema changes inside \
+                             a source transaction that also has rows of the old \
+                             version, and the change is not exact before them (only \
+                             a new nullable column or a widening is); change the \
+                             target table as the source did, then resume",
+                            self.id, def.target
+                        ),
+                    ));
+                }
+                for sql in &plan {
+                    conn.query_drop(sql).await.map_err(|e| {
+                        let m = format!("{sql}: {e}");
+                        self.schema_incident(def, "change_failed", &[], m)
+                    })?;
+                    info!(sink = %self.id, table = %def.target, statement = %sql, "applied a schema change");
+                }
+                if existing.comment.is_none() {
+                    conn.query_drop(format!(
+                        "ALTER TABLE {} COMMENT = {}",
+                        def.target,
+                        ddl::quote_literal(&self.marker)
+                    ))
+                    .await
+                    .map_err(|e| db_error(&self.id, "mark the target table", e))?;
+                }
+                Ok(())
             }
             Err(Mismatch::Refused { message, .. }) => Err(fatal(message)),
         }
@@ -489,19 +520,6 @@ impl MySqlSink {
                 None
             });
         }
-        let (defs, steps, first_event, truncates) = steps::build_steps(
-            "mysql",
-            &self.id,
-            &self.cfg.table,
-            quote_ident,
-            events,
-            &defs_of,
-        )?;
-        let runs = apply::runs(
-            &defs.iter().map(|d| (**d).clone()).collect::<Vec<_>>(),
-            &steps,
-        )
-        .map_err(|e| self.conversion_incident(&e))?;
         if state.conn.is_none() {
             let (conn, flavor) =
                 open(&self.opts).await.map_err(|e| SinkError::Connect {
@@ -512,11 +530,86 @@ impl MySqlSink {
             state.flavor = flavor;
             state.verified.clear();
         }
+        // A table whose schema version changes in the middle of the batch:
+        // the batch is cut at the last source transaction boundary before
+        // the change (rows before it commit with that boundary's position,
+        // then the DDL runs, then the rest). With no boundary before the
+        // change, the change must be exact before the old rows too.
+        let (segments, anywhere) = segments(events, &defs_of);
+        let mut written_rows = 0u64;
+        for (n, seg) in segments.iter().enumerate() {
+            let last = n + 1 == segments.len();
+            let (checkpoint, wm): (Vec<u8>, Vec<u8>) = if last {
+                (ctx.checkpoint.as_bytes().to_vec(), watermark.to_vec())
+            } else {
+                let b = events[seg.end - 1]
+                    .boundary
+                    .as_ref()
+                    .expect("a cut ends at a boundary");
+                (
+                    b.checkpoint.as_bytes().to_vec(),
+                    b.durable_watermark
+                        .as_ref()
+                        .expect("a cut boundary has its watermark")
+                        .to_vec(),
+                )
+            };
+            // A retry after a later segment failed: the segments already
+            // committed are not written again.
+            if let Some(prev) = &state.committed
+                && !matches!(self.order(&wm, prev), CheckpointOrder::After)
+            {
+                continue;
+            }
+            written_rows += self
+                .segment(
+                    state,
+                    &events[seg.clone()],
+                    &defs_of[seg.clone()],
+                    &anywhere,
+                    &checkpoint,
+                    &wm,
+                )
+                .await?;
+            state.committed = Some(wm);
+        }
+        counter!(
+            "deltaforge_sink_mysql_rows_total",
+            "pipeline" => self.pipeline.clone(),
+            "sink" => self.id.clone(),
+        )
+        .increment(written_rows);
+        Ok(())
+    }
+
+    /// One segment of a batch: its tables checked or changed (before the
+    /// transaction: DDL commits by itself), then its transaction with the
+    /// progress row at `checkpoint` / `watermark`. Returns its row count.
+    async fn segment(
+        &self,
+        state: &mut State,
+        events: &[Event],
+        defs_of: &[Option<Arc<TableDef>>],
+        anywhere: &HashSet<String>,
+        checkpoint: &[u8],
+        watermark: &[u8],
+    ) -> SinkResult<u64> {
+        let (defs, steps, first_event, truncates) = steps::build_steps(
+            "mysql",
+            &self.id,
+            &self.cfg.table,
+            quote_ident,
+            events,
+            defs_of,
+        )?;
+        let runs = apply::runs(
+            &defs.iter().map(|d| (**d).clone()).collect::<Vec<_>>(),
+            &steps,
+        )
+        .map_err(|e| self.conversion_incident(&e))?;
         let flavor = state.flavor;
         let fence = state.fence;
         let conn = state.conn.as_mut().expect("connected");
-        // Tables are checked (and created) before the transaction: DDL
-        // commits by itself. Truncated tables that do not exist are skipped.
         let mut checked = Vec::new();
         let mut absent = HashSet::new();
         for (t, def) in defs.iter().enumerate() {
@@ -534,8 +627,14 @@ impl MySqlSink {
             }
             let key = (def.target.clone(), Arc::clone(def));
             if !state.verified.contains(&key) {
-                self.ensure_table(conn, def, &events[first_event[t]])
-                    .await?;
+                let need_anywhere = anywhere.contains(&def.target);
+                self.ensure_table(
+                    conn,
+                    def,
+                    &events[first_event[t]],
+                    need_anywhere,
+                )
+                .await?;
                 checked.push(key);
             }
         }
@@ -544,7 +643,7 @@ impl MySqlSink {
         // connection is used again).
         let written = self
             .write(
-                conn, &defs, &steps, runs, &absent, flavor, fence, ctx,
+                conn, &defs, &steps, runs, &absent, flavor, fence, checkpoint,
                 watermark,
             )
             .await;
@@ -553,14 +652,7 @@ impl MySqlSink {
             return Err(e);
         }
         state.verified.extend(checked);
-        state.committed = Some(watermark.to_vec());
-        counter!(
-            "deltaforge_sink_mysql_rows_total",
-            "pipeline" => self.pipeline.clone(),
-            "sink" => self.id.clone(),
-        )
-        .increment(steps.len() as u64);
-        Ok(())
+        Ok(steps.len() as u64)
     }
     /// The batch transaction: the runs, then the fenced progress update,
     /// then the commit.
@@ -574,7 +666,7 @@ impl MySqlSink {
         absent: &HashSet<usize>,
         flavor: Flavor,
         fence: i64,
-        ctx: &SinkBatchContext,
+        checkpoint: &[u8],
         watermark: &[u8],
     ) -> SinkResult<()> {
         let mut tx = conn
@@ -627,7 +719,7 @@ impl MySqlSink {
             &self.pipeline,
             &self.id,
             fence,
-            ctx.checkpoint.as_bytes(),
+            checkpoint,
             watermark,
         )
         .await
@@ -644,6 +736,54 @@ impl MySqlSink {
             .map_err(|e| db_error(&self.id, "commit", e))?;
         Ok(())
     }
+}
+
+/// The segments of a batch (ranges of events) and the targets whose change
+/// has no transaction boundary before it in its segment (their change must
+/// be exact before old rows too). A segment ends after the last event with
+/// a durable boundary before a table's next schema version; the last
+/// segment ends with the batch.
+fn segments(
+    events: &[Event],
+    defs_of: &[Option<Arc<TableDef>>],
+) -> (Vec<std::ops::Range<usize>>, HashSet<String>) {
+    let shape = |d: &TableDef| (d.columns.clone(), d.key.clone());
+    let mut out = Vec::new();
+    let mut anywhere = HashSet::new();
+    let mut start = 0;
+    // The last definition of each target in the current segment.
+    let mut seen: HashMap<String, Arc<TableDef>> = HashMap::new();
+    for (i, def) in defs_of.iter().enumerate() {
+        let Some(def) = def else { continue };
+        let differs = |seen: &HashMap<String, Arc<TableDef>>| {
+            seen.get(&def.target)
+                .is_some_and(|prev| shape(prev) != shape(def))
+        };
+        if differs(&seen) {
+            let cut = (start..i).rev().find(|&b| {
+                events[b]
+                    .boundary
+                    .as_ref()
+                    .is_some_and(|bd| bd.durable_watermark.is_some())
+            });
+            if let Some(b) = cut {
+                out.push(start..b + 1);
+                start = b + 1;
+                seen.clear();
+                for d in defs_of[start..i].iter().flatten() {
+                    seen.insert(d.target.clone(), Arc::clone(d));
+                }
+            }
+            // Old rows of the table remain before the change in this
+            // segment (in the same source transaction).
+            if differs(&seen) {
+                anywhere.insert(def.target.clone());
+            }
+        }
+        seen.insert(def.target.clone(), Arc::clone(def));
+    }
+    out.push(start..events.len());
+    (out, anywhere)
 }
 
 #[async_trait]
@@ -703,5 +843,83 @@ impl Sink for MySqlSink {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaforge_core::{CheckpointMeta, SourceBoundary, SourceInfo};
+
+    fn ev(boundary: Option<&str>) -> Event {
+        let mut e = Event::new_row(
+            deltaforge_core::EventId::mysql_row_server(1, "f", 1, 0),
+            SourceInfo {
+                version: "1".into(),
+                connector: "mysql".into(),
+                name: "p".into(),
+                ts_ms: 0,
+                db: "d".into(),
+                schema: None,
+                table: "t".into(),
+                snapshot: None,
+                position: Default::default(),
+            },
+            Op::Create,
+            None,
+            None,
+            deltaforge_core::TypeMapping::V2,
+            0,
+            0,
+        );
+        e.boundary = boundary.map(|w| SourceBoundary {
+            checkpoint: CheckpointMeta::from_slice(b"cp"),
+            durable_watermark: Some(Arc::from(w.as_bytes())),
+        });
+        e
+    }
+
+    fn def(cols: &[&str]) -> Arc<TableDef> {
+        Arc::new(TableDef {
+            target: "`d`.`t`".into(),
+            columns: cols
+                .iter()
+                .map(|c| (c.to_string(), "int".into()))
+                .collect(),
+            key: vec!["id".into()],
+            full_row: false,
+            defaults: Default::default(),
+        })
+    }
+
+    #[test]
+    fn a_version_change_cuts_the_batch_at_the_last_boundary_before_it() {
+        let (v1, v2) = (def(&["id"]), def(&["id", "n"]));
+        let events = [ev(None), ev(Some("5")), ev(None), ev(None)];
+        let defs = [
+            Some(v1.clone()),
+            Some(v1.clone()),
+            Some(v2.clone()),
+            Some(v2),
+        ];
+        let (segs, anywhere) = segments(&events, &defs);
+        assert_eq!(segs, vec![0..2, 2..4]);
+        assert!(anywhere.is_empty());
+    }
+
+    #[test]
+    fn a_change_without_a_boundary_before_it_must_be_exact_anywhere() {
+        let (v1, v2) = (def(&["id"]), def(&["id", "n"]));
+        // Old rows after the last boundary, in the transaction of the change.
+        let events = [ev(Some("5")), ev(None), ev(None)];
+        let defs = [Some(v1.clone()), Some(v1), Some(v2)];
+        let (segs, anywhere) = segments(&events, &defs);
+        assert_eq!(segs, vec![0..1, 1..3]);
+        assert!(anywhere.contains("`d`.`t`"));
+        // One version: one segment.
+        let v = def(&["id"]);
+        let (segs, _) =
+            segments(&events, &[Some(v.clone()), Some(v.clone()), Some(v)]);
+        assert_eq!(segs, vec![0..3]);
     }
 }

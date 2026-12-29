@@ -97,9 +97,40 @@ primary key, and marked as the sink's own by its comment
 (`deltaforge:<pipeline>/<sink>`). An existing table is taken when it carries
 this marker, or has no comment and no rows. A table with another owner's
 marker, or rows and no marker, stops the pipeline
-(`sink_destination_conflict`). A table whose columns or key differ from the
-source version stops the pipeline (`target_schema_change`): change the
-target table to match, then resume.
+(`sink_destination_conflict`).
+
+## Schema changes
+
+Before the first row of a new source schema version, the sink compares the
+version with the target table and changes the table:
+
+| Source change | Target change |
+|---------------|---------------|
+| A column added | `ADD COLUMN`. On a table with rows, existing rows get the source column's default when it is a constant (a number or a string) or none (NULL); any other default, or one the sink cannot read, stops the pipeline |
+| A column dropped | `DROP COLUMN` |
+| A type widened (a wider integer, a longer `varchar` or `varbinary`, a larger `text` or `blob` type, more `decimal` digits, `float` to `double`, more fractional seconds, a longer `bit`, `enum` or `set` labels added at the end) | `MODIFY COLUMN` |
+| The primary key changed | The primary key is replaced (MySQL refuses it when the rows break the new key) |
+
+MySQL commits DDL at once, so a schema change cannot be in the transaction
+of the rows. When a table's version changes in the middle of a batch, the
+sink cuts the batch at the end of the last source transaction before the
+change: it commits the rows before the cut with that transaction's
+position, changes the table, then commits the remaining rows with the
+batch's position. A restart after the cut goes on from the cut. When the
+change is in the same source transaction as rows of the old version, the
+batch cannot be cut there: the sink changes the table only when the change
+keeps those rows exact (a nullable column added without a default, or a
+widening), and otherwise stops the pipeline (`target_schema_change`, class
+`change_inside_transaction`).
+
+A change that cannot be made exactly stops the pipeline with incident
+`target_schema_change`, before any row of the new version: columns that
+disappear and appear in one version of a table with rows (it can be a
+rename), a column added with a default such as `CURRENT_TIMESTAMP` on a
+table with rows, or a type change that is not a widening. Change the
+target table as the source changed it (for example `ALTER TABLE ...
+RENAME COLUMN`), then resume: the sink compares the table again and goes
+on.
 
 ## Tables without a primary key
 
