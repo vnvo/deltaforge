@@ -29,6 +29,7 @@ sinks:
 | `create_tables` | bool | `true` | Create a missing target table (and its schema) from the source table |
 | `progress_table` | string | `public.deltaforge_progress` | The table of the progress rows, as `schema.table`; created when missing |
 | `send_timeout_secs` | int | 30 | Statement timeout of a batch transaction |
+| `keyless_full_row` | list | `[]` | Source tables without a primary key that the sink takes anyway (patterns such as `shop.audit_*`); see [Tables without a primary key](#tables-without-a-primary-key) |
 | `zero_dates` | `fail` \| `null` | `fail` | A MySQL zero date or date-time (`0000-00-00`), which PostgreSQL cannot hold: `fail` stops the pipeline (`sink_conversion_failed`), `null` writes NULL |
 
 `required: false` and `oversized_tx: split` are refused: an optional sink
@@ -61,10 +62,30 @@ Permissions of the sink's user: `CREATE` on the target schemas (or
   MySQL zero date `0000-00-00`) fails the batch; it is never changed to
   NULL.
 
-Tables without a primary key are refused. For a PostgreSQL source the key
-comes from the replica identity: with `REPLICA IDENTITY DEFAULT` it is the
+Tables without a primary key are refused unless listed in
+`keyless_full_row` (see [Tables without a primary key](#tables-without-a-primary-key)).
+For a PostgreSQL source the key comes from the replica identity: with `REPLICA IDENTITY DEFAULT` it is the
 primary key, with `USING INDEX` the index's columns, with `FULL` the
 primary key from the catalog.
+
+## Tables without a primary key
+
+A source table without a primary key is taken only when `keyless_full_row`
+lists it. Its target table has no primary key either.
+
+- An insert and a snapshot row are inserted (multi-row).
+- An update or a delete changes exactly one row whose values all match the
+  old row (`IS NOT DISTINCT FROM`, so NULLs match). When the table holds
+  equal rows, any one of them is changed: equal rows are interchangeable,
+  so the table stays equal to the source.
+- The old row must be complete: PostgreSQL `REPLICA IDENTITY FULL`, MySQL
+  `binlog_row_image=FULL`. An update or delete with an incomplete old row
+  stops the pipeline.
+- An update or delete of a row the target does not have stops the
+  pipeline (the target differs from the source).
+- Each update and delete reads the table to find its row, so it is slow on
+  large tables; add an index on columns that identify rows to help it.
+- A keyless table cannot be resynced: the sweep needs a key.
 
 ## Exactly once and fencing
 

@@ -58,8 +58,12 @@ pub(crate) struct TableDef {
     pub target: String,
     /// Column name and target type, in source order.
     pub columns: Vec<(String, String)>,
-    /// Primary key column names (a subset of `columns`).
+    /// Primary key column names (a subset of `columns`); empty for a
+    /// keyless table taken with `full_row`.
     pub key: Vec<String>,
+    /// A keyless table (sink option `keyless_full_row`): an update or
+    /// delete changes one row whose old values all match.
+    pub full_row: bool,
     /// The source's default expression of each column (from its catalog),
     /// for a column added to a table that has rows.
     pub defaults: std::collections::BTreeMap<String, Option<String>>,
@@ -69,6 +73,12 @@ pub(crate) struct TableDef {
 pub(crate) enum Kind {
     /// Insert, or update every column of an existing row.
     Upsert,
+    /// Insert into a keyless table.
+    Insert,
+    /// Change one row of a keyless table whose old values all match `old`.
+    RowUpdate,
+    /// Delete one row of a keyless table whose values all match.
+    RowDelete,
     /// Update the present columns of an existing row (the row has
     /// unchanged values); the row must exist.
     Update,
@@ -84,6 +94,8 @@ pub(crate) struct Step<'a> {
     /// The row: the after image (upsert, update) or the before image
     /// (delete); none for truncate.
     pub row: Option<&'a CanonicalRow>,
+    /// The old row of a keyless update (`RowUpdate`).
+    pub old: Option<&'a CanonicalRow>,
 }
 
 /// A statement: SQL text and its text parameters (`None` = NULL).
@@ -127,7 +139,7 @@ fn column_set(def: &TableDef, step: &Step<'_>) -> Vec<usize> {
         return Vec::new();
     };
     match step.kind {
-        Kind::Update => (0..def.columns.len())
+        Kind::Update | Kind::RowUpdate => (0..def.columns.len())
             .filter(|&i| {
                 !matches!(
                     row.get(&def.columns[i].0),
@@ -157,15 +169,18 @@ pub(crate) fn runs(
         let def = &defs[step.table];
         let this_cols = column_set(def, step);
         let key = match step.row {
-            Some(row) => Some(key_text(def, row)?),
-            None => None,
+            Some(row) if !def.full_row => Some(key_text(def, row)?),
+            _ => None,
         };
         let params = (i - start + 1) * this_cols.len().max(1);
         let joins = i > start && {
             let prev = &steps[start];
             prev.table == step.table
                 && prev.kind == step.kind
-                && step.kind != Kind::Truncate
+                && !matches!(
+                    step.kind,
+                    Kind::Truncate | Kind::RowUpdate | Kind::RowDelete
+                )
                 && cols == this_cols
                 && key.as_ref().is_none_or(|k| !keys.contains(k))
                 && params <= MAX_PARAMS
@@ -184,6 +199,68 @@ pub(crate) fn runs(
         out.push(start..steps.len());
     }
     Ok(out)
+}
+
+/// The statement of one change of a keyless table: the one row whose
+/// values all match the old row (`IS NOT DISTINCT FROM`, so NULLs match)
+/// is updated or deleted; the statement must change exactly one row.
+/// Identical rows are interchangeable, so changing any one of them is
+/// exact.
+fn row_statement(
+    def: &TableDef,
+    step: &Step<'_>,
+    opts: ValueOpts,
+) -> Result<Statement, ValueRefused> {
+    let mut params: Vec<Option<String>> = Vec::new();
+    let push = |params: &mut Vec<Option<String>>,
+                row: &CanonicalRow,
+                col: &str,
+                ty: &str,
+                opts: ValueOpts|
+     -> Result<String, ValueRefused> {
+        let v = row.get(col).unwrap_or(&CanonicalValue::Null);
+        params
+            .push(value_text_with(v, opts).map_err(|e| refused(def, col, e))?);
+        Ok(param(params.len(), ty))
+    };
+    let (set, old) = match step.kind {
+        Kind::RowUpdate => (step.row, step.old),
+        _ => (None, step.row),
+    };
+    let old = old.expect("a keyless change has its old row");
+    let mut assignments = Vec::new();
+    if let Some(new) = set {
+        for &c in &column_set(def, step) {
+            let (name, ty) = &def.columns[c];
+            let slot = push(&mut params, new, name, ty, opts)?;
+            assignments.push(format!("{}={slot}", quote_ident(name)));
+        }
+    }
+    let mut matches = Vec::new();
+    for (name, ty) in &def.columns {
+        // The old row is matched as the source sent it.
+        let slot = push(&mut params, old, name, ty, ValueOpts::default())?;
+        matches
+            .push(format!("{} IS NOT DISTINCT FROM {slot}", quote_ident(name)));
+    }
+    let one = format!(
+        "ctid = (SELECT ctid FROM {} WHERE {} LIMIT 1)",
+        def.target,
+        matches.join(" AND ")
+    );
+    let sql = match set {
+        Some(_) => format!(
+            "UPDATE {} SET {} WHERE {one}",
+            def.target,
+            assignments.join(",")
+        ),
+        None => format!("DELETE FROM {} WHERE {one}", def.target),
+    };
+    Ok(Statement {
+        sql,
+        params,
+        expect_rows: Some(1),
+    })
 }
 
 /// `INSERT INTO <keys> (<key>) VALUES ... ON CONFLICT DO NOTHING` of the
@@ -238,6 +315,9 @@ pub(crate) fn statement(
     opts: ValueOpts,
 ) -> Result<Statement, ValueRefused> {
     let first = &steps[0];
+    if matches!(first.kind, Kind::RowUpdate | Kind::RowDelete) {
+        return row_statement(def, first, opts);
+    }
     let cols = column_set(def, first);
     let mut params: Vec<Option<String>> = Vec::new();
     let mut rows = Vec::with_capacity(steps.len());
@@ -273,6 +353,13 @@ pub(crate) fn statement(
         .join(",");
     let sql = match first.kind {
         Kind::Truncate => format!("TRUNCATE TABLE {}", def.target),
+        Kind::Insert => format!(
+            "INSERT INTO {} ({}) VALUES {}",
+            def.target,
+            names(&cols),
+            rows.join(",")
+        ),
+        Kind::RowUpdate | Kind::RowDelete => unreachable!("one row statement"),
         Kind::Upsert => {
             let set: Vec<String> = cols
                 .iter()
@@ -351,6 +438,7 @@ mod tests {
                 ("email".into(), "text".into()),
             ],
             key: vec!["id".into()],
+            full_row: false,
             defaults: Default::default(),
         }
     }
@@ -364,6 +452,7 @@ mod tests {
             table,
             kind: Kind::Upsert,
             row: Some(r),
+            old: None,
         }
     }
 
@@ -386,6 +475,7 @@ mod tests {
             table: 0,
             kind: Kind::Delete,
             row: Some(&b),
+            old: None,
         };
         let steps = [up(0, &a1), del.clone(), up(0, &a2)];
         assert_eq!(runs(&defs, &steps).unwrap(), vec![0..1, 1..2, 2..3]);
@@ -438,6 +528,7 @@ mod tests {
             table: 0,
             kind: Kind::Update,
             row: Some(&r),
+            old: None,
         };
         let s = statement(&def("t"), &[step], ValueOpts::default()).unwrap();
         assert!(s.sql.starts_with("SELECT 1 FROM"), "{}", s.sql);
@@ -452,6 +543,7 @@ mod tests {
             table: 0,
             kind: Kind::Delete,
             row: Some(&a),
+            old: None,
         };
         let s = statement(&def("t"), &[step], ValueOpts::default()).unwrap();
         assert_eq!(

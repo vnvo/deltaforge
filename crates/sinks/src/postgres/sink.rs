@@ -257,11 +257,16 @@ impl PostgresSink {
                 .into(),
             }
         })?;
-        if table.primary_key.is_empty() {
+        let full_row = table.primary_key.is_empty();
+        if full_row
+            && (self.cfg.keyless_full_row.is_empty()
+                || !common::AllowList::new(&self.cfg.keyless_full_row)
+                    .matches(&reference.namespace, &reference.table))
+        {
             return Err(fatal(format!(
-                "postgres sink {}: table {}.{} has no primary key; the sink \
-                 cannot keep it exact (tables without a primary key are not \
-                 supported)",
+                "postgres sink {}: table {}.{} has no primary key; list it in \
+                 keyless_full_row to take it (an update or delete then \
+                 changes one row whose old values all match)",
                 self.id, reference.namespace, reference.table
             )));
         }
@@ -292,6 +297,7 @@ impl PostgresSink {
             ),
             columns,
             key: table.primary_key.clone(),
+            full_row,
             defaults: table.defaults.clone(),
         });
         if !reference.fingerprint.is_empty() {
@@ -571,7 +577,7 @@ impl PostgresSink {
         events: &[Event],
     ) -> SinkResult<()> {
         for (t, def) in defs.iter().enumerate() {
-            if def.key.is_empty() {
+            if def.key.is_empty() && !def.full_row {
                 continue; // a truncate's definition
             }
             let e = &events[first_event[t]];
@@ -579,6 +585,13 @@ impl PostgresSink {
                 format!("{}.{}", e.source.schema_namespace(), e.source.table);
             if !job.tables.iter().any(|x| x == &relation) {
                 continue;
+            }
+            if def.full_row {
+                return Err(fatal(format!(
+                    "postgres sink {}: table {} has no primary key and cannot \
+                     be resynced (the sweep needs a key)",
+                    self.id, def.target
+                )));
             }
             let rows: Vec<&deltaforge_core::canonical::CanonicalRow> = steps
                 .iter()
@@ -719,6 +732,15 @@ impl PostgresSink {
             .filter(|r| r.get::<_, bool>(2))
             .map(|r| apply::quote_ident(&r.get::<_, String>(0)))
             .collect();
+        if key.is_empty() {
+            // Never sweep a table without a key: that would delete rows by
+            // guess (or all of them).
+            return Err(fatal(format!(
+                "postgres sink {}: target table {target} has no primary key and \
+                 cannot be resynced (the sweep needs a key)",
+                self.id
+            )));
+        }
         let deleted = if has_keys.is_some() {
             let on: Vec<String> =
                 key.iter().map(|k| format!("k.{k} = t.{k}")).collect();
@@ -750,6 +772,74 @@ impl PostgresSink {
         };
         info!(sink = %self.id, table = %target, deleted, "resync finished: rows only the target had were deleted");
         Ok(())
+    }
+
+    /// The step of an event of a keyless table (`keyless_full_row`): an
+    /// insert, or a change of one row matched by its complete old image.
+    fn full_row_step<'a>(
+        &self,
+        t: usize,
+        def: &TableDef,
+        e: &'a Event,
+    ) -> SinkResult<Step<'a>> {
+        let complete = |r: &deltaforge_core::canonical::CanonicalRow| {
+            def.columns.iter().all(|(c, _)| {
+                !matches!(
+                    r.get(c),
+                    None | Some(
+                        deltaforge_core::canonical::CanonicalValue::Unchanged
+                    )
+                )
+            })
+        };
+        let need_old = |what: &str| {
+            fatal(format!(
+                "postgres sink {}: {what} of keyless table {} has no complete \
+                 old row; set REPLICA IDENTITY FULL (PostgreSQL) or \
+                 binlog_row_image=FULL (MySQL)",
+                self.id, def.target
+            ))
+        };
+        let missing = |what: &str| {
+            fatal(format!("postgres sink {}: {what} without a row", self.id))
+        };
+        Ok(match e.op {
+            Op::Create | Op::Read => Step {
+                table: t,
+                kind: Kind::Insert,
+                row: Some(
+                    e.after.as_ref().ok_or_else(|| missing("an insert"))?,
+                ),
+                old: None,
+            },
+            Op::Update => {
+                let after =
+                    e.after.as_ref().ok_or_else(|| missing("an update"))?;
+                let before = e
+                    .before
+                    .as_ref()
+                    .filter(|b| complete(b))
+                    .ok_or_else(|| need_old("an update"))?;
+                Step {
+                    table: t,
+                    kind: Kind::RowUpdate,
+                    row: Some(after),
+                    old: Some(before),
+                }
+            }
+            Op::Delete => Step {
+                table: t,
+                kind: Kind::RowDelete,
+                row: Some(
+                    e.before
+                        .as_ref()
+                        .filter(|b| complete(b))
+                        .ok_or_else(|| need_old("a delete"))?,
+                ),
+                old: None,
+            },
+            Op::Truncate => unreachable!("handled by the caller"),
+        })
     }
 
     /// The steps of a batch, in order.
@@ -790,6 +880,7 @@ impl PostgresSink {
                     target,
                     columns: Vec::new(),
                     key: Vec::new(),
+                    full_row: false,
                     defaults: Default::default(),
                 });
                 defs.push(def);
@@ -799,6 +890,7 @@ impl PostgresSink {
                     table: defs.len() - 1,
                     kind: Kind::Truncate,
                     row: None,
+                    old: None,
                 });
                 continue;
             }
@@ -833,6 +925,10 @@ impl PostgresSink {
                 })
                 };
 
+            if def.full_row && e.op != Op::Truncate {
+                steps.push(self.full_row_step(t, &def, e)?);
+                continue;
+            }
             match e.op {
                 Op::Create | Op::Read => {
                     let row = e.after.as_ref().ok_or_else(|| {
@@ -845,6 +941,7 @@ impl PostgresSink {
                         table: t,
                         kind: Kind::Upsert,
                         row: Some(row),
+                        old: None,
                     });
                 }
                 Op::Update => {
@@ -861,6 +958,7 @@ impl PostgresSink {
                             table: t,
                             kind: Kind::Delete,
                             row: Some(before),
+                            old: None,
                         });
                         if has_unchanged(after) {
                             return Err(fatal(format!(
@@ -874,18 +972,21 @@ impl PostgresSink {
                             table: t,
                             kind: Kind::Upsert,
                             row: Some(after),
+                            old: None,
                         });
                     } else if has_unchanged(after) {
                         steps.push(Step {
                             table: t,
                             kind: Kind::Update,
                             row: Some(after),
+                            old: None,
                         });
                     } else {
                         steps.push(Step {
                             table: t,
                             kind: Kind::Upsert,
                             row: Some(after),
+                            old: None,
                         });
                     }
                 }
@@ -900,6 +1001,7 @@ impl PostgresSink {
                         table: t,
                         kind: Kind::Delete,
                         row: Some(before),
+                        old: None,
                     });
                 }
                 Op::Truncate => {
@@ -907,6 +1009,7 @@ impl PostgresSink {
                         table: t,
                         kind: Kind::Truncate,
                         row: None,
+                        old: None,
                     });
                 }
             }
@@ -1059,10 +1162,10 @@ impl PostgresSink {
                 && n != want
             {
                 return Err(fatal(format!(
-                    "postgres sink {}: {} rows of {} to update are missing in \
-                     the target (the update leaves unchanged values out, so \
-                     the row must exist); the target differs from the source: \
-                     resync the table",
+                    "postgres sink {}: {} rows of {} that the batch changes \
+                     are missing in the target (an update that leaves values \
+                     out, or a change of a keyless table, needs the row); the \
+                     target differs from the source",
                     self.id,
                     want - n,
                     def.target
