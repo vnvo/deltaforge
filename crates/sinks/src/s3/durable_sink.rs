@@ -714,6 +714,7 @@ mod tests {
             durable_watermark: Some(watermark.as_bytes().to_vec()),
             batch_id: None,
             piece: None,
+            job: None,
         }
     }
 
@@ -753,6 +754,7 @@ mod tests {
             durable_watermark: None,
             batch_id: None,
             piece: None,
+            job: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[], &no_wm).await,
@@ -764,6 +766,7 @@ mod tests {
             durable_watermark: Some(b"1".to_vec()),
             batch_id: None,
             piece: None,
+            job: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[], &no_cp).await,
@@ -975,6 +978,7 @@ mod tests {
             durable_watermark: Some(b"not-a-number".to_vec()),
             batch_id: None,
             piece: None,
+            job: None,
         };
         assert!(matches!(
             sink.send_batch_with_context(&[row(None, "db", "t", 2)], &bad)

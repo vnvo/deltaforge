@@ -1228,6 +1228,25 @@ pub struct SinkBatchContext {
     /// Set on each piece of a source transaction delivered in pieces
     /// (`oversized_tx: split`); `None` for every other batch.
     pub piece: Option<Piece>,
+    /// The table job whose mark the batch's position carries (positions
+    /// emitted while a job runs, and its done mark); `None` otherwise.
+    pub job: Option<BatchJob>,
+}
+
+/// A table job as a batch sees it: from the mark on the batch's position
+/// and the job's record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchJob {
+    pub id: u64,
+    /// The position is the job's done mark: every chunk was emitted, or the
+    /// copy stopped on a cancel (`cancelled`).
+    pub done: bool,
+    /// On the done mark: the copy stopped early on a cancel.
+    pub cancelled: bool,
+    /// The job's tables, `schema.table` (`database.table`), as asked.
+    pub tables: std::sync::Arc<[String]>,
+    /// The sinks that resync their target tables with this job.
+    pub resync: std::sync::Arc<[String]>,
 }
 
 /// One piece of a source transaction delivered in pieces. Only the last

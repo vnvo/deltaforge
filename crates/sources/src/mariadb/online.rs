@@ -490,12 +490,13 @@ impl Engine for Mdb {
                 }
                 .members(),
             ),
-            Mark::Job { id } => Arc::from(format!(
+            Mark::Job { id, cancelled } => Arc::from(format!(
                 ",\"snapshot_job\":{}",
                 serde_json::to_string(&crate::snapshot_jobs::JobMark {
                     id,
                     seq,
                     done,
+                    cancelled: done && cancelled,
                     cursor,
                 })
                 .expect("a job mark serializes")
@@ -523,7 +524,7 @@ impl Engine for Mdb {
                 seq,
                 completed,
             },
-            Mark::Job { id } => WmPos::MariadbJob {
+            Mark::Job { id, .. } => WmPos::MariadbJob {
                 position: pos.to_string(),
                 job: id,
                 seq,

@@ -361,6 +361,7 @@ async fn upsert_delete_and_typed_mapping() {
             durable_watermark: None,
             batch_id: None,
             piece: None,
+            job: None,
         },
     )
     .await

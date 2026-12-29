@@ -186,6 +186,46 @@ pub(crate) fn runs(
     Ok(out)
 }
 
+/// `INSERT INTO <keys> (<key>) VALUES ... ON CONFLICT DO NOTHING` of the
+/// keys of `rows` (a resync's key table).
+pub(crate) fn key_insert(
+    def: &TableDef,
+    keys: &str,
+    rows: &[&CanonicalRow],
+) -> Result<Statement, ValueRefused> {
+    let types: Vec<&str> = def
+        .key
+        .iter()
+        .map(|k| {
+            def.columns
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, t)| t.as_str())
+                .unwrap_or("text")
+        })
+        .collect();
+    let mut params = Vec::new();
+    let mut tuples = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut slots = Vec::with_capacity(def.key.len());
+        for (v, ty) in key_text(def, row)?.into_iter().zip(&types) {
+            params.push(v);
+            slots.push(param(params.len(), ty));
+        }
+        tuples.push(format!("({})", slots.join(",")));
+    }
+    let cols: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
+    Ok(Statement {
+        sql: format!(
+            "INSERT INTO {keys} ({}) VALUES {} ON CONFLICT DO NOTHING",
+            cols.join(","),
+            tuples.join(",")
+        ),
+        params,
+        expect_rows: None,
+    })
+}
+
 /// `$n::text::type`
 fn param(n: usize, pg_type: &str) -> String {
     format!("${n}::text::{pg_type}")

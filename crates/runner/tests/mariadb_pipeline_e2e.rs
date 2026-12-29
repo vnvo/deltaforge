@@ -555,6 +555,7 @@ async fn the_schema_api_serves_the_recorded_version_and_a_table_job_copies_again
             rest_api::pipelines::SnapshotJobRequest {
                 tables: vec![format!("{db}.t")],
                 request_id: None,
+                resync: vec![],
             },
         )
         .await

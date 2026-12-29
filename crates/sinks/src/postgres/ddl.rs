@@ -38,6 +38,20 @@ pub(crate) fn target_name(
     Ok((s, t))
 }
 
+/// The key table of a resync of target table `schema.name`, quoted:
+/// `<name>__df_resync`, or a digest name when that is longer than 63 bytes.
+pub(crate) fn resync_table(schema: &str, name: &str) -> String {
+    let full = format!("{name}__df_resync");
+    let table = if full.len() <= 63 {
+        full
+    } else {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(name.as_bytes())[..8]);
+        format!("df_resync_{digest}")
+    };
+    format!("{}.{}", quote_ident(schema), quote_ident(&table))
+}
+
 /// The ownership marker of `(pipeline, sink)`.
 pub(crate) fn marker(pipeline: &str, sink: &str) -> String {
     format!("deltaforge:{pipeline}/{sink}")

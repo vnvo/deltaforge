@@ -183,6 +183,7 @@ fn ctx(position: u64) -> SinkBatchContext {
         durable_watermark: Some(position.to_string().into_bytes()),
         batch_id: None,
         piece: None,
+        job: None,
     }
 }
 
@@ -679,4 +680,134 @@ async fn a_zero_date_fails_or_is_null_by_the_option() {
         .unwrap()
         .get(0);
     assert_eq!(born, None);
+}
+
+fn job_ctx(
+    position: u64,
+    id: u64,
+    done: bool,
+    cancelled: bool,
+) -> SinkBatchContext {
+    let mut c = ctx(position);
+    c.job = Some(deltaforge_core::BatchJob {
+        id,
+        done,
+        cancelled,
+        tables: vec!["public.users".to_string()].into(),
+        resync: vec!["a".to_string()].into(),
+    });
+    c
+}
+
+fn read(id: i64, email: &str) -> Event {
+    event(Op::Read, None, Some(row(id, email, "n")))
+}
+
+async fn key_table_exists(dsn: &str) -> bool {
+    client(dsn)
+        .await
+        .query_one(
+            "SELECT to_regclass('mirror.users__df_resync') IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// A drifted target (a wrong value, a missing row, an extra row) is exact
+/// after a resync job; a row the stream writes during the job is kept; a
+/// restart in the middle of the job changes nothing.
+#[tokio::test]
+#[ignore]
+async fn a_resync_makes_a_drifted_table_exact() {
+    let (_c, dsn) = start_pg().await;
+    let (s, _) = sink(&dsn, "a").await;
+    s.send_batch_with_context(
+        &[ins(1, "a@x"), ins(2, "b@x"), ins(3, "c@x")],
+        &ctx(1),
+    )
+    .await
+    .unwrap();
+    client(&dsn)
+        .await
+        .batch_execute(
+            "UPDATE mirror.users SET email = 'wrong' WHERE id = 2;
+             DELETE FROM mirror.users WHERE id = 3;
+             INSERT INTO mirror.users VALUES (9, 'extra', 'n')",
+        )
+        .await
+        .unwrap();
+    // Job 7: the copy of rows 1 and 2, a stream insert, then a restart.
+    s.send_batch_with_context(
+        &[read(1, "a@x"), read(2, "b@x")],
+        &job_ctx(2, 7, false, false),
+    )
+    .await
+    .unwrap();
+    assert!(key_table_exists(&dsn).await);
+    s.send_batch_with_context(&[ins(4, "d@x")], &job_ctx(3, 7, false, false))
+        .await
+        .unwrap();
+    drop(s);
+    let (s, _) = sink(&dsn, "a").await;
+    s.send_batch_with_context(&[read(3, "c@x")], &job_ctx(4, 7, false, false))
+        .await
+        .unwrap();
+    // Extra row 9 is still there until the done mark.
+    assert_eq!(rows(&dsn).await.len(), 5);
+    s.send_batch_with_context(&[], &job_ctx(5, 7, true, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&dsn).await,
+        owned(&[
+            (1, "a@x", "n"),
+            (2, "b@x", "n"),
+            (3, "c@x", "n"),
+            (4, "d@x", "n")
+        ])
+    );
+    assert!(!key_table_exists(&dsn).await);
+}
+
+/// A cancelled job (its done mark says so) sweeps nothing: rows the job
+/// did not copy stay; the key table is dropped.
+#[tokio::test]
+#[ignore]
+async fn a_cancelled_resync_deletes_nothing() {
+    let (_c, dsn) = start_pg().await;
+    let (s, _) = sink(&dsn, "a").await;
+    s.send_batch_with_context(&[ins(1, "a@x"), ins(2, "b@x")], &ctx(1))
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[read(1, "a@x")], &job_ctx(2, 7, false, false))
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[], &job_ctx(3, 7, true, true))
+        .await
+        .unwrap();
+    assert_eq!(rows(&dsn).await.len(), 2);
+    assert!(!key_table_exists(&dsn).await);
+}
+
+/// A job that copied no row (the source table is empty) empties the
+/// target table at its done mark; a sink not named in the job ignores it.
+#[tokio::test]
+#[ignore]
+async fn a_resync_of_an_empty_source_table_empties_the_target() {
+    let (_c, dsn) = start_pg().await;
+    let (s, _) = sink(&dsn, "a").await;
+    s.send_batch_with_context(&[ins(1, "a@x")], &ctx(1))
+        .await
+        .unwrap();
+    let mut other = job_ctx(2, 7, true, false);
+    other.job.as_mut().unwrap().resync =
+        vec!["someone-else".to_string()].into();
+    s.send_batch_with_context(&[], &other).await.unwrap();
+    assert_eq!(rows(&dsn).await.len(), 1);
+    s.send_batch_with_context(&[], &job_ctx(3, 8, true, false))
+        .await
+        .unwrap();
+    assert!(rows(&dsn).await.is_empty());
 }

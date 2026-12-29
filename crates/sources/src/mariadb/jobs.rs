@@ -505,6 +505,7 @@ mod tests {
             request_id: "r".into(),
             origin: crate::snapshot_jobs::JobOrigin::Rest,
             tables: vec!["d.t".into()],
+            resync: vec![],
             state: JobState::Copied,
             cancel_requested: false,
             run: None,

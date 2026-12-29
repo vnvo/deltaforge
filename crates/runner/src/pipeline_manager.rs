@@ -1802,6 +1802,30 @@ impl PipelineManager {
             .iter()
             .filter_map(|(_, r)| r.as_ref().map(|r| r.watermark.clone()))
             .collect();
+        // A PostgreSQL sink resyncs tables with table jobs: each batch gets
+        // its job from the job records.
+        if spec
+            .spec
+            .sinks
+            .iter()
+            .any(|s| matches!(s, deltaforge_config::SinkCfg::Postgres(_)))
+        {
+            let jobs = sources::snapshot_jobs::JobStore::new(
+                self.backend.clone(),
+                &source_id,
+            );
+            let jobs = Arc::new(jobs);
+            builder = builder.table_jobs(Arc::new(move |id| {
+                let jobs = Arc::clone(&jobs);
+                Box::pin(async move {
+                    Ok(jobs
+                        .get(id)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?
+                        .map(|(_, r)| (r.tables, r.resync)))
+                })
+            }));
+        }
         if !cut_positions.is_empty() {
             builder =
                 builder
@@ -3702,14 +3726,40 @@ impl PipelineController for PipelineManager {
                 }
             }
         }
+        // A resync names sinks of this pipeline that resync their tables.
+        if !req.resync.is_empty() {
+            let spec = self
+                .pipelines
+                .read()
+                .get(name)
+                .map(|r| r.spec.clone())
+                .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
+            for id in &req.resync {
+                match spec.spec.sinks.iter().find(|s| s.sink_id() == id) {
+                    Some(deltaforge_config::SinkCfg::Postgres(_)) => {}
+                    Some(_) => {
+                        return Err(PipelineAPIError::BadRequest(format!(
+                            "sink {id} cannot resync its tables (only a \
+                             postgres sink can)"
+                        )));
+                    }
+                    None => {
+                        return Err(PipelineAPIError::BadRequest(format!(
+                            "pipeline {name} has no sink {id}"
+                        )));
+                    }
+                }
+            }
+        }
         let request_id = req
             .request_id
             .unwrap_or_else(sources::snapshot_jobs::new_request_id);
         let (job, _) = jobs
-            .create(
+            .create_with(
                 &request_id,
                 sources::snapshot_jobs::JobOrigin::Rest,
                 req.tables,
+                req.resync,
             )
             .await
             .map_err(job_error)?;

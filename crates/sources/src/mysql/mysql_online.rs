@@ -897,12 +897,13 @@ impl Engine for My {
                 }
                 .members(),
             ),
-            Mark::Job { id } => Arc::from(format!(
+            Mark::Job { id, cancelled } => Arc::from(format!(
                 ",\"snapshot_job\":{}",
                 serde_json::to_string(&crate::snapshot_jobs::JobMark {
                     id,
                     seq,
                     done,
+                    cancelled: done && cancelled,
                     cursor,
                 })
                 .expect("a job mark serializes")
@@ -930,7 +931,7 @@ impl Engine for My {
                 seq,
                 completed,
             },
-            Mark::Job { id } => WmPos::MysqlJob {
+            Mark::Job { id, .. } => WmPos::MysqlJob {
                 gtid_set: pos.text(),
                 job: id,
                 seq,

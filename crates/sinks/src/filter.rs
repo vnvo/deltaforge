@@ -211,6 +211,7 @@ mod tests {
             durable_watermark: Some(b"wm".to_vec()),
             batch_id: None,
             piece: None,
+            job: None,
         }
     }
 
