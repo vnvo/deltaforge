@@ -147,6 +147,17 @@ pub async fn check_sink(
         SinkCfg::Elasticsearch(c) => {
             out.push(http(&component, &c.url, c.tls.as_ref()).await)
         }
+        SinkCfg::Postgres(c) => {
+            let mut check = EndpointCheck::new(&component, "postgres".into());
+            check = match crate::postgres::probe(c, creds).await {
+                Ok(v) => {
+                    check.transport = Some(v);
+                    check
+                }
+                Err(e) => check.fail(e),
+            };
+            out.push(check);
+        }
         SinkCfg::S3(c) => {
             let url = match &c.endpoint {
                 Some(e) => e.clone(),
@@ -217,7 +228,10 @@ fn schema_registry(sink: &SinkCfg) -> Option<(&str, Option<&TlsCfg>)> {
         SinkCfg::Redis(c) => &c.encoding,
         SinkCfg::Nats(c) => &c.encoding,
         SinkCfg::Http(c) => &c.encoding,
-        SinkCfg::S3(_) | SinkCfg::ClickHouse(_) | SinkCfg::Elasticsearch(_) => {
+        SinkCfg::S3(_)
+        | SinkCfg::ClickHouse(_)
+        | SinkCfg::Elasticsearch(_)
+        | SinkCfg::Postgres(_) => {
             return None;
         }
     };

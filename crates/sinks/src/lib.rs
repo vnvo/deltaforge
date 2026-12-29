@@ -102,6 +102,7 @@ pub(crate) mod incident;
 pub mod kafka;
 pub mod kafka_progress;
 pub mod nats;
+pub mod postgres;
 pub mod preflight;
 pub mod redis;
 pub mod s3;
@@ -275,6 +276,17 @@ fn build_sinks_impl(
                     )));
                 }
             }
+            // A PostgreSQL sink is exactly-once: the runner builds it.
+            if let SinkCfg::Postgres(cfg) = s {
+                if defer_durable_s3 {
+                    return None;
+                }
+                return Some(Err(anyhow::anyhow!(
+                    "PostgreSQL sink '{}' is exactly-once; it must be built \
+                     via the runner's exactly-once path, not build_sinks*",
+                    cfg.id
+                )));
+            }
             // An exactly-once Kafka sink reads its committed position before
             // the source resumes: the runner builds it (with the same rule).
             if let SinkCfg::Kafka(cfg) = s
@@ -364,6 +376,10 @@ fn build_sinks_impl(
                         )?) as ArcDynSink,
                         // v1: Elasticsearch sink does not support sink-level filters.
                         None,
+                    ),
+                    SinkCfg::Postgres(cfg) => anyhow::bail!(
+                        "PostgreSQL sink '{}' is built by the runner",
+                        cfg.id
                     ),
                 };
                 // Only wrap when filter has actual conditions - zero overhead otherwise
@@ -455,6 +471,10 @@ pub fn build_sink(
             &SinkOwnership::ephemeral(),
             &ResolvedSinkCreds::default(),
         )?) as ArcDynSink,
+        SinkCfg::Postgres(cfg) => anyhow::bail!(
+            "PostgreSQL sink '{}' is exactly-once and is built by the runner",
+            cfg.id
+        ),
     };
     Ok(sink)
 }

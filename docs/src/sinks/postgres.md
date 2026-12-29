@@ -1,0 +1,141 @@
+# PostgreSQL sink
+
+The `postgres` sink keeps each target table equal to its source table. Each
+batch commits in one target transaction together with the sink's progress
+row, so every source change is applied exactly once and a source
+transaction is never visible half applied in the target.
+
+Sources: MySQL, MariaDB and PostgreSQL. Target: PostgreSQL (tested with
+PostgreSQL 17).
+
+## Configuration
+
+```yaml
+sinks:
+  - type: postgres
+    config:
+      id: replica
+      dsn: "host=replica.internal dbname=mirror user=deltaforge sslmode=verify-full"
+      table: "${schema}.${table}"
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `id` | string | *(required)* | Sink identifier |
+| `dsn` | string | | Connection string (libpq or URL form). TLS follows its settings (`sslmode`, `sslrootcert`); the default is `verify-full` |
+| `dsn_secret` | secret reference | | The whole connection string from a secret. Set exactly one of `dsn` and `dsn_secret` |
+| `credentials` | `{username, password}` secret references | | Credentials for a `dsn` without them (not with `dsn_secret`) |
+| `table` | string | `${schema}.${table}` | The target table of a source table. `${db}`, `${schema}` and `${table}` are the source's names; `${schema}` is the source schema of a PostgreSQL source and the database of a MySQL or MariaDB source. Must contain `${table}` |
+| `create_tables` | bool | `true` | Create a missing target table (and its schema) from the source table |
+| `progress_table` | string | `public.deltaforge_progress` | The table of the progress rows, as `schema.table`; created when missing |
+| `send_timeout_secs` | int | 30 | Statement timeout of a batch transaction |
+
+`required: false` and `oversized_tx: split` are refused: an optional sink
+could fall behind for good, and a transaction in pieces cannot commit
+atomically. The pipeline needs transaction-aligned batching (the default,
+`batch.respect_source_tx: true`).
+
+Permissions of the sink's user: `CREATE` on the target schemas (or
+`create_tables: false` and existing tables), and `INSERT`, `UPDATE`,
+`DELETE`, `TRUNCATE` on the target tables and the progress table.
+
+## How changes are applied
+
+- An insert and a snapshot row are an upsert by the source primary key
+  (`INSERT ... ON CONFLICT ... DO UPDATE`); an update is an upsert of the
+  new row; a delete deletes the row by its key.
+- An update that changes the key deletes the old row and inserts the new
+  one.
+- A value the source did not send (a PostgreSQL unchanged TOAST value, a
+  MySQL partial row image) is left out of the update: the target row keeps
+  its value. Such an update needs the row in the target; if the row is
+  missing, the batch fails (the target differs from the source).
+- A truncate empties the target table.
+- Changes apply in source order. Consecutive changes of one table become
+  one multi-row statement, but a key never repeats inside one statement,
+  and nothing is merged or skipped: a unique index or a foreign key in the
+  target sees only states that the source had.
+- Every value goes to PostgreSQL as text with an explicit cast, so it is
+  stored exactly or the statement fails. A value the target cannot hold (a
+  MySQL zero date `0000-00-00`) fails the batch; it is never changed to
+  NULL.
+
+Tables without a primary key are refused. For a PostgreSQL source the key
+comes from the replica identity: with `REPLICA IDENTITY DEFAULT` it is the
+primary key, with `USING INDEX` the index's columns, with `FULL` the
+primary key from the catalog.
+
+## Exactly once and fencing
+
+At start the sink claims its progress row in the target (one row per
+pipeline and sink): the row's fence goes up by one, and the row's position
+is the sink's committed position. Each batch transaction ends with an
+update of the progress row that holds only while the fence is still the
+claimed one.
+
+- A restart replays the source from the committed position and skips any
+  batch at or before it: nothing is applied twice, also after a crash
+  between the target commit and DeltaForge's own state write.
+- After a takeover (a standby server, or a second start against the same
+  target), the old server's next commit fails and writes nothing.
+- A pipeline whose sink committed progress before and now finds no
+  progress row (the table was dropped, or `dsn` points at another
+  database) refuses to start rather than apply changes again.
+
+## Target tables
+
+With `create_tables: true` the sink creates a missing table with the
+source columns and primary key, and marks it as its own (the table comment
+`deltaforge:<pipeline>/<sink>`). An existing table is taken when it carries
+this sink's marker, or when it has no comment and no rows (then the marker
+is set). A table with another owner's marker, or with rows and no marker,
+is refused: set its comment to the marker to give it to the sink.
+
+A table whose columns or key differ from the source version stops the
+pipeline with a message that names the missing, extra and retyped columns.
+Change the target table to match, then resume: the sink checks the table
+again.
+
+| Source type | Target type |
+|-------------|-------------|
+| TINYINT, SMALLINT, YEAR | `smallint` (unsigned SMALLINT: `integer`) |
+| MEDIUMINT, INT | `integer` (unsigned INT: `bigint`) |
+| BIGINT | `bigint` (unsigned: `numeric(20,0)`) |
+| DECIMAL, NUMERIC | `numeric` |
+| FLOAT, DOUBLE | `real`, `double precision` |
+| BOOLEAN | `boolean` |
+| CHAR, VARCHAR, TEXT | `text` |
+| BINARY, BLOB, BYTEA | `bytea` |
+| BIT(n) | `bit varying(n)` |
+| ENUM, SET | `text` |
+| JSON, JSONB | `jsonb` |
+| DATE | `date` |
+| MySQL TIME | `interval` (it holds up to 838 hours) |
+| PostgreSQL TIME | `time(p)` |
+| DATETIME, TIMESTAMP WITHOUT TIME ZONE | `timestamp(p)` |
+| TIMESTAMP, TIMESTAMPTZ | `timestamptz(p)` |
+| UUID | `uuid` |
+| arrays | the element type with `[]` |
+| other types | `text` (the source's text) |
+
+## Failures and recovery
+
+A failed batch commits nothing in the target. After the cause is fixed,
+`resume` applies the same batch again, exactly once.
+
+| Failure | What to do |
+|---------|------------|
+| A table differs from the source version | Change the target table to match, then resume |
+| A value the target cannot hold | Change the value with a processor, then resume |
+| A constraint violation (an extra unique key or foreign key in the target, a row changed by hand) | Remove the constraint or fix the row, then resume |
+| An update of a row the target does not have | The target differs from the source: recreate the table from a snapshot |
+| Processor-added fields | The target table has no column for them: remove them with a processor |
+| Another server claimed the progress row | None: the new server writes; this one stops |
+| A lost connection | Retried automatically |
+
+## Metrics
+
+| Metric | Labels | Meaning |
+|--------|--------|---------|
+| `deltaforge_sink_postgres_rows_total` | `pipeline`, `sink` | Row changes committed |
+| `deltaforge_sink_exactly_once_skipped_batches_total` | `pipeline`, `sink` | Batches skipped because the target had committed them |

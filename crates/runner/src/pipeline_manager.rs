@@ -359,6 +359,8 @@ fn build_avro_provider(
             SinkCfg::Elasticsearch(_) => return None,
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
             SinkCfg::ClickHouse(_) => return None,
+            // The PostgreSQL sink writes typed columns, not an encoding.
+            SinkCfg::Postgres(_) => return None,
         };
         encoding.registry().map(|(c, _)| {
             (
@@ -570,20 +572,21 @@ fn check_durable_batching(spec: &PipelineSpec) -> Result<()> {
     Ok(())
 }
 
-/// An exactly-once Kafka sink commits each batch at its source position, so
-/// every batch must end at a source transaction: refused at start without
-/// transaction-aligned batching.
+/// An exactly-once sink (Kafka with `exactly_once`, PostgreSQL) commits
+/// each batch at its source position, so every batch must end at a source
+/// transaction: refused at start without transaction-aligned batching.
 fn check_exactly_once_batching(spec: &PipelineSpec) -> Result<()> {
     let eos = spec.spec.sinks.iter().any(|s| {
         matches!(s, deltaforge_config::SinkCfg::Kafka(k)
             if k.exactly_once == Some(true))
+            || matches!(s, deltaforge_config::SinkCfg::Postgres(_))
     });
     if eos
         && spec.spec.batch.as_ref().and_then(|b| b.respect_source_tx)
             == Some(false)
     {
         anyhow::bail!(
-            "an exactly-once Kafka sink needs transaction-aligned batching: \
+            "an exactly-once sink needs transaction-aligned batching: \
              remove batch.respect_source_tx: false"
         );
     }
@@ -641,6 +644,11 @@ fn whole_transactions_needed(spec: &PipelineSpec) -> Option<&'static str> {
     }) {
         return Some("an optional exactly-once Kafka sink");
     }
+    // A PostgreSQL sink commits a batch in one target transaction: a
+    // transaction in pieces cannot be atomic there.
+    if sinks.iter().any(|s| matches!(s, SinkCfg::Postgres(_))) {
+        return Some("a PostgreSQL sink");
+    }
     if sinks.iter().any(|s| {
         matches!(s, SinkCfg::S3(c) if c.durability == S3Durability::DurableV2)
     }) {
@@ -686,9 +694,10 @@ fn progress_marker_key(source_id: &str, sink: &str) -> String {
     format!("{source_id}::progress::{sink}")
 }
 
-/// Build the exactly-once Kafka sinks; each reads its last committed
-/// progress record. Returns the sinks and, per sink id, that record.
-async fn build_exactly_once_kafka_sinks(
+/// Build the exactly-once sinks (Kafka with `exactly_once`, PostgreSQL);
+/// each reads its last committed progress record. Returns the sinks and,
+/// per sink id, that record.
+async fn build_exactly_once_sinks(
     spec: &PipelineSpec,
     cancel: &CancellationToken,
     pipeline: &str,
@@ -696,6 +705,7 @@ async fn build_exactly_once_kafka_sinks(
         Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
     >,
     secrets: &sinks::ResolvedSinkSecrets,
+    schema_loader: &Option<ArcSchemaLoader>,
 ) -> Result<(
     Vec<deltaforge_core::ArcDynSink>,
     Vec<(String, Option<sinks::kafka_progress::ProgressRecord>)>,
@@ -703,6 +713,32 @@ async fn build_exactly_once_kafka_sinks(
     let mut built = Vec::new();
     let mut committed = Vec::new();
     for s in &spec.spec.sinks {
+        if let deltaforge_config::SinkCfg::Postgres(cfg) = s {
+            check_exactly_once_batching(spec)?;
+            let loader = schema_loader.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "postgres sink {}: the source keeps no schema versions, \
+                     which the sink needs for its target tables",
+                    cfg.id
+                )
+            })?;
+            let comparator: Arc<dyn deltaforge_core::CheckpointComparator> =
+                Arc::new(
+                    sources::durable_checkpoint::SourceCheckpointComparator,
+                );
+            let (sink, record) = sinks::postgres::PostgresSink::start(
+                cfg,
+                pipeline,
+                secrets.for_sink(&cfg.id),
+                crate::schema_context::build_pg_table_resolver(loader),
+                comparator,
+            )
+            .await
+            .with_context(|| format!("start postgres sink {}", cfg.id))?;
+            built.push(sink as deltaforge_core::ArcDynSink);
+            committed.push((cfg.id.clone(), record));
+            continue;
+        }
         let deltaforge_config::SinkCfg::Kafka(cfg) = s else {
             continue;
         };
@@ -747,10 +783,11 @@ async fn reconcile_exactly_once(
         let Some(record) = record else {
             if store.get_raw(&marker).await?.is_some() {
                 anyhow::bail!(
-                    "exactly-once Kafka sink {sink} committed progress before, \
-                     and its progress topic now holds none (the topic was \
-                     deleted or lost the record): refusing to start rather \
-                     than deliver again what was delivered"
+                    "exactly-once sink {sink} committed progress before, \
+                     and its progress record is now missing (its progress \
+                     topic or progress table was deleted, or the sink points \
+                     at another target): refusing to start rather than \
+                     deliver again what was delivered"
                 );
             }
             continue;
@@ -768,8 +805,8 @@ async fn reconcile_exactly_once(
                 }
                 CheckpointOrder::Equal | CheckpointOrder::After => {}
                 CheckpointOrder::Incomparable => anyhow::bail!(
-                    "exactly-once Kafka sink {sink}: the stored position and \
-                     the progress record cannot be ordered"
+                    "exactly-once sink {sink}: the stored position and the \
+                     progress record cannot be ordered"
                 ),
             },
         }
@@ -1518,15 +1555,15 @@ impl PipelineManager {
         )
         .await?;
         sinks.extend(durable);
-        let (exactly_once, committed_progress) =
-            build_exactly_once_kafka_sinks(
-                &spec,
-                &cancel,
-                &pipeline_name,
-                eos_source_schemas,
-                &sink_secrets,
-            )
-            .await?;
+        let (exactly_once, committed_progress) = build_exactly_once_sinks(
+            &spec,
+            &cancel,
+            &pipeline_name,
+            eos_source_schemas,
+            &sink_secrets,
+            &schema_loader,
+        )
+        .await?;
         sinks.extend(exactly_once);
         // Sinks built on the runner's async paths come last: put every sink
         // back in configuration order (the snapshot cohort and delivery
@@ -1601,7 +1638,7 @@ impl PipelineManager {
             &committed_progress,
         )
         .await
-        .context("exactly-once Kafka start")?;
+        .context("exactly-once sink start")?;
         let src_handle = source.run_queue(event_tx, source_ckpt).await;
 
         // Supervise the source task: the moment it exits without an explicit
@@ -4016,7 +4053,10 @@ pub(crate) mod tests {
         let err = reconcile_exactly_once(&store, &by_byte, "s", &none)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("progress topic"), "{err}");
+        assert!(
+            err.to_string().contains("progress record is now missing"),
+            "{err}"
+        );
     }
 
     /// The marker lives outside the per-sink positions, so the resume fold

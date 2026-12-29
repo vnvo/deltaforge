@@ -30,6 +30,7 @@ tokio-util.workspace = true
 deltaforge-core = { path = "../deltaforge-core" }
 deltaforge-config = { path = "../deltaforge-config" }
 common = { path = "../common" }
+tokio-postgres = "0.7"
 secrets = { path = "../secrets" }
 zeroize = "1"
 

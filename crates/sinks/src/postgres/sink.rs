@@ -1,0 +1,734 @@
+//! The PostgreSQL sink: one target transaction per batch, with the
+//! progress row and its fence (see [`super::progress`]).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use deltaforge_config::PostgresSinkCfg;
+use deltaforge_core::canonical::Engine;
+use deltaforge_core::canonical::schema::{ColumnTypes, SchemaRef};
+use deltaforge_core::{
+    BatchResult, CheckpointComparator, CheckpointOrder, Event, Op, Sink,
+    SinkBatchContext, SinkError, SinkResult,
+};
+use futures::future::BoxFuture;
+use metrics::counter;
+use tokio_postgres::Client;
+use tracing::{debug, info};
+use zeroize::Zeroizing;
+
+use super::apply::{self, Kind, Step, TableDef};
+use super::ddl::{self, Mismatch};
+use super::progress::{self, Fenced};
+use super::types::pg_type;
+use crate::kafka_progress::ProgressRecord;
+use crate::secret_resolve::ResolvedSinkCreds;
+
+/// A source table at one schema version: its declared types and primary
+/// key.
+#[derive(Debug, Clone)]
+pub struct TableAtVersion {
+    pub types: Arc<ColumnTypes>,
+    pub primary_key: Vec<String>,
+}
+
+/// Resolves an event's schema reference to its table at that version.
+/// Built by the runner from the source's schema loader.
+pub type PgTableResolver = Arc<
+    dyn Fn(SchemaRef) -> BoxFuture<'static, anyhow::Result<TableAtVersion>>
+        + Send
+        + Sync,
+>;
+
+/// Table definitions and verified targets kept at most.
+const CACHE: usize = 4096;
+
+struct Bounded<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+}
+
+impl<K: std::hash::Hash + Eq + Clone, V: Clone> Bounded<K, V> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, k: &K) -> Option<V> {
+        self.map.get(k).cloned()
+    }
+
+    fn insert(&mut self, k: K, v: V) {
+        if self.map.insert(k.clone(), v).is_none() {
+            self.order.push_back(k);
+            while self.order.len() > CACHE {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+struct State {
+    client: Option<Client>,
+    fence: i64,
+    /// The committed durable watermark (`None`: nothing committed).
+    committed: Option<Vec<u8>>,
+    defs: Bounded<SchemaRef, Arc<TableDef>>,
+    /// Targets checked against a definition in this connection.
+    verified: Bounded<(String, Arc<TableDef>), ()>,
+}
+
+/// A `type: postgres` sink.
+pub struct PostgresSink {
+    id: String,
+    pipeline: String,
+    cfg: PostgresSinkCfg,
+    dsn: Zeroizing<String>,
+    progress_table: String,
+    marker: String,
+    resolver: PgTableResolver,
+    comparator: Arc<dyn CheckpointComparator>,
+    state: tokio::sync::Mutex<State>,
+}
+
+fn fatal(details: String) -> SinkError {
+    SinkError::Fatal {
+        details: details.into(),
+    }
+}
+
+/// A database error: a lost connection is retryable; anything the server
+/// refused (constraint, type, permission) stops the pipeline.
+fn db_error(sink: &str, what: &str, e: tokio_postgres::Error) -> SinkError {
+    match e.as_db_error() {
+        Some(d) => fatal(format!(
+            "postgres sink {sink}: {what}: {} (SQLSTATE {}{}{})",
+            d.message(),
+            d.code().code(),
+            d.table()
+                .map(|t| format!(", table {t}"))
+                .unwrap_or_default(),
+            d.constraint()
+                .map(|c| format!(", constraint {c}"))
+                .unwrap_or_default(),
+        )),
+        None => SinkError::Connect {
+            details: format!("postgres sink {sink}: {what}: {e}").into(),
+        },
+    }
+}
+
+impl PostgresSink {
+    /// Connects, creates the progress table when missing and claims the
+    /// progress row. Returns the sink and its committed progress (`None`:
+    /// it never committed).
+    pub async fn start(
+        cfg: &PostgresSinkCfg,
+        pipeline: &str,
+        creds: &ResolvedSinkCreds,
+        resolver: PgTableResolver,
+        comparator: Arc<dyn CheckpointComparator>,
+    ) -> anyhow::Result<(Arc<Self>, Option<ProgressRecord>)> {
+        cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+        let dsn = super::final_dsn(cfg, creds)?;
+        let progress_table = progress::qualified(&cfg.progress_table)
+            .map_err(|e| anyhow::anyhow!("postgres sink {}: {e}", cfg.id))?;
+        let client = super::connect(&dsn).await?;
+        let claim =
+            progress::claim(&client, &progress_table, pipeline, &cfg.id)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "postgres sink {}: claim the progress row: {e}",
+                        cfg.id
+                    )
+                })?;
+        info!(sink = %cfg.id, fence = claim.fence, "postgres sink claimed its progress row");
+        let record = match (&claim.checkpoint, &claim.watermark) {
+            (Some(cp), Some(wm)) => Some(ProgressRecord {
+                pipeline: pipeline.to_string(),
+                sink: cfg.id.clone(),
+                checkpoint: cp.clone(),
+                watermark: wm.clone(),
+                transactional_id: format!("fence:{}", claim.fence),
+            }),
+            _ => None,
+        };
+        let sink = Arc::new(Self {
+            id: cfg.id.clone(),
+            pipeline: pipeline.to_string(),
+            cfg: cfg.clone(),
+            dsn,
+            progress_table,
+            marker: ddl::marker(pipeline, &cfg.id),
+            resolver,
+            comparator,
+            state: tokio::sync::Mutex::new(State {
+                client: Some(client),
+                fence: claim.fence,
+                committed: claim.watermark,
+                defs: Bounded::new(),
+                verified: Bounded::new(),
+            }),
+        });
+        Ok((sink, record))
+    }
+
+    /// The order of `proposed` against `reference`; a generation start
+    /// bound to exactly `reference` follows it.
+    fn order(&self, proposed: &[u8], reference: &[u8]) -> CheckpointOrder {
+        match self.comparator.order(proposed, reference) {
+            CheckpointOrder::Incomparable
+                if self.comparator.start_follows(Some(reference), proposed) =>
+            {
+                CheckpointOrder::After
+            }
+            other => other,
+        }
+    }
+
+    /// The table definition of an event's schema version.
+    async fn table_def(
+        &self,
+        state: &mut State,
+        event: &Event,
+    ) -> SinkResult<Arc<TableDef>> {
+        // A snapshot row without a version is read with the table's current
+        // catalog schema: an empty fingerprint asks the resolver for it.
+        let reference = match SchemaRef::of(event) {
+            Some(r) => r,
+            None if event.op == Op::Read
+                || event.op == Op::Truncate
+                || is_truncate_ddl(event) =>
+            {
+                SchemaRef {
+                    connector: event.source.connector.clone(),
+                    database: event.source.db.clone(),
+                    namespace: event.source.schema_namespace().to_string(),
+                    table: event.source.table.clone(),
+                    fingerprint: String::new(),
+                    sequence: None,
+                }
+            }
+            None => {
+                return Err(fatal(format!(
+                    "postgres sink {}: an event of {}.{} ({:?}) has no schema \
+                     version",
+                    self.id, event.source.db, event.source.table, event.op
+                )));
+            }
+        };
+        if let Some(d) = state.defs.get(&reference) {
+            return Ok(d);
+        }
+        let table = (self.resolver)(reference.clone()).await.map_err(|e| {
+            SinkError::Backpressure {
+                details: format!(
+                    "postgres sink {}: the source schema of {}.{} cannot be \
+                     read now: {e:#}",
+                    self.id, reference.namespace, reference.table
+                )
+                .into(),
+            }
+        })?;
+        if table.primary_key.is_empty() {
+            return Err(fatal(format!(
+                "postgres sink {}: table {}.{} has no primary key; the sink \
+                 cannot keep it exact (tables without a primary key are not \
+                 supported)",
+                self.id, reference.namespace, reference.table
+            )));
+        }
+        let engine = if reference.connector.starts_with("postgres") {
+            Engine::Postgres
+        } else {
+            Engine::Mysql
+        };
+        let (schema, name) = ddl::target_name(&self.cfg.table, &event.source)
+            .map_err(|e| {
+            fatal(format!("postgres sink {}: {e}", self.id))
+        })?;
+        let mut columns = Vec::new();
+        for (col, t) in table.types.columns() {
+            let ty = pg_type(t, engine).map_err(|e| {
+                fatal(format!(
+                    "postgres sink {}: {}.{} column {col}: {e}",
+                    self.id, reference.namespace, reference.table
+                ))
+            })?;
+            columns.push((col.to_string(), ty));
+        }
+        let def = Arc::new(TableDef {
+            target: format!(
+                "{}.{}",
+                apply::quote_ident(&schema),
+                apply::quote_ident(&name)
+            ),
+            columns,
+            key: table.primary_key.clone(),
+        });
+        if !reference.fingerprint.is_empty() {
+            state.defs.insert(reference, Arc::clone(&def));
+        }
+        Ok(def)
+    }
+
+    /// Creates the target table, or checks the existing one, inside the
+    /// batch transaction.
+    async fn ensure_table(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        def: &TableDef,
+        event: &Event,
+    ) -> SinkResult<()> {
+        let (schema, name) = ddl::target_name(&self.cfg.table, &event.source)
+            .map_err(|e| {
+            fatal(format!("postgres sink {}: {e}", self.id))
+        })?;
+        let rows = tx
+            .query(ddl::EXISTING_SQL, &[&schema, &name])
+            .await
+            .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
+        if rows.is_empty() {
+            if !self.cfg.create_tables {
+                return Err(fatal(format!(
+                    "postgres sink {}: target table {} does not exist and \
+                     create_tables is off",
+                    self.id, def.target
+                )));
+            }
+            tx.batch_execute(&ddl::create_table_sql(
+                def,
+                &schema,
+                &self.marker,
+            ))
+            .await
+            .map_err(|e| db_error(&self.id, "create the target table", e))?;
+            info!(sink = %self.id, table = %def.target, "created the target table");
+            return Ok(());
+        }
+        let existing = ddl::Existing {
+            columns: rows
+                .iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                .collect(),
+            key: rows
+                .iter()
+                .filter(|r| r.get::<_, bool>(2))
+                .map(|r| r.get::<_, String>(0))
+                .collect(),
+            comment: rows[0].get::<_, Option<String>>(3),
+        };
+        let has_rows = if existing.comment.as_deref()
+            == Some(self.marker.as_str())
+        {
+            true
+        } else {
+            tx.query_opt(&format!("SELECT 1 FROM {} LIMIT 1", def.target), &[])
+                .await
+                .map_err(|e| db_error(&self.id, "read the target table", e))?
+                .is_some()
+        };
+        match ddl::compare(def, &existing, &self.marker, has_rows) {
+            Ok(()) => {
+                if existing.comment.is_none() {
+                    tx.batch_execute(&format!(
+                        "COMMENT ON TABLE {} IS {}",
+                        def.target,
+                        ddl::quote_literal(&self.marker)
+                    ))
+                    .await
+                    .map_err(|e| {
+                        db_error(&self.id, "mark the target table", e)
+                    })?;
+                }
+                Ok(())
+            }
+            Err(Mismatch::NotOwned { comment }) => Err(fatal(format!(
+                "postgres sink {}: target table {} is not owned by this sink \
+                 (comment {comment:?}{}); set its comment to {:?} to give it \
+                 to this sink",
+                self.id,
+                def.target,
+                if comment.is_none() {
+                    ", and it has rows"
+                } else {
+                    ""
+                },
+                self.marker
+            ))),
+            Err(Mismatch::Differs {
+                missing,
+                extra,
+                retyped,
+                key_changed,
+            }) => Err(fatal(format!(
+                "postgres sink {}: target table {} differs from the source \
+                 version (missing {missing:?}, extra {extra:?}, retyped \
+                 {retyped:?}, key changed {key_changed}); change the target \
+                 table to match, then resume",
+                self.id, def.target
+            ))),
+        }
+    }
+
+    /// The steps of a batch, in order.
+    async fn steps<'a>(
+        &self,
+        state: &mut State,
+        events: &'a [Event],
+    ) -> SinkResult<(Vec<Arc<TableDef>>, Vec<Step<'a>>, Vec<usize>)> {
+        let mut defs: Vec<Arc<TableDef>> = Vec::new();
+        let mut index: HashMap<usize, usize> = HashMap::new();
+        let mut steps = Vec::new();
+        // The event of each table's first step (for the catalog check).
+        let mut first_event = Vec::new();
+        for (i, e) in events.iter().enumerate() {
+            // A schema change event carries no row: the sink follows schema
+            // changes through each row event's schema version. A truncate
+            // (a PostgreSQL source sends it as a DDL event) empties the
+            // target table.
+            let truncate = e.op == Op::Truncate || is_truncate_ddl(e);
+            if e.ddl.is_some() && !truncate {
+                continue;
+            }
+            let def = self.table_def(state, e).await?;
+            let row_ext = e.after.as_ref().or(e.before.as_ref());
+            if row_ext.is_some_and(|r| !r.extensions().is_empty()) {
+                return Err(fatal(format!(
+                    "postgres sink {}: an event of {} has processor-added \
+                     fields, and the target table has no column for them; \
+                     remove them with a processor",
+                    self.id, def.target
+                )));
+            }
+            let t =
+                *index.entry(Arc::as_ptr(&def) as usize).or_insert_with(|| {
+                    defs.push(Arc::clone(&def));
+                    first_event.push(i);
+                    defs.len() - 1
+                });
+            let key_changed = |before: &deltaforge_core::canonical::CanonicalRow,
+                               after: &deltaforge_core::canonical::CanonicalRow| {
+                def.key.iter().any(|k| {
+                    let (b, a) = (before.get(k), after.get(k));
+                    !matches!(a, Some(deltaforge_core::canonical::CanonicalValue::Unchanged))
+                        && b != a
+                })
+            };
+            let has_unchanged =
+                |r: &deltaforge_core::canonical::CanonicalRow| {
+                    r.iter().any(|(_, v)| {
+                    matches!(v, deltaforge_core::canonical::CanonicalValue::Unchanged)
+                })
+                };
+            if truncate {
+                steps.push(Step {
+                    table: t,
+                    kind: Kind::Truncate,
+                    row: None,
+                });
+                continue;
+            }
+            match e.op {
+                Op::Create | Op::Read => {
+                    let row = e.after.as_ref().ok_or_else(|| {
+                        fatal(format!(
+                            "postgres sink {}: an insert without a row",
+                            self.id
+                        ))
+                    })?;
+                    steps.push(Step {
+                        table: t,
+                        kind: Kind::Upsert,
+                        row: Some(row),
+                    });
+                }
+                Op::Update => {
+                    let after = e.after.as_ref().ok_or_else(|| {
+                        fatal(format!(
+                            "postgres sink {}: an update without a row",
+                            self.id
+                        ))
+                    })?;
+                    if let Some(before) = &e.before
+                        && key_changed(before, after)
+                    {
+                        steps.push(Step {
+                            table: t,
+                            kind: Kind::Delete,
+                            row: Some(before),
+                        });
+                        if has_unchanged(after) {
+                            return Err(fatal(format!(
+                                "postgres sink {}: an update of {} changes the key and \
+                                 leaves values out; the new row cannot be written whole \
+                                 (set REPLICA IDENTITY FULL or binlog_row_image FULL)",
+                                self.id, def.target
+                            )));
+                        }
+                        steps.push(Step {
+                            table: t,
+                            kind: Kind::Upsert,
+                            row: Some(after),
+                        });
+                    } else if has_unchanged(after) {
+                        steps.push(Step {
+                            table: t,
+                            kind: Kind::Update,
+                            row: Some(after),
+                        });
+                    } else {
+                        steps.push(Step {
+                            table: t,
+                            kind: Kind::Upsert,
+                            row: Some(after),
+                        });
+                    }
+                }
+                Op::Delete => {
+                    let before = e.before.as_ref().ok_or_else(|| {
+                        fatal(format!(
+                            "postgres sink {}: a delete without a row",
+                            self.id
+                        ))
+                    })?;
+                    steps.push(Step {
+                        table: t,
+                        kind: Kind::Delete,
+                        row: Some(before),
+                    });
+                }
+                Op::Truncate => {
+                    steps.push(Step {
+                        table: t,
+                        kind: Kind::Truncate,
+                        row: None,
+                    });
+                }
+            }
+        }
+        Ok((defs, steps, first_event))
+    }
+
+    async fn client(&self, state: &mut State) -> SinkResult<()> {
+        if state.client.as_ref().is_some_and(|c| !c.is_closed()) {
+            return Ok(());
+        }
+        state.verified = Bounded::new();
+        let client = super::connect(&self.dsn).await.map_err(|e| {
+            SinkError::Connect {
+                details: format!("postgres sink {}: {e:#}", self.id).into(),
+            }
+        })?;
+        state.client = Some(client);
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        events: &[Event],
+        ctx: &SinkBatchContext,
+        watermark: &[u8],
+    ) -> SinkResult<()> {
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        if let Some(prev) = state.committed.clone() {
+            match self.order(watermark, &prev) {
+                CheckpointOrder::After => {}
+                CheckpointOrder::Before | CheckpointOrder::Equal => {
+                    counter!(
+                        "deltaforge_sink_exactly_once_skipped_batches_total",
+                        "pipeline" => self.pipeline.clone(),
+                        "sink" => self.id.clone(),
+                    )
+                    .increment(1);
+                    debug!("batch already committed; skipped");
+                    return Ok(());
+                }
+                CheckpointOrder::Incomparable => {
+                    return Err(fatal(format!(
+                        "postgres sink {}: the batch's source position cannot \
+                         be ordered against the committed one",
+                        self.id
+                    )));
+                }
+            }
+        }
+        let (defs, steps, first_event) = self.steps(state, events).await?;
+        let runs = apply::runs(
+            &defs.iter().map(|d| (**d).clone()).collect::<Vec<_>>(),
+            &steps,
+        )
+        .map_err(|e| fatal(format!("postgres sink {}: {e}", self.id)))?;
+        self.client(state).await?;
+        let fence = state.fence;
+        let client = state.client.as_mut().expect("connected");
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| db_error(&self.id, "begin", e))?;
+        tx.batch_execute(&format!(
+            "SET LOCAL statement_timeout = {}",
+            self.cfg.send_timeout_secs * 1000
+        ))
+        .await
+        .map_err(|e| db_error(&self.id, "set the timeout", e))?;
+        let mut checked = Vec::new();
+        for (t, def) in defs.iter().enumerate() {
+            let key = (def.target.clone(), Arc::clone(def));
+            if state.verified.get(&key).is_none() {
+                self.ensure_table(&tx, def, &events[first_event[t]]).await?;
+                checked.push(key);
+            }
+        }
+        for run in runs {
+            let def = &defs[steps[run.start].table];
+            let st =
+                apply::statement(def, &steps[run.clone()]).map_err(|e| {
+                    fatal(format!("postgres sink {}: {e}", self.id))
+                })?;
+            let params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = st
+                .params
+                .iter()
+                .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+                .collect();
+            let n = if st.sql.starts_with("SELECT") {
+                tx.query(&st.sql, &params).await.map(|r| r.len() as u64)
+            } else {
+                tx.execute(&st.sql, &params).await
+            }
+            .map_err(|e| {
+                db_error(&self.id, &format!("write {}", def.target), e)
+            })?;
+            if let Some(want) = st.expect_rows
+                && n != want
+            {
+                return Err(fatal(format!(
+                    "postgres sink {}: {} rows of {} to update are missing in \
+                     the target (the update leaves unchanged values out, so \
+                     the row must exist); the target differs from the source: \
+                     resync the table",
+                    self.id,
+                    want - n,
+                    def.target
+                )));
+            }
+        }
+        match progress::commit(
+            &tx,
+            &self.progress_table,
+            &self.pipeline,
+            &self.id,
+            fence,
+            ctx.checkpoint.as_bytes(),
+            Some(watermark),
+        )
+        .await
+        .map_err(|e| db_error(&self.id, "write the progress row", e))?
+        {
+            Ok(()) => {}
+            Err(Fenced) => {
+                return Err(fatal(format!(
+                    "postgres sink {}: another server claimed the target's \
+                     progress row (fence {fence} is stale); this server stops",
+                    self.id
+                )));
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| db_error(&self.id, "commit", e))?;
+        for key in checked {
+            state.verified.insert(key, ());
+        }
+        state.committed = Some(watermark.to_vec());
+        counter!(
+            "deltaforge_sink_postgres_rows_total",
+            "pipeline" => self.pipeline.clone(),
+            "sink" => self.id.clone(),
+        )
+        .increment(steps.len() as u64);
+        Ok(())
+    }
+}
+
+/// A DDL event whose statement is a `TRUNCATE`.
+fn is_truncate_ddl(e: &Event) -> bool {
+    e.ddl
+        .as_ref()
+        .and_then(|d| d["sql"].as_str())
+        .is_some_and(|sql| {
+            sql.trim_start()
+                .get(..8)
+                .is_some_and(|w| w.eq_ignore_ascii_case("truncate"))
+        })
+}
+
+#[async_trait]
+impl Sink for PostgresSink {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    async fn send(&self, _event: &Event) -> SinkResult<()> {
+        Err(fatal(format!(
+            "postgres sink {}: writes only whole batches with their context",
+            self.id
+        )))
+    }
+
+    async fn send_batch(&self, _events: &[Event]) -> SinkResult<BatchResult> {
+        Err(fatal(format!(
+            "postgres sink {}: writes only whole batches with their context",
+            self.id
+        )))
+    }
+
+    async fn send_batch_with_context(
+        &self,
+        events: &[Event],
+        ctx: &SinkBatchContext,
+    ) -> SinkResult<BatchResult> {
+        if ctx.piece.is_some() {
+            return Err(fatal(format!(
+                "postgres sink {}: a transaction in pieces cannot commit \
+                 atomically (oversized_tx: split is refused)",
+                self.id
+            )));
+        }
+        let watermark = ctx.durable_watermark.as_deref().ok_or_else(|| {
+            fatal(format!(
+                "postgres sink {} needs the source's durable position, and \
+                 this batch has none",
+                self.id
+            ))
+        })?;
+        let timeout =
+            Duration::from_secs(self.cfg.send_timeout_secs.saturating_mul(2));
+        match tokio::time::timeout(timeout, self.apply(events, ctx, watermark))
+            .await
+        {
+            Ok(r) => r.map(|()| BatchResult::ok()),
+            Err(_) => {
+                // The transaction may still run; drop the connection so it
+                // rolls back, and retry the batch.
+                self.state.lock().await.client = None;
+                Err(SinkError::Backpressure {
+                    details: format!(
+                        "postgres sink {}: the batch took longer than {}s",
+                        self.id,
+                        timeout.as_secs()
+                    )
+                    .into(),
+                })
+            }
+        }
+    }
+}

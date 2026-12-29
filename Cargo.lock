@@ -6117,6 +6117,7 @@ dependencies = [
  "testcontainers",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-postgres",
  "tokio-rustls",
  "tokio-util",
  "tracing",
