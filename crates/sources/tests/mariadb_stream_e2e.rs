@@ -7,7 +7,8 @@
 //! with the one recorded (or live) version their table map matches, else
 //! the source stops.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use checkpoints::{CheckpointStore, MemCheckpointStore};
@@ -26,6 +27,51 @@ use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
 mod test_common;
+
+/// The last log lines of this test binary (all its tests), kept in memory
+/// and shown when a source is not ready in time: a failure then shows what
+/// the source was doing, and passing tests print nothing.
+fn log_lines() -> &'static Mutex<VecDeque<String>> {
+    static LINES: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    LINES.get_or_init(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info,sources=debug")
+            .with_ansi(false)
+            .with_writer(|| LogWriter)
+            .try_init();
+        Mutex::new(VecDeque::new())
+    })
+}
+
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut lines = log_lines().lock().unwrap();
+        for line in String::from_utf8_lossy(buf).lines() {
+            if lines.len() >= 4000 {
+                lines.pop_front();
+            }
+            lines.push_back(line.to_string());
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn recent_logs(n: usize) -> String {
+    let lines = log_lines().lock().unwrap();
+    let skip = lines.len().saturating_sub(n);
+    lines
+        .iter()
+        .skip(skip)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
 struct Server {
     _c: ContainerAsync<GenericImage>,
@@ -179,13 +225,21 @@ impl Fixture {
 
     /// Start a run; its items (each boundary committed as a sink would).
     async fn start(&self, s: &Server) -> (SourceHandle, Receiver<SourceItem>) {
+        let _ = log_lines();
         let src = self.source(s).await;
         let (tx, rx) =
             test_common::committing_channel(&src, &self.ckpt, &src.id, 256);
         let handle = src.run(tx, Arc::clone(&self.ckpt)).await;
-        timeout(Duration::from_secs(60), handle.ready.wait())
+        if timeout(Duration::from_secs(60), handle.ready.wait())
             .await
-            .expect("the source is ready");
+            .is_err()
+        {
+            panic!(
+                "the source is not ready within 60 s; the last log lines of \
+                 this test binary:\n{}",
+                recent_logs(300)
+            );
+        }
         (handle, rx)
     }
 
