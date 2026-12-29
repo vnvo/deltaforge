@@ -1977,6 +1977,11 @@ mod tests {
         assert_eq!(c.progress_table, "public.deltaforge_progress");
         assert!(c.create_tables);
         assert_eq!(c.send_timeout_secs, 30);
+        assert!(c.keyless_full_row.is_empty());
+        let listed =
+            pg_sink("  dsn: d\n  keyless_full_row: [\"shop.audit_*\"]\n")
+                .unwrap();
+        assert_eq!(listed.keyless_full_row, vec!["shop.audit_*".to_string()]);
         assert!(SinkCfg::Postgres(c.clone()).required());
         assert!(!SinkCfg::Postgres(c).needs_complete_rows());
     }
@@ -2157,6 +2162,13 @@ pub struct PostgresSinkCfg {
     /// cannot hold: `fail` (default) stops the pipeline, `null` writes NULL.
     #[serde(default)]
     pub zero_dates: PgZeroDates,
+    /// Source tables without a primary key that the sink takes anyway
+    /// (patterns, `schema.table` or `database.table`, `*` allowed): an
+    /// update or delete changes one row whose old values all match. Needs
+    /// complete old row images (PostgreSQL `REPLICA IDENTITY FULL`, MySQL
+    /// `binlog_row_image=FULL`); each update and delete scans the table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyless_full_row: Vec<String>,
     /// Must stay required (the default): the target is kept exactly equal
     /// to the source, and an optional sink could fall behind for good.
     #[serde(default)]
@@ -2213,6 +2225,7 @@ impl std::fmt::Debug for PostgresSinkCfg {
             .field("progress_table", &self.progress_table)
             .field("send_timeout_secs", &self.send_timeout_secs)
             .field("zero_dates", &self.zero_dates)
+            .field("keyless_full_row", &self.keyless_full_row)
             .field("required", &self.required)
             .finish()
     }

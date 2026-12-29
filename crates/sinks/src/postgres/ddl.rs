@@ -75,13 +75,17 @@ pub(crate) fn create_table_sql(
         .map(|(n, t)| format!("{} {t}", quote_ident(n)))
         .collect();
     let key: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
+    let key = if key.is_empty() {
+        String::new() // a keyless table (`keyless_full_row`)
+    } else {
+        format!(", PRIMARY KEY ({})", key.join(", "))
+    };
     format!(
-        "CREATE SCHEMA IF NOT EXISTS {}; CREATE TABLE {} ({}, PRIMARY KEY ({})); \
+        "CREATE SCHEMA IF NOT EXISTS {}; CREATE TABLE {} ({}{key}); \
          COMMENT ON TABLE {} IS {}",
         quote_ident(schema),
         def.target,
         cols.join(", "),
-        key.join(", "),
         def.target,
         quote_literal(marker)
     )
@@ -542,6 +546,7 @@ mod tests {
                 ("at".into(), "timestamptz(3)".into()),
             ],
             key: vec!["id".into()],
+            full_row: false,
             defaults: Default::default(),
         }
     }
@@ -617,6 +622,7 @@ mod tests {
                 .map(|(n, t)| (n.to_string(), t.to_string()))
                 .collect(),
             key: key.iter().map(|k| k.to_string()).collect(),
+            full_row: false,
             defaults: Default::default(),
         }
     }

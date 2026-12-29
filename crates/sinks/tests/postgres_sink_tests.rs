@@ -229,6 +229,7 @@ fn cfg(dsn: &str, id: &str) -> PostgresSinkCfg {
         progress_table: "public.deltaforge_progress".into(),
         send_timeout_secs: 30,
         zero_dates: Default::default(),
+        keyless_full_row: vec![],
         required: None,
     }
 }
@@ -810,4 +811,116 @@ async fn a_resync_of_an_empty_source_table_empties_the_target() {
         .await
         .unwrap();
     assert!(rows(&dsn).await.is_empty());
+}
+
+/// `users` without a primary key.
+fn keyless_resolver() -> PgTableResolver {
+    Arc::new(|r: SchemaRef| {
+        Box::pin(async move {
+            Ok(TableAtVersion {
+                types: Arc::new(ColumnTypes::new(
+                    r.fingerprint.as_str().into(),
+                    r.sequence,
+                    vec![
+                        (
+                            "id".into(),
+                            ColumnType::Int {
+                                width: IntWidth::W64,
+                                unsigned: false,
+                            },
+                        ),
+                        ("email".into(), ColumnType::Text),
+                        ("note".into(), ColumnType::Text),
+                    ],
+                )),
+                primary_key: vec![],
+                defaults: Default::default(),
+            })
+        })
+    })
+}
+
+async fn keyless_sink(dsn: &str, listed: bool) -> Arc<PostgresSink> {
+    let mut c = cfg(dsn, "a");
+    if listed {
+        c.keyless_full_row = vec!["public.users".into()];
+    }
+    PostgresSink::start(
+        &c,
+        "p",
+        &ResolvedSinkCreds::default(),
+        keyless_resolver(),
+        Arc::new(Seq),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+fn del(id: i64, email: &str) -> Event {
+    event(Op::Delete, Some(row(id, email, "n")), None)
+}
+
+/// A keyless table is refused unless listed; listed, an update or delete
+/// changes exactly one row whose old values all match (one of two equal
+/// rows), and a change of a row the target does not have fails, writing
+/// nothing.
+#[tokio::test]
+#[ignore]
+async fn a_listed_keyless_table_changes_one_matching_row() {
+    let (_c, dsn) = start_pg().await;
+    let s = keyless_sink(&dsn, false).await;
+    let err = s
+        .send_batch_with_context(&[ins(1, "a@x")], &ctx(1))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("keyless_full_row"), "{err}");
+    drop(s);
+    let s = keyless_sink(&dsn, true).await;
+    // Two equal rows and a third.
+    s.send_batch_with_context(
+        &[ins(1, "a@x"), ins(1, "a@x"), ins(2, "b@x")],
+        &ctx(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(&dsn).await,
+        owned(&[(1, "a@x", "n"), (1, "a@x", "n"), (2, "b@x", "n")])
+    );
+    // One of the two equal rows changes; one is deleted later.
+    s.send_batch_with_context(&[upd(1, "a@x", "a2@x")], &ctx(2))
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[del(1, "a@x")], &ctx(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&dsn).await,
+        owned(&[(1, "a2@x", "n"), (2, "b@x", "n")])
+    );
+    // A row the target does not have: the batch fails, nothing is written.
+    let err = s
+        .send_batch_with_context(&[ins(3, "c@x"), del(9, "z@x")], &ctx(4))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("missing"), "{err}");
+    assert_eq!(rows(&dsn).await.len(), 2);
+    // An update without a complete old row is refused.
+    let mut partial = row(2, "b@x", "n");
+    partial.set("note", CanonicalValue::Unchanged);
+    let err = s
+        .send_batch_with_context(
+            &[event(Op::Update, Some(partial), Some(row(2, "b2@x", "n")))],
+            &ctx(4),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("REPLICA IDENTITY FULL"), "{err}");
+    // A keyless table is never resynced (no key for the sweep).
+    let mut job = job_ctx(5, 7, true, false);
+    job.job.as_mut().unwrap().resync = vec!["a".to_string()].into();
+    let err = s.send_batch_with_context(&[], &job).await.unwrap_err();
+    assert!(err.to_string().contains("cannot be resynced"), "{err}");
+    assert_eq!(rows(&dsn).await.len(), 2);
 }
