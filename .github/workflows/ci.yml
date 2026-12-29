@@ -42,6 +42,5 @@ jobs:
         with:
           cache-on-failure: true
 
-
       - name: Build and test
         run: cargo test --workspace
