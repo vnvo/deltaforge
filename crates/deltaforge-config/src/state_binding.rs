@@ -279,6 +279,7 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.postgres.table", Recorded),
     ("sinks.postgres.progress_table", Recorded),
     ("sinks.postgres.create_tables", Operational),
+    ("sinks.postgres.zero_dates", Recorded),
 ];
 
 /// The class of `path`, and whether a rule names it (an unnamed path is

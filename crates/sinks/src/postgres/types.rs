@@ -83,9 +83,49 @@ pub fn pg_type(t: &ColumnType, engine: Engine) -> Result<String, Unmappable> {
     })
 }
 
+/// How values the target cannot hold are written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ValueOpts {
+    /// A MySQL zero date or date-time (`0000-00-00`) becomes NULL instead
+    /// of failing the batch (sink option `zero_dates: null`).
+    pub zero_dates_null: bool,
+}
+
 /// The text input form of `v`; `None` for SQL NULL. `Unchanged` is never
 /// given here (the caller leaves the column out).
 pub fn value_text(v: &CanonicalValue) -> Result<Option<String>, Unmappable> {
+    value_text_with(v, ValueOpts::default())
+}
+
+/// [`value_text`] with the sink's value options.
+pub fn value_text_with(
+    v: &CanonicalValue,
+    opts: ValueOpts,
+) -> Result<Option<String>, Unmappable> {
+    if opts.zero_dates_null && is_zero_date(v) {
+        return Ok(None);
+    }
+    value_text_strict(v)
+}
+
+/// A MySQL zero date, date-time or TIMESTAMP.
+fn is_zero_date(v: &CanonicalValue) -> bool {
+    match v {
+        CanonicalValue::Db(DbValue::Date(DateValue::Civil(c))) => {
+            c.has_zero_part()
+        }
+        CanonicalValue::Db(DbValue::DateTime(DateTimeValue::Civil {
+            date,
+            ..
+        })) => date.has_zero_part(),
+        CanonicalValue::Db(DbValue::Timestamp(TimestampValue::Zero {
+            ..
+        })) => true,
+        _ => false,
+    }
+}
+
+fn value_text_strict(v: &CanonicalValue) -> Result<Option<String>, Unmappable> {
     match v {
         CanonicalValue::Null => Ok(None),
         CanonicalValue::Unchanged => Err(Unmappable(
@@ -186,7 +226,8 @@ fn db_text(d: &DbValue) -> Result<String, Unmappable> {
                         out.push_str(&db_text(inner)?);
                     }
                     other => {
-                        let text = value_text(other)?.unwrap_or_default();
+                        let text =
+                            value_text_strict(other)?.unwrap_or_default();
                         out.push('"');
                         for c in text.chars() {
                             if c == '"' || c == '\\' {
@@ -278,6 +319,17 @@ mod tests {
             "-12.340"
         );
         assert_eq!(value_text(&CanonicalValue::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn a_zero_date_is_null_only_by_the_option() {
+        let zero = CivilDate::mysql(2024, 0, 0).unwrap();
+        let v = CanonicalValue::Db(DbValue::Date(DateValue::Civil(zero)));
+        assert!(value_text(&v).is_err());
+        let opts = ValueOpts {
+            zero_dates_null: true,
+        };
+        assert_eq!(value_text_with(&v, opts).unwrap(), None);
     }
 
     #[test]

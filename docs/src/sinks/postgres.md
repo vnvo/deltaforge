@@ -29,6 +29,7 @@ sinks:
 | `create_tables` | bool | `true` | Create a missing target table (and its schema) from the source table |
 | `progress_table` | string | `public.deltaforge_progress` | The table of the progress rows, as `schema.table`; created when missing |
 | `send_timeout_secs` | int | 30 | Statement timeout of a batch transaction |
+| `zero_dates` | `fail` \| `null` | `fail` | A MySQL zero date or date-time (`0000-00-00`), which PostgreSQL cannot hold: `fail` stops the pipeline (`sink_conversion_failed`), `null` writes NULL |
 
 `required: false` and `oversized_tx: split` are refused: an optional sink
 could fall behind for good, and a transaction in pieces cannot commit
@@ -91,10 +92,27 @@ this sink's marker, or when it has no comment and no rows (then the marker
 is set). A table with another owner's marker, or with rows and no marker,
 is refused: set its comment to the marker to give it to the sink.
 
-A table whose columns or key differ from the source version stops the
-pipeline with a message that names the missing, extra and retyped columns.
-Change the target table to match, then resume: the sink checks the table
-again.
+## Schema changes
+
+Before the first row of a new source schema version, the sink compares the
+version with the target table's catalog and changes the table in the same
+transaction as the rows, at the position of the change in the batch:
+
+| Source change | Target change |
+|---------------|---------------|
+| A column added | `ADD COLUMN`. On a table with rows, existing rows get the source column's default when it is a constant (a number, a string, `true`, `false`) or none (NULL); any other default stops the pipeline |
+| A column dropped | `DROP COLUMN` |
+| A type widened (a wider integer, `real` to `double precision`, more fractional digits, a longer bit string, an integer, `numeric`, `uuid`, `date` or `boolean` to `text`) | `ALTER COLUMN ... TYPE` |
+| The primary key changed | The primary key is replaced (PostgreSQL refuses it when the rows break the new key) |
+
+A change that cannot be made exactly stops the pipeline with incident
+`target_schema_change`, before any row of the batch: columns that
+disappear and appear in one version of a table with rows (it can be a
+rename), a column added with a default such as `CURRENT_TIMESTAMP` on a
+table with rows, or a type change that is not a widening. Change the
+target table as the source changed it (for example `ALTER TABLE ...
+RENAME COLUMN`), then resume: the sink compares the table again and goes
+on.
 
 | Source type | Target type |
 |-------------|-------------|
@@ -125,8 +143,9 @@ A failed batch commits nothing in the target. After the cause is fixed,
 
 | Failure | What to do |
 |---------|------------|
-| A table differs from the source version | Change the target table to match, then resume |
-| A value the target cannot hold | Change the value with a processor, then resume |
+| `target_schema_change` | Change the target table as the source changed it, then resume |
+| `sink_conversion_failed` (a value the target cannot hold) | Set `zero_dates: null` for zero dates, or change the value with a processor, then resume |
+| `sink_destination_conflict` (a table the sink does not own) | Give the table to the sink (its comment) or change `table`, then resume |
 | A constraint violation (an extra unique key or foreign key in the target, a row changed by hand) | Remove the constraint or fix the row, then resume |
 | An update of a row the target does not have | The target differs from the source: recreate the table from a snapshot |
 | Processor-added fields | The target table has no column for them: remove them with a processor |

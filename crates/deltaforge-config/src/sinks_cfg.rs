@@ -2106,6 +2106,19 @@ fn default_pg_progress_table() -> String {
     "public.deltaforge_progress".to_string()
 }
 
+/// What the PostgreSQL sink writes for a MySQL zero date.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum PgZeroDates {
+    /// Stop the pipeline (the value is never changed silently).
+    #[default]
+    Fail,
+    /// Write NULL.
+    Null,
+}
+
 /// PostgreSQL sink configuration (`type: postgres`): keeps each target table
 /// equal to its source table, exactly once (`docs/src/sinks/postgres.md`).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2140,6 +2153,10 @@ pub struct PostgresSinkCfg {
     /// Per-batch timeout of the target transaction, in seconds.
     #[serde(default = "default_send_timeout_secs")]
     pub send_timeout_secs: u64,
+    /// A MySQL zero date or date-time (`0000-00-00`), which PostgreSQL
+    /// cannot hold: `fail` (default) stops the pipeline, `null` writes NULL.
+    #[serde(default)]
+    pub zero_dates: PgZeroDates,
     /// Must stay required (the default): the target is kept exactly equal
     /// to the source, and an optional sink could fall behind for good.
     #[serde(default)]
@@ -2195,6 +2212,7 @@ impl std::fmt::Debug for PostgresSinkCfg {
             .field("create_tables", &self.create_tables)
             .field("progress_table", &self.progress_table)
             .field("send_timeout_secs", &self.send_timeout_secs)
+            .field("zero_dates", &self.zero_dates)
             .field("required", &self.required)
             .finish()
     }
