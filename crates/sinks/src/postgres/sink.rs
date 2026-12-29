@@ -560,7 +560,8 @@ impl PostgresSink {
         &self,
         state: &mut State,
         events: &'a [Event],
-    ) -> SinkResult<(Vec<Arc<TableDef>>, Vec<Step<'a>>, Vec<usize>)> {
+    ) -> SinkResult<Steps<'a>> {
+        let mut truncates = Vec::new();
         let mut defs: Vec<Arc<TableDef>> = Vec::new();
         let mut index: HashMap<usize, usize> = HashMap::new();
         let mut steps = Vec::new();
@@ -573,6 +574,35 @@ impl PostgresSink {
             // target table.
             let truncate = e.op == Op::Truncate || is_truncate_ddl(e);
             if e.ddl.is_some() && !truncate {
+                continue;
+            }
+            if truncate {
+                // A truncate needs only the target table's name (a MySQL
+                // truncate names its table only in the statement).
+                let source = truncated_source(e);
+                let (schema, name) = ddl::target_name(&self.cfg.table, &source)
+                    .map_err(|err| {
+                        fatal(format!("postgres sink {}: {err}", self.id))
+                    })?;
+                let target = format!(
+                    "{}.{}",
+                    apply::quote_ident(&schema),
+                    apply::quote_ident(&name)
+                );
+                let def = Arc::new(TableDef {
+                    target,
+                    columns: Vec::new(),
+                    key: Vec::new(),
+                    defaults: Default::default(),
+                });
+                defs.push(def);
+                first_event.push(i);
+                truncates.push((defs.len() - 1, schema, name));
+                steps.push(Step {
+                    table: defs.len() - 1,
+                    kind: Kind::Truncate,
+                    row: None,
+                });
                 continue;
             }
             let def = self.table_def(state, e).await?;
@@ -605,14 +635,7 @@ impl PostgresSink {
                     matches!(v, deltaforge_core::canonical::CanonicalValue::Unchanged)
                 })
                 };
-            if truncate {
-                steps.push(Step {
-                    table: t,
-                    kind: Kind::Truncate,
-                    row: None,
-                });
-                continue;
-            }
+
             match e.op {
                 Op::Create | Op::Read => {
                     let row = e.after.as_ref().ok_or_else(|| {
@@ -691,7 +714,7 @@ impl PostgresSink {
                 }
             }
         }
-        Ok((defs, steps, first_event))
+        Ok((defs, steps, first_event, truncates))
     }
 
     async fn client(&self, state: &mut State) -> SinkResult<()> {
@@ -738,7 +761,8 @@ impl PostgresSink {
                 }
             }
         }
-        let (defs, steps, first_event) = self.steps(state, events).await?;
+        let (defs, steps, first_event, truncates) =
+            self.steps(state, events).await?;
         let opts = super::types::ValueOpts {
             zero_dates_null: self.cfg.zero_dates
                 == deltaforge_config::PgZeroDates::Null,
@@ -769,6 +793,48 @@ impl PostgresSink {
         for run in runs {
             let t = steps[run.start].table;
             let def = &defs[t];
+            if let Some((_, schema, name)) =
+                truncates.iter().find(|(d, _, _)| *d == t)
+            {
+                // A table the target does not have needs no truncate; one
+                // the sink does not own is refused.
+                let rows = tx
+                    .query(ddl::EXISTING_SQL, &[schema, name])
+                    .await
+                    .map_err(|e| {
+                    db_error(&self.id, "read the target catalog", e)
+                })?;
+                let Some(first) = rows.first() else {
+                    continue;
+                };
+                let comment: Option<String> = first.get(3);
+                if comment.as_deref() != Some(self.marker.as_str()) {
+                    return Err(self.conflict_incident(
+                        def,
+                        &events[first_event[t]],
+                        if comment.is_none() {
+                            "unrecorded_destination"
+                        } else {
+                            "owned_by_other"
+                        },
+                        format!(
+                            "postgres sink {}: target table {} is not owned \
+                             by this sink; a truncate is refused",
+                            self.id, def.target
+                        ),
+                    ));
+                }
+                tx.batch_execute(&format!("TRUNCATE TABLE {}", def.target))
+                    .await
+                    .map_err(|e| {
+                        db_error(
+                            &self.id,
+                            &format!("truncate {}", def.target),
+                            e,
+                        )
+                    })?;
+                continue;
+            }
             if seen.insert(t) {
                 let key = (def.target.clone(), Arc::clone(def));
                 if state.verified.get(&key).is_none() {
@@ -852,6 +918,48 @@ fn plain(quoted: &str) -> String {
         .replace('\u{0}', "\"")
 }
 
+/// The steps of a batch: table definitions, steps, the first event of each
+/// table, and the truncated tables (definition index, target schema and
+/// name).
+type Steps<'a> = (
+    Vec<Arc<TableDef>>,
+    Vec<Step<'a>>,
+    Vec<usize>,
+    Vec<(usize, String, String)>,
+);
+
+/// The source table a truncate names: a MySQL source sends the statement on
+/// a pseudo table (`_ddl`), so the table comes from `TRUNCATE [TABLE]
+/// [db.]name`; otherwise the event's table.
+fn truncated_source(e: &Event) -> deltaforge_core::SourceInfo {
+    let mut source = e.source.clone();
+    let Some(sql) = e.ddl.as_ref().and_then(|d| d["sql"].as_str()) else {
+        return source;
+    };
+    let mut words = sql.split_whitespace();
+    let _ = words.next(); // TRUNCATE
+    let mut name = words.next().unwrap_or_default();
+    if name.eq_ignore_ascii_case("table") {
+        name = words.next().unwrap_or_default();
+    }
+    let name = name.trim_end_matches(';');
+    if name.is_empty() {
+        return source;
+    }
+    let unquote = |s: &str| s.trim_matches('`').trim_matches('"').to_string();
+    match name.split_once('.') {
+        Some((db, table)) => {
+            source.db = unquote(db);
+            source.table = unquote(table);
+            if source.schema.is_some() {
+                source.schema = Some(unquote(db));
+            }
+        }
+        None => source.table = unquote(name),
+    }
+    source
+}
+
 /// A DDL event whose statement is a `TRUNCATE`.
 fn is_truncate_ddl(e: &Event) -> bool {
     e.ddl
@@ -923,5 +1031,52 @@ impl Sink for PostgresSink {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ddl_event(table: &str, schema: Option<&str>, sql: &str) -> Event {
+        let mut e = Event::new_ddl(
+            deltaforge_core::EventId::mysql_row_server(1, "f", 1, 0),
+            deltaforge_core::SourceInfo {
+                version: "1".into(),
+                connector: "mysql".into(),
+                name: "p".into(),
+                ts_ms: 0,
+                db: "shop".into(),
+                schema: schema.map(str::to_string),
+                table: table.into(),
+                snapshot: None,
+                position: Default::default(),
+            },
+            serde_json::json!({ "sql": sql }),
+            deltaforge_core::TypeMapping::V2,
+            0,
+            0,
+        );
+        e.op = Op::Read;
+        e
+    }
+
+    /// A MySQL truncate names its table only in the statement.
+    #[test]
+    fn the_truncated_table_comes_from_the_statement() {
+        let e = ddl_event("_ddl", None, "TRUNCATE TABLE `shop`.`items`");
+        let s = truncated_source(&e);
+        assert_eq!((s.db.as_str(), s.table.as_str()), ("shop", "items"));
+        let e = ddl_event("_ddl", None, "truncate items");
+        assert_eq!(truncated_source(&e).table, "items");
+        assert!(is_truncate_ddl(&e));
+        // A PostgreSQL truncate names the table on the event.
+        let e = ddl_event("orders", Some("public"), "TRUNCATE");
+        assert_eq!(truncated_source(&e).table, "orders");
+        assert!(!is_truncate_ddl(&ddl_event(
+            "t",
+            None,
+            "ALTER TABLE t ADD x int"
+        )));
     }
 }
