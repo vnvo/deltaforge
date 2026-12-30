@@ -1027,7 +1027,9 @@ impl MongodbSource {
         if chunked.is_none() {
             boundary.publish(capture_start);
         }
-        self.oplog_window(&client).await;
+        if server.topology == Topology::ReplicaSet {
+            self.oplog_window(&client).await;
+        }
         let mut window_at = Instant::now();
         info!(source_id = %self.id, lineage = %lineage, topology = ?server.topology, origin = ?origin, "mongodb change stream open");
         let mut emit = Emit {
@@ -1281,7 +1283,11 @@ impl MongodbSource {
                     txns = Txns::resumed(grouping, ct, u32::MAX);
                     floor = Some(ct);
                     last_idle = Instant::now();
-                    if window_at.elapsed() >= Duration::from_secs(300) {
+                    // The oplog of a sharded cluster is not visible
+                    // through mongos.
+                    if server.topology == Topology::ReplicaSet
+                        && window_at.elapsed() >= Duration::from_secs(300)
+                    {
                         self.oplog_window(&client).await;
                         window_at = Instant::now();
                     }
