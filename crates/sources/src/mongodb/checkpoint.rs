@@ -20,6 +20,31 @@ pub struct MongoCheckpoint {
     /// The raw resume token (`_id` document bytes).
     #[serde(with = "hex_bytes")]
     pub token: Vec<u8>,
+    /// The generation this position completes (its terminal position).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_completed: Option<u64>,
+    /// The snapshot chain of `snapshot_completed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_chain: Option<String>,
+}
+
+impl MongoCheckpoint {
+    /// A stream position without a snapshot mark.
+    pub fn new(
+        lineage: String,
+        cluster_time: (u32, u32),
+        seq: u32,
+        token: Vec<u8>,
+    ) -> Self {
+        Self {
+            lineage,
+            cluster_time,
+            seq,
+            token,
+            snapshot_completed: None,
+            snapshot_chain: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -58,23 +83,123 @@ pub fn decode(raw: &[u8]) -> Option<MongoCheckpoint> {
     (t.mongodb == FORMAT).then_some(t.cp)
 }
 
-/// The order of two stored checkpoints. Fails closed: another lineage, a
-/// malformed checkpoint, one without a token, or one position with two
-/// tokens is [`CheckpointOrder::Incomparable`].
+/// The order of two stored checkpoints (the source's comparator): see
+/// [`stream_order`].
 pub fn compare(a: &[u8], b: &[u8]) -> CheckpointOrder {
-    let (Some(a), Some(b)) = (decode(a), decode(b)) else {
+    stream_order(a, b)
+}
+
+/// Two stream checkpoints of one lineage, by `(cluster_time, seq)`; at one
+/// position, by their table job marks (unmarked first). Fails closed:
+/// another lineage, a malformed checkpoint, one without a token, or one
+/// position with two tokens is [`CheckpointOrder::Incomparable`].
+pub(crate) fn stream_order(a: &[u8], b: &[u8]) -> CheckpointOrder {
+    use crate::snapshot_jobs::{JobMark, job_mark};
+    let (Some(ca), Some(cb)) = (decode(a), decode(b)) else {
         return CheckpointOrder::Incomparable;
     };
-    if a.lineage != b.lineage || a.token.is_empty() || b.token.is_empty() {
+    if ca.lineage != cb.lineage || ca.token.is_empty() || cb.token.is_empty() {
         return CheckpointOrder::Incomparable;
     }
-    match (a.cluster_time, a.seq).cmp(&(b.cluster_time, b.seq)) {
-        std::cmp::Ordering::Less => CheckpointOrder::Before,
-        std::cmp::Ordering::Greater => CheckpointOrder::After,
-        std::cmp::Ordering::Equal if a.token == b.token => {
-            CheckpointOrder::Equal
+    let order = match (ca.cluster_time, ca.seq).cmp(&(cb.cluster_time, cb.seq))
+    {
+        std::cmp::Ordering::Equal if ca.token != cb.token => {
+            return CheckpointOrder::Incomparable;
         }
-        std::cmp::Ordering::Equal => CheckpointOrder::Incomparable,
+        std::cmp::Ordering::Equal => {
+            let (Ok(ma), Ok(mb)) = (job_mark(a), job_mark(b)) else {
+                return CheckpointOrder::Incomparable;
+            };
+            JobMark::key(ma.as_ref()).cmp(&JobMark::key(mb.as_ref()))
+        }
+        other => other,
+    };
+    match order {
+        std::cmp::Ordering::Less => CheckpointOrder::Before,
+        std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+        std::cmp::Ordering::Greater => CheckpointOrder::After,
+    }
+}
+
+/// Whether a stored position is a snapshot's (the generation driver's):
+/// an incomplete snapshot, a generation start or a copy's progress.
+pub fn is_snapshot(raw: &[u8]) -> bool {
+    use crate::snapshot_position::Classified;
+    matches!(
+        crate::snapshot_position::classify::<MongoCheckpoint>(raw),
+        Ok(Classified::Incomplete(_)
+            | Classified::Adopted(_)
+            | Classified::Progress(_))
+    )
+}
+
+/// MongoDB's part of the snapshot position order. An anchor is a stream
+/// checkpoint without a mark.
+#[derive(Clone, Copy)]
+pub(crate) struct MongodbOrder;
+
+impl crate::snapshot_position::EngineOrder for MongodbOrder {
+    type Anchor = MongoCheckpoint;
+
+    fn stream_order(&self, a: &[u8], b: &[u8]) -> CheckpointOrder {
+        stream_order(a, b)
+    }
+
+    fn anchor_vs_stream(
+        &self,
+        anchor: &MongoCheckpoint,
+        stream: &[u8],
+    ) -> CheckpointOrder {
+        stream_order(&encode(anchor), stream)
+    }
+
+    fn completion_mark(&self, stream: &[u8]) -> Option<(Option<String>, u64)> {
+        let cp = decode(stream)?;
+        cp.snapshot_completed.map(|g| (cp.snapshot_chain, g))
+    }
+
+    fn stream_lineage(&self, stream: &[u8]) -> Option<String> {
+        decode(stream).map(|cp| cp.lineage)
+    }
+
+    fn anchor_stream(&self, anchor: &MongoCheckpoint) -> Vec<u8> {
+        encode(anchor)
+    }
+
+    fn stream_engine_anchor(
+        &self,
+        stream: &[u8],
+    ) -> Option<crate::snapshot_queue::EngineAnchor> {
+        let cp = decode(stream)?;
+        Some(crate::snapshot_queue::EngineAnchor::Mongodb {
+            cluster_time: cp.cluster_time,
+            seq: cp.seq,
+            token: hex::encode(&cp.token),
+            lineage: cp.lineage,
+        })
+    }
+}
+
+/// A control record's anchor as a MongoDB anchor (`None`: another
+/// engine's, or malformed).
+pub(crate) fn anchor_of(
+    a: &crate::snapshot_queue::EngineAnchor,
+) -> Option<MongoCheckpoint> {
+    match a {
+        crate::snapshot_queue::EngineAnchor::Mongodb {
+            cluster_time,
+            seq,
+            token,
+            lineage,
+        } => Some(MongoCheckpoint {
+            lineage: lineage.clone(),
+            cluster_time: *cluster_time,
+            seq: *seq,
+            token: hex::decode(token).ok()?,
+            snapshot_completed: None,
+            snapshot_chain: None,
+        }),
+        _ => None,
     }
 }
 
@@ -84,12 +209,12 @@ mod tests {
     use deltaforge_core::CheckpointOrder::*;
 
     fn cp(ct: (u32, u32), seq: u32) -> Vec<u8> {
-        encode(&MongoCheckpoint {
-            lineage: "rs-a".into(),
-            cluster_time: ct,
+        encode(&MongoCheckpoint::new(
+            "rs-a".into(),
+            ct,
             seq,
-            token: format!("t{}.{}.{}", ct.0, ct.1, seq).into_bytes(),
-        })
+            format!("t{}.{}.{}", ct.0, ct.1, seq).into_bytes(),
+        ))
     }
 
     #[test]
@@ -125,14 +250,109 @@ mod tests {
         assert_eq!(compare(&encode(&twin), &good), Incomparable);
     }
 
+    fn base() -> MongoCheckpoint {
+        decode(&cp((10, 1), 0)).unwrap()
+    }
+
+    fn marked(c: &MongoCheckpoint, job: Option<(u64, u64)>) -> Vec<u8> {
+        let mut raw = encode(c);
+        if let Some((id, seq)) = job {
+            let mark = crate::snapshot_jobs::JobMark {
+                id,
+                seq,
+                done: false,
+                cancelled: false,
+                cursor: Default::default(),
+            };
+            let members = format!(
+                ",\"snapshot_job\":{}",
+                serde_json::to_string(&mark).unwrap()
+            );
+            raw.truncate(raw.len() - 1);
+            raw.extend_from_slice(members.as_bytes());
+            raw.push(b'}');
+        }
+        raw
+    }
+
+    #[test]
+    fn completion_fields_round_trip_and_progress_members_are_ignored() {
+        let mut c = base();
+        c.snapshot_completed = Some(3);
+        c.snapshot_chain = Some("chain-a".into());
+        assert_eq!(decode(&encode(&c)), Some(c.clone()));
+        // A slice 1 checkpoint (no completion fields) still decodes.
+        assert_eq!(decode(&cp((10, 1), 0)).unwrap().snapshot_completed, None);
+        // Progress members appended to a stream checkpoint are ignored.
+        let mut raw = encode(&base());
+        raw.truncate(raw.len() - 1);
+        raw.extend_from_slice(br#","snapshot_progress":{"format":1}}"#);
+        assert_eq!(decode(&raw), Some(base()));
+    }
+
+    #[test]
+    fn equal_positions_order_by_their_job_marks() {
+        let c = base();
+        let (plain, j10, j13) = (
+            marked(&c, None),
+            marked(&c, Some((1, 0))),
+            marked(&c, Some((1, 3))),
+        );
+        assert_eq!(stream_order(&plain, &j10), Before);
+        assert_eq!(stream_order(&j10, &j13), Before);
+        assert_eq!(stream_order(&j13, &j13), Equal);
+        assert_eq!(stream_order(&j13, &plain), After);
+        // The position still comes first.
+        assert_eq!(stream_order(&j13, &cp((10, 2), 0)), Before);
+    }
+
+    #[test]
+    fn an_anchor_is_a_stream_position_without_a_mark() {
+        use crate::snapshot_position::EngineOrder;
+        let a = base();
+        assert_eq!(MongodbOrder.anchor_vs_stream(&a, &encode(&a)), Equal);
+        assert_eq!(MongodbOrder.anchor_vs_stream(&a, &cp((11, 0), 0)), Before);
+        assert_eq!(MongodbOrder.anchor_stream(&a), encode(&a));
+    }
+
+    #[test]
+    fn completion_mark_reads_the_chain_and_generation() {
+        use crate::snapshot_position::EngineOrder;
+        let mut c = base();
+        assert_eq!(MongodbOrder.completion_mark(&encode(&c)), None);
+        c.snapshot_completed = Some(2);
+        c.snapshot_chain = Some("ch".into());
+        assert_eq!(
+            MongodbOrder.completion_mark(&encode(&c)),
+            Some((Some("ch".into()), 2))
+        );
+        assert_eq!(
+            MongodbOrder.stream_lineage(&encode(&c)),
+            Some("rs-a".into())
+        );
+    }
+
+    #[test]
+    fn a_mongodb_engine_anchor_maps_back_to_its_checkpoint() {
+        use crate::snapshot_position::EngineOrder;
+        let c = base();
+        let a = MongodbOrder.stream_engine_anchor(&encode(&c)).unwrap();
+        assert_eq!(anchor_of(&a), Some(c));
+        let other = crate::snapshot_queue::EngineAnchor::Mariadb {
+            gtid: "0-1-1".into(),
+            lineage: "x".into(),
+        };
+        assert_eq!(anchor_of(&other), None);
+    }
+
     #[test]
     fn encode_then_decode_is_identity() {
-        let c = MongoCheckpoint {
-            lineage: "rs".into(),
-            cluster_time: (u32::MAX, 7),
-            seq: 3,
-            token: vec![0, 255, 10],
-        };
+        let c = MongoCheckpoint::new(
+            "rs".into(),
+            (u32::MAX, 7),
+            3,
+            vec![0, 255, 10],
+        );
         assert_eq!(decode(&encode(&c)), Some(c));
     }
 }

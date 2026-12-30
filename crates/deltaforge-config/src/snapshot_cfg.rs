@@ -175,7 +175,7 @@ fn default_parallel_chunks() -> usize {
 fn default_max_window_keys() -> usize {
     100_000
 }
-fn default_signal_table() -> String {
+pub(crate) fn default_signal_table() -> String {
     "public.deltaforge_signal".to_string()
 }
 fn default_signal_message_prefix() -> String {

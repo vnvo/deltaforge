@@ -22,6 +22,7 @@ pub enum Engine {
     Postgres,
     Mysql,
     Mariadb,
+    Mongodb,
 }
 
 impl Engine {
@@ -30,6 +31,7 @@ impl Engine {
             Engine::Postgres => "postgres",
             Engine::Mysql => "mysql",
             Engine::Mariadb => "mariadb",
+            Engine::Mongodb => "mongodb",
         }
     }
 }
@@ -66,6 +68,7 @@ pub fn classify_checkpoint(engine: Engine, raw: &[u8]) -> CheckpointKind {
         Engine::Postgres => kind(&crate::postgres::PgOrder, raw),
         Engine::Mysql => kind(&crate::mysql::MyOrder, raw),
         Engine::Mariadb => kind(&crate::mariadb::checkpoint::MariadbOrder, raw),
+        Engine::Mongodb => kind(&crate::mongodb::checkpoint::MongodbOrder, raw),
     }
 }
 
@@ -100,6 +103,16 @@ pub async fn stream_checkpoint_foreign(
                 .map_err(anyhow::Error::msg)?;
             Ok((cp.lineage != lineage_hash)
                 .then(|| "it belongs to another server topology".into()))
+        }
+        Engine::Mongodb => {
+            let cp = crate::mongodb::checkpoint::decode(raw)
+                .ok_or_else(|| anyhow::anyhow!("not a MongoDB checkpoint"))?;
+            let hash = LineageDescriptor::Mongodb {
+                replica_set: cp.lineage,
+            }
+            .lineage_hash();
+            Ok((hash != lineage_hash)
+                .then(|| "it belongs to another replica set".into()))
         }
         Engine::Postgres => {
             let cp: crate::postgres::PostgresCheckpoint =
@@ -141,6 +154,10 @@ pub fn persisted_lineage(
             crate::mariadb::topology_bytes(topology)
                 .map(|topology| PersistedLineage::Mariadb { topology })
         }
+        LineageDescriptor::Mongodb { replica_set } => hex::decode(replica_set)
+            .ok()
+            .and_then(|b| <[u8; 12]>::try_from(b).ok())
+            .map(|replica_set| PersistedLineage::Mongodb { replica_set }),
     }
 }
 

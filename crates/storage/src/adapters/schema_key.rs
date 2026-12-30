@@ -64,6 +64,11 @@ pub enum LineageDescriptor {
     Mariadb {
         topology: String,
     },
+    /// A MongoDB replica set: its `replicaSetId` (24 lowercase hex digits),
+    /// minted by the server when the set is created.
+    Mongodb {
+        replica_set: String,
+    },
 }
 
 impl LineageDescriptor {
@@ -117,6 +122,23 @@ impl LineageDescriptor {
         })
     }
 
+    /// Verified MongoDB lineage: the replica set id as 24 lowercase hex
+    /// digits, not all zero.
+    pub fn mongodb(replica_set: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            replica_set.len() == 24
+                && replica_set
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && replica_set.bytes().any(|b| b != b'0'),
+            "refusing source lineage: {replica_set:?} is not a MongoDB \
+             replica set id"
+        );
+        Ok(Self::Mongodb {
+            replica_set: replica_set.to_string(),
+        })
+    }
+
     /// Re-check a descriptor read back from durable storage with the same rules
     /// the constructors enforce (non-zero PostgreSQL identifiers; a non-empty,
     /// non-zero, normalized MySQL UUID). A stored descriptor that would not
@@ -129,6 +151,7 @@ impl LineageDescriptor {
             } => Self::postgres(*system_identifier, *database_oid)?,
             Self::Mysql { server_uuid } => Self::mysql(server_uuid)?,
             Self::Mariadb { topology } => Self::mariadb(topology)?,
+            Self::Mongodb { replica_set } => Self::mongodb(replica_set)?,
         };
         anyhow::ensure!(
             &rebuilt == self,
@@ -163,6 +186,12 @@ impl LineageDescriptor {
             LineageDescriptor::Mariadb { topology } => {
                 h.update([0x03]);
                 let b = topology.as_bytes();
+                h.update((b.len() as u64).to_be_bytes());
+                h.update(b);
+            }
+            LineageDescriptor::Mongodb { replica_set } => {
+                h.update([0x04]);
+                let b = replica_set.as_bytes();
                 h.update((b.len() as u64).to_be_bytes());
                 h.update(b);
             }
@@ -249,6 +278,26 @@ impl SchemaKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mongodb_lineage_is_its_replica_set_id() {
+        let id = "65f1c2b9a1d4e7f00a1b2c3d";
+        let m = LineageDescriptor::mongodb(id).unwrap();
+        m.validate().unwrap();
+        for bad in [
+            "",
+            "0".repeat(24).as_str(),
+            "65F1C2B9A1D4E7F00A1B2C3D",
+            "65f1c2b9a1d4e7f00a1b2c3",
+        ] {
+            assert!(LineageDescriptor::mongodb(bad).is_err(), "{bad:?}");
+        }
+        // Its own hash space.
+        let maria = LineageDescriptor::Mariadb {
+            topology: id.to_string(),
+        };
+        assert_ne!(m.lineage_hash(), maria.lineage_hash());
+    }
 
     #[test]
     fn a_mariadb_topology_is_32_lowercase_hex_digits() {
