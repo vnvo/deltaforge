@@ -889,3 +889,97 @@ async fn a_shard_key_update_moves_the_document() {
     );
     stop(handle).await;
 }
+
+/// The (region, _id) key of a row image, as text.
+fn key_of(row: &deltaforge_core::CanonicalRow) -> (String, String) {
+    let v = test_common::row_view(row);
+    (
+        v.get("region").map(|x| x.to_string()).unwrap_or_default(),
+        v.get("_id").map(|x| x.to_string()).unwrap_or_default(),
+    )
+}
+
+/// An update that changes a document's shard key value and keeps it on its
+/// shard: a sink keyed by (region, _id), which applies an update as "the
+/// row of the old key gets the new key", ends with the document once,
+/// under its new key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_shard_key_change_on_one_shard_leaves_no_old_row() {
+    let c = cluster().await;
+    shard_coll(&c.client, "shop", "orders").await;
+    let h = Harness::new(&["shop.orders"]);
+    let (handle, mut rx) = h.start(&c).await;
+    let orders = c.client.database("shop").collection::<Document>("orders");
+    orders
+        .insert_one(doc! {"_id": 1i64, "region": -2, "v": 1i64})
+        .await
+        .unwrap();
+    orders
+        .update_one(
+            doc! {"_id": 1i64, "region": -2},
+            doc! {"$set": {"region": -3}},
+        )
+        .await
+        .unwrap();
+    orders
+        .insert_one(doc! {"_id": 2i64, "region": 1})
+        .await
+        .unwrap();
+    let events = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        e.iter().any(|e| id_v(e).is_some_and(|(id, _)| id == 2))
+    })
+    .await;
+    let mut held = std::collections::BTreeSet::new();
+    let mut seen = Vec::new();
+    for e in events
+        .iter()
+        .filter(|e| id_v(e).is_some_and(|(id, _)| id == 1))
+    {
+        let before = e.before.as_ref().map(key_of);
+        let after = e.after.as_ref().map(key_of);
+        seen.push((e.op, before.clone(), after.clone()));
+        if let Some(k) = before {
+            held.remove(&k);
+        }
+        if e.op != Op::Delete
+            && let Some(k) = after
+        {
+            held.insert(k);
+        }
+    }
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        vec![("-3".to_string(), "1".to_string())],
+        "{seen:?}"
+    );
+    stop(handle).await;
+}
+
+/// A source given the address of a shard (or of the config server), not of
+/// mongos, is refused: that stream has one shard's changes only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_shard_or_config_server_address_is_refused() {
+    let c = cluster().await;
+    shard_coll(&c.client, "shop", "orders").await;
+    // _containers: config server, shard a, shard b, mongos.
+    for i in [0, 1] {
+        let port = c._containers[i].get_host_port_ipv4(27017).await.unwrap();
+        let member = Cluster {
+            uri: format!("mongodb://127.0.0.1:{port}/?directConnection=true"),
+            client: c.client.clone(),
+            _containers: Vec::new(),
+        };
+        let h = Harness::new(&["shop.orders"]);
+        let e = h
+            .stopped(&member, SnapshotCfg::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(e, SourceError::Incompatible { .. })
+                && e.to_string().contains("mongos"),
+            "member {i}: {e}"
+        );
+    }
+}

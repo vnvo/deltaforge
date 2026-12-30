@@ -157,6 +157,13 @@ pub(crate) struct Server {
 pub(crate) fn topology_of(hello: &Document) -> SourceResult<Topology> {
     if hello.get_str("msg") == Ok("isdbgrid") {
         Ok(Topology::Sharded)
+    } else if hello.contains_key("configsvr") {
+        Err(SourceError::Incompatible {
+            details:
+                "the server is a config server of a sharded cluster; give \
+                      the source the address of mongos"
+                    .into(),
+        })
     } else if hello.get_str("setName").is_ok() {
         Ok(Topology::ReplicaSet)
     } else {
@@ -200,6 +207,12 @@ fn connect_error(what: &str, e: mongodb::error::Error) -> SourceError {
     }
 }
 
+/// Whether a replica set member's `serverStatus` shows a shard of a sharded
+/// cluster (a `sharding` section): its stream has that shard's changes only.
+pub(crate) fn shard_member(status: &Document) -> bool {
+    status.contains_key("sharding")
+}
+
 /// The server's version (7.0+), its topology and its lineage (the replica
 /// set id, or the cluster id of a sharded cluster).
 pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
@@ -226,6 +239,26 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             )
             .into(),
         });
+    }
+    if topology == Topology::ReplicaSet {
+        let status = admin
+            .run_command(doc! {"serverStatus": 1})
+            .await
+            .map_err(|e| SourceError::Permission {
+                details: format!(
+                    "serverStatus (the clusterMonitor role has it): {e}"
+                )
+                .into(),
+            })?;
+        if shard_member(&status) {
+            return Err(SourceError::Incompatible {
+                details:
+                    "the server is a shard of a sharded cluster: its change \
+                          stream has the changes of this shard only; give the \
+                          source the address of mongos"
+                        .into(),
+            });
+        }
     }
     let lineage = match topology {
         Topology::ReplicaSet => replica_set_id(&admin).await?,
@@ -532,12 +565,15 @@ impl Emit<'_> {
                 coll,
                 op,
                 key,
+                after_key,
                 before,
                 after,
                 ..
             } => {
+                // An update of a shard key value: the before row has the
+                // old key, the after row the new one.
                 let before = before.map(|v| row(&key, v)).transpose()?;
-                let after = after.map(|v| row(&key, v)).transpose()?;
+                let after = after.map(|v| row(&after_key, v)).transpose()?;
                 (db, coll, op, before, after)
             }
             Change::Truncate { db, coll } => {
@@ -1453,6 +1489,19 @@ mod tests {
             e.to_string().contains("replica set or a sharded cluster"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn members_of_a_sharded_cluster_are_refused() {
+        // A config server member: hello has configsvr.
+        let e =
+            topology_of(&doc! {"setName": "cfg", "configsvr": 2}).unwrap_err();
+        assert!(e.to_string().contains("mongos"), "{e}");
+        // A shard member: serverStatus has a sharding section.
+        assert!(shard_member(
+            &doc! {"sharding": {"configsvrConnectionString": "cfg/x"}}
+        ));
+        assert!(!shard_member(&doc! {"repl": {"setName": "rs0"}}));
     }
 
     #[test]

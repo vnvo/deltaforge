@@ -11,7 +11,9 @@ the document's key columns and the whole document as one JSON value.
 **MongoDB 7.0 or later, as a replica set or a sharded cluster, is
 required.** The source refuses an older server and a standalone server (it
 has no change streams) with an `Incompatible` error. For a sharded cluster,
-give the source the address of `mongos` (see
+give the source the address of `mongos`: the address of a shard or of the
+config server is refused, because its stream has part of the changes only
+(see
 [Sharded clusters](#sharded-clusters)). MongoDB 7.0, 8.0 and 9.0 are tested
 as replica sets, and 8.0 as a sharded cluster. Time series collections are not supported
 (MongoDB has no change streams for them).
@@ -44,6 +46,7 @@ oplog stops the pipeline (`mongodb_history_lost`).
 |--------|----|-----|
 | `find`, `changeStream`, `listCollections` | each selected database | the change stream and the preflight |
 | `replSetGetConfig` | the cluster | the replica set id, the source's lineage (a replica set) |
+| `serverStatus` | the cluster | a replica set that is a shard of a sharded cluster is refused |
 | `find` on `config.version` and `config.collections` | the cluster | the cluster id, the source's lineage, and the shard keys (a sharded cluster) |
 | `find` on `local.oplog.rs` (optional) | the cluster | the oplog window metric and preflight warning |
 
@@ -217,8 +220,9 @@ it; `mongos` merges the changes of all shards in cluster time order.
   rows have the same key columns (the shard key is read from
   `config.collections`). A shard key field inside a sub-document is not
   supported: the copy of such a collection stops. A change of a document's
-  shard key value arrives as a delete of the old key, then a write of the
-  new key.
+  shard key value arrives as an update whose before row has the old key and
+  whose after row has the new key (or, when the document moves to another
+  shard, as a delete of the old key and an insert of the new key).
 - **Unique `_id`.** MongoDB keeps `_id` unique on each shard only. The copy
   is ordered by `_id`, so two documents with one `_id` on different shards
   stop it (`mongodb_duplicate_id`) before a row of that chunk is sent.

@@ -163,6 +163,7 @@ mod tests {
                 coll: "orders".into(),
                 op: Op::Create,
                 key: vec![],
+                after_key: vec![],
                 window_key: vec![],
                 before: None,
                 after: None,
