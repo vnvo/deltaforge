@@ -220,7 +220,8 @@ stream at the current position and copies the collections again. It needs a
 | `mongodb_image_missing` | Turn on `changeStreamPreAndPostImages` for the collection, then run `resnapshot` |
 | `mongodb_history_lost` | Run `resnapshot`, and size the oplog above the longest stop |
 | `mongodb_collection_renamed` | Run `resnapshot` |
-| `mongodb_lineage_changed` | Point the source at the original replica set, or start under a new source id |
+| `mongodb_lineage_changed` | Point the source at the original deployment, or start under a new source id |
+| `mongodb_duplicate_id` | Make each `_id` unique across the shards, then run `resnapshot` |
 
 ## Metrics
 

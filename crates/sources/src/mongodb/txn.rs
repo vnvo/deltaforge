@@ -1,11 +1,14 @@
 //! Transactions of a change stream. On a replica set
 //! ([`Grouping::Session`]) a transaction is the run of events with the same
 //! `(lsid, txnNumber)`, and a write outside a transaction is a transaction
-//! of one event. On a sharded cluster ([`Grouping::ClusterTime`]) the
-//! events of different shards can share one cluster time, and `mongos`
-//! orders them by their place in their transaction, so two transactions can
-//! interleave: there a transaction is the run of events with one cluster
-//! time (every event of a MongoDB transaction has its commit's time). A
+//! of one event. On a sharded cluster ([`Grouping::Sharded`]) `mongos`
+//! orders events by cluster time, then by their place in their transaction:
+//! writes of different shards with one cluster time interleave, and the part
+//! of a transaction on each shard has that shard's commit time. There an
+//! event joins the open transaction when it has the cluster time of the last
+//! event, or the `(lsid, txnNumber)` of an event already in it. A
+//! transaction over several shards with another write between its parts in
+//! the stream arrives as more than one transaction (each part whole). A
 //! transaction ends when the next event does not belong to it, or when the
 //! stream reports a position without an event.
 
@@ -26,6 +29,8 @@ pub enum Out {
 struct Open {
     id: String,
     txn: Option<(Vec<u8>, i64)>,
+    /// Every `(lsid, txnNumber)` in the transaction ([`Grouping::Sharded`]).
+    sessions: Vec<(Vec<u8>, i64)>,
     last: MongoCheckpoint,
 }
 
@@ -34,8 +39,9 @@ struct Open {
 pub enum Grouping {
     /// The same `(lsid, txnNumber)` (a replica set).
     Session,
-    /// The same cluster time (a sharded cluster).
-    ClusterTime,
+    /// The cluster time of the last event, or the `(lsid, txnNumber)` of
+    /// an event already in the transaction (a sharded cluster).
+    Sharded,
 }
 
 /// The transaction grouping and the `seq` of each position.
@@ -88,14 +94,19 @@ impl Txns {
                 (&self.open, &d.txn),
                 (Some(o), Some(t)) if o.txn.as_ref() == Some(t)
             ),
-            Grouping::ClusterTime => self
-                .open
-                .as_ref()
-                .is_some_and(|o| o.last.cluster_time == d.cluster_time),
+            Grouping::Sharded => self.open.as_ref().is_some_and(|o| {
+                o.last.cluster_time == d.cluster_time
+                    || d.txn.as_ref().is_some_and(|t| o.sessions.contains(t))
+            }),
         };
         if joins {
             if let Some(o) = self.open.as_mut() {
                 o.last = cp.clone();
+                if let Some(t) = &d.txn
+                    && !o.sessions.contains(t)
+                {
+                    o.sessions.push(t.clone());
+                }
             }
         } else {
             out.extend(self.idle());
@@ -105,6 +116,7 @@ impl Txns {
             self.open = Some(Open {
                 id,
                 txn: d.txn.clone(),
+                sessions: d.txn.iter().cloned().collect(),
                 last: cp.clone(),
             });
         }
@@ -182,7 +194,7 @@ mod tests {
     fn interleaved_transactions_at_one_cluster_time_stay_in_one_transaction() {
         // Shard A transaction 1 (ops 0, 1) and shard B transaction 2 (op 0),
         // merged by mongos as A0, B0, A1 at cluster time (10, 1).
-        let mut t = Txns::new(Grouping::ClusterTime);
+        let mut t = Txns::new(Grouping::Sharded);
         let mut out = Vec::new();
         out.extend(t.push(d((10, 1), Some(1)), "l"));
         out.extend(t.push(d((10, 1), Some(2)), "l"));
@@ -193,8 +205,21 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_over_two_shards_with_two_cluster_times_stays_whole() {
+        // The part of transaction 1 on each shard has that shard's commit
+        // time: (10, 1) and (10, 2).
+        let mut t = Txns::new(Grouping::Sharded);
+        let mut out = Vec::new();
+        out.extend(t.push(d((10, 1), Some(1)), "l"));
+        out.extend(t.push(d((10, 2), Some(1)), "l"));
+        out.extend(t.push(d((10, 3), None), "l"));
+        assert_eq!(kinds(&out), "BRRCBR");
+        assert_eq!(commit_pos(&out[3]), ((10, 2), 0));
+    }
+
+    #[test]
     fn a_single_write_commits_when_its_cluster_time_ends() {
-        let mut t = Txns::new(Grouping::ClusterTime);
+        let mut t = Txns::new(Grouping::Sharded);
         assert_eq!(kinds(&t.push(d((10, 1), None), "l")), "BR");
         assert!(!t.before((10, 1)));
         assert_eq!(kinds(&t.idle()), "C");

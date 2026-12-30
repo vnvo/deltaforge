@@ -279,6 +279,45 @@ async fn cluster_id(client: &Client) -> SourceResult<[u8; 12]> {
         .bytes())
 }
 
+/// An incident of the MongoDB source `source_id` that halts it until the
+/// operator acts.
+pub(crate) fn source_incident(
+    source_id: &str,
+    reason: ReasonCode,
+    class: &str,
+    table: Option<&str>,
+    action: ActionCode,
+    cause: SourceError,
+) -> SourceError {
+    let cause_code = match reason {
+        ReasonCode::MongodbLineageChanged => CauseCode::SourceLineage,
+        ReasonCode::MongodbHistoryLost => CauseCode::SourceCheckpoint,
+        _ => CauseCode::SourceSchema,
+    };
+    let mut draft = IncidentDraft::new(
+        reason,
+        Component::Source {
+            id: source_id.to_string(),
+        },
+        Retryability::OperatorAction,
+        SafetyState::HaltedSafe,
+        cause_code,
+    )
+    .discriminate("class", class);
+    if let Some(t) = table {
+        draft = draft.discriminate("table", t);
+    }
+    let draft = draft
+        .with_evidence(|e| {
+            e.text(K::SourceId, source_id).text(K::ReasonClass, class);
+            if let Some(t) = table {
+                e.text(K::Table, t);
+            }
+        })
+        .with_actions(&[action]);
+    SourceError::incident(draft, cause)
+}
+
 /// The row of a change: the key columns and `document`.
 pub(crate) fn row(
     key: &[(String, CanonicalValue)],
@@ -297,6 +336,8 @@ struct Emit<'a> {
     tx: &'a SourceTx,
     lineage: String,
     replica_set: [u8; 12],
+    /// The deployment is a sharded cluster.
+    sharded: bool,
     tx_id: Option<String>,
     /// The last committed position: a commit's, an idle boundary's, or the
     /// stream's start.
@@ -421,6 +462,7 @@ impl Emit<'_> {
                 run: job_run,
                 lineage: &self.lineage,
                 replica_set: self.replica_set,
+                sharded: self.sharded,
                 client,
                 position: MongoPos::of(&self.last),
                 cancel,
@@ -655,33 +697,7 @@ impl MongodbSource {
         action: ActionCode,
         cause: SourceError,
     ) -> SourceError {
-        let cause_code = match reason {
-            ReasonCode::MongodbLineageChanged => CauseCode::SourceLineage,
-            ReasonCode::MongodbHistoryLost => CauseCode::SourceCheckpoint,
-            _ => CauseCode::SourceSchema,
-        };
-        let mut draft = IncidentDraft::new(
-            reason,
-            Component::Source {
-                id: self.id.clone(),
-            },
-            Retryability::OperatorAction,
-            SafetyState::HaltedSafe,
-            cause_code,
-        )
-        .discriminate("class", class);
-        if let Some(t) = table {
-            draft = draft.discriminate("table", t);
-        }
-        let draft = draft
-            .with_evidence(|e| {
-                e.text(K::SourceId, &self.id).text(K::ReasonClass, class);
-                if let Some(t) = table {
-                    e.text(K::Table, t);
-                }
-            })
-            .with_actions(&[action]);
-        SourceError::incident(draft, cause)
+        source_incident(&self.id, reason, class, table, action, cause)
     }
 
     fn token(raw: &[u8]) -> SourceResult<ResumeToken> {
@@ -961,7 +977,7 @@ impl MongodbSource {
             })?;
         let grouping = match server.topology {
             Topology::ReplicaSet => Grouping::Session,
-            Topology::Sharded => Grouping::ClusterTime,
+            Topology::Sharded => Grouping::Sharded,
         };
         let mut txns =
             Txns::resumed(grouping, start_cp.cluster_time, start_cp.seq);
@@ -1010,6 +1026,8 @@ impl MongodbSource {
                     page_size: self.snapshot.discovery_page_size,
                     lanes: self.snapshot.max_parallel_tables,
                     reader: online::Reader {
+                        source_id: self.id.clone(),
+                        sharded: server.topology == Topology::Sharded,
                         client: client.clone(),
                         lineage: p.control.lineage.clone(),
                         tenant: self.tenant.clone(),
@@ -1037,6 +1055,7 @@ impl MongodbSource {
             tx: &tx,
             lineage: lineage.clone(),
             replica_set: server.lineage,
+            sharded: server.topology == Topology::Sharded,
             tx_id: None,
             seen: start_cp.cluster_time,
             last: start_cp,

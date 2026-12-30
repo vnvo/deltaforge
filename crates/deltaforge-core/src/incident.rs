@@ -113,6 +113,10 @@ pub enum ReasonCode {
     /// A MongoDB source reached another replica set (or cluster) than its
     /// checkpoint's.
     MongodbLineageChanged,
+    /// Two documents of a sharded MongoDB collection have the same `_id`
+    /// (on different shards): the copy, ordered by `_id`, cannot tell them
+    /// apart.
+    MongodbDuplicateId,
     /// A PostgreSQL replication message is larger than the source's
     /// configured message limit: the stream stopped before it.
     PgMessageTooLarge,
@@ -164,7 +168,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 41] = [
+    pub const ALL: [ReasonCode; 42] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -193,6 +197,7 @@ impl ReasonCode {
         Self::MongodbImageMissing,
         Self::MongodbCollectionRenamed,
         Self::MongodbLineageChanged,
+        Self::MongodbDuplicateId,
         Self::PgMessageTooLarge,
         Self::MysqlCaptureContention,
         Self::StateItemTooLarge,
@@ -242,6 +247,7 @@ impl ReasonCode {
             Self::MongodbImageMissing => "mongodb_image_missing",
             Self::MongodbCollectionRenamed => "mongodb_collection_renamed",
             Self::MongodbLineageChanged => "mongodb_lineage_changed",
+            Self::MongodbDuplicateId => "mongodb_duplicate_id",
             Self::PgMessageTooLarge => "pg_message_too_large",
             Self::MysqlCaptureContention => "mysql_capture_contention",
             Self::StateItemTooLarge => "state_item_too_large",
@@ -1207,6 +1213,14 @@ pub fn explain(
              the original deployment, or take the collections again under a \
              new source id.",
             ev.show(K::ReasonClass),
+        ),
+        ReasonCode::MongodbDuplicateId => format!(
+            "{component} stopped the copy of collection {}: two documents \
+             have the same _id on different shards. The copy is ordered by \
+             _id and would lose one of them, so no row of the chunk was \
+             emitted. Make each _id unique across the shards, then run the \
+             recovery operation resnapshot.",
+            ev.show(K::Table),
         ),
         ReasonCode::SinkSchemaRejected => format!(
             "{component}'s schema registry rejected the schema for subject {} \

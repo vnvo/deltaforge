@@ -373,7 +373,8 @@ pub fn verified_start_check(
             | ReasonCode::MongodbHistoryLost
             | ReasonCode::MongodbImageMissing
             | ReasonCode::MongodbCollectionRenamed
-            | ReasonCode::MongodbLineageChanged,
+            | ReasonCode::MongodbLineageChanged
+            | ReasonCode::MongodbDuplicateId,
             Component::Source { .. },
         ) => Some(PIPELINE_RECOVERED),
         _ => None,
