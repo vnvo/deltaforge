@@ -1,17 +1,19 @@
 # MongoDB source
 
 The `mongodb` source captures document changes from a MongoDB replica set
-with one change stream. Each selected collection is a table: an event has
+or sharded cluster with one change stream. Each selected collection is a table: an event has
 the document's key columns and the whole document as one JSON value.
 
 ## Prerequisites
 
 ### Server version and topology
 
-**MongoDB 7.0 or later, as a replica set, is required.** The source
-refuses an older server, a standalone server (it has no change streams) and,
-for now, a sharded cluster (`mongos`), with an `Incompatible` error. MongoDB
-7.0, 8.0 and 9.0 are tested. Time series collections are not supported
+**MongoDB 7.0 or later, as a replica set or a sharded cluster, is
+required.** The source refuses an older server and a standalone server (it
+has no change streams) with an `Incompatible` error. For a sharded cluster,
+give the source the address of `mongos` (see
+[Sharded clusters](#sharded-clusters)). MongoDB 7.0, 8.0 and 9.0 are tested
+as replica sets, and 8.0 as a sharded cluster. Time series collections are not supported
 (MongoDB has no change streams for them).
 
 ### Pre- and post-images
@@ -41,7 +43,8 @@ oplog stops the pipeline (`mongodb_history_lost`).
 | Action | On | Why |
 |--------|----|-----|
 | `find`, `changeStream`, `listCollections` | each selected database | the change stream and the preflight |
-| `replSetGetConfig` | the cluster | the replica set id, the source's lineage |
+| `replSetGetConfig` | the cluster | the replica set id, the source's lineage (a replica set) |
+| `find` on `config.version` and `config.collections` | the cluster | the cluster id, the source's lineage, and the shard keys (a sharded cluster) |
 | `find` on `local.oplog.rs` (optional) | the cluster | the oplog window metric and preflight warning |
 
 The built-in `read` role (on each selected database) and `clusterMonitor`
@@ -179,7 +182,8 @@ only.
 
 The changes of a multi-document transaction are one source transaction
 (the same `lsid` and `txnNumber`); a write outside a transaction is a
-transaction of one change. MongoDB sends no end-of-transaction marker: a
+transaction of one change. On a sharded cluster see
+[Sharded clusters](#sharded-clusters). MongoDB sends no end-of-transaction marker: a
 transaction ends at the next change that is not part of it, or when the
 stream reports that it has nothing more.
 
@@ -188,18 +192,51 @@ together again by the source.
 
 ## Positions and resume
 
-The checkpoint holds the replica set id, the change's cluster time and its
+The checkpoint holds the replica set id (or the cluster id of a sharded
+cluster), the change's cluster time and its
 place among the changes of that cluster time, and the server's resume token.
 A restart resumes after the last committed transaction; a transaction that
 was not committed is sent again from its start. A failover inside the
-replica set keeps the position. A checkpoint of another replica set stops
-the pipeline (`mongodb_lineage_changed`).
+replica set keeps the position. A checkpoint of another replica set or
+cluster stops the pipeline (`mongodb_lineage_changed`).
 
 While no selected collection changes, the source moves its committed
 position forward every 10 seconds, so a long quiet time does not take the
 resume position out of the oplog.
 
 The source does no write and takes no lock on the server.
+
+## Sharded clusters
+
+Point the source at `mongos`. The source opens one change stream through
+it; `mongos` merges the changes of all shards in cluster time order.
+
+- **Lineage.** The source's lineage is the cluster id (`config.version`).
+- **Key columns.** The key columns of a sharded collection are its shard
+  key fields, then `_id`, as the server gives them in each change. Copied
+  rows have the same key columns (the shard key is read from
+  `config.collections`). A shard key field inside a sub-document is not
+  supported: the copy of such a collection stops. A change of a document's
+  shard key value arrives as a delete of the old key, then a write of the
+  new key.
+- **Unique `_id`.** MongoDB keeps `_id` unique on each shard only. The copy
+  is ordered by `_id`, so two documents with one `_id` on different shards
+  stop it (`mongodb_duplicate_id`) before a row of that chunk is sent.
+- **Transactions.** Writes on different shards can have one cluster time,
+  and the part of a transaction on each shard has that shard's commit time.
+  A change joins the open source transaction when it has the cluster time
+  of the change before it, or the `lsid` and `txnNumber` of a change already
+  in it. A transaction over several shards with another write between its
+  parts in the stream arrives as more than one source transaction; each
+  part is whole, and each change is sent once.
+- **Oplog.** The oplog of each shard is not visible through `mongos`:
+  preflight warns, the oplog window metric is not set, and you check the
+  window on each shard (`rs.printReplicationInfo()`). Size each shard's
+  oplog above the longest time the source can be stopped.
+- **Copies.** A copy reads each chunk at one cluster time through `mongos`.
+  The source cannot read `minSnapshotHistoryWindowInSeconds` through
+  `mongos` and uses 300 seconds: keep the value at 300 or more on each
+  shard.
 
 ## Exactly-once and durable sinks
 
@@ -234,5 +271,4 @@ stream at the current position and copies the collections again. It needs a
 
 ## Not available yet
 
-- Sharded clusters.
 - Typed columns from documents.
