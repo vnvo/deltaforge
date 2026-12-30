@@ -59,6 +59,19 @@ impl std::fmt::Display for MongoPos {
 }
 
 impl MongoPos {
+    /// The position of its text (`t.i.seq`, as `Display` writes it).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('.');
+        let (t, i, seq) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            cluster_time: (t.parse().ok()?, i.parse().ok()?),
+            seq: seq.parse().ok()?,
+        })
+    }
+
     /// The position of a checkpoint.
     pub(crate) fn of(cp: &MongoCheckpoint) -> Self {
         Self {

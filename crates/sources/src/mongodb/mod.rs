@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod decode;
 mod generation;
 pub mod health;
+mod jobs;
 mod online;
 pub mod selection;
 pub mod source;

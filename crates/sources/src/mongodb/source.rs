@@ -43,6 +43,8 @@ use crate::snapshot_generation::PersistedLineage;
 const MIN_MAJOR: u32 = 7;
 /// How often an idle stream moves the sinks' position.
 const IDLE_BOUNDARY_EVERY: Duration = Duration::from_secs(10);
+/// How often a stream with no copy running looks for a table job.
+const JOB_POLL: Duration = Duration::from_secs(2);
 /// The longest wait between two reconnects.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
@@ -352,6 +354,46 @@ impl Emit<'_> {
             self.chunked = Some(d);
         }
         r
+    }
+
+    /// With no copy running, at a transaction boundary: a table job pass (a
+    /// failed pass is logged and tried again at the next one). A started
+    /// job's copy becomes the running one; its results arrive on the
+    /// returned channel.
+    async fn poll_jobs(
+        &mut self,
+        chkpt: &Arc<dyn CheckpointStore>,
+        job_run: &str,
+        client: &Client,
+        cancel: &CancellationToken,
+    ) -> SourceResult<Option<tokio::sync::mpsc::Receiver<online::ChunkResult>>>
+    {
+        let polled = self
+            .src
+            .poll_jobs(super::jobs::JobCtx {
+                chkpt,
+                run: job_run,
+                lineage: &self.lineage,
+                replica_set: self.replica_set,
+                client,
+                position: MongoPos::of(&self.last),
+                cancel,
+            })
+            .await;
+        match polled {
+            Ok(Some((driver, rx))) => {
+                self.progress = driver.members();
+                self.chunked = Some(driver);
+                self.step().await?;
+                Ok(Some(rx))
+            }
+            Ok(None) => Ok(None),
+            Err(e) if e.draft().is_some() => Err(e),
+            Err(e) => {
+                warn!(source_id = %self.src.id, error = %e, "snapshot jobs not polled");
+                Ok(None)
+            }
+        }
     }
 
     /// A reader result, then a step of the online copy.
@@ -953,6 +995,22 @@ impl MongodbSource {
             chunked,
         };
         emit.step().await?;
+        // Table jobs: a run id (a job records the run copying it) and a
+        // timer, so an idle stream still takes them. An interrupted job is
+        // taken before any change: a position without its mark would make
+        // it copy again from its start.
+        let job_run = format!("{:032x}", rand::random::<u128>());
+        if emit.chunked.is_none()
+            && let Some(rx) =
+                emit.poll_jobs(&chkpt, &job_run, &client, &cancel).await?
+        {
+            chunk_rx = Some(rx);
+        }
+        let mut job_poll = tokio::time::interval(JOB_POLL);
+        job_poll
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        job_poll.reset();
+        let mut job_due = false;
         let mut splits = Splits::default();
         let mut last_idle = Instant::now();
         let mut backoff = Duration::from_secs(1);
@@ -981,6 +1039,18 @@ impl MongodbSource {
                         emit.on_result(r).await?;
                         if emit.chunked.is_none() {
                             chunk_rx = None;
+                        }
+                    }
+                    _ = job_poll.tick(), if emit.chunked.is_none() => {
+                        // A transaction is open: MongoDB closes it only at
+                        // the next change, so the pass runs there.
+                        if emit.tx_id.is_some() {
+                            job_due = true;
+                        } else if let Some(rx) =
+                            emit.poll_jobs(&chkpt, &job_run, &client, &cancel).await?
+                        {
+                            job_due = false;
+                            chunk_rx = Some(rx);
                         }
                     }
                     j = &mut get_more => {
@@ -1079,6 +1149,23 @@ impl MongodbSource {
                             .set((now - f64::from(d.cluster_time.0)).max(0.0));
                         emit.seen = emit.seen.max(d.cluster_time);
                         for out in txns.push(d, &lineage) {
+                            // A job pass that waited for a transaction to
+                            // close: between its commit and the next begin.
+                            if job_due
+                                && matches!(out, Out::Begin(_))
+                                && emit.chunked.is_none()
+                                && emit.tx_id.is_none()
+                            {
+                                job_due = false;
+                                if let Some(rx) = emit
+                                    .poll_jobs(
+                                        &chkpt, &job_run, &client, &cancel,
+                                    )
+                                    .await?
+                                {
+                                    chunk_rx = Some(rx);
+                                }
+                            }
                             emit.out(out).await?;
                         }
                     }

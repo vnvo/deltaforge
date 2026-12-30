@@ -2665,11 +2665,7 @@ impl PipelineManager {
             deltaforge_config::SourceCfg::Postgres(c) => (&c.id, &c.tables),
             deltaforge_config::SourceCfg::Mysql(c) => (&c.id, &c.tables),
             deltaforge_config::SourceCfg::Mariadb(c) => (&c.id, &c.tables),
-            deltaforge_config::SourceCfg::Mongodb(_) => {
-                return Err(PipelineAPIError::BadRequest(
-                    "a mongodb source has no table jobs yet".into(),
-                ));
-            }
+            deltaforge_config::SourceCfg::Mongodb(c) => (&c.id, &c.collections),
         };
         if id != source {
             return Err(PipelineAPIError::NotFound(format!(
