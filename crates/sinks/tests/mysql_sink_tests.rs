@@ -340,6 +340,11 @@ fn owned(r: &[(i64, &str)]) -> Vec<(i64, String)> {
 #[ignore]
 async fn the_target_follows_changes_and_keeps_source_types() {
     let (_c, url) = start_mysql().await;
+    case_the_target_follows_changes_and_keeps_source_types(&url).await;
+}
+
+async fn case_the_target_follows_changes_and_keeps_source_types(url: &str) {
+    let url = url.to_string();
     let (s, committed) = sink(&url).await;
     assert_eq!(committed, None);
     s.send_batch_with_context(
@@ -371,6 +376,14 @@ async fn the_target_follows_changes_and_keeps_source_types() {
 #[ignore]
 async fn a_restart_skips_what_the_target_committed_and_a_takeover_fences() {
     let (_c, url) = start_mysql().await;
+    case_a_restart_skips_what_the_target_committed_and_a_takeover_fences(&url)
+        .await;
+}
+
+async fn case_a_restart_skips_what_the_target_committed_and_a_takeover_fences(
+    url: &str,
+) {
+    let url = url.to_string();
     let (s, _) = sink(&url).await;
     s.send_batch_with_context(&[ins(1, "a@x")], &ctx(5))
         .await
@@ -401,6 +414,14 @@ async fn a_restart_skips_what_the_target_committed_and_a_takeover_fences() {
 #[ignore]
 async fn a_moved_unique_value_and_a_key_change_keep_the_source_order() {
     let (_c, url) = start_mysql().await;
+    case_a_moved_unique_value_and_a_key_change_keep_the_source_order(&url)
+        .await;
+}
+
+async fn case_a_moved_unique_value_and_a_key_change_keep_the_source_order(
+    url: &str,
+) {
+    let url = url.to_string();
     let (s, _) = sink(&url).await;
     s.send_batch_with_context(&[ins(1, "shared@x"), ins(2, "b@x")], &ctx(1))
         .await
@@ -435,6 +456,11 @@ async fn a_moved_unique_value_and_a_key_change_keep_the_source_order() {
 #[ignore]
 async fn a_foreign_or_different_table_is_refused() {
     let (_c, url) = start_mysql().await;
+    case_a_foreign_or_different_table_is_refused(&url).await;
+}
+
+async fn case_a_foreign_or_different_table_is_refused(url: &str) {
+    let url = url.to_string();
     let mut c = conn(&url).await;
     c.query_drop("CREATE DATABASE mirror").await.unwrap();
     c.query_drop(
@@ -471,6 +497,11 @@ async fn a_foreign_or_different_table_is_refused() {
 #[ignore]
 async fn a_listed_keyless_table_changes_one_matching_row() {
     let (_c, url) = start_mysql().await;
+    case_a_listed_keyless_table_changes_one_matching_row(&url).await;
+}
+
+async fn case_a_listed_keyless_table_changes_one_matching_row(url: &str) {
+    let url = url.to_string();
     let (s, _) = sink_with(&url, cfg(&url), resolver(false)).await;
     let err = s
         .send_batch_with_context(&[ins(1, "a@x")], &ctx(1))
@@ -588,6 +619,11 @@ async fn values_are_kept_exactly_or_refused() {
 #[ignore]
 async fn exact_schema_changes_are_applied_and_others_stop() {
     let (_c, url) = start_mysql().await;
+    case_exact_schema_changes_are_applied_and_others_stop(&url).await;
+}
+
+async fn case_exact_schema_changes_are_applied_and_others_stop(url: &str) {
+    let url = url.to_string();
     let (s, _) = sink_with(&url, cfg(&url), versioned_resolver()).await;
     s.send_batch_with_context(
         &[at("v1", json!({"id": 1, "email": "a", "born": null}), None)],
@@ -646,6 +682,11 @@ async fn exact_schema_changes_are_applied_and_others_stop() {
         )
         .await
         .unwrap();
+    // MariaDB shows the display width of an integer type (`bigint(20)`).
+    let cols: Vec<(String, String)> = cols
+        .into_iter()
+        .map(|(n, ty)| (n, ty.replace("bigint(20)", "bigint")))
+        .collect();
     assert_eq!(
         cols,
         vec![
@@ -682,6 +723,13 @@ async fn exact_schema_changes_are_applied_and_others_stop() {
 #[ignore]
 async fn a_change_inside_a_transaction_is_applied_only_when_exact() {
     let (_c, url) = start_mysql().await;
+    case_a_change_inside_a_transaction_is_applied_only_when_exact(&url).await;
+}
+
+async fn case_a_change_inside_a_transaction_is_applied_only_when_exact(
+    url: &str,
+) {
+    let url = url.to_string();
     let (s, _) = sink_with(&url, cfg(&url), versioned_resolver()).await;
     s.send_batch_with_context(
         &[at("v1", json!({"id": 1, "email": "a", "born": null}), None)],
@@ -754,6 +802,11 @@ async fn a_change_inside_a_transaction_is_applied_only_when_exact() {
 #[ignore]
 async fn a_retry_after_a_cut_skips_the_committed_part() {
     let (_c, url) = start_mysql().await;
+    case_a_retry_after_a_cut_skips_the_committed_part(&url).await;
+}
+
+async fn case_a_retry_after_a_cut_skips_the_committed_part(url: &str) {
+    let url = url.to_string();
     let mut c = cfg(&url);
     c.keyless_full_row = vec!["app.users".into()];
     let (s, _) = sink_with(&url, c, versioned_resolver()).await;
@@ -781,4 +834,218 @@ async fn a_retry_after_a_cut_skips_the_committed_part() {
         .await
         .unwrap();
     assert_eq!(ids, vec![1, 2]);
+}
+
+fn job_ctx(
+    position: u64,
+    id: u64,
+    done: bool,
+    cancelled: bool,
+) -> SinkBatchContext {
+    let mut c = ctx(position);
+    c.job = Some(deltaforge_core::BatchJob {
+        id,
+        done,
+        cancelled,
+        tables: vec!["app.users".to_string()].into(),
+        resync: vec!["a".to_string()].into(),
+    });
+    c
+}
+
+fn read(id: i64, email: &str) -> Event {
+    event(Op::Read, None, Some(row(id, email)))
+}
+
+async fn key_table_exists(url: &str) -> bool {
+    let n: Option<i64> = conn(url)
+        .await
+        .query_first(
+            "SELECT COUNT(*) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = 'mirror' AND TABLE_NAME = 'users__df_resync'",
+        )
+        .await
+        .unwrap();
+    n == Some(1)
+}
+
+/// A target that drifted (a changed row, a missing row, an extra row) is
+/// exact after a resync job; a row the stream writes during the job is
+/// kept; the copy goes on after a restart.
+#[tokio::test]
+#[ignore]
+async fn a_resync_makes_a_drifted_table_exact() {
+    let (_c, url) = start_mysql().await;
+    case_a_resync_makes_a_drifted_table_exact(&url).await;
+}
+
+async fn case_a_resync_makes_a_drifted_table_exact(url: &str) {
+    let (s, _) = sink(url).await;
+    s.send_batch_with_context(
+        &[ins(1, "a@x"), ins(2, "b@x"), ins(3, "c@x")],
+        &ctx(1),
+    )
+    .await
+    .unwrap();
+    let mut c = conn(url).await;
+    c.query_drop("UPDATE mirror.users SET email = 'wrong' WHERE id = 2")
+        .await
+        .unwrap();
+    c.query_drop("DELETE FROM mirror.users WHERE id = 3")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO mirror.users VALUES (9, 'extra', NULL)")
+        .await
+        .unwrap();
+    s.send_batch_with_context(
+        &[read(1, "a@x"), read(2, "b@x")],
+        &job_ctx(2, 7, false, false),
+    )
+    .await
+    .unwrap();
+    assert!(key_table_exists(url).await);
+    s.send_batch_with_context(&[ins(4, "d@x")], &job_ctx(3, 7, false, false))
+        .await
+        .unwrap();
+    drop(s);
+    let (s, _) = sink(url).await;
+    s.send_batch_with_context(&[read(3, "c@x")], &job_ctx(4, 7, false, false))
+        .await
+        .unwrap();
+    assert_eq!(rows(url).await.len(), 5);
+    s.send_batch_with_context(&[], &job_ctx(5, 7, true, false))
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(url).await,
+        owned(&[(1, "a@x"), (2, "b@x"), (3, "c@x"), (4, "d@x")])
+    );
+    assert!(!key_table_exists(url).await);
+}
+
+/// A cancelled job sweeps nothing; the key table is dropped.
+#[tokio::test]
+#[ignore]
+async fn a_cancelled_resync_deletes_nothing() {
+    let (_c, url) = start_mysql().await;
+    case_a_cancelled_resync_deletes_nothing(&url).await;
+}
+
+async fn case_a_cancelled_resync_deletes_nothing(url: &str) {
+    let (s, _) = sink(url).await;
+    s.send_batch_with_context(&[ins(1, "a@x"), ins(2, "b@x")], &ctx(1))
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[read(1, "a@x")], &job_ctx(2, 7, false, false))
+        .await
+        .unwrap();
+    s.send_batch_with_context(&[], &job_ctx(3, 7, true, true))
+        .await
+        .unwrap();
+    assert_eq!(rows(url).await.len(), 2);
+    assert!(!key_table_exists(url).await);
+}
+
+/// A job that copied no row empties the target table at its done mark; a
+/// sink not named in the job ignores it; a keyless table is never
+/// resynced.
+#[tokio::test]
+#[ignore]
+async fn a_resync_of_an_empty_source_table_empties_the_target() {
+    let (_c, url) = start_mysql().await;
+    case_a_resync_of_an_empty_source_table_empties_the_target(&url).await;
+}
+
+async fn case_a_resync_of_an_empty_source_table_empties_the_target(url: &str) {
+    let (s, _) = sink(url).await;
+    s.send_batch_with_context(&[ins(1, "a@x")], &ctx(1))
+        .await
+        .unwrap();
+    let mut other = job_ctx(2, 7, true, false);
+    other.job.as_mut().unwrap().resync =
+        vec!["someone-else".to_string()].into();
+    s.send_batch_with_context(&[], &other).await.unwrap();
+    assert_eq!(rows(url).await.len(), 1);
+    s.send_batch_with_context(&[], &job_ctx(3, 8, true, false))
+        .await
+        .unwrap();
+    assert!(rows(url).await.is_empty());
+    drop(s);
+    let mut c = cfg(url);
+    c.keyless_full_row = vec!["app.users".into()];
+    c.table = "other.${table}".into();
+    let (s, _) = sink_with(url, c, resolver(false)).await;
+    let err = s
+        .send_batch_with_context(
+            &[read(1, "a@x")],
+            &job_ctx(4, 9, false, false),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot be resynced"), "{err}");
+}
+
+/// Drops what a case wrote, for the next case on the same server.
+async fn reset(url: &str) {
+    let mut c = conn(url).await;
+    for db in ["mirror", "other", "deltaforge"] {
+        c.query_drop(format!("DROP DATABASE IF EXISTS {db}"))
+            .await
+            .unwrap();
+    }
+}
+
+async fn start_mariadb(
+    tag: &str,
+) -> (testcontainers::ContainerAsync<GenericImage>, String) {
+    let c = GenericImage::new("mariadb", tag)
+        // The init script first runs a temporary server without TCP
+        // (`port: 0`) that logs the same readiness line.
+        .with_wait_for(WaitFor::message_on_stderr(
+            "port: 3306  mariadb.org binary distribution",
+        ))
+        .with_mapped_port(0, 3306.tcp())
+        .with_env_var("MARIADB_ROOT_PASSWORD", PW)
+        .gate_owned()
+        .start()
+        .await
+        .expect("start mariadb");
+    let port = c.get_host_port_ipv4(3306).await.unwrap();
+    (c, format!("mysql://root:{PW}@127.0.0.1:{port}/"))
+}
+
+/// The cases on MariaDB (the upsert with `VALUES()`, its catalog): the
+/// oldest supported release and a current one.
+async fn mariadb_cases(tag: &str) {
+    let (_c, url) = start_mariadb(tag).await;
+    macro_rules! case {
+        ($f:ident) => {
+            reset(&url).await;
+            eprintln!("mariadb {tag}: {}", stringify!($f));
+            $f(&url).await;
+        };
+    }
+    case!(case_the_target_follows_changes_and_keeps_source_types);
+    case!(case_a_restart_skips_what_the_target_committed_and_a_takeover_fences);
+    case!(case_a_moved_unique_value_and_a_key_change_keep_the_source_order);
+    case!(case_a_foreign_or_different_table_is_refused);
+    case!(case_a_listed_keyless_table_changes_one_matching_row);
+    case!(case_exact_schema_changes_are_applied_and_others_stop);
+    case!(case_a_change_inside_a_transaction_is_applied_only_when_exact);
+    case!(case_a_retry_after_a_cut_skips_the_committed_part);
+    case!(case_a_resync_makes_a_drifted_table_exact);
+    case!(case_a_cancelled_resync_deletes_nothing);
+    case!(case_a_resync_of_an_empty_source_table_empties_the_target);
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_cases_pass_on_mariadb_10_6() {
+    mariadb_cases("10.6").await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn the_cases_pass_on_mariadb_11_4() {
+    mariadb_cases("11.4").await;
 }

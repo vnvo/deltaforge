@@ -34,6 +34,8 @@ async fn start_mysql() -> (ContainerAsync<GenericImage>, String) {
             "--log-bin=mysql-bin",
             "--binlog-format=ROW",
             "--binlog-row-image=FULL",
+            // A schema change needs the column names in the binlog.
+            "--binlog-row-metadata=FULL",
             "--gtid-mode=ON",
             "--enforce-gtid-consistency=ON",
         ])
@@ -290,5 +292,93 @@ async fn a_postgres_table_follows_into_mysql() -> Result<()> {
     c.batch_execute("DELETE FROM items").await?;
     until(&mgr, "pm", &my_dsn, "SELECT id FROM mirror.items", Vec::new).await;
     mgr.delete("pm").await?;
+    Ok(())
+}
+
+/// MySQL to MySQL through a schema change and a resync: a column added to
+/// the source table (with a default) is added to the target, old rows get
+/// the default; a target drifted by hand (a wrong value, a missing row, an
+/// extra row) is exact again after a table job with `resync`, while the
+/// pipeline keeps streaming; the key table is dropped.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn a_schema_change_and_a_resync_keep_the_target_exact() -> Result<()> {
+    let (_c, dsn) = start_mysql().await;
+    exec(
+        &dsn,
+        &[
+            "CREATE DATABASE shop",
+            "CREATE TABLE shop.items (id INT PRIMARY KEY, name VARCHAR(20))",
+        ],
+    )
+    .await;
+    let source = format!(
+        "    type: mysql\n    config:\n      id: my-src\n      dsn: \"{dsn}\"\n      tables: [shop.items]"
+    );
+    let mgr = manager().await;
+    mgr.start_pipeline(spec("rs", &source, &dsn)).await?;
+    until_running(&mgr, "rs").await;
+    exec(
+        &dsn,
+        &["INSERT INTO shop.items VALUES (1, 'a'), (2, 'b'), (3, 'c')"],
+    )
+    .await;
+    // The source proves the table's schema at its first rows; the change
+    // comes after that.
+    until(
+        &mgr,
+        "rs",
+        &dsn,
+        "SELECT CAST(id AS CHAR) FROM mirror.items ORDER BY id",
+        || (1..=3).map(|i| vec![Some(i.to_string())]).collect(),
+    )
+    .await;
+    exec(
+        &dsn,
+        &[
+            "ALTER TABLE shop.items ADD COLUMN qty INT NOT NULL DEFAULT 5",
+            "INSERT INTO shop.items VALUES (4, 'd', 9)",
+        ],
+    )
+    .await;
+    let cols = "SELECT CAST(id AS CHAR), name, CAST(qty AS CHAR) FROM";
+    let src = query(&dsn, &format!("{cols} shop.items ORDER BY id")).await;
+    assert_eq!(src.len(), 4);
+    let target = format!("{cols} mirror.items ORDER BY id");
+    until(&mgr, "rs", &dsn, &target, || src.clone()).await;
+    exec(
+        &dsn,
+        &[
+            "UPDATE mirror.items SET name = 'wrong' WHERE id = 2",
+            "DELETE FROM mirror.items WHERE id = 3",
+            "INSERT INTO mirror.items VALUES (9, 'extra', 1)",
+        ],
+    )
+    .await;
+    PipelineController::snapshot_job_create(
+        &mgr,
+        "rs",
+        "my-src",
+        rest_api::pipelines::SnapshotJobRequest {
+            tables: vec!["shop.items".into()],
+            request_id: None,
+            resync: vec!["replica".into()],
+        },
+    )
+    .await?;
+    // The stream keeps going during the job.
+    exec(&dsn, &["INSERT INTO shop.items VALUES (5, 'e', 1)"]).await;
+    let src = query(&dsn, &format!("{cols} shop.items ORDER BY id")).await;
+    until(&mgr, "rs", &dsn, &target, || src.clone()).await;
+    until(
+        &mgr,
+        "rs",
+        &dsn,
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = 'mirror' AND TABLE_NAME = 'items__df_resync'",
+        Vec::new,
+    )
+    .await;
+    mgr.delete("rs").await?;
     Ok(())
 }

@@ -21,7 +21,7 @@ use deltaforge_core::{
 use metrics::counter;
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, TxOpts};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::sql::{self, Flavor, quote_ident};
 use super::{ddl, progress, types};
@@ -59,6 +59,20 @@ struct State {
     committed: Option<Vec<u8>>,
     defs: HashMap<SchemaRef, Arc<TableDef>>,
     verified: HashSet<(String, Arc<TableDef>)>,
+    /// The source of the last event of a resync job batch (names the
+    /// target tables of a resync that saw no row).
+    last_source: Option<deltaforge_core::SourceInfo>,
+}
+
+/// The resync work of one segment: key inserts and the sweep run in its
+/// transaction; the key tables are dropped after the commit (DDL commits
+/// by itself; a key table left by a crash is empty).
+#[derive(Default)]
+struct Resync {
+    keys: Vec<sql::Statement>,
+    /// SQL, target table, and whether it deletes target rows (logged).
+    sweep: Vec<(String, String, bool)>,
+    drops: Vec<String>,
 }
 
 /// A `type: mysql` sink.
@@ -153,6 +167,7 @@ impl MySqlSink {
                 committed: watermark,
                 defs: HashMap::new(),
                 verified: HashSet::new(),
+                last_source: None,
             }),
         });
         Ok((sink, record))
@@ -536,6 +551,10 @@ impl MySqlSink {
         // then the DDL runs, then the rest). With no boundary before the
         // change, the change must be exact before the old rows too.
         let (segments, anywhere) = segments(events, &defs_of);
+        let job = ctx
+            .job
+            .as_ref()
+            .filter(|j| j.resync.iter().any(|s| s == &self.id));
         let mut written_rows = 0u64;
         for (n, seg) in segments.iter().enumerate() {
             let last = n + 1 == segments.len();
@@ -567,6 +586,8 @@ impl MySqlSink {
                     &events[seg.clone()],
                     &defs_of[seg.clone()],
                     &anywhere,
+                    job,
+                    last,
                     &checkpoint,
                     &wm,
                 )
@@ -585,12 +606,207 @@ impl MySqlSink {
     /// One segment of a batch: its tables checked or changed (before the
     /// transaction: DDL commits by itself), then its transaction with the
     /// progress row at `checkpoint` / `watermark`. Returns its row count.
+    /// Creates (before the transaction) the key table of each table of
+    /// resync job `job` that the segment writes, and returns the
+    /// statements that record the keys of the written rows.
+    async fn resync_keys(
+        &self,
+        conn: &mut Conn,
+        job: &deltaforge_core::BatchJob,
+        defs: &[Arc<TableDef>],
+        steps: &[apply::Step<'_>],
+        first_event: &[usize],
+        events: &[Event],
+    ) -> SinkResult<Vec<sql::Statement>> {
+        let mut out = Vec::new();
+        for (t, def) in defs.iter().enumerate() {
+            if def.key.is_empty() && !def.full_row {
+                continue; // a truncate's definition
+            }
+            let e = &events[first_event[t]];
+            let relation =
+                format!("{}.{}", e.source.schema_namespace(), e.source.table);
+            if !job.tables.iter().any(|x| x == &relation) {
+                continue;
+            }
+            if def.full_row {
+                return Err(fatal(format!(
+                    "mysql sink {}: table {} has no primary key and cannot be \
+                     resynced (the sweep needs a key)",
+                    self.id, def.target
+                )));
+            }
+            let rows: Vec<&deltaforge_core::canonical::CanonicalRow> = steps
+                .iter()
+                .filter(|s| {
+                    s.table == t
+                        && matches!(
+                            s.kind,
+                            apply::Kind::Upsert | apply::Kind::Update
+                        )
+                })
+                .filter_map(|s| s.row)
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (db, name) = target_name(&self.cfg.table, &e.source)
+                .map_err(|e| fatal(format!("mysql sink {}: {e}", self.id)))?;
+            let (kdb, kname) = ddl::resync_table(&db, &name);
+            let keys = format!("{}.{}", quote_ident(&kdb), quote_ident(&kname));
+            let found: Vec<(String, String, i64)> =
+                conn.exec(ddl::COLUMNS_SQL, (&kdb, &kname)).await.map_err(
+                    |e| db_error(&self.id, "find the resync key table", e),
+                )?;
+            if found.is_empty() {
+                conn.query_drop(ddl::create_key_table_sql(
+                    def,
+                    &keys,
+                    &self.marker,
+                ))
+                .await
+                .map_err(|e| {
+                    db_error(&self.id, "create the resync key table", e)
+                })?;
+                info!(sink = %self.id, table = %def.target, "resync started for the table");
+            }
+            out.extend(
+                sql::key_inserts(def, &keys, &rows)
+                    .map_err(|e| self.conversion_incident(&e))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// At resync job `job`'s done mark, for its table `table`: unless the
+    /// copy was cancelled, the sweep deletes the target rows whose key was
+    /// not recorded (all rows when nothing was recorded: the source table
+    /// is empty) and empties the key table, in the transaction; the key
+    /// table is dropped after the commit.
+    async fn finish_resync(
+        &self,
+        conn: &mut Conn,
+        job: &deltaforge_core::BatchJob,
+        table: &str,
+        last: Option<&deltaforge_core::SourceInfo>,
+        resync: &mut Resync,
+    ) -> SinkResult<()> {
+        let Some((ns, rel)) = table.split_once('.') else {
+            return Ok(());
+        };
+        let mut source =
+            last.cloned()
+                .unwrap_or_else(|| deltaforge_core::SourceInfo {
+                    version: String::new(),
+                    connector: String::new(),
+                    name: String::new(),
+                    ts_ms: 0,
+                    db: ns.to_string(),
+                    schema: None,
+                    table: String::new(),
+                    snapshot: None,
+                    position: Default::default(),
+                });
+        if source.schema.is_some() {
+            source.schema = Some(ns.to_string());
+        } else {
+            source.db = ns.to_string();
+        }
+        source.table = rel.to_string();
+        let (db, name) = target_name(&self.cfg.table, &source)
+            .map_err(|e| fatal(format!("mysql sink {}: {e}", self.id)))?;
+        let target = format!("{}.{}", quote_ident(&db), quote_ident(&name));
+        let (kdb, kname) = ddl::resync_table(&db, &name);
+        let keys = format!("{}.{}", quote_ident(&kdb), quote_ident(&kname));
+        let rows: Vec<(String, String, i64)> = conn
+            .exec(ddl::COLUMNS_SQL, (&db, &name))
+            .await
+            .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
+        let has_keys = !conn
+            .exec::<(String, String, i64), _, _>(
+                ddl::COLUMNS_SQL,
+                (&kdb, &kname),
+            )
+            .await
+            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
+            .is_empty();
+        if has_keys {
+            resync.drops.push(format!("DROP TABLE IF EXISTS {keys}"));
+        }
+        if job.cancelled || rows.is_empty() {
+            if has_keys {
+                resync.sweep.push((
+                    format!("DELETE FROM {keys}"),
+                    target.clone(),
+                    false,
+                ));
+            }
+            info!(sink = %self.id, table = %target, cancelled = job.cancelled, "resync ended without a sweep");
+            return Ok(());
+        }
+        let comment: Option<String> = conn
+            .exec_first(ddl::COMMENT_SQL, (&db, &name))
+            .await
+            .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
+        if comment.as_deref() != Some(self.marker.as_str()) {
+            return Err(fatal(format!(
+                "mysql sink {}: target table {target} is not owned by this \
+                 sink; its resync is refused",
+                self.id
+            )));
+        }
+        let key: Vec<String> = rows
+            .iter()
+            .filter(|(_, _, k)| *k != 0)
+            .map(|(n, _, _)| quote_ident(n))
+            .collect();
+        if key.is_empty() {
+            // Never sweep a table without a key: that would delete rows by
+            // guess (or all of them).
+            return Err(fatal(format!(
+                "mysql sink {}: target table {target} has no primary key and \
+                 cannot be resynced (the sweep needs a key)",
+                self.id
+            )));
+        }
+        if has_keys {
+            let on: Vec<String> = key
+                .iter()
+                .map(|k| format!("k.{k} = {target}.{k}"))
+                .collect();
+            resync.sweep.push((
+                format!(
+                    "DELETE FROM {target} WHERE NOT EXISTS \
+                     (SELECT 1 FROM {keys} k WHERE {})",
+                    on.join(" AND ")
+                ),
+                target.clone(),
+                true,
+            ));
+            resync.sweep.push((
+                format!("DELETE FROM {keys}"),
+                target.clone(),
+                false,
+            ));
+        } else {
+            resync.sweep.push((
+                format!("DELETE FROM {target}"),
+                target.clone(),
+                true,
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn segment(
         &self,
         state: &mut State,
         events: &[Event],
         defs_of: &[Option<Arc<TableDef>>],
         anywhere: &HashSet<String>,
+        job: Option<&deltaforge_core::BatchJob>,
+        last: bool,
         checkpoint: &[u8],
         watermark: &[u8],
     ) -> SinkResult<u64> {
@@ -638,18 +854,44 @@ impl MySqlSink {
                 checked.push(key);
             }
         }
+        let mut resync = Resync::default();
+        if let Some(job) = job {
+            if let Some(e) = events.first() {
+                state.last_source = Some(e.source.clone());
+            }
+            resync.keys = self
+                .resync_keys(conn, job, &defs, &steps, &first_event, events)
+                .await?;
+            if last && job.done {
+                for table in job.tables.iter() {
+                    self.finish_resync(
+                        conn,
+                        job,
+                        table,
+                        state.last_source.as_ref(),
+                        &mut resync,
+                    )
+                    .await?;
+                }
+            }
+        }
         // A failed transaction drops the connection: the server rolls it
         // back at once (a dropped transaction would keep its locks until the
         // connection is used again).
         let written = self
             .write(
-                conn, &defs, &steps, runs, &absent, flavor, fence, checkpoint,
-                watermark,
+                conn, &defs, &steps, runs, &absent, &resync, flavor, fence,
+                checkpoint, watermark,
             )
             .await;
         if let Err(e) = written {
             state.conn = None;
             return Err(e);
+        }
+        for drop in &resync.drops {
+            if let Err(e) = conn.query_drop(drop).await {
+                warn!(sink = %self.id, error = %e, "could not drop an empty resync key table");
+            }
         }
         state.verified.extend(checked);
         Ok(steps.len() as u64)
@@ -664,6 +906,7 @@ impl MySqlSink {
         steps: &[apply::Step<'_>],
         runs: Vec<std::ops::Range<usize>>,
         absent: &HashSet<usize>,
+        resync: &Resync,
         flavor: Flavor,
         fence: i64,
         checkpoint: &[u8],
@@ -711,6 +954,19 @@ impl MySqlSink {
                         def.target
                     )));
                 }
+            }
+        }
+        for st in &resync.keys {
+            tx.exec_drop(&st.sql, st.params.clone())
+                .await
+                .map_err(|e| db_error(&self.id, "record resync keys", e))?;
+        }
+        for (sql, target, deletes_rows) in &resync.sweep {
+            tx.query_drop(sql).await.map_err(|e| {
+                db_error(&self.id, "sweep the resynced table", e)
+            })?;
+            if *deletes_rows {
+                info!(sink = %self.id, table = %target, deleted = tx.affected_rows(), "resync sweep: rows only the target had were deleted");
             }
         }
         let held = progress::commit(

@@ -1845,14 +1845,15 @@ impl PipelineManager {
             .iter()
             .filter_map(|(_, r)| r.as_ref().map(|r| r.watermark.clone()))
             .collect();
-        // A PostgreSQL sink resyncs tables with table jobs: each batch gets
+        // A database sink resyncs tables with table jobs: each batch gets
         // its job from the job records.
-        if spec
-            .spec
-            .sinks
-            .iter()
-            .any(|s| matches!(s, deltaforge_config::SinkCfg::Postgres(_)))
-        {
+        if spec.spec.sinks.iter().any(|s| {
+            matches!(
+                s,
+                deltaforge_config::SinkCfg::Postgres(_)
+                    | deltaforge_config::SinkCfg::Mysql(_)
+            )
+        }) {
             let jobs = sources::snapshot_jobs::JobStore::new(
                 self.backend.clone(),
                 &source_id,
@@ -3779,11 +3780,14 @@ impl PipelineController for PipelineManager {
                 .ok_or_else(|| PipelineAPIError::NotFound(name.to_string()))?;
             for id in &req.resync {
                 match spec.spec.sinks.iter().find(|s| s.sink_id() == id) {
-                    Some(deltaforge_config::SinkCfg::Postgres(_)) => {}
+                    Some(
+                        deltaforge_config::SinkCfg::Postgres(_)
+                        | deltaforge_config::SinkCfg::Mysql(_),
+                    ) => {}
                     Some(_) => {
                         return Err(PipelineAPIError::BadRequest(format!(
                             "sink {id} cannot resync its tables (only a \
-                             postgres sink can)"
+                             database sink can)"
                         )));
                     }
                     None => {

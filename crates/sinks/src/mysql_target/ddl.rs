@@ -40,6 +40,51 @@ pub(crate) fn create_table_sql(
     ]
 }
 
+/// The key table of a resync of target table `database.name`: its
+/// database and name (`<name>__df_resync`, or a digest name when that is
+/// longer than MySQL's 64 characters).
+pub(crate) fn resync_table(database: &str, name: &str) -> (String, String) {
+    let full = format!("{name}__df_resync");
+    let table = if full.chars().count() <= 64 {
+        full
+    } else {
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(&Sha256::digest(name.as_bytes())[..8]);
+        format!("df_resync_{digest}")
+    };
+    (database.to_string(), table)
+}
+
+/// The statement that creates the key table `keys` of a resync of `def`
+/// (the target's key columns and types), when it is missing.
+pub(crate) fn create_key_table_sql(
+    def: &TableDef,
+    keys: &str,
+    marker: &str,
+) -> String {
+    let cols: Vec<String> = def
+        .key
+        .iter()
+        .map(|k| {
+            let ty = def
+                .columns
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, t)| t.as_str())
+                .unwrap_or("text");
+            format!("{} {ty} NOT NULL", quote_ident(k))
+        })
+        .collect();
+    let key: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
+    format!(
+        "CREATE TABLE IF NOT EXISTS {keys} ({}, PRIMARY KEY ({})) \
+         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT={}",
+        cols.join(", "),
+        key.join(", "),
+        quote_literal(&format!("{marker} resync"))
+    )
+}
+
 /// The columns (name, `COLUMN_TYPE`, in the key) of one table.
 pub(crate) const COLUMNS_SQL: &str = "SELECT COLUMN_NAME, COLUMN_TYPE, COLUMN_KEY = 'PRI' \
      FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \

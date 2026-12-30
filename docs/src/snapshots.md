@@ -71,7 +71,7 @@ A **table job** copies some of a source's tables again while the pipeline keeps 
 - Every position emitted while a job runs carries its progress, so a restart resumes the job where its sinks stand (no table starts over).
 - A job is `done` once every sink took its last rows; `cancel` stops a running job after its current chunks.
 - A table job is not a snapshot generation: it does not change the source's generation or its completion.
-- A job with `resync` makes the named PostgreSQL sinks delete, at its end, the target rows the job and the stream did not write (see [PostgreSQL sink](sinks/postgres.md#resync-a-table)).
+- A job with `resync` makes the named database sinks (PostgreSQL, MySQL) delete, at its end, the target rows the job and the stream did not write (see [PostgreSQL sink](sinks/postgres.md#resync-a-table), [MySQL sink](sinks/mysql.md#resync-a-table)).
 
 ## Bounds and blocking
 
