@@ -1981,6 +1981,68 @@ async fn mongodb_resnapshot_recovers_a_blocked_generation() -> Result<()> {
     Ok(())
 }
 
+/// MongoDB: a change without its post-image stops the source at the same
+/// change on every resume. `resnapshot` recovers it: the recovery
+/// generation starts the stream at the current position and copies the
+/// collection again, so the stream goes on past that change.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn mongodb_resnapshot_recovers_an_image_missing_stop() -> Result<()> {
+    use mongodb::bson::{Document, doc};
+    trace();
+    let (_mongo, uri) = start_mongo().await;
+    let (_dir, backend) = sqlite();
+    let hook = Hook::start().await;
+    let mgr = Arc::new(manager_over(backend.clone()).await);
+    let sinks = hooks_yaml(&[("hook", &hook.url, true)]);
+    mgr.start_pipeline(mongodb_spec_with("mongoimg", &uri, &sinks))
+        .await?;
+    every_row_arrives(&mgr, "mongoimg", &hook).await;
+    let first = until_control(&backend, "mongo-src", completed).await;
+    // A change without its post-image stops the source.
+    let client = mongodb::Client::with_uri_str(&uri).await?;
+    let shop = client.database("shop");
+    shop.run_command(doc! {"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": false}})
+        .await?;
+    let orders = shop.collection::<Document>("orders");
+    orders
+        .update_one(doc! {"_id": 1}, doc! {"$set": {"sku": "late"}})
+        .await?;
+    until_status(&mgr, "mongoimg", "failed").await;
+    shop.run_command(doc! {"collMod": "orders", "changeStreamPreAndPostImages": {"enabled": true}})
+        .await?;
+    let svc = recovery(&mgr);
+    let incident = resnapshot_incident(&svc, "mongoimg").await;
+    let (_, applied) = plan_and_apply(&svc, "mongoimg", Some(incident)).await;
+    assert_eq!(applied["state"], "completed");
+    let reads = hook.snapshot_reads();
+    mgr.resume("mongoimg").await?;
+    let done = until_control(&backend, "mongo-src", |c| {
+        completed(c) && c.generation > first.generation
+    })
+    .await;
+    assert!(done.generation > first.generation);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while hook.snapshot_reads() < reads + ROWS as usize {
+        assert!(
+            Instant::now() < deadline,
+            "the collection was not copied again"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
+    // The stream goes on past the change that stopped it.
+    orders
+        .insert_one(doc! {"_id": ROWS + 1, "sku": "new"})
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !hook.accepted().contains(&(ROWS + 1)) {
+        assert_ne!(status(&mgr, "mongoimg").await, "failed");
+        assert!(Instant::now() < deadline, "the new document never arrived");
+        sleep(Duration::from_millis(200)).await;
+    }
+    Ok(())
+}
+
 /// The authorization was used and completed by exactly the recovery generation, and
 /// the recovery audit shows both the authorization and the recreation.
 async fn slot_recreation_consumed(

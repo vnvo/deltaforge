@@ -1178,24 +1178,27 @@ pub fn explain(
         ReasonCode::MongodbHistoryLost => format!(
             "{component} cannot resume: its position is no longer in the \
              MongoDB oplog. No event was lost or emitted past the checkpoint, \
-             but the changes after it are gone from the server. Start the \
-             source under a new source id with a snapshot, and size the oplog \
-             above the longest stop."
+             but the changes after it are gone from the server. Run the \
+             recovery operation resnapshot (the stream starts at the current \
+             position and the collections are copied again), and size the \
+             oplog above the longest stop."
         ),
         ReasonCode::MongodbImageMissing => format!(
             "{component} stopped at a change of collection {} that has no \
              post-image (or no required pre-image). No event of it was \
              emitted and the checkpoint was not advanced. Every resume meets \
              this change again. Turn on changeStreamPreAndPostImages for the \
-             collection, then start the source under a new source id with a \
-             snapshot.",
+             collection, then run the recovery operation resnapshot (the \
+             stream starts at the current position and the collections are \
+             copied again).",
             ev.show(K::Table),
         ),
         ReasonCode::MongodbCollectionRenamed => format!(
             "{component} stopped: collection {} was renamed into the selected \
              collections. The source cannot know its documents, and every \
-             resume meets this change again. Start the source under a new \
-             source id with a snapshot.",
+             resume meets this change again. Run the recovery operation \
+             resnapshot (the stream starts at the current position and the \
+             collections are copied again).",
             ev.show(K::Table),
         ),
         ReasonCode::MongodbLineageChanged => format!(
