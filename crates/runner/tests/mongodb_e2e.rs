@@ -354,6 +354,93 @@ async fn a_mongodb_collection_snapshots_and_streams_into_kafka_exactly_once() {
     mgr.stop("mgsnap").await.unwrap();
 }
 
+/// `spec` under pipeline `name`, source id `src-<name>` and topics of
+/// `<name>_`.
+fn named(uri: &str, name: &str) -> PipelineSpec {
+    let mut s = spec(uri);
+    s.metadata.name = name.into();
+    if let deltaforge_config::SourceCfg::Mongodb(c) = &mut s.spec.source {
+        c.id = format!("src-{name}");
+    }
+    for sink in &mut s.spec.sinks {
+        if let deltaforge_config::SinkCfg::Kafka(k) = sink {
+            k.topic = k.topic.replace("mg_", &format!("{name}_"));
+            if let Some(p) = k.progress_topic.as_mut() {
+                *p = p.replace("mg_", &format!("{name}_"));
+            }
+        }
+    }
+    s
+}
+
+fn job(tables: &[&str]) -> rest_api::pipelines::SnapshotJobRequest {
+    rest_api::pipelines::SnapshotJobRequest {
+        tables: tables.iter().map(|t| t.to_string()).collect(),
+        request_id: None,
+        resync: vec![],
+    }
+}
+
+/// A table job asked for through the API copies the collection again:
+/// each document arrives once more, as a read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_table_job_through_the_api_copies_a_collection_again() {
+    let (_k, (_m, uri, client)) = tokio::join!(kafka(), mongo());
+    client
+        .database("shop")
+        .run_command(doc! {"create": "orders", "changeStreamPreAndPostImages": {"enabled": true}})
+        .await
+        .unwrap();
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let mgr = PipelineManager::with_backend(Arc::clone(&backend))
+        .await
+        .unwrap();
+    mgr.start_pipeline(named(&uri, "mgjob"))
+        .await
+        .expect("create pipeline");
+    until_status(&mgr, "mgjob", "running").await;
+    insert(&client, 1..=5).await;
+    assert_eq!(ids_in("mgjob_plain", 5).await.len(), 5);
+    let created = mgr
+        .snapshot_job_create("mgjob", "src-mgjob", job(&["shop.orders"]))
+        .await
+        .expect("create a table job");
+    assert!(created.get("id").is_some(), "{created}");
+    let twice: BTreeMap<i64, usize> = (1..=5).map(|i| (i, 2)).collect();
+    assert_eq!(ids_in("mgjob_plain", 10).await, twice);
+    assert_eq!(ids_in("mgjob_once", 10).await, twice);
+    mgr.stop("mgjob").await.unwrap();
+}
+
+/// A job for a collection the source does not capture is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_job_for_an_unselected_collection_is_refused() {
+    let (_k, (_m, uri, client)) = tokio::join!(kafka(), mongo());
+    client
+        .database("shop")
+        .run_command(doc! {"create": "orders", "changeStreamPreAndPostImages": {"enabled": true}})
+        .await
+        .unwrap();
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let mgr = PipelineManager::with_backend(Arc::clone(&backend))
+        .await
+        .unwrap();
+    mgr.start_pipeline(named(&uri, "mgref"))
+        .await
+        .expect("create pipeline");
+    until_status(&mgr, "mgref", "running").await;
+    let e = mgr
+        .snapshot_job_create("mgref", "src-mgref", job(&["shop.other"]))
+        .await
+        .expect_err("refused");
+    assert!(format!("{e:?}").contains("shop.other"), "{e:?}");
+    mgr.stop("mgref").await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn the_preflight_refuses_a_collection_without_images() {

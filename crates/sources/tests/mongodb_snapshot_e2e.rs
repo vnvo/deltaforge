@@ -634,3 +634,306 @@ async fn rows_after_the_copy_carry_no_copy_progress() {
     }
     stop(handle).await;
 }
+
+/// A source that streams without a snapshot of its own, for table jobs.
+fn streaming(chunk_size: usize) -> SnapshotCfg {
+    SnapshotCfg {
+        mode: SnapshotMode::Never,
+        ..online(chunk_size, 1)
+    }
+}
+
+/// Keep reading until job `id` is done (its done mark taken), then a
+/// little more.
+async fn until_job_done(
+    jobs: &sources::snapshot_jobs::JobStore,
+    id: u64,
+    rx: &mut Receiver<SourceItem>,
+    events: &mut Vec<Event>,
+) {
+    use sources::snapshot_jobs::JobState;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        events.extend(
+            collect_until(rx, Duration::from_millis(200), |_| false).await,
+        );
+        let state = jobs.get(id).await.unwrap().map(|(_, r)| r.state);
+        if state == Some(JobState::Done) {
+            events.extend(
+                collect_until(rx, Duration::from_secs(1), |_| false).await,
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "job {id} is {state:?}");
+    }
+}
+
+/// A table job copies a collection again while the source streams and
+/// the collection is written to: no key goes back, the sink ends with
+/// exactly the collection's documents, and the job is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_table_job_copies_a_collection_while_it_streams_and_keeps_no_old_value()
+ {
+    use sources::snapshot_jobs::{JobOrigin, JobStore};
+    let m = mongo("7.0").await;
+    let t = m.filled("t", 2_000).await;
+    let f = Fixture::new(&["t"]);
+    let (handle, mut rx) = f.start(&m, streaming(50)).await;
+    timeout(Duration::from_secs(60), handle.ready.wait())
+        .await
+        .expect("ready");
+    let jobs = JobStore::new(Arc::clone(&f.backend), "mongo");
+    let (job, created) = jobs
+        .create("first", JobOrigin::Rest, vec!["shop.t".into()])
+        .await
+        .unwrap();
+    assert!(created);
+    let mut events = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        !reads(e, "t").is_empty()
+    })
+    .await;
+    let writes = tokio::spawn(async move {
+        for i in 1..200i64 {
+            t.update_many(
+                doc! {"_id": {"$mod": [10, i % 10]}},
+                doc! {"$set": {"v": i}},
+            )
+            .await
+            .unwrap();
+            t.insert_one(doc! {"_id": 5_000 + i, "v": i}).await.unwrap();
+            if i % 20 == 0 {
+                t.delete_one(doc! {"_id": (i * 53) % 2_000 + 1})
+                    .await
+                    .unwrap();
+            }
+        }
+        t.insert_one(doc! {"_id": 9_999i64, "v": 1_000i64})
+            .await
+            .unwrap();
+    });
+    writes.await.unwrap();
+    until_job_done(&jobs, job.id, &mut rx, &mut events).await;
+    events.extend(
+        collect_until(&mut rx, Duration::from_secs(180), |e| {
+            e.last().and_then(id_v).is_some_and(|(id, _)| id == 9_999)
+        })
+        .await,
+    );
+    no_key_goes_back(&events, "t");
+    // The sink had no copy before the job: the job's reads and the
+    // stream's changes give the collection as it is.
+    let mut held = BTreeMap::new();
+    apply(&mut held, &events, "t");
+    assert_eq!(held, m.values("t").await);
+    stop(handle).await;
+}
+
+/// A job stopped part way resumes at its sinks' progress: it copies far
+/// fewer documents again than the whole collection, and the sink ends
+/// exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn an_interrupted_table_job_resumes_at_its_progress() {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let m = mongo("7.0").await;
+    let t = m.filled("t", 3_000).await;
+    let f = Fixture::new(&["t"]);
+    let jobs = JobStore::new(Arc::clone(&f.backend), "mongo");
+    let (handle, mut rx) = f.start(&m, streaming(20)).await;
+    timeout(Duration::from_secs(60), handle.ready.wait())
+        .await
+        .expect("ready");
+    let (job, _) = jobs
+        .create("resume", JobOrigin::Rest, vec!["shop.t".into()])
+        .await
+        .unwrap();
+    let mut first = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        reads(e, "t").len() >= 400
+    })
+    .await;
+    stop(handle).await;
+    first.extend(drain(rx).await);
+    assert_eq!(
+        jobs.get(job.id).await.unwrap().unwrap().1.state,
+        JobState::Running
+    );
+    t.delete_one(doc! {"_id": 1}).await.unwrap();
+    t.update_one(doc! {"_id": 2_999}, doc! {"$set": {"v": 7i64}})
+        .await
+        .unwrap();
+    let (handle, mut rx) = f.start(&m, streaming(20)).await;
+    let mut second = Vec::new();
+    until_job_done(&jobs, job.id, &mut rx, &mut second).await;
+    let again = reads(&second, "t").len();
+    assert!(
+        again < 3_000 - 300,
+        "the job resumed at the sink's cursor ({again} documents read again)"
+    );
+    let mut held = BTreeMap::new();
+    apply(&mut held, &first, "t");
+    apply(&mut held, &second, "t");
+    assert_eq!(held, m.values("t").await);
+    stop(handle).await;
+}
+
+/// A cancelled job stops copying and is cancelled; the stream goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_cancelled_table_job_stops_copying() {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let m = mongo("7.0").await;
+    let t = m.filled("t", 20_000).await;
+    let f = Fixture::new(&["t"]);
+    let jobs = JobStore::new(Arc::clone(&f.backend), "mongo");
+    let (handle, mut rx) = f.start(&m, streaming(20)).await;
+    timeout(Duration::from_secs(60), handle.ready.wait())
+        .await
+        .expect("ready");
+    let (job, _) = jobs
+        .create("cancel", JobOrigin::Rest, vec!["shop.t".into()])
+        .await
+        .unwrap();
+    let mut events = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        reads(e, "t").len() >= 200
+    })
+    .await;
+    assert!(reads(&events, "t").len() >= 200, "the job copies");
+    jobs.cancel(job.id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while jobs.get(job.id).await.unwrap().unwrap().1.state
+        != JobState::Cancelled
+    {
+        events.extend(
+            collect_until(&mut rx, Duration::from_millis(200), |_| false).await,
+        );
+        assert!(Instant::now() < deadline, "not cancelled");
+    }
+    assert!(reads(&events, "t").len() < 20_000, "the copy stopped early");
+    t.insert_one(doc! {"_id": 99_999, "v": 1i64}).await.unwrap();
+    let after = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        e.iter().any(|e| e.op == Op::Create)
+    })
+    .await;
+    assert!(
+        after.iter().any(|e| e.op == Op::Create),
+        "the stream goes on"
+    );
+    stop(handle).await;
+}
+
+/// A job queued while the source sees only back-to-back multi-document
+/// transactions still starts and completes: MongoDB closes a transaction
+/// only at the next change, so the loop is almost never between two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_job_starts_under_back_to_back_transactions() {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let m = mongo("7.0").await;
+    m.filled("t", 500).await;
+    let w = m.filled("w", 0).await;
+    let f = Fixture::new(&["t", "w"]);
+    let (handle, mut rx) = f.start(&m, streaming(50)).await;
+    timeout(Duration::from_secs(60), handle.ready.wait())
+        .await
+        .expect("ready");
+    let stop_writes = Arc::new(AtomicBool::new(false));
+    let (client, flag) = (m.client.clone(), Arc::clone(&stop_writes));
+    let writer = tokio::spawn(async move {
+        let mut i = 0i64;
+        while !flag.load(Ordering::SeqCst) {
+            let Ok(mut s) = client.start_session().await else {
+                return;
+            };
+            if s.start_transaction().await.is_err() {
+                return;
+            }
+            for _ in 0..2 {
+                i += 1;
+                if w.insert_one(doc! {"_id": i, "v": 0i64})
+                    .session(&mut s)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if s.commit_transaction().await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let jobs = JobStore::new(Arc::clone(&f.backend), "mongo");
+    let (job, _) = jobs
+        .create("busy", JobOrigin::Rest, vec!["shop.t".into()])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let _ =
+            collect_until(&mut rx, Duration::from_millis(200), |_| false).await;
+        let state = jobs.get(job.id).await.unwrap().unwrap().1.state;
+        if matches!(state, JobState::Copied | JobState::Done) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the job is {state:?}");
+    }
+    stop_writes.store(true, Ordering::SeqCst);
+    writer.await.unwrap();
+    stop(handle).await;
+}
+
+/// A job for a view (the snapshot copies plain collections only) fails as
+/// a job; the source and its stream go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_job_for_a_view_fails_and_the_stream_goes_on() {
+    use sources::snapshot_jobs::{JobOrigin, JobState, JobStore};
+    let m = mongo("7.0").await;
+    let t = m.filled("t", 10).await;
+    m.client
+        .database("shop")
+        .run_command(doc! {"create": "v", "viewOn": "t", "pipeline": []})
+        .await
+        .unwrap();
+    let f = Fixture::new(&["*"]);
+    let (handle, mut rx) = f.start(&m, streaming(5)).await;
+    timeout(Duration::from_secs(60), handle.ready.wait())
+        .await
+        .expect("ready");
+    let jobs = JobStore::new(Arc::clone(&f.backend), "mongo");
+    let (job, _) = jobs
+        .create("view", JobOrigin::Rest, vec!["shop.v".into()])
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let record = loop {
+        let _ =
+            collect_until(&mut rx, Duration::from_millis(200), |_| false).await;
+        let (_, r) = jobs.get(job.id).await.unwrap().unwrap();
+        if r.state == JobState::Failed {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the job is {:?}", r.state);
+    };
+    assert!(
+        record
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("shop.v")),
+        "{:?}",
+        record.error
+    );
+    t.insert_one(doc! {"_id": 100, "v": 1i64}).await.unwrap();
+    let after = collect_until(&mut rx, Duration::from_secs(60), |e| {
+        e.iter().any(|e| e.op == Op::Create)
+    })
+    .await;
+    assert!(
+        after.iter().any(|e| e.op == Op::Create),
+        "the stream goes on"
+    );
+    stop(handle).await;
+}

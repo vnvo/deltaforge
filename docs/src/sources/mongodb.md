@@ -156,6 +156,25 @@ collection fails when it lasts longer than the history window.
 A collection dropped during its copy ends its copy, and the drop arrives as
 a truncate. The recovery operation `resnapshot` takes the collections again.
 
+## Table jobs
+
+A table job copies some collections again while the stream runs, with the
+same online copy as the snapshot. Ask for one through the REST API
+(`POST /pipelines/{name}/sources/{source}/snapshots`, see the
+[API reference](../apireference.md#table-snapshots)) with
+`tables: ["db.collection", ...]`; each collection must be one the source
+captures. A MongoDB source has no signal collection: jobs come from the API
+only.
+
+- Jobs run one at a time, never while the source's own snapshot is
+  unfinished. A job stopped part way continues at its sinks' progress after
+  a restart.
+- A collection that does not exist copies nothing.
+- A job with `resync` makes the named database sinks delete, at its end,
+  the rows the job and the stream did not write.
+- Cancel a job with `POST .../snapshots/{id}/cancel` (see the API
+  reference): the copy stops after its current chunks; the stream goes on.
+
 ## Transactions
 
 The changes of a multi-document transaction are one source transaction
@@ -190,11 +209,16 @@ a restart.
 
 ## Incidents
 
+Every resume of the source meets the change that stopped it again (a
+`resnapshot` too: it starts at the sinks' position). Until a recovery
+operation that restarts the stream at the current position exists, the
+remedy is a new source id with a snapshot.
+
 | Reason | What to do |
 |--------|------------|
-| `mongodb_image_missing` | Turn on `changeStreamPreAndPostImages` for the collection, then take it again with a table job |
-| `mongodb_history_lost` | Take the collections again, and size the oplog above the longest stop |
-| `mongodb_collection_renamed` | Take the renamed collection with a table job, then resume |
+| `mongodb_image_missing` | Turn on `changeStreamPreAndPostImages` for the collection, then start the source under a new source id with a snapshot |
+| `mongodb_history_lost` | Start the source under a new source id with a snapshot, and size the oplog above the longest stop |
+| `mongodb_collection_renamed` | Start the source under a new source id with a snapshot |
 | `mongodb_lineage_changed` | Point the source at the original replica set, or start under a new source id |
 
 ## Metrics
@@ -208,6 +232,5 @@ a restart.
 
 ## Not available yet
 
-- Table jobs.
 - Sharded clusters.
 - Typed columns from documents.
