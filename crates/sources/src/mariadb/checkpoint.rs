@@ -206,7 +206,9 @@ pub(crate) fn anchor_of(a: &EngineAnchor) -> Option<MariadbCheckpoint> {
                 MariadbGtidPosition::parse(gtid).ok()?,
             ))
         }
-        EngineAnchor::Postgres { .. } | EngineAnchor::Mysql { .. } => None,
+        EngineAnchor::Postgres { .. }
+        | EngineAnchor::Mysql { .. }
+        | EngineAnchor::Mongodb { .. } => None,
     }
 }
 

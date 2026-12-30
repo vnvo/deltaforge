@@ -216,6 +216,14 @@ pub enum EngineAnchor {
     },
     /// A MariaDB GTID position and the topology lineage hash.
     Mariadb { gtid: String, lineage: String },
+    /// A MongoDB stream position, its resume token (hex) and the replica
+    /// set id.
+    Mongodb {
+        cluster_time: (u32, u32),
+        seq: u32,
+        token: String,
+        lineage: String,
+    },
 }
 
 /// The sealed plan's summary.

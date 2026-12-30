@@ -512,7 +512,8 @@ fn my_anchor_of(
             snapshot_chain: None,
         }),
         crate::snapshot_queue::EngineAnchor::Postgres { .. }
-        | crate::snapshot_queue::EngineAnchor::Mariadb { .. } => None,
+        | crate::snapshot_queue::EngineAnchor::Mariadb { .. }
+        | crate::snapshot_queue::EngineAnchor::Mongodb { .. } => None,
     }
 }
 

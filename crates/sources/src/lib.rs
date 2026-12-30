@@ -380,6 +380,10 @@ pub async fn build_source(
                 collections: c.collections.clone(),
                 before_images: c.before_images,
                 json_mode: c.json_mode,
+                snapshot: c.snapshot.clone(),
+                snapshot_cohort: Default::default(),
+                backend: Arc::clone(&backend),
+                lineage_seen: Default::default(),
             }))
         }
         SourceCfg::Postgres(c) => {

@@ -10,6 +10,9 @@ use super::values::{document_value, key_columns};
 
 /// What one change event means for the selected collections.
 #[derive(Debug, Clone, PartialEq)]
+// One value per change event, moved and dropped at once: the size of the
+// row variant costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Change {
     /// A document changed. `before` and `after` are the `document` value
     /// (`Unchanged`: the source has the key only).
@@ -18,6 +21,8 @@ pub enum Change {
         coll: String,
         op: Op,
         key: Vec<(String, CanonicalValue)>,
+        /// The `_id`'s window key ([`super::values::id_key`]).
+        window_key: crate::online_snapshot::Key,
         before: Option<CanonicalValue>,
         after: Option<CanonicalValue>,
     },
@@ -140,6 +145,13 @@ pub fn decode(
             };
             let key_doc = raw.get_document("documentKey").map_err(malformed)?;
             let key = key_columns(key_doc).map_err(DecodeError::Malformed)?;
+            let window_key = key_doc
+                .get("_id")
+                .map_err(malformed)?
+                .ok_or_else(|| malformed("a document key without _id"))
+                .and_then(|id| {
+                    super::values::id_key(id).map_err(DecodeError::Malformed)
+                })?;
             let image = |d: &RawDocument| {
                 document_value(d, mode).map_err(DecodeError::Malformed)
             };
@@ -175,6 +187,7 @@ pub fn decode(
                 coll,
                 op,
                 key,
+                window_key,
                 before,
                 after,
             }

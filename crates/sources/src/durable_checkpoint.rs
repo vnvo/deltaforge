@@ -132,6 +132,13 @@ pub const WATERMARK_VERSION_MARIADB_JOB: u16 = 10;
 /// release that does not know them refuses them.
 pub const WATERMARK_VERSION_MONGODB_STREAM: u16 = 11;
 
+/// The version of MongoDB online snapshot watermarks
+/// ([`WmPos::MongodbSnapshotProgress`]).
+pub const WATERMARK_VERSION_MONGODB_CHUNKED: u16 = 12;
+
+/// The version of MongoDB table-job watermarks ([`WmPos::MongodbJob`]).
+pub const WATERMARK_VERSION_MONGODB_JOB: u16 = 13;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -247,6 +254,29 @@ pub enum WmPos {
     /// again, as [`WmPos::MysqlJob`].
     MariadbJob {
         position: String,
+        job: u64,
+        seq: u64,
+        done: bool,
+    },
+    /// A position of an online MongoDB snapshot generation: the stream
+    /// position `(cluster_time, seq_in_time)` and `seq`, the order of the
+    /// chunks emitted at one position. The anchor is the generation's
+    /// stream start.
+    MongodbSnapshotProgress {
+        snapshot_chain: String,
+        generation: u64,
+        anchor_cluster_time: (u32, u32),
+        anchor_seq: u32,
+        cluster_time: (u32, u32),
+        seq_in_time: u32,
+        seq: u64,
+        completed: bool,
+    },
+    /// A MongoDB stream position emitted while a table job copies
+    /// collections again.
+    MongodbJob {
+        cluster_time: (u32, u32),
+        seq_in_time: u32,
         job: u64,
         seq: u64,
         done: bool,
@@ -408,6 +438,10 @@ fn version_of(pos: &WmPos) -> u16 {
             WATERMARK_VERSION_MARIADB_CHUNKED
         }
         WmPos::MariadbJob { .. } => WATERMARK_VERSION_MARIADB_JOB,
+        WmPos::MongodbSnapshotProgress { .. } => {
+            WATERMARK_VERSION_MONGODB_CHUNKED
+        }
+        WmPos::MongodbJob { .. } => WATERMARK_VERSION_MONGODB_JOB,
         _ => WATERMARK_VERSION,
     }
 }
@@ -687,6 +721,15 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
             || matches!(b, WmPos::MariadbJob { .. }))
     {
         return match order_mariadb(sa, sb) {
+            CheckpointOrder::Equal => cmp_key(ka, kb),
+            other => other,
+        };
+    }
+    if let (Some((pa, ka)), Some((pb, kb))) = (mg_job_key(a), mg_job_key(b))
+        && (matches!(a, WmPos::MongodbJob { .. })
+            || matches!(b, WmPos::MongodbJob { .. }))
+    {
+        return match cmp_key(pa, pb) {
             CheckpointOrder::Equal => cmp_key(ka, kb),
             other => other,
         };
@@ -1232,6 +1275,171 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
                 ..
             },
         ) => flip(mariadb_progress_vs_job(position, *completed, x)),
+        (
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                anchor_cluster_time: ta,
+                anchor_seq: na,
+                cluster_time: xa,
+                seq_in_time: ia,
+                seq: sa,
+                completed: da,
+            },
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                anchor_cluster_time: tb,
+                anchor_seq: nb,
+                cluster_time: xb,
+                seq_in_time: ib,
+                seq: sb,
+                completed: db,
+            },
+        ) => {
+            if ca != cb {
+                return CheckpointOrder::Incomparable;
+            }
+            match ga.cmp(gb) {
+                std::cmp::Ordering::Less => CheckpointOrder::Before,
+                std::cmp::Ordering::Greater => CheckpointOrder::After,
+                // One generation has one anchor.
+                std::cmp::Ordering::Equal if (ta, na) != (tb, nb) => {
+                    CheckpointOrder::Incomparable
+                }
+                std::cmp::Ordering::Equal => {
+                    match cmp_key((xa, ia), (xb, ib)) {
+                        CheckpointOrder::Equal => match sa.cmp(sb) {
+                            std::cmp::Ordering::Equal if da == db => {
+                                CheckpointOrder::Equal
+                            }
+                            std::cmp::Ordering::Equal => {
+                                CheckpointOrder::Incomparable
+                            }
+                            std::cmp::Ordering::Less => CheckpointOrder::Before,
+                            std::cmp::Ordering::Greater => {
+                                CheckpointOrder::After
+                            }
+                        },
+                        other => other,
+                    }
+                }
+            }
+        }
+        (
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: ca,
+                generation: start,
+                ..
+            },
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: g,
+                ..
+            },
+        ) => start_vs_generation(ca, *start, cb, *g),
+        (
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: g,
+                ..
+            },
+            WmPos::SnapshotGenerationAdopted {
+                snapshot_chain: cb,
+                generation: start,
+                ..
+            },
+        ) => flip(start_vs_generation(cb, *start, ca, *g)),
+        (
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::SnapshotSeq {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::SnapshotSeq {
+                snapshot_chain: ca,
+                generation: ga,
+                ..
+            },
+            WmPos::MongodbSnapshotProgress {
+                snapshot_chain: cb,
+                generation: gb,
+                ..
+            },
+        ) => chain_generations(ca, *ga, cb, *gb),
+        (
+            WmPos::MongodbSnapshotProgress {
+                cluster_time,
+                seq_in_time,
+                completed,
+                ..
+            },
+            WmPos::MongodbStream {
+                cluster_time: t,
+                seq: s,
+            },
+        ) => mg_progress_vs_cdc(
+            (*cluster_time, *seq_in_time),
+            *completed,
+            (*t, *s),
+        ),
+        (
+            WmPos::MongodbStream {
+                cluster_time: t,
+                seq: s,
+            },
+            WmPos::MongodbSnapshotProgress {
+                cluster_time,
+                seq_in_time,
+                completed,
+                ..
+            },
+        ) => flip(mg_progress_vs_cdc(
+            (*cluster_time, *seq_in_time),
+            *completed,
+            (*t, *s),
+        )),
+        (
+            WmPos::MongodbSnapshotProgress {
+                cluster_time,
+                seq_in_time,
+                completed,
+                ..
+            },
+            WmPos::MongodbJob {
+                cluster_time: t,
+                seq_in_time: s,
+                ..
+            },
+        ) => mg_progress_vs_job(
+            (*cluster_time, *seq_in_time),
+            *completed,
+            (*t, *s),
+        ),
+        (
+            WmPos::MongodbJob {
+                cluster_time: t,
+                seq_in_time: s,
+                ..
+            },
+            WmPos::MongodbSnapshotProgress {
+                cluster_time,
+                seq_in_time,
+                completed,
+                ..
+            },
+        ) => flip(mg_progress_vs_job(
+            (*cluster_time, *seq_in_time),
+            *completed,
+            (*t, *s),
+        )),
         (WmPos::SnapshotSeq { completed, .. }, cdc) if is_cdc(cdc) => {
             if *completed {
                 CheckpointOrder::Before
@@ -1411,6 +1619,11 @@ pub fn generation_start(
             generation: g,
             ..
         }
+        | WmPos::MongodbSnapshotProgress {
+            snapshot_chain,
+            generation: g,
+            ..
+        }
         | WmPos::SnapshotGenerationAdopted {
             snapshot_chain,
             generation: g,
@@ -1506,6 +1719,54 @@ fn mdb_job_key(p: &WmPos) -> Option<(&str, (u64, u64, bool))> {
     }
 }
 
+/// A MongoDB stream position `(cluster_time, seq)`.
+type MgPos = ((u32, u32), u32);
+
+/// The position and order key of a MongoDB stream position or of a table
+/// job's (an unmarked position before every job mark at its position).
+fn mg_job_key(p: &WmPos) -> Option<(MgPos, (u64, u64, bool))> {
+    match p {
+        WmPos::MongodbStream { cluster_time, seq } => {
+            Some(((*cluster_time, *seq), (0, 0, false)))
+        }
+        WmPos::MongodbJob {
+            cluster_time,
+            seq_in_time,
+            job,
+            seq,
+            done,
+        } => Some(((*cluster_time, *seq_in_time), (*job, *seq, *done))),
+        _ => None,
+    }
+}
+
+/// [`mariadb_progress_vs_cdc`] for a MongoDB online generation's position.
+fn mg_progress_vs_cdc(
+    position: MgPos,
+    completed: bool,
+    x: MgPos,
+) -> CheckpointOrder {
+    match cmp_key(position, x) {
+        CheckpointOrder::Before => CheckpointOrder::Before,
+        CheckpointOrder::After if completed => CheckpointOrder::After,
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
+/// [`mariadb_progress_vs_job`] for a MongoDB online generation's position.
+fn mg_progress_vs_job(
+    position: MgPos,
+    completed: bool,
+    x: MgPos,
+) -> CheckpointOrder {
+    match cmp_key(position, x) {
+        CheckpointOrder::Before | CheckpointOrder::Equal if completed => {
+            CheckpointOrder::Before
+        }
+        _ => CheckpointOrder::Incomparable,
+    }
+}
+
 /// [`gtid_progress_vs_cdc`] for a MariaDB online generation's position.
 fn mariadb_progress_vs_cdc(
     position: &str,
@@ -1563,6 +1824,7 @@ fn is_cdc(p: &WmPos) -> bool {
             | WmPos::MariadbGtid { .. }
             | WmPos::MariadbJob { .. }
             | WmPos::MongodbStream { .. }
+            | WmPos::MongodbJob { .. }
     )
 }
 
@@ -1741,6 +2003,10 @@ pub fn watermark_identity(
             *anchor = mariadb_canonical(anchor)?;
             *position = mariadb_canonical(position)?;
         }
+        // Numbers only: already canonical.
+        WmPos::MongodbStream { .. }
+        | WmPos::MongodbSnapshotProgress { .. }
+        | WmPos::MongodbJob { .. } => {}
         _ => {}
     }
     let (kind, summary) = match &w.pos {
@@ -1816,6 +2082,36 @@ pub fn watermark_identity(
             "mongodb_stream",
             format!(
                 "cluster_time {}.{} seq {seq}",
+                cluster_time.0, cluster_time.1
+            ),
+        ),
+        WmPos::MongodbSnapshotProgress {
+            snapshot_chain,
+            generation,
+            cluster_time,
+            seq_in_time,
+            seq,
+            completed,
+            ..
+        } => (
+            "mongodb_snapshot_progress",
+            format!(
+                "chain {snapshot_chain} generation {generation} cluster_time \
+                 {}.{} seq_in_time {seq_in_time} seq {seq} completed {completed}",
+                cluster_time.0, cluster_time.1
+            ),
+        ),
+        WmPos::MongodbJob {
+            cluster_time,
+            seq_in_time,
+            job,
+            seq,
+            done,
+        } => (
+            "mongodb_job",
+            format!(
+                "job {job} cluster_time {}.{} seq_in_time {seq_in_time} seq \
+                 {seq} done {done}",
                 cluster_time.0, cluster_time.1
             ),
         ),
@@ -3655,5 +3951,147 @@ mod mariadb_watermark_tests {
         }
         let bad = DurableWatermark::new(lineage(), cdc("x"));
         assert!(watermark_identity(&bad.to_bytes()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod mongodb_watermark_tests {
+    use super::*;
+    use CheckpointOrder::*;
+
+    fn lineage() -> PersistedLineage {
+        PersistedLineage::Mongodb {
+            replica_set: [5u8; 12],
+        }
+    }
+
+    fn o(a: &WmPos, b: &WmPos) -> CheckpointOrder {
+        order(
+            &DurableWatermark::new(lineage(), a.clone()),
+            &DurableWatermark::new(lineage(), b.clone()),
+        )
+    }
+
+    fn cdc(t: u32, s: u32) -> WmPos {
+        WmPos::MongodbStream {
+            cluster_time: (t, 1),
+            seq: s,
+        }
+    }
+
+    fn job(t: u32, s: u32, job: u64, seq: u64, done: bool) -> WmPos {
+        WmPos::MongodbJob {
+            cluster_time: (t, 1),
+            seq_in_time: s,
+            job,
+            seq,
+            done,
+        }
+    }
+
+    fn progress(g: u64, t: u32, s: u32, seq: u64, completed: bool) -> WmPos {
+        WmPos::MongodbSnapshotProgress {
+            snapshot_chain: "c".into(),
+            generation: g,
+            anchor_cluster_time: (5, 1),
+            anchor_seq: u32::MAX,
+            cluster_time: (t, 1),
+            seq_in_time: s,
+            seq,
+            completed,
+        }
+    }
+
+    #[test]
+    fn mongodb_progress_orders_by_generation_cursor_and_against_the_stream() {
+        // One generation: by stream position, then by chunk order.
+        assert_eq!(
+            o(&progress(1, 10, 0, 3, false), &progress(1, 11, 0, 0, false)),
+            Before
+        );
+        assert_eq!(
+            o(&progress(1, 10, 0, 3, false), &progress(1, 10, 0, 4, false)),
+            Before
+        );
+        assert_eq!(
+            o(&progress(1, 10, 0, 3, false), &progress(1, 10, 0, 3, false)),
+            Equal
+        );
+        // A later generation comes after.
+        assert_eq!(
+            o(&progress(2, 1, 0, 0, false), &progress(1, 99, 0, 9, false)),
+            After
+        );
+        // Another anchor for one generation: refused.
+        let mut other = progress(1, 10, 0, 3, false);
+        if let WmPos::MongodbSnapshotProgress { anchor_seq, .. } = &mut other {
+            *anchor_seq = 0;
+        }
+        assert_eq!(o(&other, &progress(1, 10, 0, 3, false)), Incomparable);
+        // Against the stream: before a later stream position; after an
+        // earlier one only once completed.
+        assert_eq!(o(&progress(1, 10, 0, 3, false), &cdc(11, 0)), Before);
+        assert_eq!(o(&progress(1, 10, 0, 3, false), &cdc(9, 0)), Incomparable);
+        assert_eq!(o(&progress(1, 10, 0, 3, true), &cdc(9, 0)), After);
+        assert_eq!(o(&cdc(9, 0), &progress(1, 10, 0, 3, true)), Before);
+        // A completed generation precedes a job at or after it.
+        assert_eq!(
+            o(&progress(1, 10, 0, 3, true), &job(10, 0, 1, 0, false)),
+            Before
+        );
+        assert_eq!(
+            o(&progress(1, 10, 0, 3, false), &job(10, 0, 1, 0, false)),
+            Incomparable
+        );
+    }
+
+    #[test]
+    fn a_mongodb_job_mark_orders_after_the_unmarked_position() {
+        assert_eq!(o(&cdc(10, 2), &job(10, 2, 1, 0, false)), Before);
+        assert_eq!(
+            o(&job(10, 2, 1, 0, false), &job(10, 2, 1, 1, false)),
+            Before
+        );
+        assert_eq!(
+            o(&job(10, 2, 1, 1, false), &job(10, 2, 1, 1, true)),
+            Before
+        );
+        assert_eq!(o(&job(10, 2, 1, 1, true), &cdc(10, 3)), Before);
+        assert_eq!(o(&job(10, 3, 1, 0, false), &cdc(10, 2)), After);
+    }
+
+    #[test]
+    fn mongodb_watermark_versions_are_their_own() {
+        for (pos, version, kind) in [
+            (
+                cdc(10, 2),
+                WATERMARK_VERSION_MONGODB_STREAM,
+                "mongodb_stream",
+            ),
+            (
+                progress(1, 10, 0, 3, false),
+                WATERMARK_VERSION_MONGODB_CHUNKED,
+                "mongodb_snapshot_progress",
+            ),
+            (
+                job(10, 2, 1, 0, false),
+                WATERMARK_VERSION_MONGODB_JOB,
+                "mongodb_job",
+            ),
+        ] {
+            let w = DurableWatermark::new(lineage(), pos);
+            assert_eq!(w.version, version);
+            let raw = w.to_bytes();
+            assert_eq!(DurableWatermark::parse(&raw), Some(w.clone()));
+            assert_eq!(watermark_identity(&raw).unwrap().kind, kind);
+        }
+        assert_eq!(
+            (
+                WATERMARK_VERSION_MONGODB_STREAM,
+                WATERMARK_VERSION_MONGODB_CHUNKED,
+                WATERMARK_VERSION_MONGODB_JOB
+            ),
+            (11, 12, 13)
+        );
     }
 }

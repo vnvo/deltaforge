@@ -1183,6 +1183,9 @@ pub struct MongodbSrcCfg {
     pub before_images: BeforeImages,
     #[serde(default)]
     pub json_mode: JsonMode,
+    /// The initial snapshot and table jobs: online only.
+    #[serde(default)]
+    pub snapshot: SnapshotCfg,
 }
 
 impl std::fmt::Debug for MongodbSrcCfg {
@@ -1197,6 +1200,7 @@ impl std::fmt::Debug for MongodbSrcCfg {
             .field("collections", &self.collections)
             .field("before_images", &self.before_images)
             .field("json_mode", &self.json_mode)
+            .field("snapshot", &self.snapshot)
             .finish()
     }
 }
@@ -1240,6 +1244,20 @@ impl MongodbSrcCfg {
                     self.id
                 ));
             }
+        }
+        let refused = if self.snapshot.strategy != SnapshotStrategy::Online {
+            Some("a mongodb source copies online only")
+        } else if self.snapshot.signal_table
+            != snapshot_cfg::default_signal_table()
+        {
+            Some("a mongodb source has no signal_table")
+        } else if self.snapshot.intra_table_parallel {
+            Some("a mongodb source has no intra_table_parallel")
+        } else {
+            None
+        };
+        if let Some(r) = refused {
+            return Err(format!("mongodb source {}: snapshot: {r}", self.id));
         }
         Ok(())
     }
@@ -1882,6 +1900,48 @@ spec:
         match &s.spec.source {
             SourceCfg::Mongodb(c) => c,
             _ => panic!("not a MongoDB source"),
+        }
+    }
+
+    #[test]
+    fn a_mongodb_snapshot_is_online_and_off_without_a_snapshot_block() {
+        let s = spec(
+            "      id: m\n      uri: \"mongodb://db/\"\n      collections: [shop.orders]",
+        )
+        .unwrap();
+        // No snapshot block: no snapshot, as for every source.
+        let c = mongo(&s);
+        assert_eq!(c.snapshot.mode, SnapshotMode::Never);
+        assert_eq!(c.snapshot.strategy, SnapshotStrategy::Online);
+        c.validate().unwrap();
+        // A snapshot block without a mode: the initial snapshot, online.
+        let s = spec(
+            "      id: m\n      uri: \"mongodb://db/\"\n      collections: [shop.orders]\n      snapshot: {}",
+        )
+        .unwrap();
+        let c = mongo(&s);
+        assert_eq!(c.snapshot.mode, SnapshotMode::Initial);
+        assert_eq!(c.snapshot.strategy, SnapshotStrategy::Online);
+        c.validate().unwrap();
+    }
+
+    #[test]
+    fn point_in_time_signal_table_and_intra_table_parallel_are_refused_for_mongodb()
+     {
+        for (extra, word) in [
+            ("snapshot: {strategy: point_in_time}", "online"),
+            ("snapshot: {signal_table: shop.signals}", "signal_table"),
+            (
+                "snapshot: {intra_table_parallel: true}",
+                "intra_table_parallel",
+            ),
+        ] {
+            let s = spec(&format!(
+                "      id: m\n      uri: \"mongodb://db/\"\n      collections: [shop.orders]\n      {extra}"
+            ))
+            .unwrap();
+            let e = mongo(&s).validate().unwrap_err();
+            assert!(e.contains(word), "{extra}: {e}");
         }
     }
 

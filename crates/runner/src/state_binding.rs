@@ -846,10 +846,8 @@ pub async fn adopt_plan(
             SourceCfg::Mariadb(c) => {
                 (sources::snapshot_recovery::Engine::Mariadb, &c.tables)
             }
-            SourceCfg::Mongodb(_) => {
-                return Err(refuse(
-                    "a mongodb source has no snapshot generation".into(),
-                ));
+            SourceCfg::Mongodb(c) => {
+                (sources::snapshot_recovery::Engine::Mongodb, &c.collections)
             }
         };
         let expected =

@@ -46,6 +46,28 @@ pub fn key_value(v: RawBsonRef<'_>) -> Result<CanonicalValue, String> {
     Ok(CanonicalValue::Db(db))
 }
 
+/// The window and cursor key of a document's `_id`: its canonical Extended
+/// JSON text. The stream and the chunk reader both use it (never the key
+/// column text), and [`id_of`] gives the exact `_id` back.
+pub(crate) fn id_key(
+    id: RawBsonRef<'_>,
+) -> Result<crate::online_snapshot::Key, String> {
+    let b = Bson::try_from(id.to_raw_bson())
+        .map_err(|e| format!("a document key is not valid BSON: {e}"))?;
+    Ok(vec![Some(ext_json(b, JsonMode::Canonical).to_string())])
+}
+
+/// The `_id` of a key made by [`id_key`].
+pub(crate) fn id_of(key: &crate::online_snapshot::Key) -> Result<Bson, String> {
+    let [Some(text)] = key.as_slice() else {
+        return Err(format!("not a document key: {key:?}"));
+    };
+    let v: serde_json::Value = serde_json::from_str(text)
+        .map_err(|e| format!("a document key is not JSON: {e}"))?;
+    Bson::try_from(v)
+        .map_err(|e| format!("a document key is not Extended JSON: {e}"))
+}
+
 /// The whole document as one JSON value of `mode`.
 pub fn document_value(
     doc: &RawDocument,
@@ -80,6 +102,37 @@ pub fn key_columns(
 mod tests {
     use super::*;
     use deltaforge_core::canonical::{DbValue, IntWidth};
+
+    #[test]
+    fn id_key_round_trips_every_id_type() {
+        let mut u = [0u8; 16];
+        u[0] = 7;
+        let ids = [
+            Bson::Int32(5),
+            Bson::Int64(1 << 40),
+            Bson::Double(2.5),
+            Bson::String("a".into()),
+            Bson::ObjectId(
+                ObjectId::parse_str("665f1c2b9a1d4e7f00a1b2c3").unwrap(),
+            ),
+            Bson::Document(bson::doc! {"x": 1, "y": "z"}),
+            Bson::Binary(Binary {
+                subtype: BinarySubtype::Uuid,
+                bytes: u.to_vec(),
+            }),
+            Bson::Decimal128("1.50".parse::<Decimal128>().unwrap()),
+        ];
+        for id in ids {
+            let raw = bson::RawBson::try_from(id.clone()).unwrap();
+            let key = id_key(raw.as_raw_bson_ref()).unwrap();
+            assert_eq!(key.len(), 1);
+            assert_eq!(id_of(&key).unwrap(), id, "{key:?}");
+        }
+        // Values of different types never share a key.
+        let a = id_key(bson::RawBsonRef::Int32(1)).unwrap();
+        let b = id_key(bson::RawBsonRef::String("1")).unwrap();
+        assert_ne!(a, b);
+    }
     use mongodb::bson::{
         self, Binary, DateTime, Decimal128, oid::ObjectId, rawdoc,
         spec::BinarySubtype,

@@ -31,6 +31,8 @@ use tracing::{info, warn};
 
 use super::checkpoint::{self, MongoCheckpoint};
 use super::decode::{Change, DecodeError, Decoded, Splits, decode};
+use super::generation::{OnlinePrep, Start};
+use super::online::{self as online, Mg, MongoPos, MongoTx};
 use super::selection::{Scope, Selection};
 use super::txn::{Out, Txns};
 use crate::credentials::ProtectedDsn;
@@ -54,6 +56,14 @@ pub struct MongodbSource {
     pub collections: Vec<String>,
     pub before_images: BeforeImages,
     pub json_mode: JsonMode,
+    /// The initial snapshot and table jobs (online only).
+    pub snapshot: deltaforge_config::SnapshotCfg,
+    pub snapshot_cohort: crate::SnapshotCohortSlot,
+    /// The snapshot state (generations, plans, jobs).
+    pub backend: storage::ArcStorageBackend,
+    /// The replica set this source last connected to (hex): the lineage a
+    /// sink's generation start is checked against.
+    pub lineage_seen: Arc<std::sync::OnceLock<String>>,
 }
 
 /// What a stream error means.
@@ -127,7 +137,31 @@ pub fn tick_before(t: (u32, u32)) -> Option<(u32, u32)> {
 /// What the server checks found.
 pub(crate) struct Server {
     pub(crate) replica_set: [u8; 12],
-    pub(crate) operation_time: (u32, u32),
+}
+
+/// The start position of an opened stream: one tick before its resume
+/// token's time (a change at that time can still follow).
+fn stream_start(
+    stream: &ChangeStream<RawDocumentBuf>,
+    lineage: &str,
+) -> SourceResult<MongoCheckpoint> {
+    let bytes = stream
+        .resume_token()
+        .and_then(|t| mongodb::bson::to_vec(&t).ok())
+        .ok_or_else(|| SourceError::Checkpoint {
+            details: "the change stream reported no start position".into(),
+        })?;
+    let ct = token_cluster_time(&bytes)
+        .and_then(tick_before)
+        .ok_or_else(|| SourceError::Checkpoint {
+            details: "the change stream's start token shows no time".into(),
+        })?;
+    Ok(MongoCheckpoint::new(
+        lineage.to_string(),
+        ct,
+        u32::MAX,
+        bytes,
+    ))
 }
 
 fn connect_error(what: &str, e: mongodb::error::Error) -> SourceError {
@@ -194,18 +228,11 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             details: format!("the replica set has no replicaSetId: {e}").into(),
         })?
         .bytes();
-    let operation_time = hello
-        .get_timestamp("operationTime")
-        .map(|t| (t.time, t.increment))
-        .unwrap_or((0, 0));
-    Ok(Server {
-        replica_set,
-        operation_time,
-    })
+    Ok(Server { replica_set })
 }
 
 /// The row of a change: the key columns and `document`.
-fn row(
+pub(crate) fn row(
     key: &[(String, CanonicalValue)],
     document: CanonicalValue,
 ) -> SourceResult<CanonicalRow> {
@@ -223,10 +250,19 @@ struct Emit<'a> {
     lineage: String,
     replica_set: [u8; 12],
     tx_id: Option<String>,
-    /// The position before the current transaction (the last commit's, or
-    /// the stream's start): every row of a transaction carries it, so a
-    /// resume sends the transaction again from its start.
-    before: Option<CheckpointMeta>,
+    /// The last committed position: a commit's, an idle boundary's, or the
+    /// stream's start.
+    last: MongoCheckpoint,
+    /// The cluster time the stream received through.
+    seen: (u32, u32),
+    /// The place of the open transaction's first change.
+    tx_first: u32,
+    /// A running online copy (a generation or a table job).
+    chunked: Option<Box<crate::online_snapshot::ChunkDriver<Mg>>>,
+    /// The copy's progress members, on every position while it runs.
+    progress: Arc<str>,
+    /// The server's snapshot history window (seconds).
+    history_secs: u64,
 }
 
 impl Emit<'_> {
@@ -234,10 +270,20 @@ impl Emit<'_> {
         self.tx.send(item).await.map_err(|_| SourceError::Cancelled)
     }
 
+    /// The checkpoint of `cp` with a running copy's progress.
+    fn checkpoint(&self, cp: &MongoCheckpoint) -> CheckpointMeta {
+        crate::mysql::mysql_helpers::with_members(
+            CheckpointMeta::from_slice(&checkpoint::encode(cp)),
+            &self.progress,
+        )
+    }
+
+    /// Checkpoint and watermark of one position: while an online copy
+    /// runs, it is a position of that copy.
     fn boundary(&self, cp: &MongoCheckpoint) -> SourceBoundary {
-        SourceBoundary {
-            checkpoint: CheckpointMeta::from_slice(&checkpoint::encode(cp)),
-            durable_watermark: Some(Arc::from(
+        let durable_watermark = match &self.chunked {
+            Some(d) => d.watermark(&MongoPos::of(cp), false),
+            None => Some(Arc::from(
                 DurableWatermark::new(
                     PersistedLineage::Mongodb {
                         replica_set: self.replica_set,
@@ -249,26 +295,100 @@ impl Emit<'_> {
                 )
                 .to_bytes(),
             )),
+        };
+        SourceBoundary {
+            checkpoint: self.checkpoint(cp),
+            durable_watermark,
         }
+    }
+
+    /// A row-less position (an idle stream's): sent, then the copy steps.
+    async fn idle_boundary(&mut self, cp: MongoCheckpoint) -> SourceResult<()> {
+        self.seen = self.seen.max(cp.cluster_time);
+        self.last = cp;
+        let b = self.boundary(&self.last);
+        self.send(SourceItem::Boundary { boundary: b }).await?;
+        self.step().await
+    }
+
+    /// Record a change of a collection a lane copies in its window.
+    fn note(&mut self, d: &Decoded) {
+        let Some(drv) = self.chunked.as_mut() else {
+            return;
+        };
+        let tx = MongoTx {
+            cluster_time: d.cluster_time,
+            first_seq: self.tx_first,
+        };
+        match &d.change {
+            Change::Row {
+                db,
+                coll,
+                window_key,
+                ..
+            } => {
+                if let Some(w) = drv.window_on(db, coll) {
+                    w.note(Some(tx), Some(window_key.clone()));
+                }
+            }
+            Change::Truncate { db, coll } => {
+                if let Some(w) = drv.window_on(db, coll) {
+                    w.note(Some(tx), None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Drive the online copy ([`crate::online_snapshot::drive`]).
+    async fn step(&mut self) -> SourceResult<()> {
+        let Some(mut d) = self.chunked.take() else {
+            return Ok(());
+        };
+        let r = crate::online_snapshot::drive(&mut d, self).await;
+        if d.is_done() {
+            self.progress = Arc::from("");
+        } else {
+            self.chunked = Some(d);
+        }
+        r
+    }
+
+    /// A reader result, then a step of the online copy.
+    async fn on_result(
+        &mut self,
+        result: online::ChunkResult,
+    ) -> SourceResult<()> {
+        if let Some(d) = self.chunked.as_mut() {
+            crate::online_snapshot::accept(d, &self.src.id, result)?;
+        }
+        self.step().await
     }
 
     async fn out(&mut self, out: Out) -> SourceResult<()> {
         match out {
             Out::Begin(id) => {
+                self.tx_first = id
+                    .rsplit(':')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
                 self.tx_id = Some(id.clone());
                 self.send(SourceItem::TxBegin { tx_id: id }).await
             }
             Out::Commit(id, cp) => {
                 self.tx_id = None;
                 let boundary = self.boundary(&cp);
-                self.before = Some(boundary.checkpoint.clone());
+                self.last = cp;
                 self.send(SourceItem::TxCommit {
                     tx_id: id,
                     boundary,
                 })
-                .await
+                .await?;
+                self.step().await
             }
             Out::Row(d, cp) => {
+                self.note(&d);
                 let ev = self.event(*d, &cp)?;
                 self.send(SourceItem::event(ev)).await
             }
@@ -284,6 +404,7 @@ impl Emit<'_> {
                 key,
                 before,
                 after,
+                ..
             } => {
                 let before = before.map(|v| row(&key, v)).transpose()?;
                 let after = after.map(|v| row(&key, v)).transpose()?;
@@ -322,9 +443,9 @@ impl Emit<'_> {
             0,
         )
         .with_tenant(self.src.tenant.clone());
-        if let Some(b) = &self.before {
-            ev = ev.with_checkpoint(b.clone());
-        }
+        // The position before the open transaction (`last` moves only at
+        // a commit or an idle boundary), with the copy's progress of now.
+        ev = ev.with_checkpoint(self.checkpoint(&self.last));
         ev.transaction = self.tx_id.as_ref().map(|id| Transaction {
             id: id.clone(),
             total_order: None,
@@ -335,7 +456,109 @@ impl Emit<'_> {
     }
 }
 
+impl crate::online_snapshot::Stream<Mg> for Emit<'_> {
+    fn source_id(&self) -> &str {
+        &self.src.id
+    }
+
+    fn pipeline(&self) -> &str {
+        &self.src.pipeline
+    }
+
+    fn at_tx_boundary(&self) -> bool {
+        self.tx_id.is_none()
+    }
+
+    fn position(&self) -> MongoPos {
+        MongoPos::of(&self.last)
+    }
+
+    fn seen(&self) -> (u32, u32) {
+        self.seen
+    }
+
+    fn chunks_allowed(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        online::fresh_enough(now, self.seen, self.history_secs)
+    }
+
+    fn received(&mut self, _pos: &MongoPos) {
+        // The stream's position is what it handed over: nothing to move.
+    }
+
+    fn set_progress(&mut self, members: Option<Arc<str>>) {
+        self.progress = members.unwrap_or_else(|| Arc::from(""));
+    }
+
+    fn checkpoint_at(&self, pos: &MongoPos) -> CheckpointMeta {
+        debug_assert_eq!(*pos, MongoPos::of(&self.last));
+        self.checkpoint(&MongoCheckpoint {
+            cluster_time: pos.cluster_time,
+            seq: pos.seq,
+            ..self.last.clone()
+        })
+    }
+
+    fn completing(
+        &self,
+        pos: &MongoPos,
+        generation: u64,
+        chain: &str,
+    ) -> CheckpointMeta {
+        CheckpointMeta::from_vec(checkpoint::encode(&MongoCheckpoint {
+            cluster_time: pos.cluster_time,
+            seq: pos.seq,
+            snapshot_completed: Some(generation),
+            snapshot_chain: Some(chain.to_string()),
+            ..self.last.clone()
+        }))
+    }
+
+    async fn send(&mut self, item: SourceItem) -> Result<(), ()> {
+        self.tx.send(item).await.map_err(|_| ())
+    }
+}
+
 impl MongodbSource {
+    /// Record the source's lineage (its replica set): recovery relates
+    /// snapshot state and checkpoints to it. A lineage of another engine
+    /// under this source id is refused.
+    async fn record_lineage(&self, replica_set: &str) -> SourceResult<()> {
+        use storage::adapters::schema_key::LineageDescriptor;
+        use storage::adapters::source_lineage;
+        if let Some(r) =
+            source_lineage::load(&self.backend, &self.tenant, &self.id)
+                .await
+                .map_err(SourceError::Other)?
+            && !matches!(
+                r.current.descriptor,
+                LineageDescriptor::Mongodb { .. }
+            )
+        {
+            return Err(SourceError::Lineage {
+                details: format!(
+                    "source {} has the lineage of another engine: {:?}",
+                    self.id, r.current.descriptor
+                )
+                .into(),
+            });
+        }
+        let descriptor = LineageDescriptor::mongodb(replica_set)
+            .map_err(SourceError::Other)?;
+        source_lineage::establish(
+            &self.backend,
+            &self.tenant,
+            &self.id,
+            descriptor,
+        )
+        .await
+        .map_err(SourceError::Other)?;
+        Ok(())
+    }
+
     fn incident(
         &self,
         reason: ReasonCode,
@@ -493,21 +716,27 @@ impl MongodbSource {
             .map_err(|e| connect_error("connect", e))?;
         let server = check_server(&client).await?;
         let lineage = hex::encode(server.replica_set);
-        let stored = match chkpt.get_raw(&self.id).await.map_err(|e| {
+        let _ = self.lineage_seen.set(lineage.clone());
+        let stored = chkpt.get_raw(&self.id).await.map_err(|e| {
             SourceError::Checkpoint {
                 details: format!("read the checkpoint: {e}").into(),
             }
-        })? {
-            None => None,
-            Some(raw) => Some(checkpoint::decode(&raw).ok_or_else(|| {
-                SourceError::Checkpoint {
-                    details:
-                        "the stored checkpoint is not a MongoDB checkpoint"
-                            .into(),
-                }
-            })?),
+        })?;
+        // The committed stream position, if the sinks hold one (a snapshot
+        // position is the generation driver's).
+        let stream_resume = match &stored {
+            Some(raw) if !checkpoint::is_snapshot(raw) => {
+                Some(checkpoint::decode(raw).ok_or_else(|| {
+                    SourceError::Checkpoint {
+                        details:
+                            "the stored checkpoint is not a MongoDB checkpoint"
+                                .into(),
+                    }
+                })?)
+            }
+            _ => None,
         };
-        if let Some(cp) = &stored
+        if let Some(cp) = &stream_resume
             && cp.lineage != lineage
         {
             return Err(self.incident(
@@ -524,69 +753,206 @@ impl MongodbSource {
                 },
             ));
         }
+        self.record_lineage(&lineage).await?;
         let sel = Selection::new(&self.collections)
             .map_err(|e| SourceError::Incompatible { details: e.into() })?;
-        let mut txns = match &stored {
-            Some(cp) => Txns::resumed(cp.cluster_time, cp.seq),
-            None => Txns::default(),
-        };
-        // An idle boundary's time: a later change at or before it fails
-        // closed.
-        let mut floor = stored
-            .as_ref()
-            .filter(|cp| cp.seq == u32::MAX)
-            .map(|cp| cp.cluster_time);
-        let mut resume: Option<Vec<u8>> =
-            stored.as_ref().map(|cp| cp.token.clone());
-        let mut stream = self
-            .open_retrying(&client, &sel, resume.as_deref(), &cancel)
+        // The snapshot decision is the generation driver's.
+        let (start, inputs) = self
+            .decide_snapshot(
+                &chkpt,
+                PersistedLineage::Mongodb {
+                    replica_set: server.replica_set,
+                },
+            )
             .await?;
-        boundary.publish(CaptureStart::Mongodb {
-            origin: if stored.is_some() {
-                CaptureOrigin::Resume
-            } else {
-                CaptureOrigin::FirstStart
-            },
+        let mut prep: Option<OnlinePrep> = None;
+        let mut opened = None;
+        let (start_cp, origin) = match start {
+            Start::Stream { completed_anchor } => {
+                match (stream_resume, completed_anchor) {
+                    (Some(cp), _) => (Some(cp), CaptureOrigin::Resume),
+                    (None, Some(anchor)) => {
+                        if anchor.lineage != lineage {
+                            return Err(SourceError::Lineage {
+                                details: "the completed snapshot belongs to \
+                                          another replica set"
+                                    .into(),
+                            });
+                        }
+                        (Some(anchor), CaptureOrigin::Snapshot)
+                    }
+                    (None, None) if stored.is_none() => {
+                        (None, CaptureOrigin::FirstStart)
+                    }
+                    (None, None) => {
+                        return Err(SourceError::Checkpoint {
+                            details: format!(
+                                "source {}: the sinks hold a snapshot position \
+                                 and no generation completes it",
+                                self.id
+                            )
+                            .into(),
+                        });
+                    }
+                }
+            }
+            Start::Resume { version, control } => {
+                let p = self
+                    .resume_online_generation(
+                        version,
+                        *control,
+                        inputs.as_ref().expect("a generation has its inputs"),
+                        &lineage,
+                        &cancel,
+                    )
+                    .await?;
+                let start = p.start.clone();
+                prep = Some(p);
+                (Some(start), CaptureOrigin::Snapshot)
+            }
+            Start::Generation { version, control } => {
+                info!(source_id = %self.id, generation = control.generation, "starting the online snapshot generation");
+                // The stream starts at the sinks' floor, or now (opened
+                // before the plan: a collection created before it is
+                // planned).
+                let anchor = match self
+                    .generation_floor(version, &control, &lineage)
+                    .await?
+                {
+                    Some(f) => f,
+                    None => {
+                        let s = self
+                            .open_retrying(&client, &sel, None, &cancel)
+                            .await?;
+                        let a = stream_start(&s, &lineage)?;
+                        opened = Some(s);
+                        a
+                    }
+                };
+                let p = self
+                    .start_online_generation(
+                        &client,
+                        version,
+                        *control,
+                        inputs.as_ref().expect("a generation has its inputs"),
+                        anchor,
+                        &tx,
+                        &cancel,
+                    )
+                    .await?;
+                let start = p.start.clone();
+                prep = Some(p);
+                (Some(start), CaptureOrigin::Snapshot)
+            }
+        };
+        let mut stream = match opened {
+            Some(s) => s,
+            None => {
+                self.open_retrying(
+                    &client,
+                    &sel,
+                    start_cp.as_ref().map(|c| c.token.as_slice()),
+                    &cancel,
+                )
+                .await?
+            }
+        };
+        // A first start: the opened stream's start position.
+        let start_cp = match start_cp {
+            Some(c) => c,
+            None => stream_start(&stream, &lineage)?,
+        };
+        chkpt
+            .initialize_sink_checkpoints(
+                &self.id,
+                &checkpoint::encode(&start_cp),
+            )
+            .await
+            .map_err(|e| SourceError::Checkpoint {
+                details: format!("initialize the sink checkpoints: {e}").into(),
+            })?;
+        let mut txns = Txns::resumed(start_cp.cluster_time, start_cp.seq);
+        // An idle boundary's time (or a start one tick before a token's): a
+        // later change at or before it fails closed.
+        let mut floor =
+            (start_cp.seq == u32::MAX).then_some(start_cp.cluster_time);
+        let mut resume: Option<Vec<u8>> = Some(start_cp.token.clone());
+        let capture_start = CaptureStart::Mongodb {
+            origin,
             lineage: lineage.clone(),
-            cluster_time: stored
-                .as_ref()
-                .map(|cp| cp.cluster_time)
-                .unwrap_or(server.operation_time),
-        });
+            cluster_time: start_cp.cluster_time,
+        };
+        // An online copy starts once its stream is open; its capture
+        // boundary is published when it completes.
+        let mut chunk_rx = None;
+        let mut chunked = None;
+        if let Some(p) = prep.take() {
+            let watch = (
+                inputs.clone().expect("a generation has its inputs"),
+                self.incidents(),
+                Arc::clone(&self.snapshot_cohort),
+                cancel.clone(),
+                (boundary.clone(), capture_start.clone()),
+            );
+            let (driver, rx) = crate::online_snapshot::ChunkDriver::start(
+                crate::online_snapshot::ChunkedStart {
+                    owner: crate::online_snapshot::Owner::Generation {
+                        queue: self.queue(),
+                        chain: p.control.snapshot_chain.clone(),
+                        generation: p.control.generation,
+                        anchor: p.anchor,
+                        on_terminal: Box::new(move || {
+                            crate::snapshot_driver::spawn_completion_watch(
+                                watch.0, watch.1, watch.2, watch.3, watch.4,
+                            )
+                        }),
+                    },
+                    run: p.run,
+                    lineage: p.control.lineage.clone(),
+                    cursor: p.cursor,
+                    seq: p.seq,
+                    hold: p.hold,
+                    chunk_size: self.snapshot.chunk_size,
+                    max_window_keys: self.snapshot.max_window_keys,
+                    page_size: self.snapshot.discovery_page_size,
+                    lanes: self.snapshot.max_parallel_tables,
+                    reader: online::Reader {
+                        client: client.clone(),
+                        lineage: p.control.lineage.clone(),
+                        tenant: self.tenant.clone(),
+                        json_mode: self.json_mode,
+                        generation: p.control.generation,
+                    },
+                    permits: p.permits,
+                },
+            )
+            .map_err(SourceError::Other)?;
+            chunked = Some(Box::new(driver));
+            chunk_rx = Some(rx);
+        }
         ready.mark();
+        if chunked.is_none() {
+            boundary.publish(capture_start);
+        }
         self.oplog_window(&client).await;
         let mut window_at = Instant::now();
-        info!(source_id = %self.id, replica_set = %lineage, resumed = stored.is_some(), "mongodb change stream open");
+        info!(source_id = %self.id, replica_set = %lineage, origin = ?origin, "mongodb change stream open");
         let mut emit = Emit {
             src: self,
             tx: &tx,
             lineage: lineage.clone(),
             replica_set: server.replica_set,
             tx_id: None,
-            before: None,
+            seen: start_cp.cluster_time,
+            last: start_cp,
+            tx_first: 0,
+            history_secs: online::history_window_secs(&client).await,
+            progress: chunked
+                .as_ref()
+                .map_or_else(|| Arc::from(""), |d| d.members()),
+            chunked,
         };
-        emit.before = match &stored {
-            Some(cp) => {
-                Some(CheckpointMeta::from_slice(&checkpoint::encode(cp)))
-            }
-            // A first start: the stream's start position, when its token
-            // shows its time.
-            None => stream
-                .resume_token()
-                .and_then(|t| mongodb::bson::to_vec(&t).ok())
-                .and_then(|bytes| {
-                    token_cluster_time(&bytes).and_then(tick_before).map(|ct| {
-                        CheckpointMeta::from_slice(&checkpoint::encode(
-                            &MongoCheckpoint {
-                                lineage: lineage.clone(),
-                                cluster_time: ct,
-                                seq: u32::MAX,
-                                token: bytes,
-                            },
-                        ))
-                    })
-                }),
-        };
+        emit.step().await?;
         let mut splits = Splits::default();
         let mut last_idle = Instant::now();
         let mut backoff = Duration::from_secs(1);
@@ -598,9 +964,35 @@ impl MongodbSource {
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                r = stream.next_if_any() => r,
+            // The getMore runs in its own task, which gives the stream back
+            // with the result: the copy's reader results are taken while it
+            // waits, and no getMore is ever cancelled half way.
+            let mut get_more = tokio::spawn(async move {
+                let r = stream.next_if_any().await;
+                (stream, r)
+            });
+            let next = loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        get_more.abort();
+                        return Ok(());
+                    }
+                    Some(r) = crate::online_snapshot::recv(&mut chunk_rx) => {
+                        emit.on_result(r).await?;
+                        if emit.chunked.is_none() {
+                            chunk_rx = None;
+                        }
+                    }
+                    j = &mut get_more => {
+                        let (s, r) = j.map_err(|e| {
+                            SourceError::Other(anyhow::anyhow!(
+                                "the change stream task ended: {e}"
+                            ))
+                        })?;
+                        stream = s;
+                        break r;
+                    }
+                }
             };
             match next {
                 Ok(Some(raw)) => {
@@ -685,6 +1077,7 @@ impl MongodbSource {
                             .unwrap_or(0.0);
                         gauge!("deltaforge_source_mongodb_lag_seconds", "pipeline" => self.pipeline.clone(), "source" => self.id.clone())
                             .set((now - f64::from(d.cluster_time.0)).max(0.0));
+                        emit.seen = emit.seen.max(d.cluster_time);
                         for out in txns.push(d, &lineage) {
                             emit.out(out).await?;
                         }
@@ -723,7 +1116,11 @@ impl MongodbSource {
                         continue;
                     }
                     resume = Some(bytes.clone());
-                    if last_idle.elapsed() < IDLE_BOUNDARY_EVERY {
+                    // While a copy runs, every idle batch moves the
+                    // position: its chunks wait for the stream to pass them.
+                    if emit.chunked.is_none()
+                        && last_idle.elapsed() < IDLE_BOUNDARY_EVERY
+                    {
                         continue;
                     }
                     // The position just before the token's time: a change
@@ -736,15 +1133,13 @@ impl MongodbSource {
                     if !txns.before(ct) {
                         continue;
                     }
-                    let cp = MongoCheckpoint {
-                        lineage: lineage.clone(),
-                        cluster_time: ct,
-                        seq: u32::MAX,
-                        token: bytes,
-                    };
-                    let b = emit.boundary(&cp);
-                    emit.before = Some(b.checkpoint.clone());
-                    emit.send(SourceItem::Boundary { boundary: b }).await?;
+                    let cp = MongoCheckpoint::new(
+                        lineage.clone(),
+                        ct,
+                        u32::MAX,
+                        bytes,
+                    );
+                    emit.idle_boundary(cp).await?;
                     txns = Txns::resumed(ct, u32::MAX);
                     floor = Some(ct);
                     last_idle = Instant::now();
@@ -843,6 +1238,36 @@ impl Source for MongodbSource {
 
     fn compare_checkpoints(&self, a: &[u8], b: &[u8]) -> CheckpointOrder {
         checkpoint::compare(a, b)
+    }
+
+    fn checkpoint_generation_start(
+        &self,
+        prev: Option<&[u8]>,
+        start: &deltaforge_core::GenerationStart,
+    ) -> deltaforge_core::CheckpointStart {
+        crate::snapshot_position::checkpoint_start(
+            &checkpoint::MongodbOrder,
+            prev,
+            self.lineage_seen.get().map(String::as_str),
+            start,
+        )
+    }
+
+    fn checkpoint_is_snapshot(&self, raw: &[u8]) -> bool {
+        checkpoint::is_snapshot(raw)
+    }
+
+    fn set_snapshot_cohort(&self, cohort: deltaforge_core::SnapshotCohort) {
+        self.snapshot_cohort.lock().expect("not poisoned").cohort =
+            Some(cohort);
+    }
+
+    fn resume_exclusions(&self) -> Vec<String> {
+        self.snapshot_cohort
+            .lock()
+            .expect("not poisoned")
+            .resume_exclusions
+            .clone()
     }
 }
 

@@ -58,6 +58,8 @@ source:
     collections: [shop.orders, "crm.*"]
     before_images: off
     json_mode: relaxed
+    snapshot:
+      mode: initial
 ```
 
 | Field | Type | Default | Description |
@@ -68,6 +70,7 @@ source:
 | `collections` | list | | `db.collection` or `db.*`. The `admin`, `local` and `config` databases cannot be selected. A collection name can hold dots: the database is the part before the first dot |
 | `before_images` | `off`, `when_available`, `required` | `off` | The before image of an update or delete. `off`: the key only. `when_available`: the pre-image when the server has it, else the key only. `required`: the pre-image; a missing one stops the pipeline |
 | `json_mode` | `relaxed`, `canonical` | `relaxed` | The Extended JSON form of the document (see Values) |
+| `snapshot` | object | no snapshot | The initial copy of the collections (see Snapshots) |
 
 When every pattern names one database, the stream watches that database;
 else it watches the deployment. The server sends only the changes of the
@@ -107,6 +110,51 @@ valid BSON stops the pipeline.
 
 Decimal128, binary, ObjectId, regular expressions and timestamps are the
 same in both forms (`$numberDecimal`, `$binary`, `$oid`, ...).
+
+## Snapshots
+
+The source copies the documents that are in its collections when it
+starts, while its change stream runs. **The copy is online only**: each
+collection is read in chunks in `_id` order, each chunk in one short
+snapshot read. The source holds no long read, takes no lock and writes
+nothing.
+
+```yaml
+    snapshot:
+      mode: initial          # initial | always | never
+      chunk_size: 1000
+      max_parallel_tables: 2
+```
+
+| Mode | Copy |
+|------|------|
+| `initial` | At the first start (no checkpoint). A copy stopped part way continues at the next start where its sinks are. |
+| `always` | At every start. |
+| `never` | No copy: the source sends the changes after its start. |
+
+Without a `snapshot` block, the mode is `never`. A `snapshot` block without
+`mode` gives `initial`.
+
+Each document arrives once as a `read` event with the row shape of the
+stream (`_id` and `document`), with `source.snapshot` = `"true"`. A change
+during the copy arrives as its own event; a document that a change touched
+after its chunk's read time comes from that change, never from the chunk.
+So a consumer never sees a document go back to an older state.
+
+The chunk read is at a cluster time the stream already received. MongoDB
+keeps the history of a snapshot read for `minSnapshotHistoryWindowInSeconds`
+(300 s by default; the source reads the setting at start, or uses 300 s). A
+chunk is read only while the stream is less than four fifths of that window
+behind: a stream further behind holds the copy until it catches up.
+
+The settings `chunk_size`, `max_parallel_tables`, `max_window_keys`,
+`discovery_page_size`, `max_plan_items` and `max_plan_bytes` apply as for
+the other sources. `strategy: point_in_time`, `signal_table` and
+`intra_table_parallel` are refused: one point-in-time read of a large
+collection fails when it lasts longer than the history window.
+
+A collection dropped during its copy ends its copy, and the drop arrives as
+a truncate. The recovery operation `resnapshot` takes the collections again.
 
 ## Transactions
 
@@ -160,7 +208,6 @@ a restart.
 
 ## Not available yet
 
-- An initial snapshot and table jobs (the source starts at the current
-  position).
+- Table jobs.
 - Sharded clusters.
 - Typed columns from documents.

@@ -3,7 +3,9 @@
 
 pub mod checkpoint;
 pub mod decode;
+mod generation;
 pub mod health;
+mod online;
 pub mod selection;
 pub mod source;
 pub mod txn;

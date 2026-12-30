@@ -60,6 +60,16 @@ impl Selection {
         self.whole.contains(db) || self.exact.iter().any(|(d, _)| d == db)
     }
 
+    /// The databases with a selected collection, in order.
+    pub fn databases(&self) -> Vec<String> {
+        let dbs: BTreeSet<&String> = self
+            .whole
+            .iter()
+            .chain(self.exact.iter().map(|(d, _)| d))
+            .collect();
+        dbs.into_iter().cloned().collect()
+    }
+
     /// The stream's scope.
     pub fn scope(&self) -> Scope {
         let dbs: BTreeSet<&String> = self

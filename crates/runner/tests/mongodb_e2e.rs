@@ -291,6 +291,69 @@ async fn a_mongodb_collection_streams_into_kafka_exactly_once() {
     mgr.stop("mg").await.unwrap();
 }
 
+/// Documents there before the start are copied online while writes go
+/// on, and a restart in the middle of the copy repeats nothing in the
+/// exactly-once topic: every document is in it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires docker"]
+async fn a_mongodb_collection_snapshots_and_streams_into_kafka_exactly_once() {
+    let (_k, (_m, uri, client)) = tokio::join!(kafka(), mongo());
+    client
+        .database("shop")
+        .run_command(doc! {"create": "orders", "changeStreamPreAndPostImages": {"enabled": true}})
+        .await
+        .unwrap();
+    let docs: Vec<Document> =
+        (1..=1_000i64).map(|i| doc! {"_id": i, "v": "x"}).collect();
+    client
+        .database("shop")
+        .collection::<Document>("orders")
+        .insert_many(docs)
+        .await
+        .unwrap();
+    let backend: storage::ArcStorageBackend =
+        Arc::new(storage::MemoryStorageBackend::new());
+    let mgr = PipelineManager::with_backend(Arc::clone(&backend))
+        .await
+        .unwrap();
+    let mut s = spec(&uri);
+    if let deltaforge_config::SourceCfg::Mongodb(c) = &mut s.spec.source {
+        c.snapshot = deltaforge_config::SnapshotCfg {
+            mode: deltaforge_config::SnapshotMode::Initial,
+            chunk_size: 5,
+            max_parallel_tables: 1,
+            ..Default::default()
+        };
+    }
+    s.metadata.name = "mgsnap".into();
+    if let deltaforge_config::SourceCfg::Mongodb(c) = &mut s.spec.source {
+        c.id = "src-mgsnap".into();
+    }
+    for sink in &mut s.spec.sinks {
+        if let deltaforge_config::SinkCfg::Kafka(k) = sink {
+            k.topic = k.topic.replace("mg_", "mgs_");
+            if let Some(p) = k.progress_topic.as_mut() {
+                *p = p.replace("mg_", "mgs_");
+            }
+        }
+    }
+    mgr.start_pipeline(s).await.expect("create pipeline");
+    until_status(&mgr, "mgsnap", "running").await;
+    insert(&client, 2_001..=2_020).await;
+    // Stop once part of the copy arrived, then resume.
+    ids_in("mgs_plain", 200).await;
+    mgr.stop("mgsnap").await.unwrap();
+    until_status(&mgr, "mgsnap", "stopped").await;
+    mgr.resume("mgsnap").await.unwrap();
+    until_status(&mgr, "mgsnap", "running").await;
+    insert(&client, 2_021..=2_030).await;
+    let once = ids_in("mgs_once", 1_030).await;
+    let want: BTreeMap<i64, usize> =
+        (1..=1_000).chain(2_001..=2_030).map(|i| (i, 1)).collect();
+    assert_eq!(once, want, "every document once in the exactly-once topic");
+    mgr.stop("mgsnap").await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires docker"]
 async fn the_preflight_refuses_a_collection_without_images() {

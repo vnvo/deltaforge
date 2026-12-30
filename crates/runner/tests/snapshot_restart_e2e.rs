@@ -103,7 +103,12 @@ impl Hook {
                         reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
                     // A 64-bit id renders as an exact decimal string (v2).
-                    let id = &v["after"]["id"];
+                    // A MongoDB row's key is `_id`.
+                    let id = if v["after"]["id"].is_null() {
+                        &v["after"]["_id"]
+                    } else {
+                        &v["after"]["id"]
+                    };
                     if let Some(id) =
                         id.as_i64().or_else(|| id.as_str()?.parse().ok())
                     {
@@ -1848,6 +1853,126 @@ async fn mariadb_resnapshot_recovers_a_blocked_generation_and_a_purged_binlog()
         &backend,
         "mariarec",
         "maria-src",
+        &hook,
+        &blocked,
+        &before,
+    )
+    .await;
+    Ok(())
+}
+
+/// A one-member MongoDB replica set with `shop.orders` of `ROWS`
+/// documents (pre- and post-images on); its connection string.
+async fn start_mongo() -> (ContainerAsync<GenericImage>, String) {
+    use mongodb::bson::{Document, doc};
+    let c = GenericImage::new("mongo", "7.0")
+        .with_wait_for(WaitFor::message_on_stdout("Waiting for connections"))
+        .with_exposed_port(testcontainers::core::IntoContainerPort::tcp(27017))
+        .with_cmd(["--replSet", "rs0", "--bind_ip_all"])
+        .gate_owned()
+        .start()
+        .await
+        .expect("start mongo");
+    let port = c.get_host_port_ipv4(27017).await.expect("mongo port");
+    let uri = format!("mongodb://127.0.0.1:{port}/?directConnection=true");
+    let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+    client
+        .database("admin")
+        .run_command(doc! {"replSetInitiate": {
+            "_id": "rs0", "members": [{"_id": 0, "host": "localhost:27017"}]
+        }})
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let hello = client
+            .database("admin")
+            .run_command(doc! {"hello": 1})
+            .await
+            .unwrap();
+        if hello.get_bool("isWritablePrimary").unwrap_or(false) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no primary");
+        sleep(Duration::from_millis(250)).await;
+    }
+    let shop = client.database("shop");
+    shop.run_command(doc! {"create": "orders", "changeStreamPreAndPostImages": {"enabled": true}})
+        .await
+        .unwrap();
+    let docs: Vec<Document> = (1..=ROWS)
+        .map(|n| doc! {"_id": n, "sku": format!("sku-{n}")})
+        .collect();
+    shop.collection::<Document>("orders")
+        .insert_many(docs)
+        .await
+        .unwrap();
+    (c, uri)
+}
+
+fn mongodb_spec_with(
+    name: &str,
+    uri: &str,
+    sinks: &str,
+) -> deltaforge_config::PipelineSpec {
+    let yaml = format!(
+        r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata:
+  name: {name}
+  tenant: acme
+spec:
+  source:
+    type: mongodb
+    config:
+      id: mongo-src
+      uri: "{uri}"
+      collections: [shop.orders]
+      snapshot:
+        mode: initial
+        chunk_size: 10
+        max_parallel_tables: 1
+  processors: []
+{sinks}"#
+    );
+    serde_yaml::from_str(&yaml).expect("pipeline spec")
+}
+
+/// MongoDB: a blocked generation recovers through `resnapshot`, copied
+/// again at the next resume.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn mongodb_resnapshot_recovers_a_blocked_generation() -> Result<()> {
+    trace();
+    let (_mongo, uri) = start_mongo().await;
+    let (_dir, backend) = sqlite();
+    let hook = Hook::start().await;
+    let mgr = Arc::new(manager_over(backend.clone()).await);
+    let sinks = hooks_yaml(&[("hook", &hook.url, true)]);
+    mgr.start_pipeline(mongodb_spec_with("mongorec", &uri, &sinks))
+        .await?;
+    let blocked = blocked_after_a_completed_snapshot(
+        &mgr,
+        &backend,
+        "mongorec",
+        "mongo-src",
+        &hook,
+    )
+    .await;
+    let before = sink_checkpoints(&backend, "mongo-src").await;
+    assert!(!before.is_empty());
+    let svc = recovery(&mgr);
+    let incident = resnapshot_incident(&svc, "mongorec").await;
+    let (planned, applied) =
+        plan_and_apply(&svc, "mongorec", Some(incident)).await;
+    assert_eq!(step_names(&planned), ["replace_generation", "reclaim_plan"]);
+    assert_eq!(applied["state"], "completed");
+    recovers_by_resume(
+        &mgr,
+        &backend,
+        "mongorec",
+        "mongo-src",
         &hook,
         &blocked,
         &before,

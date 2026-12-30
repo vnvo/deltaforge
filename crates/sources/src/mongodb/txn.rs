@@ -47,12 +47,12 @@ impl Txns {
             _ => 0,
         };
         self.last = Some((d.cluster_time, seq));
-        let cp = MongoCheckpoint {
-            lineage: lineage.to_string(),
-            cluster_time: d.cluster_time,
+        let cp = MongoCheckpoint::new(
+            lineage.to_string(),
+            d.cluster_time,
             seq,
-            token: d.token.clone(),
-        };
+            d.token.clone(),
+        );
         let mut out = Vec::new();
         let joins = matches!(
             (&self.open, &d.txn),
@@ -114,6 +114,7 @@ mod tests {
                 coll: "orders".into(),
                 op: Op::Create,
                 key: vec![],
+                window_key: vec![],
                 before: None,
                 after: None,
             },

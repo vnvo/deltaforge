@@ -106,6 +106,10 @@ impl Harness {
             collections: self.collections.clone(),
             before_images: self.before_images,
             json_mode: JsonMode::Relaxed,
+            snapshot: Default::default(),
+            snapshot_cohort: Default::default(),
+            backend: Arc::new(storage::MemoryStorageBackend::new()),
+            lineage_seen: Default::default(),
         }
     }
 
