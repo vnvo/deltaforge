@@ -128,6 +128,10 @@ pub const WATERMARK_VERSION_MARIADB_CHUNKED: u16 = 9;
 /// The version of MariaDB table-job watermarks ([`WmPos::MariadbJob`]).
 pub const WATERMARK_VERSION_MARIADB_JOB: u16 = 10;
 
+/// The version of MongoDB stream watermarks ([`WmPos::MongodbStream`]): a
+/// release that does not know them refuses them.
+pub const WATERMARK_VERSION_MONGODB_STREAM: u16 = 11;
+
 /// A durable watermark: source lineage plus a source-specific position.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableWatermark {
@@ -224,6 +228,9 @@ pub enum WmPos {
     /// transaction (one `domain-server-seq` per domain, compared per domain,
     /// never lexically).
     MariadbGtid { position: String },
+    /// A MongoDB stream position after a whole transaction: the change's
+    /// `clusterTime` and its place among the changes of that time.
+    MongodbStream { cluster_time: (u32, u32), seq: u32 },
     /// A position of an online MariaDB snapshot generation, as
     /// [`WmPos::MysqlSnapshotProgress`] with GTID positions: the stream
     /// position `position` and `seq`, the order of the chunks emitted at one
@@ -396,6 +403,7 @@ fn version_of(pos: &WmPos) -> u16 {
         WmPos::MysqlSnapshotProgress { .. } => WATERMARK_VERSION_MYSQL_CHUNKED,
         WmPos::MysqlJob { .. } => WATERMARK_VERSION_MYSQL_JOB,
         WmPos::MariadbGtid { .. } => WATERMARK_VERSION_MARIADB_GTID,
+        WmPos::MongodbStream { .. } => WATERMARK_VERSION_MONGODB_STREAM,
         WmPos::MariadbSnapshotProgress { .. } => {
             WATERMARK_VERSION_MARIADB_CHUNKED
         }
@@ -1088,6 +1096,20 @@ pub fn order_positions(a: &WmPos, b: &WmPos) -> CheckpointOrder {
             WmPos::MariadbGtid { position: pb },
         ) => order_mariadb(pa, pb),
         (
+            WmPos::MongodbStream {
+                cluster_time: ta,
+                seq: sa,
+            },
+            WmPos::MongodbStream {
+                cluster_time: tb,
+                seq: sb,
+            },
+        ) => match (ta, sa).cmp(&(tb, sb)) {
+            std::cmp::Ordering::Less => CheckpointOrder::Before,
+            std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+            std::cmp::Ordering::Greater => CheckpointOrder::After,
+        },
+        (
             WmPos::MariadbSnapshotProgress {
                 snapshot_chain: ca,
                 generation: ga,
@@ -1540,6 +1562,7 @@ fn is_cdc(p: &WmPos) -> bool {
             | WmPos::MysqlBinlog { .. }
             | WmPos::MariadbGtid { .. }
             | WmPos::MariadbJob { .. }
+            | WmPos::MongodbStream { .. }
     )
 }
 
@@ -1789,6 +1812,13 @@ pub fn watermark_identity(
         WmPos::MariadbGtid { position } => {
             ("mariadb_gtid", format!("position {position}"))
         }
+        WmPos::MongodbStream { cluster_time, seq } => (
+            "mongodb_stream",
+            format!(
+                "cluster_time {}.{} seq {seq}",
+                cluster_time.0, cluster_time.1
+            ),
+        ),
         WmPos::MariadbSnapshotProgress {
             snapshot_chain,
             generation,

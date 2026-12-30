@@ -181,6 +181,7 @@ async fn check_pipeline(
         SourceCfg::Postgres(c) => format!("postgres:{}", c.id),
         SourceCfg::Mysql(c) => format!("mysql:{}", c.id),
         SourceCfg::Mariadb(c) => format!("mariadb:{}", c.id),
+        SourceCfg::Mongodb(c) => format!("mongodb:{}", c.id),
     };
 
     // Local, pure checks first (no connection needed).
@@ -274,6 +275,11 @@ async fn check_source_live(
     warn: &mut Vec<String>,
 ) {
     match &spec.spec.source {
+        SourceCfg::Mongodb(c) => {
+            let report = sources::mongodb::health::run_preflight(dsn, c).await;
+            hard.extend(report.hard_errors);
+            warn.extend(report.warnings);
+        }
         SourceCfg::Postgres(c) => {
             match postgres_health::fetch_wal_level(dsn).await {
                 Ok(level) if level == "logical" => {}

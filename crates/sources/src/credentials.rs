@@ -302,6 +302,21 @@ pub async fn resolve_mysql_credentials(
 }
 
 /// [`resolve_mysql_credentials`] for a MariaDB source (the same DSN forms).
+/// The connection string of a MongoDB source: inline, or the whole string
+/// from a secret.
+pub async fn resolve_mongodb_uri(
+    cfg: &deltaforge_config::MongodbSrcCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<ProtectedDsn, CredentialError> {
+    validate_dsn_shape(cfg.uri.as_deref(), cfg.uri_secret.as_ref(), None)?;
+    match &cfg.uri_secret {
+        Some(reference) => resolve_whole_dsn(reference, resolver).await,
+        None => Ok(ProtectedDsn::from(
+            cfg.uri.clone().expect("validated: uri present"),
+        )),
+    }
+}
+
 pub async fn resolve_mariadb_credentials(
     cfg: &MariadbSrcCfg,
     resolver: &dyn SecretResolver,

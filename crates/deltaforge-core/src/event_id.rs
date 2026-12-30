@@ -34,6 +34,8 @@ pub enum EventClass {
     Msg,
     /// Synthetic (processor-generated) event.
     Syn,
+    /// MongoDB document change.
+    MgRow,
 }
 
 impl EventClass {
@@ -46,6 +48,7 @@ impl EventClass {
             EventClass::Ddl => 0x04,
             EventClass::Msg => 0x05,
             EventClass::Syn => 0x06,
+            EventClass::MgRow => 0x07,
         }
     }
 
@@ -58,6 +61,7 @@ impl EventClass {
             EventClass::Ddl => "ddl",
             EventClass::Msg => "msg",
             EventClass::Syn => "syn",
+            EventClass::MgRow => "mgrow",
         }
     }
 
@@ -69,6 +73,7 @@ impl EventClass {
             "ddl" => EventClass::Ddl,
             "msg" => EventClass::Msg,
             "syn" => EventClass::Syn,
+            "mgrow" => EventClass::MgRow,
             _ => return None,
         })
     }
@@ -153,6 +158,8 @@ pub enum SourceLineage<'a> {
     MysqlServer { server_id: u32, file: &'a str },
     /// MariaDB topology: the id the source minted at its first start.
     Mariadb { topology: [u8; 16] },
+    /// MongoDB replica set id.
+    Mongodb { replica_set: [u8; 12] },
 }
 
 impl SourceLineage<'_> {
@@ -170,8 +177,16 @@ impl SourceLineage<'_> {
             SourceLineage::Mariadb { topology } => {
                 c.u8(0x04).bytes16(topology);
             }
+            SourceLineage::Mongodb { replica_set } => {
+                c.u8(0x05).str(&hex_of(replica_set));
+            }
         }
     }
+}
+
+/// Lower-case hex of `b`.
+fn hex_of(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Canonical type category of an identity (primary-key / `identity_columns`)
@@ -462,6 +477,22 @@ impl EventId {
             .u64(sequence)
             .u32(row_ordinal);
         Self::from_coordinates(EventClass::MyRow, &c)
+    }
+
+    /// MongoDB change: the replica set (or cluster) id + the change's
+    /// `clusterTime` + its place among the changes of that time. Failover
+    /// stable (the oplog travels with the replica set).
+    pub fn mongodb_row(
+        lineage: &str,
+        cluster_time: (u32, u32),
+        seq: u32,
+    ) -> Self {
+        let mut c = Coordinates::default();
+        c.str(lineage)
+            .u32(cluster_time.0)
+            .u32(cluster_time.1)
+            .u32(seq);
+        Self::from_coordinates(EventClass::MgRow, &c)
     }
 
     /// PostgreSQL row: cluster `system_identifier` + transaction final LSN +

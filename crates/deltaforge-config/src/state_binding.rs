@@ -151,6 +151,11 @@ const RULES: &[(&str, Class)] = &[
     ("source.postgres.idle_checkpoint_secs", Operational),
     ("source.mysql.proofs", Operational),
     ("source.mariadb.proofs", Operational),
+    ("source.mongodb.uri", Fenced),
+    ("source.mongodb.uri_secret", Credential),
+    ("source.mongodb.collections", Recorded),
+    ("source.mongodb.before_images", Recorded),
+    ("source.mongodb.json_mode", Recorded),
     // The rest of the spec.
     ("spec.sharding", Recorded),
     ("spec.processors", Recorded),
@@ -466,6 +471,7 @@ pub fn binding(
         SourceCfg::Postgres(c) => ("postgres", to_value(c)),
         SourceCfg::Mysql(c) => ("mysql", to_value(c)),
         SourceCfg::Mariadb(c) => ("mariadb", to_value(c)),
+        SourceCfg::Mongodb(c) => ("mongodb", to_value(c)),
     };
     let source_id = spec.spec.source.source_id().to_string();
 

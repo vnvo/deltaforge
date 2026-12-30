@@ -455,6 +455,7 @@ mod tests {
         client_ca: Option<&Ca>,
         nats: bool,
     ) -> u16 {
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder =
             rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))

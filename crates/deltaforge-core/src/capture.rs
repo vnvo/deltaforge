@@ -58,6 +58,13 @@ pub enum CaptureStart {
         /// The GTID position (`domain-server-seq`, one per domain).
         gtid: String,
     },
+    Mongodb {
+        origin: CaptureOrigin,
+        /// The replica set id.
+        lineage: String,
+        /// The `clusterTime` the stream starts after: `(time, increment)`.
+        cluster_time: (u32, u32),
+    },
 }
 
 impl CaptureStart {
@@ -65,7 +72,8 @@ impl CaptureStart {
         match self {
             Self::Mysql { origin, .. }
             | Self::Postgres { origin, .. }
-            | Self::Mariadb { origin, .. } => *origin,
+            | Self::Mariadb { origin, .. }
+            | Self::Mongodb { origin, .. } => *origin,
         }
     }
 }

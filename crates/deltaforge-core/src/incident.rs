@@ -100,6 +100,19 @@ pub enum ReasonCode {
     /// rename, an added column whose default is not known, a type change
     /// that can change values): nothing of the batch was written.
     TargetSchemaChange,
+    /// A MongoDB resume position is no longer in the oplog: the source
+    /// cannot continue without losing changes.
+    MongodbHistoryLost,
+    /// A MongoDB change event has no post-image (or no required
+    /// pre-image): the collection's `changeStreamPreAndPostImages` is off
+    /// or the image expired.
+    MongodbImageMissing,
+    /// A MongoDB collection was renamed into the selection: the source
+    /// cannot know its documents.
+    MongodbCollectionRenamed,
+    /// A MongoDB source reached another replica set (or cluster) than its
+    /// checkpoint's.
+    MongodbLineageChanged,
     /// A PostgreSQL replication message is larger than the source's
     /// configured message limit: the stream stopped before it.
     PgMessageTooLarge,
@@ -151,7 +164,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 37] = [
+    pub const ALL: [ReasonCode; 41] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -176,6 +189,10 @@ impl ReasonCode {
         Self::SourceDecodeFailed,
         Self::SinkDestinationConflict,
         Self::TargetSchemaChange,
+        Self::MongodbHistoryLost,
+        Self::MongodbImageMissing,
+        Self::MongodbCollectionRenamed,
+        Self::MongodbLineageChanged,
         Self::PgMessageTooLarge,
         Self::MysqlCaptureContention,
         Self::StateItemTooLarge,
@@ -221,6 +238,10 @@ impl ReasonCode {
             Self::SourceDecodeFailed => "source_decode_failed",
             Self::SinkDestinationConflict => "sink_destination_conflict",
             Self::TargetSchemaChange => "target_schema_change",
+            Self::MongodbHistoryLost => "mongodb_history_lost",
+            Self::MongodbImageMissing => "mongodb_image_missing",
+            Self::MongodbCollectionRenamed => "mongodb_collection_renamed",
+            Self::MongodbLineageChanged => "mongodb_lineage_changed",
             Self::PgMessageTooLarge => "pg_message_too_large",
             Self::MysqlCaptureContention => "mysql_capture_contention",
             Self::StateItemTooLarge => "state_item_too_large",
@@ -1153,6 +1174,34 @@ pub fn explain(
             ev.show(K::Table),
             ev.show(K::ReasonClass),
             ev.show(K::SchemaChange),
+        ),
+        ReasonCode::MongodbHistoryLost => format!(
+            "{component} cannot resume: its position is no longer in the \
+             MongoDB oplog. No event was lost or emitted past the checkpoint, \
+             but the changes after it are gone from the server. Take the \
+             collections again (re-snapshot) and size the oplog above the \
+             longest stop."
+        ),
+        ReasonCode::MongodbImageMissing => format!(
+            "{component} stopped at a change of collection {} that has no \
+             post-image (or no required pre-image). No event of it was \
+             emitted and the checkpoint was not advanced. Turn on \
+             changeStreamPreAndPostImages for the collection, then take it \
+             again with a table job.",
+            ev.show(K::Table),
+        ),
+        ReasonCode::MongodbCollectionRenamed => format!(
+            "{component} stopped: collection {} was renamed into the selected \
+             collections. The source cannot know its documents. Take the \
+             collection with a table job, then resume.",
+            ev.show(K::Table),
+        ),
+        ReasonCode::MongodbLineageChanged => format!(
+            "{component} reached another MongoDB replica set or cluster ({}) \
+             than its checkpoint's. Nothing was emitted. Point the source at \
+             the original deployment, or take the collections again under a \
+             new source id.",
+            ev.show(K::ReasonClass),
         ),
         ReasonCode::SinkSchemaRejected => format!(
             "{component}'s schema registry rejected the schema for subject {} \

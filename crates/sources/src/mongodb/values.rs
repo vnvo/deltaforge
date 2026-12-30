@@ -1,0 +1,209 @@
+//! MongoDB values: typed key columns, and the whole document as one
+//! Extended JSON value (relaxed or canonical).
+
+use deltaforge_config::JsonMode;
+use deltaforge_core::canonical::{CanonicalValue, DbValue, IntWidth, JsonText};
+use mongodb::bson::{Bson, RawBsonRef, RawDocument, spec::BinarySubtype};
+
+/// `v` as an Extended JSON value of `mode`.
+fn ext_json(v: Bson, mode: JsonMode) -> serde_json::Value {
+    match mode {
+        JsonMode::Relaxed => v.into_relaxed_extjson(),
+        JsonMode::Canonical => v.into_canonical_extjson(),
+    }
+}
+
+/// A key column's value: strings as text, 32- and 64-bit integers as
+/// integers, a UUID binary as uuid; any other value (an ObjectId too) as its
+/// canonical Extended JSON text, so values of different types never share
+/// one key (`ObjectId("665f...")` is `{"$oid":"665f..."}`, the string
+/// `"665f..."` is `665f...`). A value that is not valid BSON is refused.
+pub fn key_value(v: RawBsonRef<'_>) -> Result<CanonicalValue, String> {
+    let db = match v {
+        RawBsonRef::String(s) => DbValue::Text(s.to_string()),
+        RawBsonRef::Int32(i) => DbValue::Int {
+            value: i64::from(i),
+            width: IntWidth::W32,
+        },
+        RawBsonRef::Int64(i) => DbValue::Int {
+            value: i,
+            width: IntWidth::W64,
+        },
+        RawBsonRef::Binary(b)
+            if b.subtype == BinarySubtype::Uuid && b.bytes.len() == 16 =>
+        {
+            let mut u = [0u8; 16];
+            u.copy_from_slice(b.bytes);
+            DbValue::Uuid(u)
+        }
+        other => {
+            let b = Bson::try_from(other.to_raw_bson()).map_err(|e| {
+                format!("a document key is not valid BSON: {e}")
+            })?;
+            DbValue::Text(ext_json(b, JsonMode::Canonical).to_string())
+        }
+    };
+    Ok(CanonicalValue::Db(db))
+}
+
+/// The whole document as one JSON value of `mode`.
+pub fn document_value(
+    doc: &RawDocument,
+    mode: JsonMode,
+) -> Result<CanonicalValue, String> {
+    let d = mongodb::bson::Document::try_from(doc)
+        .map_err(|e| format!("a document is not valid BSON: {e}"))?;
+    let text = ext_json(Bson::Document(d), mode).to_string();
+    JsonText::new(text)
+        .map(|j| CanonicalValue::Db(DbValue::Json(j)))
+        .map_err(|e| format!("a document is not valid JSON: {e}"))
+}
+
+/// The key columns of a `documentKey`, in its order (`_id` last when a
+/// shard key comes first).
+pub fn key_columns(
+    document_key: &RawDocument,
+) -> Result<Vec<(String, CanonicalValue)>, String> {
+    let mut out = Vec::new();
+    for item in document_key {
+        let (name, value) =
+            item.map_err(|e| format!("a document key is not valid BSON: {e}"))?;
+        out.push((name.to_string(), key_value(value)?));
+    }
+    if out.is_empty() {
+        return Err("a document key is empty".into());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaforge_core::canonical::{DbValue, IntWidth};
+    use mongodb::bson::{
+        self, Binary, DateTime, Decimal128, oid::ObjectId, rawdoc,
+        spec::BinarySubtype,
+    };
+
+    fn json(v: CanonicalValue) -> serde_json::Value {
+        match v {
+            CanonicalValue::Db(DbValue::Json(j)) => {
+                serde_json::from_str(j.as_str()).unwrap()
+            }
+            other => panic!("not JSON: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keys_of_different_types_never_share_a_value() {
+        let oid = ObjectId::parse_str("665f1c2e9b1e8a3d4c5b6a79").unwrap();
+        let d = rawdoc! {"o": oid, "s": "665f1c2e9b1e8a3d4c5b6a79"};
+        let o = key_value(d.get("o").unwrap().unwrap()).unwrap();
+        let s = key_value(d.get("s").unwrap().unwrap()).unwrap();
+        assert_ne!(o, s);
+        assert_eq!(
+            o,
+            CanonicalValue::Db(DbValue::Text(
+                r#"{"$oid":"665f1c2e9b1e8a3d4c5b6a79"}"#.into()
+            ))
+        );
+    }
+
+    #[test]
+    fn key_values_are_typed() {
+        let oid = ObjectId::parse_str("665f1c2e9b1e8a3d4c5b6a79").unwrap();
+        let uuid = [7u8; 16];
+        let d = rawdoc! {
+            "o": oid,
+            "s": "abc",
+            "i": 5i32,
+            "l": 6i64,
+            "u": Binary { subtype: BinarySubtype::Uuid, bytes: uuid.to_vec() },
+            "d": Decimal128::from_bytes([0u8; 16]),
+        };
+        let v = |k: &str| key_value(d.get(k).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            v("o"),
+            CanonicalValue::Db(DbValue::Text(
+                r#"{"$oid":"665f1c2e9b1e8a3d4c5b6a79"}"#.into()
+            ))
+        );
+        assert_eq!(v("s"), CanonicalValue::Db(DbValue::Text("abc".into())));
+        assert_eq!(
+            v("i"),
+            CanonicalValue::Db(DbValue::Int {
+                value: 5,
+                width: IntWidth::W32
+            })
+        );
+        assert_eq!(
+            v("l"),
+            CanonicalValue::Db(DbValue::Int {
+                value: 6,
+                width: IntWidth::W64
+            })
+        );
+        assert_eq!(v("u"), CanonicalValue::Db(DbValue::Uuid(uuid)));
+        match v("d") {
+            CanonicalValue::Db(DbValue::Text(t)) => {
+                assert!(t.contains("$numberDecimal"), "{t}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn relaxed_json_keeps_values() {
+        let d = rawdoc! {"a": 5i64, "d": 1.5, "t": DateTime::from_millis(0)};
+        assert_eq!(
+            json(document_value(&d, JsonMode::Relaxed).unwrap()),
+            serde_json::json!({"a": 5, "d": 1.5, "t": {"$date": "1970-01-01T00:00:00Z"}})
+        );
+    }
+
+    #[test]
+    fn canonical_json_keeps_types() {
+        let d = rawdoc! {"a": 5i64, "d": 1.5, "t": DateTime::from_millis(0)};
+        assert_eq!(
+            json(document_value(&d, JsonMode::Canonical).unwrap()),
+            serde_json::json!({
+                "a": {"$numberLong": "5"},
+                "d": {"$numberDouble": "1.5"},
+                "t": {"$date": {"$numberLong": "0"}}
+            })
+        );
+    }
+
+    #[test]
+    fn decimal_binary_and_object_id_are_the_same_in_both_modes() {
+        let d = rawdoc! {
+            "o": ObjectId::parse_str("665f1c2e9b1e8a3d4c5b6a79").unwrap(),
+            "b": Binary { subtype: BinarySubtype::Generic, bytes: vec![1, 2] },
+            "m": "12.50".parse::<Decimal128>().unwrap(),
+        };
+        assert_eq!(
+            json(document_value(&d, JsonMode::Relaxed).unwrap()),
+            json(document_value(&d, JsonMode::Canonical).unwrap())
+        );
+    }
+
+    #[test]
+    fn a_date_outside_1970_to_9999_is_canonical_in_relaxed_mode() {
+        let d = rawdoc! {"t": DateTime::from_millis(-1000)};
+        assert_eq!(
+            json(document_value(&d, JsonMode::Relaxed).unwrap()),
+            serde_json::json!({"t": {"$date": {"$numberLong": "-1000"}}})
+        );
+    }
+
+    #[test]
+    fn key_columns_follow_the_document_key() {
+        let k = rawdoc! {"region": "eu", "_id": 3i32};
+        let cols = key_columns(&k).unwrap();
+        assert_eq!(
+            cols.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["region", "_id"]
+        );
+        let _ = bson::doc! {};
+    }
+}

@@ -18,6 +18,7 @@ pub mod identity_resolution;
 pub(crate) mod incident_drafts;
 pub(crate) mod json_template;
 pub mod mariadb;
+pub mod mongodb;
 pub mod mysql;
 pub(crate) mod online_snapshot;
 pub(crate) mod op_traces;
@@ -136,6 +137,7 @@ fn effective_secret_providers(
         SourceCfg::Postgres(c) => c.rotation.as_ref(),
         SourceCfg::Mysql(c) => c.rotation.as_ref(),
         SourceCfg::Mariadb(c) => c.rotation.as_ref(),
+        SourceCfg::Mongodb(_) => None,
     };
 
     // Projected-volume file root: pipeline-level first, else a source File trigger's
@@ -341,6 +343,9 @@ pub async fn resolve_source_dsn(
         SourceCfg::Mariadb(c) => resolve_mariadb_credentials(c, resolver)
             .await
             .and_then(|spec| spec.build_dsn()),
+        SourceCfg::Mongodb(c) => {
+            credentials::resolve_mongodb_uri(c, resolver).await
+        }
     }
     .context("resolve source credentials")?;
     Ok(dsn)
@@ -365,6 +370,18 @@ pub async fn build_source(
 ) -> Result<ArcDynSource> {
     let resolver: Arc<dyn SecretResolver> = resolver;
     match &pipeline.spec.source {
+        SourceCfg::Mongodb(c) => {
+            c.validate().map_err(|e| anyhow::anyhow!(e))?;
+            Ok(Arc::new(mongodb::source::MongodbSource {
+                id: c.id.clone(),
+                pipeline: pipeline.metadata.name.clone(),
+                tenant: pipeline.metadata.tenant.clone(),
+                uri: dsn,
+                collections: c.collections.clone(),
+                before_images: c.before_images,
+                json_mode: c.json_mode,
+            }))
+        }
         SourceCfg::Postgres(c) => {
             let rotation = postgres::postgres_rotation::build_spec(
                 c,
@@ -482,6 +499,8 @@ pub fn build_schema_loader(
     registry_scope: registry_scope::SharedRegistryScope,
 ) -> Option<ArcSchemaLoader> {
     match &pipeline.spec.source {
+        // A MongoDB collection has no catalog schema.
+        SourceCfg::Mongodb(_) => None,
         SourceCfg::Postgres(_) => {
             Some(Arc::new(postgres::PostgresSchemaLoader::new(
                 dsn.clone(),

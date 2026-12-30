@@ -350,6 +350,10 @@ impl Serialize for SanitizedSourceCfg<'_> {
                 st.serialize_field("type", "mariadb")?;
                 st.serialize_field("config", &SanitizedMariadbCfg(c))?;
             }
+            SourceCfg::Mongodb(c) => {
+                st.serialize_field("type", "mongodb")?;
+                st.serialize_field("config", &SanitizedMongodbCfg(c))?;
+            }
         }
         st.end()
     }
@@ -398,6 +402,31 @@ impl Serialize for SanitizedPgCfg<'_> {
             &c.activation_capture_concurrency,
         )?;
         st.serialize_field("idle_checkpoint_secs", &c.idle_checkpoint_secs)?;
+        st.end()
+    }
+}
+
+struct SanitizedMongodbCfg<'a>(&'a crate::MongodbSrcCfg);
+
+impl Serialize for SanitizedMongodbCfg<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let c = self.0;
+        let mut st = serializer.serialize_struct("MongodbSrcCfg", 6)?;
+        st.serialize_field("id", &c.id)?;
+        match redacted(&c.uri) {
+            Some(d) => st.serialize_field("uri", &d)?,
+            None => st.skip_field("uri")?,
+        }
+        match &c.uri_secret {
+            Some(r) => st.serialize_field("uri_secret", r)?,
+            None => st.skip_field("uri_secret")?,
+        }
+        st.serialize_field("collections", &c.collections)?;
+        st.serialize_field("before_images", &c.before_images)?;
+        st.serialize_field("json_mode", &c.json_mode)?;
         st.end()
     }
 }

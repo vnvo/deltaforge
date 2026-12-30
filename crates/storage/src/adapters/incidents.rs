@@ -369,7 +369,11 @@ pub fn verified_start_check(
             | ReasonCode::MysqlTimelineTooLarge
             | ReasonCode::MysqlForwardProofUnavailable
             | ReasonCode::MysqlSnapshotAnchorRefused
-            | ReasonCode::MariadbSnapshotAnchorRefused,
+            | ReasonCode::MariadbSnapshotAnchorRefused
+            | ReasonCode::MongodbHistoryLost
+            | ReasonCode::MongodbImageMissing
+            | ReasonCode::MongodbCollectionRenamed
+            | ReasonCode::MongodbLineageChanged,
             Component::Source { .. },
         ) => Some(PIPELINE_RECOVERED),
         _ => None,

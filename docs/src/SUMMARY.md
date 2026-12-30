@@ -13,6 +13,7 @@
 - [Sources](sources/README.md)
     - [MySQL](sources/mysql.md)
     - [MariaDB](sources/mariadb.md)
+    - [MongoDB](sources/mongodb.md)
     - [Postgres](sources/postgres.md)
     - [Initial Snapshots](snapshots.md)
 - [Processors](processors.md)

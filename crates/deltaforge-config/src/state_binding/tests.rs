@@ -2,6 +2,28 @@ use super::*;
 
 /// A MySQL pipeline with every sink type and every field set, carrying a
 /// planted credential in every credential position.
+const MONGODB: &str = r#"
+metadata:
+  name: orders
+  tenant: acme
+spec:
+  source:
+    type: mongodb
+    config:
+      id: src-orders
+      uri: "mongodb://df:PLANTED-SRC-PW@db.example:27017/?replicaSet=rs0"
+      collections: ["shop.orders"]
+      before_images: when_available
+      json_mode: canonical
+  processors: []
+  sinks:
+    - type: kafka
+      config:
+        id: k
+        brokers: "kafka-1:9092"
+        topic: orders
+"#;
+
 const MARIADB: &str = r#"
 metadata:
   name: orders
@@ -221,13 +243,14 @@ fn every_field_of_the_fixtures_is_classified() {
             _ => out.push(path.to_string()),
         }
     }
-    for yaml in [MYSQL, POSTGRES, MARIADB] {
+    for yaml in [MYSQL, POSTGRES, MARIADB, MONGODB] {
         let s = spec(yaml);
         let mut paths = Vec::new();
         let (engine, src) = match &s.spec.source {
             SourceCfg::Postgres(c) => ("postgres", to_value(c)),
             SourceCfg::Mysql(c) => ("mysql", to_value(c)),
             SourceCfg::Mariadb(c) => ("mariadb", to_value(c)),
+            SourceCfg::Mongodb(c) => ("mongodb", to_value(c)),
         };
         leaves(
             &format!("source.{engine}"),
@@ -254,7 +277,7 @@ fn every_field_of_the_fixtures_is_classified() {
 
 #[test]
 fn the_same_spec_binds_identically() {
-    for yaml in [MYSQL, POSTGRES, MARIADB] {
+    for yaml in [MYSQL, POSTGRES, MARIADB, MONGODB] {
         let (a, b) = (bind(yaml), bind(yaml));
         assert_eq!(a, b);
         assert!(diff(&a, &b).is_empty());
