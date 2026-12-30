@@ -6,8 +6,8 @@ together with the sink's progress row, so every source change is applied
 exactly once and a source transaction is never visible half applied.
 
 Sources: MySQL, MariaDB and PostgreSQL. Target: MySQL 8.0.19 or later
-(tested with MySQL 8.4); MariaDB 10.6 or later (the upsert form is chosen
-from the server).
+(tested with MySQL 8.4); MariaDB 10.6 or later (tested with 10.6 and 11.4;
+the upsert form is chosen from the server).
 
 ## Configuration
 
@@ -131,6 +131,27 @@ table with rows, or a type change that is not a widening. Change the
 target table as the source changed it (for example `ALTER TABLE ...
 RENAME COLUMN`), then resume: the sink compares the table again and goes
 on.
+
+## Resync a table
+
+As for the [PostgreSQL sink](postgres.md#resync-a-table): a table job that
+names the sink makes a target table that differs from its source exact
+again, while the pipeline keeps running:
+
+```http
+POST /pipelines/{name}/sources/{source}/snapshots
+{"tables": ["shop.orders"], "resync": ["replica"]}
+```
+
+The job's rows are upserted; the key of every row the job and the stream
+write during the job is recorded in a key table next to the target
+(`<table>__df_resync`), in the same transaction as the rows. When every
+row was copied, one transaction deletes the target rows whose key was not
+recorded and empties the key table. The key table is created before the
+first transaction that needs it and dropped after the last one (MySQL
+commits DDL at once; a key table left by a stop is empty and is used
+again). A cancelled job deletes nothing. A table without a primary key
+cannot be resynced.
 
 ## Tables without a primary key
 

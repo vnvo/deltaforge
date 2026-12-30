@@ -43,6 +43,42 @@ fn val(
         .map_err(|e| refused(def, col, e))
 }
 
+/// The most parameters of one statement.
+const MAX_PARAMS: usize = 65_535;
+
+/// The statements that record the keys of `rows` (rows of `def`) in the
+/// resync key table `keys`. A key recorded before stays (no `IGNORE`: a
+/// value that does not fit is an error, never a warning).
+pub(crate) fn key_inserts(
+    def: &TableDef,
+    keys: &str,
+    rows: &[&CanonicalRow],
+) -> Result<Vec<Statement>, ValueRefused> {
+    let per = (MAX_PARAMS / def.key.len().max(1)).max(1);
+    let cols: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
+    let mut out = Vec::new();
+    for chunk in rows.chunks(per) {
+        let mut params = Vec::with_capacity(chunk.len() * def.key.len());
+        for row in chunk {
+            for k in &def.key {
+                params.push(val(def, row, k)?);
+            }
+        }
+        let tuple = format!("({})", vec!["?"; def.key.len()].join(","));
+        out.push(Statement {
+            sql: format!(
+                "INSERT INTO {keys} ({}) VALUES {} ON DUPLICATE KEY UPDATE {k} = {k}",
+                cols.join(","),
+                vec![tuple; chunk.len()].join(","),
+                k = cols[0],
+            ),
+            params,
+            expect_rows: None,
+        });
+    }
+    Ok(out)
+}
+
 /// The statements of one run (one, except an update that leaves values
 /// out: one per row).
 pub(crate) fn statements(
