@@ -34,7 +34,7 @@ use super::decode::{Change, DecodeError, Decoded, Splits, decode};
 use super::generation::{OnlinePrep, Start};
 use super::online::{self as online, Mg, MongoPos, MongoTx};
 use super::selection::{Scope, Selection};
-use super::txn::{Out, Txns};
+use super::txn::{Grouping, Out, Txns};
 use crate::credentials::ProtectedDsn;
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::snapshot_generation::PersistedLineage;
@@ -959,7 +959,12 @@ impl MongodbSource {
             .map_err(|e| SourceError::Checkpoint {
                 details: format!("initialize the sink checkpoints: {e}").into(),
             })?;
-        let mut txns = Txns::resumed(start_cp.cluster_time, start_cp.seq);
+        let grouping = match server.topology {
+            Topology::ReplicaSet => Grouping::Session,
+            Topology::Sharded => Grouping::ClusterTime,
+        };
+        let mut txns =
+            Txns::resumed(grouping, start_cp.cluster_time, start_cp.seq);
         // An idle boundary's time (or a start one tick before a token's): a
         // later change at or before it fails closed.
         let mut floor =
@@ -1273,7 +1278,7 @@ impl MongodbSource {
                         bytes,
                     );
                     emit.idle_boundary(cp).await?;
-                    txns = Txns::resumed(ct, u32::MAX);
+                    txns = Txns::resumed(grouping, ct, u32::MAX);
                     floor = Some(ct);
                     last_idle = Instant::now();
                     if window_at.elapsed() >= Duration::from_secs(300) {

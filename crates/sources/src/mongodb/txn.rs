@@ -1,7 +1,13 @@
-//! Transactions of a change stream: the run of events with the same
-//! `(lsid, txnNumber)`; a write outside a transaction is a transaction of
-//! one event. A transaction ends when the next event does not belong to it,
-//! or when the stream reports a position without an event.
+//! Transactions of a change stream. On a replica set
+//! ([`Grouping::Session`]) a transaction is the run of events with the same
+//! `(lsid, txnNumber)`, and a write outside a transaction is a transaction
+//! of one event. On a sharded cluster ([`Grouping::ClusterTime`]) the
+//! events of different shards can share one cluster time, and `mongos`
+//! orders them by their place in their transaction, so two transactions can
+//! interleave: there a transaction is the run of events with one cluster
+//! time (every event of a MongoDB transaction has its commit's time). A
+//! transaction ends when the next event does not belong to it, or when the
+//! stream reports a position without an event.
 
 use super::checkpoint::MongoCheckpoint;
 use super::decode::Decoded;
@@ -23,18 +29,41 @@ struct Open {
     last: MongoCheckpoint,
 }
 
+/// Which events form one transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grouping {
+    /// The same `(lsid, txnNumber)` (a replica set).
+    Session,
+    /// The same cluster time (a sharded cluster).
+    ClusterTime,
+}
+
 /// The transaction grouping and the `seq` of each position.
-#[derive(Default)]
 pub struct Txns {
+    grouping: Grouping,
     /// The last position: `(cluster_time, seq)`.
     last: Option<((u32, u32), u32)>,
     open: Option<Open>,
 }
 
 impl Txns {
-    /// After a resume at the committed position `(cluster_time, seq)`.
-    pub fn resumed(cluster_time: (u32, u32), seq: u32) -> Self {
+    /// A grouping with no position yet.
+    pub fn new(grouping: Grouping) -> Self {
         Self {
+            grouping,
+            last: None,
+            open: None,
+        }
+    }
+
+    /// After a resume at the committed position `(cluster_time, seq)`.
+    pub fn resumed(
+        grouping: Grouping,
+        cluster_time: (u32, u32),
+        seq: u32,
+    ) -> Self {
+        Self {
+            grouping,
             last: Some((cluster_time, seq)),
             open: None,
         }
@@ -54,10 +83,16 @@ impl Txns {
             d.token.clone(),
         );
         let mut out = Vec::new();
-        let joins = matches!(
-            (&self.open, &d.txn),
-            (Some(o), Some(t)) if o.txn.as_ref() == Some(t)
-        );
+        let joins = match self.grouping {
+            Grouping::Session => matches!(
+                (&self.open, &d.txn),
+                (Some(o), Some(t)) if o.txn.as_ref() == Some(t)
+            ),
+            Grouping::ClusterTime => self
+                .open
+                .as_ref()
+                .is_some_and(|o| o.last.cluster_time == d.cluster_time),
+        };
         if joins {
             if let Some(o) = self.open.as_mut() {
                 o.last = cp.clone();
@@ -73,7 +108,9 @@ impl Txns {
                 last: cp.clone(),
             });
         }
-        let single = d.txn.is_none();
+        // A single write ends its transaction at once on a replica set; on
+        // a sharded cluster another event can still have its cluster time.
+        let single = self.grouping == Grouping::Session && d.txn.is_none();
         out.push(Out::Row(Box::new(d), cp));
         if single {
             out.extend(self.idle());
@@ -134,9 +171,44 @@ mod tests {
             .collect()
     }
 
+    fn commit_pos(o: &Out) -> ((u32, u32), u32) {
+        let Out::Commit(_, cp) = o else {
+            panic!("not a commit: {o:?}")
+        };
+        (cp.cluster_time, cp.seq)
+    }
+
+    #[test]
+    fn interleaved_transactions_at_one_cluster_time_stay_in_one_transaction() {
+        // Shard A transaction 1 (ops 0, 1) and shard B transaction 2 (op 0),
+        // merged by mongos as A0, B0, A1 at cluster time (10, 1).
+        let mut t = Txns::new(Grouping::ClusterTime);
+        let mut out = Vec::new();
+        out.extend(t.push(d((10, 1), Some(1)), "l"));
+        out.extend(t.push(d((10, 1), Some(2)), "l"));
+        out.extend(t.push(d((10, 1), Some(1)), "l"));
+        out.extend(t.push(d((10, 2), None), "l"));
+        assert_eq!(kinds(&out), "BRRRCBR");
+        assert_eq!(commit_pos(&out[4]), ((10, 1), 2));
+    }
+
+    #[test]
+    fn a_single_write_commits_when_its_cluster_time_ends() {
+        let mut t = Txns::new(Grouping::ClusterTime);
+        assert_eq!(kinds(&t.push(d((10, 1), None), "l")), "BR");
+        assert!(!t.before((10, 1)));
+        assert_eq!(kinds(&t.idle()), "C");
+    }
+
+    #[test]
+    fn the_session_grouping_is_unchanged() {
+        let mut t = Txns::new(Grouping::Session);
+        assert_eq!(kinds(&t.push(d((10, 1), None), "l")), "BRC");
+    }
+
     #[test]
     fn events_of_one_transaction_share_one_commit() {
-        let mut t = Txns::default();
+        let mut t = Txns::new(Grouping::Session);
         let mut out = Vec::new();
         for _ in 0..3 {
             out.extend(t.push(d((5, 1), Some(9)), "rs"));
@@ -154,7 +226,7 @@ mod tests {
 
     #[test]
     fn idle_commits_the_open_transaction() {
-        let mut t = Txns::default();
+        let mut t = Txns::new(Grouping::Session);
         let mut out = t.push(d((5, 1), Some(9)), "rs");
         out.extend(t.push(d((5, 1), Some(9)), "rs"));
         assert_eq!(kinds(&out), "BRR");
@@ -164,7 +236,7 @@ mod tests {
 
     #[test]
     fn seq_restarts_for_each_cluster_time() {
-        let mut t = Txns::default();
+        let mut t = Txns::new(Grouping::Session);
         let mut seqs = Vec::new();
         for ct in [(5, 1), (5, 1), (5, 2)] {
             for o in t.push(d(ct, None), "rs") {
@@ -179,7 +251,7 @@ mod tests {
     #[test]
     fn a_resumed_stream_continues_the_seq() {
         // After a resume at (5,1) seq 1, the next event of (5,1) is seq 2.
-        let mut t = Txns::resumed((5, 1), 1);
+        let mut t = Txns::resumed(Grouping::Session, (5, 1), 1);
         let out = t.push(d((5, 1), None), "rs");
         let Out::Row(_, cp) = &out[1] else { panic!() };
         assert_eq!(cp.seq, 2);
