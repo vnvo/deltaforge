@@ -209,16 +209,17 @@ a restart.
 
 ## Incidents
 
-Every resume of the source meets the change that stopped it again (a
-`resnapshot` too: it starts at the sinks' position). Until a recovery
-operation that restarts the stream at the current position exists, the
-remedy is a new source id with a snapshot.
+Every resume of the source meets the change that stopped it again. The
+recovery operation `resnapshot` (see the
+[API reference](../apireference.md)) gets past it: its generation starts the
+stream at the current position and copies the collections again. It needs a
+`snapshot` block with mode `initial` or `always`.
 
 | Reason | What to do |
 |--------|------------|
-| `mongodb_image_missing` | Turn on `changeStreamPreAndPostImages` for the collection, then start the source under a new source id with a snapshot |
-| `mongodb_history_lost` | Start the source under a new source id with a snapshot, and size the oplog above the longest stop |
-| `mongodb_collection_renamed` | Start the source under a new source id with a snapshot |
+| `mongodb_image_missing` | Turn on `changeStreamPreAndPostImages` for the collection, then run `resnapshot` |
+| `mongodb_history_lost` | Run `resnapshot`, and size the oplog above the longest stop |
+| `mongodb_collection_renamed` | Run `resnapshot` |
 | `mongodb_lineage_changed` | Point the source at the original replica set, or start under a new source id |
 
 ## Metrics

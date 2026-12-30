@@ -731,7 +731,7 @@ impl MongodbSource {
                 ReasonCode::MongodbImageMissing,
                 "image_missing",
                 None,
-                ActionCode::InspectLogs,
+                ActionCode::Resnapshot,
                 SourceError::Schema {
                     details: format!("change stream: {e}").into(),
                 },
@@ -1117,7 +1117,7 @@ impl MongodbSource {
                                     ReasonCode::MongodbCollectionRenamed,
                                     "renamed_in",
                                     Some(to),
-                                    ActionCode::InspectLogs,
+                                    ActionCode::Resnapshot,
                                     SourceError::Incompatible {
                                         details: format!(
                                             "collection {to} was renamed into the selection"
@@ -1274,7 +1274,7 @@ impl MongodbSource {
                 ReasonCode::MongodbImageMissing,
                 "image_missing",
                 Some(&format!("{db}.{coll}")),
-                ActionCode::InspectLogs,
+                ActionCode::Resnapshot,
                 SourceError::Schema {
                     details: e.to_string().into(),
                 },
