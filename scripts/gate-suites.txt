@@ -60,7 +60,7 @@ parallel   sources/lib                      -p sources --lib -- --include-ignore
 parallel   sinks/lib-s3-server              -p sinks --lib -- --include-ignored --test-threads=1 s3_server_contract
 parallel   sinks/kafka_exactly_once         -p sinks --test kafka_exactly_once
 parallel   sinks/postgres_sink_tests        -p sinks --test postgres_sink_tests -- --include-ignored
-parallel   sinks/mysql_sink_tests           -p sinks --test mysql_sink_tests -- --include-ignored
+parallel   sinks/mysql_sink_tests           -p sinks --test mysql_sink_tests -- --include-ignored --test-threads=4
 parallel   sinks/kafka_tls_e2e              -p sinks --test kafka_tls_e2e
 parallel   sinks/http_tls_e2e               -p sinks --test http_tls_e2e
 parallel   sinks/redis_nats_tls_e2e         -p sinks --test redis_nats_tls_e2e
