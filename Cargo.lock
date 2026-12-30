@@ -5589,6 +5589,7 @@ dependencies = [
  "hmac 0.12.1",
  "metrics",
  "metrics-util 0.19.1",
+ "mongodb",
  "mysql-binlog-connector-rust",
  "mysql_async",
  "o11y",
