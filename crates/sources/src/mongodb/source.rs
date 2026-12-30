@@ -63,7 +63,7 @@ pub struct MongodbSource {
     pub snapshot_cohort: crate::SnapshotCohortSlot,
     /// The snapshot state (generations, plans, jobs).
     pub backend: storage::ArcStorageBackend,
-    /// The replica set this source last connected to (hex): the lineage a
+    /// The deployment this source last connected to (hex): the lineage a
     /// sink's generation start is checked against.
     pub lineage_seen: Arc<std::sync::OnceLock<String>>,
 }
@@ -136,9 +136,37 @@ pub fn tick_before(t: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
+/// How the deployment is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topology {
+    ReplicaSet,
+    /// A sharded cluster, reached through `mongos`.
+    Sharded,
+}
+
 /// What the server checks found.
 pub(crate) struct Server {
-    pub(crate) replica_set: [u8; 12],
+    /// The deployment's id: the replica set id, or the cluster id of a
+    /// sharded cluster (both ObjectIds).
+    pub(crate) lineage: [u8; 12],
+    pub(crate) topology: Topology,
+}
+
+/// The topology of a `hello` reply: `mongos` answers `msg: isdbgrid`, a
+/// replica set member has `setName`.
+pub(crate) fn topology_of(hello: &Document) -> SourceResult<Topology> {
+    if hello.get_str("msg") == Ok("isdbgrid") {
+        Ok(Topology::Sharded)
+    } else if hello.get_str("setName").is_ok() {
+        Ok(Topology::ReplicaSet)
+    } else {
+        Err(SourceError::Incompatible {
+            details:
+                "the server is not a replica set member or mongos; change \
+                      streams need a replica set or a sharded cluster"
+                    .into(),
+        })
+    }
 }
 
 /// The start position of an opened stream: one tick before its resume
@@ -172,29 +200,15 @@ fn connect_error(what: &str, e: mongodb::error::Error) -> SourceError {
     }
 }
 
-/// The server's version (7.0+), its topology (a replica set; a sharded
-/// cluster comes later) and its replica set id.
+/// The server's version (7.0+), its topology and its lineage (the replica
+/// set id, or the cluster id of a sharded cluster).
 pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
     let admin = client.database("admin");
     let hello = admin
         .run_command(doc! {"hello": 1})
         .await
         .map_err(|e| connect_error("hello", e))?;
-    if hello.get_str("msg") == Ok("isdbgrid") {
-        return Err(SourceError::Incompatible {
-            details: "the server is a sharded cluster (mongos); sharded clusters are \
-                      not supported yet"
-                .into(),
-        });
-    }
-    if hello.get_str("setName").is_err() {
-        return Err(SourceError::Incompatible {
-            details:
-                "the server is not a replica set member; change streams need a \
-                      replica set"
-                    .into(),
-        });
-    }
+    let topology = topology_of(&hello)?;
     let build = admin
         .run_command(doc! {"buildInfo": 1})
         .await
@@ -213,6 +227,15 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             .into(),
         });
     }
+    let lineage = match topology {
+        Topology::ReplicaSet => replica_set_id(&admin).await?,
+        Topology::Sharded => cluster_id(client).await?,
+    };
+    Ok(Server { lineage, topology })
+}
+
+/// The replica set id (`replSetGetConfig`).
+async fn replica_set_id(admin: &mongodb::Database) -> SourceResult<[u8; 12]> {
     let cfg = admin
         .run_command(doc! {"replSetGetConfig": 1})
         .await
@@ -222,15 +245,38 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             )
             .into(),
         })?;
-    let replica_set = cfg
+    Ok(cfg
         .get_document("config")
         .and_then(|c| c.get_document("settings"))
         .and_then(|s| s.get_object_id("replicaSetId"))
         .map_err(|e| SourceError::Incompatible {
             details: format!("the replica set has no replicaSetId: {e}").into(),
         })?
-        .bytes();
-    Ok(Server { replica_set })
+        .bytes())
+}
+
+/// The cluster id of a sharded cluster (`config.version`).
+async fn cluster_id(client: &Client) -> SourceResult<[u8; 12]> {
+    let version = client
+        .database("config")
+        .collection::<Document>("version")
+        .find_one(doc! {})
+        .await
+        .map_err(|e| SourceError::Permission {
+            details: format!(
+                "read config.version (the cluster id; the clusterMonitor role has it): {e}"
+            )
+            .into(),
+        })?;
+    Ok(version
+        .as_ref()
+        .ok_or_else(|| "config.version is empty".to_string())
+        .and_then(|d| d.get_object_id("clusterId").map_err(|e| e.to_string()))
+        .map_err(|e| SourceError::Incompatible {
+            details: format!("the sharded cluster has no clusterId: {e}")
+                .into(),
+        })?
+        .bytes())
 }
 
 /// The row of a change: the key columns and `document`.
@@ -757,7 +803,7 @@ impl MongodbSource {
             .await
             .map_err(|e| connect_error("connect", e))?;
         let server = check_server(&client).await?;
-        let lineage = hex::encode(server.replica_set);
+        let lineage = hex::encode(server.lineage);
         let _ = self.lineage_seen.set(lineage.clone());
         let stored = chkpt.get_raw(&self.id).await.map_err(|e| {
             SourceError::Checkpoint {
@@ -788,7 +834,7 @@ impl MongodbSource {
                 ActionCode::UseNewSourceId,
                 SourceError::Lineage {
                     details: format!(
-                        "the checkpoint belongs to replica set {}, the server is {lineage}",
+                        "the checkpoint belongs to deployment {}, the server is {lineage}",
                         cp.lineage
                     )
                     .into(),
@@ -803,7 +849,7 @@ impl MongodbSource {
             .decide_snapshot(
                 &chkpt,
                 PersistedLineage::Mongodb {
-                    replica_set: server.replica_set,
+                    replica_set: server.lineage,
                 },
             )
             .await?;
@@ -817,7 +863,7 @@ impl MongodbSource {
                         if anchor.lineage != lineage {
                             return Err(SourceError::Lineage {
                                 details: "the completed snapshot belongs to \
-                                          another replica set"
+                                          another deployment"
                                     .into(),
                             });
                         }
@@ -978,12 +1024,12 @@ impl MongodbSource {
         }
         self.oplog_window(&client).await;
         let mut window_at = Instant::now();
-        info!(source_id = %self.id, replica_set = %lineage, origin = ?origin, "mongodb change stream open");
+        info!(source_id = %self.id, lineage = %lineage, topology = ?server.topology, origin = ?origin, "mongodb change stream open");
         let mut emit = Emit {
             src: self,
             tx: &tx,
             lineage: lineage.clone(),
-            replica_set: server.replica_set,
+            replica_set: server.lineage,
             tx_id: None,
             seen: start_cp.cluster_time,
             last: start_cp,
@@ -1361,6 +1407,23 @@ impl Source for MongodbSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_topology_comes_from_hello() {
+        assert_eq!(
+            topology_of(&doc! {"msg": "isdbgrid"}).unwrap(),
+            Topology::Sharded
+        );
+        assert_eq!(
+            topology_of(&doc! {"setName": "rs0"}).unwrap(),
+            Topology::ReplicaSet
+        );
+        let e = topology_of(&doc! {"isWritablePrimary": true}).unwrap_err();
+        assert!(
+            e.to_string().contains("replica set or a sharded cluster"),
+            "{e}"
+        );
+    }
 
     #[test]
     fn stream_errors_are_classified() {
