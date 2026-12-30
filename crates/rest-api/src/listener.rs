@@ -64,6 +64,8 @@ fn server_config(
     }
     let key = PrivateKeyDer::from_pem_slice(&read(&files.key_file)?)
         .map_err(|e| format!("{what} {}: {e}", files.key_file.display()))?;
+    // ring kept on purpose (rustls 0.23.48+ marks it deprecated).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()

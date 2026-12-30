@@ -1133,12 +1133,125 @@ impl std::fmt::Debug for MariadbSrcCfg {
     }
 }
 
+/// Before images of a MongoDB update or delete (pre-images, stored by the
+/// server when the collection has `changeStreamPreAndPostImages` on).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BeforeImages {
+    /// The before image is the key only.
+    #[default]
+    Off,
+    /// The pre-image when the server has it, else the key only.
+    WhenAvailable,
+    /// The pre-image; a missing one stops the pipeline.
+    Required,
+}
+
+/// The Extended JSON form of a MongoDB document.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum JsonMode {
+    /// Readable: numbers as numbers, dates as ISO-8601 (years 1970 to
+    /// 9999). Values are exact; the BSON number type is not kept.
+    #[default]
+    Relaxed,
+    /// Every value keeps its BSON type (`{"$numberLong": "5"}`).
+    Canonical,
+}
+
+/// A MongoDB source: one change stream over the selected collections of a
+/// replica set (MongoDB 7.0 or later). Updates take the post-image, so
+/// each selected collection needs `changeStreamPreAndPostImages` on.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MongodbSrcCfg {
+    pub id: String,
+    /// Inline connection string (`mongodb://...`, may embed credentials).
+    /// Exactly one of `uri` or `uri_secret` must be set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// Reference to a secret holding the entire connection string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_secret: Option<secrets::SecretReference>,
+    /// Collection patterns: `db.collection` or `db.*`.
+    pub collections: Vec<String>,
+    #[serde(default)]
+    pub before_images: BeforeImages,
+    #[serde(default)]
+    pub json_mode: JsonMode,
+}
+
+impl std::fmt::Debug for MongodbSrcCfg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MongodbSrcCfg")
+            .field("id", &self.id)
+            .field(
+                "uri",
+                &self.uri.as_ref().map(|u| common::dsn::redact_dsn(u)),
+            )
+            .field("uri_secret", &self.uri_secret)
+            .field("collections", &self.collections)
+            .field("before_images", &self.before_images)
+            .field("json_mode", &self.json_mode)
+            .finish()
+    }
+}
+
+impl MongodbSrcCfg {
+    /// The rules serde cannot express: one connection string; at least one
+    /// collection; each pattern `db.collection` or `db.*`, never a system
+    /// database.
+    pub fn validate(&self) -> Result<(), String> {
+        match (&self.uri, &self.uri_secret) {
+            (Some(_), None) | (None, Some(_)) => {}
+            _ => {
+                return Err(format!(
+                    "mongodb source {}: exactly one of uri or uri_secret must be set",
+                    self.id
+                ));
+            }
+        }
+        if self.collections.is_empty() {
+            return Err(format!(
+                "mongodb source {}: collections must name at least one collection",
+                self.id
+            ));
+        }
+        for p in &self.collections {
+            let ok = match p.split_once('.') {
+                Some((db, coll)) => {
+                    !db.is_empty()
+                        && !coll.is_empty()
+                        && db != "*"
+                        && !db.contains('*')
+                        && (coll == "*" || !coll.contains('*'))
+                        && !matches!(db, "admin" | "local" | "config")
+                }
+                None => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "mongodb source {}: collection pattern {p:?} must be `db.collection` or \
+                     `db.*` outside the admin, local and config databases",
+                    self.id
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "config", rename_all = "lowercase")]
 pub enum SourceCfg {
     Postgres(PostgresSrcCfg),
     Mysql(MysqlSrcCfg),
     Mariadb(MariadbSrcCfg),
+    Mongodb(MongodbSrcCfg),
 }
 
 impl SourceCfg {
@@ -1147,6 +1260,7 @@ impl SourceCfg {
             SourceCfg::Postgres(c) => &c.id,
             SourceCfg::Mysql(c) => &c.id,
             SourceCfg::Mariadb(c) => &c.id,
+            SourceCfg::Mongodb(c) => &c.id,
         }
     }
 
@@ -1156,6 +1270,7 @@ impl SourceCfg {
             SourceCfg::Postgres(c) => &c.tables,
             SourceCfg::Mysql(c) => &c.tables,
             SourceCfg::Mariadb(c) => &c.tables,
+            SourceCfg::Mongodb(c) => &c.collections,
         }
     }
 }
@@ -1741,6 +1856,88 @@ tables:
         let opts: TableOptions =
             serde_yaml::from_str("identity_columns: [id]").unwrap();
         assert!(!opts.assume_unique);
+    }
+}
+
+#[cfg(test)]
+mod mongodb_cfg_tests {
+    use super::*;
+
+    fn spec(config: &str) -> Result<PipelineSpec, serde_yaml::Error> {
+        serde_yaml::from_str(&format!(
+            r#"
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: mongodb
+    config:
+{config}
+  processors: []
+  sinks: []
+"#
+        ))
+    }
+
+    fn mongo(s: &PipelineSpec) -> &MongodbSrcCfg {
+        match &s.spec.source {
+            SourceCfg::Mongodb(c) => c,
+            _ => panic!("not a MongoDB source"),
+        }
+    }
+
+    #[test]
+    fn a_mongodb_source_parses_with_defaults() {
+        let s = spec(
+            "      id: m\n      uri: \"mongodb://db/?replicaSet=rs0\"\n      collections: [shop.orders]",
+        )
+        .unwrap();
+        let c = mongo(&s);
+        assert_eq!(s.spec.source.source_id(), "m");
+        assert_eq!(s.spec.source.tables(), ["shop.orders"]);
+        assert_eq!(c.before_images, BeforeImages::Off);
+        assert_eq!(c.json_mode, JsonMode::Relaxed);
+        c.validate().unwrap();
+        let s = spec(
+            "      id: m\n      uri: \"mongodb://db/\"\n      collections: [shop.orders]\n      before_images: required\n      json_mode: canonical",
+        )
+        .unwrap();
+        assert_eq!(mongo(&s).before_images, BeforeImages::Required);
+        assert_eq!(mongo(&s).json_mode, JsonMode::Canonical);
+    }
+
+    #[test]
+    fn uri_and_uri_secret_are_exclusive_and_one_is_needed() {
+        let none =
+            spec("      id: m\n      collections: [shop.orders]").unwrap();
+        assert!(mongo(&none).validate().unwrap_err().contains("uri"));
+        let both = spec(
+            "      id: m\n      uri: \"mongodb://db/\"\n      uri_secret: {provider: env, location: X}\n      collections: [shop.orders]",
+        )
+        .unwrap();
+        assert!(mongo(&both).validate().unwrap_err().contains("uri"));
+        let empty = spec(
+            "      id: m\n      uri: \"mongodb://db/\"\n      collections: []",
+        )
+        .unwrap();
+        assert!(
+            mongo(&empty)
+                .validate()
+                .unwrap_err()
+                .contains("collections")
+        );
+    }
+
+    #[test]
+    fn system_databases_and_bad_patterns_are_refused() {
+        for p in [
+            "admin.x", "local.*", "config.y", "nodot", "*.orders", ".x", "db.",
+        ] {
+            let s = spec(&format!(
+                "      id: m\n      uri: \"mongodb://db/\"\n      collections: [\"{p}\"]"
+            ))
+            .unwrap();
+            assert!(mongo(&s).validate().is_err(), "{p} must be refused");
+        }
     }
 }
 

@@ -90,6 +90,7 @@ parallel   sources/mariadb_capture_e2e@11.8 -p sources --test mariadb_capture_e2
 parallel   sources/mariadb_stream_e2e       -p sources --test mariadb_stream_e2e
 parallel   sources/mariadb_stream_e2e@10.11 -p sources --test mariadb_stream_e2e
 parallel   sources/mariadb_stream_e2e@11.8  -p sources --test mariadb_stream_e2e
+parallel   sources/mongodb_stream_e2e       -p sources --test mongodb_stream_e2e -- --include-ignored --test-threads=4
 parallel   sources/mariadb_decode_pool_e2e       -p sources --test mariadb_decode_pool_e2e
 parallel   sources/mariadb_decode_pool_e2e@10.11 -p sources --test mariadb_decode_pool_e2e
 parallel   sources/mariadb_decode_pool_e2e@11.8  -p sources --test mariadb_decode_pool_e2e
@@ -136,6 +137,7 @@ parallel   runner/kafka_outage_restart_e2e  -p runner --test kafka_outage_restar
 parallel   runner/kafka_exactly_once_e2e    -p runner --test kafka_exactly_once_e2e
 parallel   runner/postgres_sink_e2e         -p runner --test postgres_sink_e2e -- --include-ignored
 parallel   runner/mysql_sink_e2e            -p runner --test mysql_sink_e2e -- --include-ignored
+parallel   runner/mongodb_e2e               -p runner --test mongodb_e2e -- --include-ignored --test-threads=1
 parallel   runner/transaction_processor_e2e -p runner --test transaction_processor_e2e
 parallel   runner/large_transaction_e2e     -p runner --test large_transaction_e2e
 parallel   runner/mysql_unsigned_avro_e2e  -p runner --test mysql_unsigned_avro_e2e -- --include-ignored --test-threads=1

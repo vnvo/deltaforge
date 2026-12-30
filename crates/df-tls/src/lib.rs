@@ -177,6 +177,10 @@ impl MakePgTls {
 /// named ([`MakePgTls::named`]).
 const PG_COMPONENT: &str = "postgres";
 
+// rustls 0.23.48+ marks the ring provider deprecated (no post-quantum key
+// exchange). DeltaForge keeps ring on purpose; a provider change is a
+// separate decision.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -824,6 +828,7 @@ pub fn tls_failure(e: &(dyn std::error::Error + 'static)) -> Option<String> {
 /// TLS clients that build their configuration with the default provider
 /// (`mysql_async`). Several providers are compiled into the binary, and
 /// rustls has no default then. Idempotent.
+#[allow(deprecated)]
 pub fn install_default_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

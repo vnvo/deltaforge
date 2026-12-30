@@ -1151,7 +1151,8 @@ fn build_cdc_watermark_at(
         }
         // Not a MySQL lineage - should never happen for this source.
         PersistedLineage::Postgres { .. }
-        | PersistedLineage::Mariadb { .. } => {
+        | PersistedLineage::Mariadb { .. }
+        | PersistedLineage::Mongodb { .. } => {
             return None;
         }
     };

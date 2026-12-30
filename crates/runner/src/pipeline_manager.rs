@@ -379,6 +379,7 @@ fn build_avro_provider(
         SourceCfg::Mysql(_) => "mysql",
         SourceCfg::Mariadb(_) => "mariadb",
         SourceCfg::Postgres(_) => "postgresql",
+        SourceCfg::Mongodb(_) => "mongodb",
     };
 
     let opts = TypeConversionOpts {
@@ -427,6 +428,7 @@ fn build_arrow_resolver(
         SourceCfg::Mysql(_) => "mysql",
         SourceCfg::Mariadb(_) => "mariadb",
         SourceCfg::Postgres(_) => "postgresql",
+        SourceCfg::Mongodb(_) => "mongodb",
     };
 
     let schema_provider =
@@ -1627,7 +1629,7 @@ impl PipelineManager {
         let table_patterns = match &spec.spec.source {
             SourceCfg::Mysql(c) => c.tables.clone(),
             SourceCfg::Mariadb(c) => c.tables.clone(),
-            SourceCfg::Postgres(_) => vec![],
+            SourceCfg::Postgres(_) | SourceCfg::Mongodb(_) => vec![],
         };
 
         // Repairs pending incident audit entries and an interrupted recovery
@@ -2663,6 +2665,11 @@ impl PipelineManager {
             deltaforge_config::SourceCfg::Postgres(c) => (&c.id, &c.tables),
             deltaforge_config::SourceCfg::Mysql(c) => (&c.id, &c.tables),
             deltaforge_config::SourceCfg::Mariadb(c) => (&c.id, &c.tables),
+            deltaforge_config::SourceCfg::Mongodb(_) => {
+                return Err(PipelineAPIError::BadRequest(
+                    "a mongodb source has no table jobs yet".into(),
+                ));
+            }
         };
         if id != source {
             return Err(PipelineAPIError::NotFound(format!(

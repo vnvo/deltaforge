@@ -36,6 +36,8 @@ pub enum PersistedLineage {
     MysqlServer { server_id: u32, file: String },
     /// MariaDB topology: the id the source minted at its first start.
     Mariadb { topology: [u8; 16] },
+    /// MongoDB replica set id (`replSetGetConfig`: `settings.replicaSetId`).
+    Mongodb { replica_set: [u8; 12] },
 }
 
 impl PersistedLineage {
@@ -61,6 +63,11 @@ impl PersistedLineage {
             PersistedLineage::Mariadb { topology } => SourceLineage::Mariadb {
                 topology: *topology,
             },
+            PersistedLineage::Mongodb { replica_set } => {
+                SourceLineage::Mongodb {
+                    replica_set: *replica_set,
+                }
+            }
         }
     }
 
@@ -87,6 +94,7 @@ impl PersistedLineage {
                 MysqlServer { server_id: b, .. },
             ) => a == b,
             (Mariadb { topology: a }, Mariadb { topology: b }) => a == b,
+            (Mongodb { replica_set: a }, Mongodb { replica_set: b }) => a == b,
             _ => false,
         }
     }

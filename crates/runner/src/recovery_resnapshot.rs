@@ -92,6 +92,9 @@ fn source_view(ctx: &OperationContext) -> Result<SourceView, RecoveryApiError> {
             mode: c.snapshot.mode.clone(),
             slot: None,
         }),
+        SourceCfg::Mongodb(_) => Err(not_applicable(
+            "a mongodb source has no snapshot to take again yet",
+        )),
     }
 }
 

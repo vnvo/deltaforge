@@ -132,6 +132,7 @@ async fn validate_config(
                 deltaforge_config::SourceCfg::Mysql(_) => "mysql",
                 deltaforge_config::SourceCfg::Mariadb(_) => "mariadb",
                 deltaforge_config::SourceCfg::Postgres(_) => "postgres",
+                deltaforge_config::SourceCfg::Mongodb(_) => "mongodb",
             };
             let sink_count = spec.spec.sinks.len();
 

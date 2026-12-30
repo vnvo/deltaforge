@@ -88,6 +88,8 @@ async fn serve(
     key: &str,
     client_ca: Option<&str>,
 ) -> (u16, Arc<AtomicUsize>) {
+    // ring kept on purpose (rustls 0.23.48+ marks it deprecated).
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let chain = CertificateDer::pem_slice_iter(cert.as_bytes())
         .collect::<Result<Vec<_>, _>>()
