@@ -54,26 +54,30 @@ struct Ready {
 impl Prepare {
     /// The messages of `events` (in order) and the events that failed on
     /// their own (DLQ-eligible).
+    /// An error that is not DLQ-eligible (a registry that cannot be
+    /// reached, a schema the registry rejects) fails the whole batch.
     pub(crate) async fn prepare(
         &self,
         events: &[Event],
-    ) -> (Vec<CloudMessage>, Vec<(usize, SinkError)>) {
+    ) -> SinkResult<(Vec<CloudMessage>, Vec<(usize, SinkError)>)> {
         let mut failed = Vec::new();
         if let Some(encoder) = &self.avro {
             encoder
-                .resolve_ahead(
-                    events
-                        .iter()
-                        .filter(|e| !raw(e))
-                        .filter_map(|e| self.target_of(e).ok().map(|t| (t, e))),
-                )
+                .resolve_ahead(events.iter().filter(|e| !raw(e)).filter_map(
+                    |e| {
+                        self.target_of(e)
+                            .ok()
+                            .map(|t| (registry_topic(&t).to_string(), e))
+                    },
+                ))
                 .await;
         }
         let mut ready = Vec::with_capacity(events.len());
         for (index, e) in events.iter().enumerate() {
             match self.ready(index, e).await {
                 Ok(r) => ready.push(r),
-                Err(err) => failed.push((index, err)),
+                Err(err) if err.is_dlq_eligible() => failed.push((index, err)),
+                Err(err) => return Err(err),
             }
         }
         let evs: Vec<&Event> = ready.iter().map(|r| &events[r.index]).collect();
@@ -132,7 +136,26 @@ impl Prepare {
                 attributes,
                 dedup_id: dedup_id(&unique_id),
             };
-            if m.attributes.len() > self.max_attributes {
+            let reserved = e
+                .routing
+                .as_ref()
+                .and_then(|r| r.headers.as_ref())
+                .and_then(|h| {
+                    h.keys().find(|k| RESERVED.contains(&k.as_str())).cloned()
+                });
+            if let Some(name) = reserved {
+                failed.push((m.index, self.too_large(
+                    "invalid_attribute",
+                    &format!("the routing header {name} has a name the sink sets itself"),
+                )));
+            } else if let Some(why) = m
+                .attributes
+                .iter()
+                .find_map(|(k, v)| invalid_attribute(k, v))
+            {
+                failed
+                    .push((m.index, self.too_large("invalid_attribute", &why)));
+            } else if m.attributes.len() > self.max_attributes {
                 failed.push((
                     m.index,
                     self.too_large(
@@ -161,7 +184,7 @@ impl Prepare {
             }
         }
         failed.sort_by_key(|(i, _)| *i);
-        (msgs, failed)
+        Ok((msgs, failed))
     }
 
     /// The target of `e`: the routing override, else the template.
@@ -235,9 +258,10 @@ impl Prepare {
             )
             .map(|p| (p, false));
         };
+        let topic = registry_topic(target);
         if e.ddl.is_some() {
             let bytes = encoder
-                .encode_ddl(target, e)
+                .encode_ddl(topic, e)
                 .await
                 .map_err(|err| err.into_sink_error_for(&self.sink_id))?;
             return Ok((bytes.to_vec(), true));
@@ -247,7 +271,7 @@ impl Prepare {
                 .into_sink_error_for(&self.sink_id)
         })?;
         let bytes = encoder
-            .encode_event(target, e, &env)
+            .encode_event(topic, e, &env)
             .await
             .map_err(|err| err.into_sink_error_for(&self.sink_id))?;
         Ok((bytes.to_vec(), true))
@@ -279,6 +303,55 @@ impl Prepare {
     }
 }
 
+/// The attribute names the sink sets itself.
+const RESERVED: [&str; 4] =
+    ["df-event-id", "content-type", "df-key", "df-encoding"];
+
+/// Why an SQS/SNS message attribute is not valid, if it is not: a name of
+/// 1 to 256 characters from `A-Z a-z 0-9 _ - .`, not starting or ending
+/// with `.`, without `..`, not starting with `AWS.` or `Amazon.`; a value
+/// that is not empty, of the characters the services take.
+fn invalid_attribute(name: &str, value: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let name_ok = (1..=256).contains(&name.len())
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+        })
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !lower.starts_with("aws.")
+        && !lower.starts_with("amazon.");
+    if !name_ok {
+        return Some(format!(
+            "the message attribute name {name:?} is not valid"
+        ));
+    }
+    let value_ok = !value.is_empty()
+        && value.chars().all(|c| {
+            matches!(c, '\u{9}' | '\u{A}' | '\u{D}' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+        });
+    (!value_ok).then(|| {
+        format!("the message attribute {name} has an empty or invalid value")
+    })
+}
+
+/// The registry topic of a target: an SQS queue URL's last path segment
+/// (the queue name), an ARN's last field (the topic name), else the target.
+pub(crate) fn registry_topic(target: &str) -> &str {
+    if target.starts_with("arn:") {
+        return target.rsplit(':').next().unwrap_or(target);
+    }
+    if target.contains("://") {
+        return target
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(target);
+    }
+    target
+}
+
 fn raw(e: &Event) -> bool {
     e.routing.as_ref().is_some_and(|r| r.raw_payload)
 }
@@ -308,12 +381,99 @@ mod tests {
         crate::test_registry::row_event()
     }
 
+    fn avro_prep(url: &str, target: &str) -> Prepare {
+        let mut p = prep(false, None);
+        p.target = CompiledTemplate::parse(target).unwrap();
+        p.content_type = "avro/binary";
+        p.avro = Some(
+            AvroEncoder::with_source_schemas(
+                url,
+                deltaforge_core::encoding::avro::SubjectStrategy::TopicName,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        p
+    }
+
+    #[tokio::test]
+    async fn a_registry_failure_fails_the_batch_not_the_event() {
+        let p = avro_prep("http://127.0.0.1:1", "q");
+        assert!(p.prepare(&[row()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_registry_subject_is_the_queue_or_topic_name() {
+        let (url, seen) = crate::test_registry::start().await;
+        for target in [
+            "https://sqs.us-east-1.amazonaws.com/1/orders.fifo",
+            "arn:aws:sns:us-east-1:1:events",
+        ] {
+            let (msgs, failed) =
+                avro_prep(&url, target).prepare(&[row()]).await.unwrap();
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(msgs[0].target, target);
+        }
+        let subjects: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(s, _, _)| s.clone())
+            .collect();
+        // The registry subject is the queue name (the encoder adds its own
+        // suffix), never the URL.
+        assert!(
+            subjects.iter().any(|s| s.starts_with("orders.fifo-value")),
+            "{subjects:?}"
+        );
+        assert!(subjects.iter().all(|s| !s.contains("://")), "{subjects:?}");
+        assert_eq!(registry_topic("arn:aws:sns:us-east-1:1:events"), "events");
+        assert_eq!(
+            registry_topic("https://sqs.us-east-1.amazonaws.com/1/orders.fifo"),
+            "orders.fifo"
+        );
+        assert_eq!(registry_topic("orders-q"), "orders-q");
+    }
+
+    #[tokio::test]
+    async fn invalid_or_reserved_attributes_fail_only_that_event() {
+        let with = |h: &[(&str, &str)]| {
+            let mut e = row();
+            e.routing = Some(deltaforge_core::EventRouting {
+                headers: Some(
+                    h.iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                ),
+                ..Default::default()
+            });
+            e
+        };
+        let events = [
+            row(),
+            with(&[("trace id", "x")]),
+            with(&[("empty", "")]),
+            with(&[("df-event-id", "forged")]),
+            with(&[("AWS.trace", "x")]),
+            with(&[("ok.name-1_x", "fine")]),
+        ];
+        let (msgs, failed) = prep(false, None).prepare(&events).await.unwrap();
+        let idx: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
+        assert_eq!(idx, [1, 2, 3, 4]);
+        assert!(failed.iter().all(|(_, e)| e.is_dlq_eligible()));
+        assert_eq!(msgs.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 5]);
+    }
+
     #[tokio::test]
     async fn json_messages_carry_the_event_id_and_key() {
         let e = row();
         let (msgs, failed) = prep(false, Some("${source.table}"))
             .prepare(std::slice::from_ref(&e))
-            .await;
+            .await
+            .unwrap();
         assert!(failed.is_empty());
         let m = &msgs[0];
         assert_eq!(m.target, "orders-q");
@@ -340,8 +500,10 @@ mod tests {
             headers: Some([("a".to_string(), "b".to_string())].into()),
             ..Default::default()
         });
-        let (msgs, _) =
-            prep(false, Some("${source.table}")).prepare(&[e]).await;
+        let (msgs, _) = prep(false, Some("${source.table}"))
+            .prepare(&[e])
+            .await
+            .unwrap();
         assert_eq!(msgs[0].target, "q2");
         assert_eq!(msgs[0].lane_key.as_deref(), Some("k"));
         assert!(msgs[0].attributes.contains(&("a".into(), "b".into())));
@@ -364,7 +526,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let (msgs, failed) = p.prepare(&[row()]).await;
+        let (msgs, failed) = p.prepare(&[row()]).await.unwrap();
         assert!(failed.is_empty(), "{failed:?}");
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&msgs[0].body)
@@ -379,7 +541,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_fifo_message_without_a_key_uses_one_group() {
-        let (msgs, _) = prep(true, None).prepare(&[row()]).await;
+        let (msgs, _) = prep(true, None).prepare(&[row()]).await.unwrap();
         assert_eq!(msgs[0].group.as_deref(), Some("deltaforge"));
         assert_eq!(msgs[0].lane_key.as_deref(), Some("deltaforge"));
         assert_eq!(msgs[0].dedup_id.len(), 64);
@@ -402,7 +564,7 @@ mod tests {
         });
         let mut p = prep(false, None);
         p.max_message_bytes = 600;
-        let (msgs, failed) = p.prepare(&[ok, many, big]).await;
+        let (msgs, failed) = p.prepare(&[ok, many, big]).await.unwrap();
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].index, 0);
         let idx: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();

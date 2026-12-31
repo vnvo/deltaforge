@@ -182,3 +182,53 @@ async fn an_oversized_message_is_a_per_event_failure() {
     assert!(r.dlq_failures[0].1.is_dlq_eligible());
     assert_eq!(receive(&c, &url, 2).await.len(), 2);
 }
+
+/// A sink built from `yaml` (the sink config fields) with no resolved
+/// secrets: the AWS default provider chain applies.
+fn plain_sink(yaml: &str) -> SqsSink {
+    let cfg: deltaforge_config::SqsSinkCfg =
+        serde_yaml::from_str(yaml).unwrap();
+    SqsSink::from_cfg(
+        &cfg,
+        CancellationToken::new(),
+        "p",
+        None,
+        &sinks::ResolvedSinkCreds::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_sink_without_credentials_stops() {
+    let m = ministack().await;
+    let c = client(&m.endpoint).await;
+    let url = create_queue(&c, "nocreds").await;
+    let s = plain_sink(&format!(
+        "id: q\nqueue_url: \"{url}\"\nregion: us-east-1\nendpoint: \"{}\"\nsend_timeout_secs: 20\n",
+        m.endpoint
+    ));
+    let started = std::time::Instant::now();
+    let e = s.send_batch(&[make_test_event(1)]).await.unwrap_err();
+    assert!(matches!(e, deltaforge_core::SinkError::Fatal { .. }), "{e}");
+    assert!(e.to_string().contains("credentials"), "{e}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "fatal at once, not after retries"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_sink_without_a_region_stops() {
+    let m = ministack().await;
+    let c = client(&m.endpoint).await;
+    let url = create_queue(&c, "noregion").await;
+    let s = plain_sink(&format!(
+        "id: q\nqueue_url: \"{url}\"\nendpoint: \"{}\"\nsend_timeout_secs: 20\n",
+        m.endpoint
+    ));
+    let e = s.send_batch(&[make_test_event(1)]).await.unwrap_err();
+    assert!(matches!(e, deltaforge_core::SinkError::Fatal { .. }), "{e}");
+    assert!(e.to_string().contains("region"), "{e}");
+}

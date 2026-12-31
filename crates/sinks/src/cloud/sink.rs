@@ -43,6 +43,8 @@ pub struct CloudSink<B: Backend> {
     limits: Limits,
     timeout: Duration,
     backend: tokio::sync::OnceCell<B>,
+    /// The region of the target's text (an SQS URL or an ARN), if any.
+    target_region: Option<String>,
     cancel: CancellationToken,
 }
 
@@ -110,16 +112,34 @@ impl<B: Backend> CloudSink<B> {
                 .map(|s| Duration::from_secs(u64::from(s)))
                 .unwrap_or(DEFAULT_SEND_TIMEOUT),
             backend: tokio::sync::OnceCell::new(),
+            target_region: super::aws::region_of_target(target),
             cancel,
         })
     }
 
-    async fn backend(&self) -> &B {
+    /// The service client, made at the first batch. No region (from the
+    /// config, the target or the provider chain) is fatal.
+    async fn backend(&self) -> SinkResult<&B> {
         self.backend
-            .get_or_init(|| async {
-                let sdk =
-                    super::aws::sdk_config(&self.aws, &self.secrets).await;
-                B::connect(&sdk).await
+            .get_or_try_init(|| async {
+                let sdk = super::aws::sdk_config(
+                    &self.aws,
+                    &self.secrets,
+                    self.target_region.as_deref(),
+                )
+                .await;
+                if sdk.region().is_none() {
+                    return Err(deltaforge_core::SinkError::Fatal {
+                        details: format!(
+                            "{} sink {}: no AWS region: set `region` (the target does not name one, \
+                             and the provider chain gives none)",
+                            B::KIND,
+                            self.id
+                        )
+                        .into(),
+                    });
+                }
+                Ok(B::connect(&sdk).await)
             })
             .await
     }
@@ -151,7 +171,7 @@ impl<B: Backend> Sink for CloudSink<B> {
         if events.is_empty() {
             return Ok(BatchResult::ok());
         }
-        let (msgs, dlq_failures) = self.prepare.prepare(events).await;
+        let (msgs, dlq_failures) = self.prepare.prepare(events).await?;
         for (_, e) in &dlq_failures {
             counter!("deltaforge_sink_routing_errors_total", "pipeline" => self.pipeline.clone(), "sink" => self.id.clone(), "kind" => e.kind()).increment(1);
         }
@@ -159,7 +179,7 @@ impl<B: Backend> Sink for CloudSink<B> {
         let bytes: u64 = msgs.iter().map(|m| m.size() as u64).sum();
         if !msgs.is_empty() {
             deliver(
-                self.backend().await,
+                self.backend().await?,
                 msgs,
                 &self.limits,
                 self.timeout,

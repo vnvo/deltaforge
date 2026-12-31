@@ -14,6 +14,17 @@ use crate::cloud::deliver::{
 };
 use crate::cloud::sink::{Backend, CloudSink};
 
+/// The HTTP status of a raw response.
+trait HttpStatus {
+    fn status_code(&self) -> u16;
+}
+
+impl HttpStatus for aws_sdk_sqs::config::http::HttpResponse {
+    fn status_code(&self) -> u16 {
+        self.status().as_u16()
+    }
+}
+
 pub type SqsSink = CloudSink<SqsBackend>;
 
 impl CloudSink<SqsBackend> {
@@ -116,20 +127,31 @@ where
         + Send
         + Sync
         + 'static,
-    R: std::fmt::Debug,
+    R: std::fmt::Debug + HttpStatus,
 {
     use aws_sdk_sqs::error::SdkError;
     match &e {
         SdkError::ServiceError(s) => {
             let code = s.err().code().unwrap_or_default().to_string();
             let msg = s.err().message().unwrap_or_default().to_string();
-            if crate::cloud::aws::retryable_code(&code) {
+            let status = s.raw().status_code();
+            if crate::cloud::aws::retryable_code(&code)
+                || crate::cloud::aws::retryable_status(status)
+            {
                 CallError::Retryable(format!("{code}: {msg}"))
             } else {
                 CallError::Fatal(format!("{code}: {msg}"))
             }
         }
         SdkError::ConstructionFailure(_) => CallError::Fatal(format!("{e:?}")),
+        // A connection or timeout fault is worth a resend; a dispatch that
+        // failed before the request was sent (no credentials, no endpoint)
+        // is not.
+        SdkError::DispatchFailure(d) if !(d.is_io() || d.is_timeout()) => {
+            CallError::Fatal(
+                aws_sdk_sqs::error::DisplayErrorContext(&e).to_string(),
+            )
+        }
         _ => CallError::Retryable(
             aws_sdk_sqs::error::DisplayErrorContext(&e).to_string(),
         ),

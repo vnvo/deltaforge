@@ -33,6 +33,7 @@ impl AwsSecrets {
 pub(crate) async fn sdk_config(
     cfg: &AwsMessageCfg,
     secrets: &AwsSecrets,
+    target_region: Option<&str>,
 ) -> SdkConfig {
     use aws_smithy_http_client::tls;
     let http = aws_smithy_http_client::Builder::new()
@@ -42,8 +43,8 @@ pub(crate) async fn sdk_config(
         .build_https();
     let mut loader =
         aws_config::defaults(BehaviorVersion::latest()).http_client(http);
-    if let Some(r) = &cfg.region {
-        loader = loader.region(Region::new(r.clone()));
+    if let Some(r) = cfg.region.as_deref().or(target_region) {
+        loader = loader.region(Region::new(r.to_string()));
     }
     if let Some(e) = &cfg.endpoint {
         loader = loader.endpoint_url(e.clone());
@@ -87,6 +88,69 @@ pub(crate) fn retryable_code(code: &str) -> bool {
             | "InternalError"
             | "InternalFailure"
             | "KMSThrottlingException"
+            | "KMSThrottling"
             | "KmsThrottled"
+            | "Throttled"
+            | "ThrottledException"
     )
+}
+
+/// Whether an HTTP status of a service error is worth a resend.
+pub(crate) fn retryable_status(status: u16) -> bool {
+    status == 429 || status >= 500
+}
+
+/// The region in an SQS queue URL (`https://sqs.<region>.amazonaws.com/...`)
+/// or an ARN (`arn:aws:<service>:<region>:...`).
+pub(crate) fn region_of_target(target: &str) -> Option<String> {
+    if let Some(rest) = target.strip_prefix("arn:") {
+        let region = rest.split(':').nth(2)?;
+        return (!region.is_empty()).then(|| region.to_string());
+    }
+    let host = target.split("://").nth(1)?.split('/').next()?;
+    let mut parts = host.split('.');
+    let (service, region) = (parts.next()?, parts.next()?);
+    (matches!(service, "sqs" | "sns") && host.ends_with(".amazonaws.com"))
+        .then(|| region.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn throttling_and_server_faults_are_retryable() {
+        for code in [
+            "Throttled",
+            "KMSThrottling",
+            "RequestThrottled",
+            "ThrottlingException",
+        ] {
+            assert!(retryable_code(code), "{code}");
+        }
+        assert!(!retryable_code("AccessDenied"));
+        assert!(
+            retryable_status(429)
+                && retryable_status(503)
+                && retryable_status(500)
+        );
+        assert!(!retryable_status(400) && !retryable_status(403));
+    }
+
+    #[test]
+    fn the_region_comes_from_the_target() {
+        assert_eq!(
+            region_of_target("https://sqs.eu-west-1.amazonaws.com/1/q")
+                .as_deref(),
+            Some("eu-west-1")
+        );
+        assert_eq!(
+            region_of_target("arn:aws:sns:ap-south-1:1:t.fifo").as_deref(),
+            Some("ap-south-1")
+        );
+        assert_eq!(
+            region_of_target("http://127.0.0.1:4566/000000000000/q"),
+            None
+        );
+    }
 }

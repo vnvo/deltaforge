@@ -37,7 +37,7 @@ sinks:
 |-------|------|---------|-------------|
 | `id` | string | required | The sink id |
 | `queue_url` | string | required | The queue URL; a `${path}` template, so events can go to different queues |
-| `region` | string | provider chain | The AWS region |
+| `region` | string | from the target, else the provider chain | The AWS region; without one the sink stops at its first batch |
 | `endpoint` | string | none | An endpoint override (a VPC endpoint or an emulator) |
 | `role_arn` | string | none | A role to assume with the resolved credentials |
 | `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref` | secret reference | none | Credentials from a secret store (both of the first two, or neither) |
@@ -58,20 +58,25 @@ provider chain (environment, profile, web identity, ECS and EC2 roles).
 
 - **Body:** the encoded event. JSON as text; Avro and Protobuf (the schema
   registry wire format) as base64, with the attribute `df-encoding: base64`.
-  The registry subject uses the queue URL as its topic name.
+  The registry subject uses the queue name (the last part of the queue URL) as its topic name.
 - **Attributes:** `df-event-id`, `content-type`, `df-key` (when there is a
   key), `df-encoding` (base64 bodies), then the event's routing headers.
-  SQS takes at most 10 attributes.
+  SQS takes at most 10 attributes. A routing header must have a valid
+  attribute name (`A-Z a-z 0-9 _ - .`, not `AWS.` or `Amazon.`), a value
+  that is not empty, and a name the sink does not set itself.
 - **Routing:** an event's routing override (outbox) sets the queue and key.
 
 ## Failures
 
 | Condition | Result |
 |-----------|--------|
+| No region, no credentials | The pipeline stops (fatal) at the first batch |
+| A schema registry that cannot be reached | The batch fails and the pipeline retries it (no event goes to the dead letter queue) |
+| A FIFO queue that accepts a later message of a group after it refused an earlier one | The pipeline stops (fatal): the order would be broken |
 | Throttling, a timeout, a server error | The call is sent again with backoff until `send_timeout_secs`, then the batch is retried by the pipeline |
 | A message refused in a call | The whole call is sent again |
 | A missing queue, access denied, an invalid request | The pipeline stops (fatal) |
-| A message over `max_message_bytes`, or more than 10 attributes | That event goes to the dead letter queue when one is set, else the pipeline stops (`sink_conversion_failed`) |
+| A message over `max_message_bytes` (body, attribute names, types and values), more than 10 attributes, or an invalid routing header | That event goes to the dead letter queue when one is set, else the pipeline stops (`sink_conversion_failed`) |
 
 An event made by a processor without an event id gets a unique id from its
 key, a hash of its payload and its place among identical events of the

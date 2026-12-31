@@ -29,15 +29,20 @@ pub struct CloudMessage {
 
 impl CloudMessage {
     /// The bytes a service counts: body and attributes.
+    /// (Each attribute counts its name, its data type `String` and its
+    /// value, as the services count them.)
     pub(crate) fn size(&self) -> usize {
         self.body.len()
             + self
                 .attributes
                 .iter()
-                .map(|(k, v)| k.len() + v.len())
+                .map(|(k, v)| k.len() + ATTRIBUTE_TYPE.len() + v.len())
                 .sum::<usize>()
     }
 }
+
+/// The data type of every message attribute.
+pub(crate) const ATTRIBUTE_TYPE: &str = "String";
 
 /// A service's call limits and the sink's concurrency.
 #[derive(Debug, Clone, Copy)]
@@ -152,6 +157,25 @@ fn chunks<'a>(
     out
 }
 
+/// A FIFO group (in `chunk`) whose later message was accepted after an
+/// earlier one was refused (`refused`: indexes into the chunk).
+fn out_of_order(chunk: &[&CloudMessage], refused: &[usize]) -> Option<String> {
+    let mut first_refused: BTreeMap<&str, usize> = BTreeMap::new();
+    for &i in refused {
+        if let Some(g) = chunk.get(i).and_then(|m| m.group.as_deref()) {
+            first_refused
+                .entry(g)
+                .and_modify(|p| *p = (*p).min(i))
+                .or_insert(i);
+        }
+    }
+    chunk.iter().enumerate().find_map(|(j, m)| {
+        let g = m.group.as_deref()?;
+        let after = first_refused.get(g).is_some_and(|&i| j > i);
+        (after && !refused.contains(&j)).then(|| g.to_string())
+    })
+}
+
 async fn send_chunk<C: CloudClient>(
     client: &C,
     target: &str,
@@ -169,11 +193,23 @@ async fn send_chunk<C: CloudClient>(
         }
         let why = match client.call(target, &chunk).await {
             Ok(CallOutcome::All) => return Ok(()),
-            Ok(CallOutcome::Some { refused }) => format!(
-                "{} of {} messages refused; the call is sent again whole",
-                refused.len(),
-                chunk.len()
-            ),
+            Ok(CallOutcome::Some { refused }) => {
+                if let Some(group) = out_of_order(&chunk, &refused) {
+                    return Err(SinkError::Fatal {
+                        details: format!(
+                            "sink {sink_id} target {target}: FIFO order broken: the service \
+                             accepted a later message of group {group} after it refused an \
+                             earlier one, so the queue holds them out of order"
+                        )
+                        .into(),
+                    });
+                }
+                format!(
+                    "{} of {} messages refused; the call is sent again whole",
+                    refused.len(),
+                    chunk.len()
+                )
+            }
             Err(CallError::Retryable(e)) => e,
             Err(CallError::Fatal(e)) => {
                 return Err(SinkError::Fatal {
@@ -225,6 +261,8 @@ mod tests {
         fatal: bool,
         retry_forever: bool,
         delay_ms: u64,
+        /// Refuse the first message of every call (of more than one).
+        refuse_first: bool,
     }
 
     #[async_trait::async_trait]
@@ -253,6 +291,9 @@ mod tests {
             }
             if self.retry_forever {
                 return Err(CallError::Retryable("throttled".into()));
+            }
+            if self.refuse_first && msgs.len() > 1 {
+                return Ok(CallOutcome::Some { refused: vec![0] });
             }
             if Some(n) == self.refuse_call && msgs.len() > 1 {
                 return Ok(CallOutcome::Some { refused: vec![1] });
@@ -288,6 +329,34 @@ mod tests {
             "s",
         )
         .await
+    }
+
+    #[test]
+    fn size_counts_the_attribute_type() {
+        let mut m = msg(0, "k", 10);
+        m.attributes =
+            vec![("ab".into(), "cde".into()), ("f".into(), "g".into())];
+        // body 10, names and values 7, data type "String" twice.
+        assert_eq!(m.size(), 10 + 7 + 12);
+    }
+
+    #[tokio::test]
+    async fn a_later_message_of_a_group_accepted_after_a_refusal_stops() {
+        // FIFO: entry 0 of group g refused, entry 1 of g accepted: the queue
+        // holds them out of order, so the sink stops.
+        let fake = Fake {
+            refuse_first: true,
+            ..Default::default()
+        };
+        let mut a = msg(0, "g", 1);
+        let mut b = msg(1, "g", 1);
+        a.group = Some("g".into());
+        b.group = Some("g".into());
+        let e = run(&fake, vec![a, b], limits(10, 1000, 1), 5_000)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SinkError::Fatal { .. }), "{e}");
+        assert!(e.to_string().contains("order"), "{e}");
     }
 
     #[tokio::test]
