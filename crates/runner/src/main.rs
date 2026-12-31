@@ -1405,6 +1405,7 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
                 deltaforge_config::SinkCfg::Sqs(_) => "sqs",
                 deltaforge_config::SinkCfg::Sns(_) => "sns",
                 deltaforge_config::SinkCfg::Kinesis(_) => "kinesis",
+                deltaforge_config::SinkCfg::Pubsub(_) => "pubsub",
             };
             format!("{kind}:{}", s.sink_id())
         })

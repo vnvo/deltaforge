@@ -30,6 +30,53 @@ impl AwsSecrets {
     }
 }
 
+/// What an AWS backend is made from: the sink's AWS settings, its resolved
+/// credentials and the region its target names.
+pub struct AwsConnect {
+    pub(crate) kind: &'static str,
+    pub(crate) id: String,
+    pub(crate) cfg: AwsMessageCfg,
+    pub(crate) secrets: AwsSecrets,
+    pub(crate) target_region: Option<String>,
+}
+
+impl AwsConnect {
+    pub(crate) fn new(
+        kind: &'static str,
+        id: &str,
+        cfg: &AwsMessageCfg,
+        creds: &crate::ResolvedSinkCreds,
+        target: &str,
+    ) -> Self {
+        Self {
+            kind,
+            id: id.to_string(),
+            cfg: cfg.clone(),
+            secrets: AwsSecrets::from_creds(creds),
+            target_region: region_of_target(target),
+        }
+    }
+
+    /// The SDK configuration. No region (from the config, the target or the
+    /// provider chain) is fatal.
+    pub(crate) async fn sdk(&self) -> deltaforge_core::SinkResult<SdkConfig> {
+        let sdk =
+            sdk_config(&self.cfg, &self.secrets, self.target_region.as_deref())
+                .await;
+        if sdk.region().is_none() {
+            return Err(deltaforge_core::SinkError::Fatal {
+                details: format!(
+                    "{} sink {}: no AWS region: set `region` (the target does not name one, \
+                     and the provider chain gives none)",
+                    self.kind, self.id
+                )
+                .into(),
+            });
+        }
+        Ok(sdk)
+    }
+}
+
 /// The SDK configuration of a sink.
 pub(crate) async fn sdk_config(
     cfg: &AwsMessageCfg,

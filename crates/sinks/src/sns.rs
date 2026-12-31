@@ -29,7 +29,14 @@ impl CloudSink<SnsBackend> {
         Self::new(
             &cfg.id,
             &cfg.topic_arn,
-            &cfg.aws,
+            crate::cloud::sink::CloudOpts::from_aws(&cfg.aws),
+            crate::cloud::aws::AwsConnect::new(
+                "sns",
+                &cfg.id,
+                &cfg.aws,
+                creds,
+                &cfg.topic_arn,
+            ),
             cancel,
             pipeline,
             source_schemas,
@@ -46,8 +53,10 @@ impl Backend for SnsBackend {
     const KIND: &'static str = "sns";
     const MAX_COUNT: usize = 10;
 
-    async fn connect(sdk: &aws_config::SdkConfig) -> Self {
-        Self(aws_sdk_sns::Client::new(sdk))
+    type Connect = crate::cloud::aws::AwsConnect;
+
+    async fn connect(c: &Self::Connect) -> deltaforge_core::SinkResult<Self> {
+        Ok(Self(aws_sdk_sns::Client::new(&c.sdk().await?)))
     }
 }
 

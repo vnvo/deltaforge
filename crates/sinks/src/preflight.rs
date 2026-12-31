@@ -194,6 +194,19 @@ pub async fn check_sink(
                 endpoint(&component, &url, config, &tls, Prelude::None).await,
             );
         }
+        SinkCfg::Pubsub(c) => {
+            let url = c
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| "https://pubsub.googleapis.com".to_string());
+            let tls = df_tls::TlsCfg::default();
+            let https = url.to_ascii_lowercase().starts_with("https://");
+            let config = crate::s3::preflight_tls_config(&component, &tls)
+                .map(|c| https.then_some(c));
+            out.push(
+                endpoint(&component, &url, config, &tls, Prelude::None).await,
+            );
+        }
         SinkCfg::S3(c) => {
             let url = match &c.endpoint {
                 Some(e) => e.clone(),
@@ -267,6 +280,7 @@ fn schema_registry(sink: &SinkCfg) -> Option<(&str, Option<&TlsCfg>)> {
         SinkCfg::Sqs(c) => &c.aws.encoding,
         SinkCfg::Sns(c) => &c.aws.encoding,
         SinkCfg::Kinesis(c) => &c.aws.encoding,
+        SinkCfg::Pubsub(c) => &c.encoding,
         SinkCfg::S3(_)
         | SinkCfg::ClickHouse(_)
         | SinkCfg::Elasticsearch(_)

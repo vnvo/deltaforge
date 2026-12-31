@@ -358,6 +358,7 @@ fn build_avro_provider(
             SinkCfg::Sqs(c) => &c.aws.encoding,
             SinkCfg::Sns(c) => &c.aws.encoding,
             SinkCfg::Kinesis(c) => &c.aws.encoding,
+            SinkCfg::Pubsub(c) => &c.encoding,
             SinkCfg::S3(_) => return None,
             SinkCfg::Elasticsearch(_) => return None,
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
@@ -486,6 +487,7 @@ fn build_table_resolver(
                 | SinkCfg::Sqs(_)
                 | SinkCfg::Sns(_)
                 | SinkCfg::Kafka(_)
+                | SinkCfg::Pubsub(_)
         )
     });
     if !needed {
