@@ -162,7 +162,7 @@ or a password-less base DSN plus credential references:
 | NATS | `username_ref`, `password_ref`, `token_ref` |
 | HTTP | `secret_refs` map (any header name) |
 | S3 | `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref` |
-| SQS, SNS | `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref` (no inline fields) |
+| SQS, SNS, Kinesis | `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref` (no inline fields) |
 | ClickHouse | `user_ref`, `password_ref` |
 | Elasticsearch | `basic`: `username_ref`, `password_ref`; `apikey`: `api_key_ref` |
 
