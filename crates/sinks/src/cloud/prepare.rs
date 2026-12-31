@@ -296,7 +296,8 @@ impl Prepare {
     }
 
     /// The default key of a record: the table, then `|` and each primary
-    /// key value. No lookup, or a table without a primary key: the table.
+    /// key value. No lookup, a table without a primary key, or an event
+    /// without a row (DDL, TRUNCATE, a dropped collection): the table.
     /// A table the lookup does not know yet fails the batch (it replays).
     fn default_key_of(
         &self,
@@ -304,7 +305,10 @@ impl Prepare {
         pks: &mut KeyCache,
     ) -> SinkResult<String> {
         let table = e.source.full_table_name();
-        let Some(lookup) = &self.default_key else {
+        let no_row = e.ddl.is_some()
+            || e.op == deltaforge_core::Op::Truncate
+            || (e.after.is_none() && e.before.is_none());
+        let Some(lookup) = self.default_key.as_ref().filter(|_| !no_row) else {
             return Ok(table);
         };
         if !pks.contains_key(&table) {
@@ -446,9 +450,10 @@ pub(crate) fn registry_topic(target: &str) -> &str {
     target
 }
 
-/// `table`, then `|` and each value of `pk` in the row (the after image,
-/// else the before image): strings as they are, other values as JSON text.
-/// A value that is missing, null or not sent by the source is an error.
+/// `table`, then `|` and each value of `pk`: from the after image, else
+/// (a column the after image does not carry, as under a MySQL MINIMAL row
+/// image) from the before image. Strings as they are, other values as JSON
+/// text. A column that neither image carries is an error.
 pub(crate) fn row_key(
     e: &Event,
     table: &str,
@@ -457,35 +462,38 @@ pub(crate) fn row_key(
     if pk.is_empty() {
         return Ok(table.to_string());
     }
-    let image = e
-        .after
-        .as_ref()
-        .or(e.before.as_ref())
-        .ok_or_else(|| "the event has no row".to_string())?;
-    let view =
-        deltaforge_core::canonical::view::row_view(image, e.type_mapping);
+    let images: Vec<_> = [e.after.as_ref(), e.before.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r,
+                deltaforge_core::canonical::view::row_view(r, e.type_mapping),
+            )
+        })
+        .collect();
     let mut key = table.to_string();
     for col in pk {
-        if let Some(deltaforge_core::CanonicalValue::Unchanged) = image.get(col)
-        {
+        let value = images.iter().find_map(|(image, view)| {
+            if let Some(deltaforge_core::CanonicalValue::Unchanged) =
+                image.get(col)
+            {
+                return None;
+            }
+            match view.get(col) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v),
+            }
+        });
+        let Some(v) = value else {
             return Err(format!(
-                "the primary key column {col} was not sent by the source"
+                "the primary key column {col} has no value in the row"
             ));
-        }
-        match view.get(col) {
-            None | Some(serde_json::Value::Null) => {
-                return Err(format!(
-                    "the primary key column {col} has no value in the row"
-                ));
-            }
-            Some(serde_json::Value::String(s)) => {
-                key.push('|');
-                key.push_str(s);
-            }
-            Some(v) => {
-                key.push('|');
-                key.push_str(&v.to_string());
-            }
+        };
+        key.push('|');
+        match v {
+            serde_json::Value::String(s) => key.push_str(s),
+            other => key.push_str(&other.to_string()),
         }
     }
     Ok(key)
@@ -630,6 +638,83 @@ mod tests {
             dbg.contains("region") && dbg.contains("key_missing"),
             "{dbg}"
         );
+    }
+
+    #[tokio::test]
+    async fn ddl_and_truncate_events_use_the_table() {
+        use deltaforge_core::canonical::TypeMapping;
+        // MySQL DDL: table `_ddl`, no row; the lookup knows no such table.
+        let mut mysql_ddl = row();
+        mysql_ddl.source.table = "_ddl".into();
+        let mysql_ddl = Event::new_ddl(
+            deltaforge_core::EventId::mysql_row_server(
+                1,
+                "binlog.000001",
+                9,
+                0,
+            ),
+            mysql_ddl.source,
+            serde_json::json!({"sql": "ALTER TABLE shop.orders ADD COLUMN x INT"}),
+            TypeMapping::V2,
+            1,
+            0,
+        );
+        let mut p = record_prep(None);
+        p.default_key = Some(std::sync::Arc::new(|_t: &str| Ok(None)));
+        let (msgs, failed) = p.prepare(&[mysql_ddl]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop._ddl"));
+        // PostgreSQL TRUNCATE (a DDL event on the table) and a MongoDB drop
+        // (Op::Truncate, no row) on a table with a primary key.
+        let pg_truncate = Event::new_ddl(
+            deltaforge_core::EventId::mysql_row_server(
+                1,
+                "binlog.000001",
+                10,
+                0,
+            ),
+            row().source,
+            serde_json::json!({"sql": "TRUNCATE shop.orders"}),
+            TypeMapping::V2,
+            1,
+            0,
+        );
+        let mut mongo_drop = row();
+        mongo_drop.op = deltaforge_core::Op::Truncate;
+        mongo_drop.after = None;
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id"]));
+        let (msgs, failed) =
+            p.prepare(&[pg_truncate, mongo_drop]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        for m in &msgs {
+            assert_eq!(m.partition_key.as_deref(), Some("shop.orders"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_minimal_image_update_takes_the_key_from_the_before_image() {
+        use deltaforge_core::canonical::{
+            CanonicalRow, CanonicalValue, DbValue,
+        };
+        let mut e = row();
+        e.op = deltaforge_core::Op::Update;
+        e.before = e.after.clone();
+        e.after = Some(
+            CanonicalRow::new(vec![
+                ("id".to_string(), CanonicalValue::Unchanged),
+                (
+                    "name".to_string(),
+                    CanonicalValue::Db(DbValue::Text("x".into())),
+                ),
+            ])
+            .unwrap(),
+        );
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id"]));
+        let (msgs, failed) = p.prepare(&[e]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop.orders|7"));
     }
 
     #[tokio::test]

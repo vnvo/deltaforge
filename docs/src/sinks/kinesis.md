@@ -25,7 +25,13 @@ after the stream accepted every record of it.
 - Else the table and the row's primary key values: `db.table|v1|v2`. Each
   row keeps its order, and the rows spread over the shards. A table with
   no primary key uses the table name, so its records keep their order but
-  go to one shard.
+  go to one shard. A key value the after image does not carry (a MySQL
+  MINIMAL row image) comes from the before image.
+- An event without a row (DDL, TRUNCATE, a dropped collection) uses the
+  table name (`db._ddl` for MySQL DDL).
+- An update that changes the primary key values moves the row to a new
+  key. The order between the old key and the new key is not kept, so a
+  consumer can read the change before earlier events of the old key.
 - A key over 256 characters is replaced by its SHA-256 (64 hex characters).
 
 ## Configuration
@@ -85,6 +91,7 @@ them; set `max_message_bytes` to the stream's limit.
 |-----------|--------|
 | No region, no credentials | The pipeline stops (fatal) at the first batch |
 | A table whose schema is not known yet (default key) | The batch fails and the pipeline retries it |
+| A DDL or TRUNCATE event (default key) | Sent with the table name as partition key |
 | A schema registry that cannot be reached | The batch fails and the pipeline retries it (no event goes to the dead letter queue) |
 | Throttling (`ProvisionedThroughputExceededException`), `InternalFailure`, a timeout, a server error | The call is sent again whole, with backoff until `send_timeout_secs`, then the batch is retried by the pipeline |
 | Any other per-record error (for example a KMS key the stream cannot use) | The pipeline stops (fatal) |
