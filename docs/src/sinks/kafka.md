@@ -60,6 +60,7 @@ sinks:
 | `id` | string | — | Sink identifier |
 | `brokers` | string | — | Comma-separated broker list |
 | `topic` | string | — | Destination topic |
+| `key` | string | table and primary key | The record key (`${path}` template). Without it: the table and the row's primary key values (`db.table\|v1\|v2`), the same for a row's insert, updates and delete; the table name for a table without a primary key and for DDL |
 | `required` | bool | `true` | Gates checkpoints |
 | `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (see below) |
 | `progress_topic` | string | `deltaforge.progress` | Compacted topic holding each exactly-once sink's committed position |

@@ -58,7 +58,7 @@ sinks:
 **Debezium consumers with `schemas.enable=false`:** this is the shape they read. Kafka Connect's `JsonConverter` with `schemas.enable=false` emits the change object itself (`before`, `after`, `source`, `op`, `ts_ms`), with no `schema`/`payload` wrapper, so use the native envelope (not `debezium`) for these consumers. Check two differences:
 
 - The `source` block carries DeltaForge's fields, not every field a Debezium connector writes there.
-- Message keys. DeltaForge's default key is an idempotency key, not the primary key. A key template such as `key: "${after.id}"` gives the primary key only for events with an after image (inserts, updates, snapshot reads): a delete has `after: null`, and the template then resolves to an empty key, not to the primary key or the default key, so a row's delete can be partitioned differently from its earlier events. DeltaForge has no declarative key expression that takes the key from `after` or otherwise `before`, so primary-key keys that are consistent across inserts, updates and deletes are not available through configuration today.
+- Message keys. On the Kafka, SQS, SNS and Kinesis sinks, the default key is the table and the row's primary key values as text: `db.table|v1|v2`. Each value comes from the after image, else the before image, so the insert, the updates and the delete of a row get the same key. A table without a primary key, a DDL event and a TRUNCATE use the table name. An update that changes the primary key values moves the row to a new key. A key template such as `key: "${after.id}"` resolves to an empty key for a delete (`after: null`); use the default key when deletes must keep the row's key.
 
 **When to use:**
 - Maximum performance with lowest overhead

@@ -20,6 +20,47 @@ pub(crate) enum KeyError {
     Missing(String),
 }
 
+/// The sink error of a key error: `NotReady` fails the batch (it
+/// replays); `Missing` fails only that event, as a DLQ-eligible
+/// `sink_conversion_failed` incident of class `key_missing`.
+pub(crate) fn key_error(
+    sink_id: &str,
+    err: KeyError,
+) -> deltaforge_core::SinkError {
+    use deltaforge_core::incident::{
+        CauseCode, Component, EvidenceKey as K, ReasonCode, Retryability,
+        SafetyState,
+    };
+    use deltaforge_core::{IncidentDraft, SinkError};
+    match err {
+        KeyError::NotReady(why) => {
+            SinkError::Other(anyhow::anyhow!("sink {sink_id}: {why}"))
+        }
+        KeyError::Missing(why) => {
+            let draft = IncidentDraft::new(
+                ReasonCode::SinkConversionFailed,
+                Component::Sink {
+                    id: sink_id.to_string(),
+                },
+                Retryability::OperatorAction,
+                SafetyState::HaltedSafe,
+                CauseCode::SinkSerialization,
+            )
+            .discriminate("class", "key_missing")
+            .with_evidence(|ev| {
+                ev.text(K::SinkId, sink_id)
+                    .text(K::ReasonClass, "key_missing");
+            });
+            SinkError::incident(
+                draft,
+                SinkError::Serialization {
+                    details: format!("sink {sink_id}: {why}").into(),
+                },
+            )
+        }
+    }
+}
+
 /// The default key of events: the table, then `|` and each primary key
 /// value. No lookup, a table without a primary key, or an event without a
 /// row (DDL, TRUNCATE, a dropped collection): the table.
@@ -38,8 +79,6 @@ impl DefaultKey {
     }
 
     /// Forget the primary keys, so a change takes effect at this batch.
-    // The Kafka sink calls it (Task 3 of the plan removes this allow).
-    #[allow(dead_code)]
     pub(crate) fn begin_batch(&self) {
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }

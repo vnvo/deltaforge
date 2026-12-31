@@ -17,7 +17,7 @@ use deltaforge_core::{
 
 use super::deliver::CloudMessage;
 use super::ids::{dedup_id, unique_ids};
-use crate::row_key::{DefaultKey, KeyError};
+use crate::row_key::DefaultKey;
 
 /// The form of a service's messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,13 +294,8 @@ impl Prepare {
     /// batch (it replays); a row without a primary key value fails only
     /// that event.
     fn default_key_of(&self, e: &Event, dk: &DefaultKey) -> SinkResult<String> {
-        dk.key(e).map_err(|err| match err {
-            KeyError::NotReady(why) => SinkError::Other(anyhow::anyhow!(
-                "sink {}: {why}",
-                self.sink_id
-            )),
-            KeyError::Missing(why) => self.too_large("key_missing", &why),
-        })
+        dk.key(e)
+            .map_err(|err| crate::row_key::key_error(&self.sink_id, err))
     }
 
     /// The payload, and whether it is binary (base64 in the body).

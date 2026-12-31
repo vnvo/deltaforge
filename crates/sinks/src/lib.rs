@@ -322,13 +322,16 @@ fn build_sinks_impl(
             Some((|| -> anyhow::Result<ArcDynSink> {
                 let (sink, filter): (ArcDynSink, Option<SinkFilter>) = match s {
                     SinkCfg::Kafka(cfg) => (
-                        Arc::new(KafkaSink::new(
-                            cfg,
-                            cancel.clone(),
-                            pipeline,
-                            source_schemas.clone(),
-                            secrets.for_sink(&cfg.id),
-                        )?) as ArcDynSink,
+                        Arc::new(
+                            KafkaSink::new(
+                                cfg,
+                                cancel.clone(),
+                                pipeline,
+                                source_schemas.clone(),
+                                secrets.for_sink(&cfg.id),
+                            )?
+                            .with_table_resolver(es_resolver.clone()),
+                        ) as ArcDynSink,
                         cfg.filter.clone(),
                     ),
                     SinkCfg::Redis(cfg) => (
@@ -572,11 +575,13 @@ pub async fn build_exactly_once_kafka_sink(
     source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
     creds: &ResolvedSinkCreds,
     comparator: Arc<dyn deltaforge_core::CheckpointComparator>,
+    table_resolver: Option<elasticsearch::EsSchemaResolver>,
 ) -> anyhow::Result<(ArcDynSink, Option<kafka_progress::ProgressRecord>)> {
     // Construction initializes the transactional producer (blocking, with
     // retries), as for every Kafka sink built at pipeline start.
     let mut sink =
-        KafkaSink::new(cfg, cancel, pipeline, source_schemas, creds)?;
+        KafkaSink::new(cfg, cancel, pipeline, source_schemas, creds)?
+            .with_table_resolver(table_resolver);
     let committed = sink.start_exactly_once(comparator).await?;
     let sink: ArcDynSink = Arc::new(sink);
     let sink = match &cfg.filter {
