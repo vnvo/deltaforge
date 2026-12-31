@@ -37,9 +37,30 @@ pub(crate) fn dedup_id(unique_id: &str) -> String {
     hex::encode(Sha256::digest(unique_id.as_bytes()))
 }
 
+/// A Kinesis partition key: `key` when it has 1 to 256 characters, else
+/// the lowercase hex SHA-256 of `key` (64 characters).
+pub(crate) fn partition_key(key: &str) -> String {
+    let n = key.chars().count();
+    if (1..=256).contains(&n) {
+        key.to_string()
+    } else {
+        hex::encode(Sha256::digest(key.as_bytes()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_partition_key_is_hashed() {
+        assert_eq!(partition_key("k"), "k");
+        let long = "é".repeat(257);
+        let p = partition_key(&long);
+        assert_eq!(p.len(), 64);
+        assert!(p.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(partition_key(&"é".repeat(256)), "é".repeat(256));
+    }
 
     #[test]
     fn ids_are_unique_for_events_without_an_id() {

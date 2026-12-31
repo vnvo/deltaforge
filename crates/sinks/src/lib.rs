@@ -103,6 +103,7 @@ pub mod http;
 pub(crate) mod incident;
 pub mod kafka;
 pub mod kafka_progress;
+pub mod kinesis;
 pub mod mysql_target;
 pub mod nats;
 pub mod postgres;
@@ -359,6 +360,17 @@ fn build_sinks_impl(
                         )?) as ArcDynSink,
                         cfg.aws.filter.clone(),
                     ),
+                    SinkCfg::Kinesis(cfg) => (
+                        Arc::new(kinesis::KinesisSink::from_cfg(
+                            cfg,
+                            cancel.clone(),
+                            pipeline,
+                            source_schemas.clone(),
+                            secrets.for_sink(&cfg.id),
+                            es_resolver.clone(),
+                        )?) as ArcDynSink,
+                        cfg.aws.filter.clone(),
+                    ),
                     SinkCfg::Nats(cfg) => (
                         Arc::new(NatsSink::new(
                             cfg,
@@ -485,6 +497,14 @@ pub fn build_sink(
             pipeline,
             None,
             &ResolvedSinkCreds::default(),
+        )?) as ArcDynSink,
+        SinkCfg::Kinesis(c) => Arc::new(kinesis::KinesisSink::from_cfg(
+            c,
+            cancel,
+            pipeline,
+            None,
+            &ResolvedSinkCreds::default(),
+            None,
         )?) as ArcDynSink,
         SinkCfg::Nats(nats_sink_cfg) => Arc::new(NatsSink::new(
             nats_sink_cfg,

@@ -146,3 +146,82 @@ pub async fn sdk(endpoint: &str) -> aws_config::SdkConfig {
         .load()
         .await
 }
+
+/// A client of MiniStack's Kinesis (for the test's own calls).
+pub async fn kinesis_client(endpoint: &str) -> aws_sdk_kinesis::Client {
+    aws_sdk_kinesis::Client::new(&sdk(endpoint).await)
+}
+
+/// Create stream `name` with `shards` shards and wait until it is active.
+pub async fn create_stream(
+    c: &aws_sdk_kinesis::Client,
+    name: &str,
+    shards: i32,
+) {
+    c.create_stream()
+        .stream_name(name)
+        .shard_count(shards)
+        .send()
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        let s = c
+            .describe_stream_summary()
+            .stream_name(name)
+            .send()
+            .await
+            .unwrap();
+        let status = s
+            .stream_description_summary()
+            .map(|d| d.stream_status().as_str().to_string())
+            .unwrap_or_default();
+        if status == "ACTIVE" {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("stream {name} is not active");
+}
+
+/// Every record of stream `name`, per shard in shard order: (shard id,
+/// partition key, data).
+pub async fn read_stream(
+    c: &aws_sdk_kinesis::Client,
+    name: &str,
+) -> Vec<(String, String, Vec<u8>)> {
+    use aws_sdk_kinesis::types::ShardIteratorType;
+    let shards = c.list_shards().stream_name(name).send().await.unwrap();
+    let mut out = Vec::new();
+    for shard in shards.shards() {
+        let id = shard.shard_id().to_string();
+        let mut it = c
+            .get_shard_iterator()
+            .stream_name(name)
+            .shard_id(&id)
+            .shard_iterator_type(ShardIteratorType::TrimHorizon)
+            .send()
+            .await
+            .unwrap()
+            .shard_iterator()
+            .map(str::to_string);
+        let mut empty = 0;
+        while let Some(i) = it {
+            let r = c.get_records().shard_iterator(i).send().await.unwrap();
+            if r.records().is_empty() {
+                empty += 1;
+                if empty >= 2 {
+                    break;
+                }
+            }
+            for rec in r.records() {
+                out.push((
+                    id.clone(),
+                    rec.partition_key().unwrap_or_default().to_string(),
+                    rec.data().as_ref().to_vec(),
+                ));
+            }
+            it = r.next_shard_iterator().map(str::to_string);
+        }
+    }
+    out
+}

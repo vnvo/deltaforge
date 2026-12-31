@@ -474,6 +474,10 @@ sinks:
 
 See [SQS](sinks/sqs.md) and [SNS](sinks/sns.md): `queue_url` or `topic_arn` (`${path}` templates), `region`, `endpoint`, `role_arn`, the `*_ref` credentials, `key`, `message_group`, `envelope`, `encoding`, `max_in_flight`, `max_message_bytes`, `send_timeout_secs`.
 
+### Amazon Kinesis
+
+See [Kinesis](sinks/kinesis.md): `stream_name` or `stream_arn` (`${path}` templates), `region`, `endpoint`, `role_arn`, the `*_ref` credentials, `key` (default: the table and primary key), `envelope`, `encoding`, `max_in_flight`, `max_message_bytes`, `send_timeout_secs`.
+
 ### <img src="https://cdn.jsdelivr.net/gh/devicons/devicon/icons/nats/nats-original.svg" width="24" height="24" style="vertical-align: middle;"> NATS
 
 See [NATS sink documentation](sinks/nats.md) for detailed configuration options and best practices.

@@ -22,6 +22,17 @@ use super::ids::{dedup_id, unique_ids};
 /// queue keeps every such message in order.
 pub(crate) const DEFAULT_GROUP: &str = "deltaforge";
 
+/// The form of a service's messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shape {
+    /// SQS, SNS: a text body (binary payloads as base64) and message
+    /// attributes.
+    Attributes,
+    /// Kinesis: the payload bytes as they are, no attributes, a partition
+    /// key.
+    Record,
+}
+
 /// How a sink turns events into messages.
 pub(crate) struct Prepare {
     pub sink_id: String,
@@ -39,7 +50,14 @@ pub(crate) struct Prepare {
     pub content_type: &'static str,
     pub max_message_bytes: usize,
     pub max_attributes: usize,
+    pub shape: Shape,
+    /// The table lookup (`namespace.table` to its primary key) for the
+    /// default key of a record: the table and the row's primary key values.
+    pub default_key: Option<crate::elasticsearch::EsSchemaResolver>,
 }
+
+/// The primary key of each table seen in one batch.
+type KeyCache = std::collections::HashMap<String, Vec<String>>;
 
 /// An event in progress: its target, key and payload.
 struct Ready {
@@ -73,8 +91,9 @@ impl Prepare {
                 .await;
         }
         let mut ready = Vec::with_capacity(events.len());
+        let mut pks = KeyCache::new();
         for (index, e) in events.iter().enumerate() {
-            match self.ready(index, e).await {
+            match self.ready(index, e, &mut pks).await {
                 Ok(r) => ready.push(r),
                 Err(err) if err.is_dlq_eligible() => failed.push((index, err)),
                 Err(err) => return Err(err),
@@ -87,11 +106,42 @@ impl Prepare {
         let mut msgs = Vec::with_capacity(ready.len());
         for (r, unique_id) in ready.into_iter().zip(ids) {
             let e = &events[r.index];
+            if self.shape == Shape::Record {
+                let pk = r.key.as_deref().map(super::ids::partition_key);
+                let m = CloudMessage {
+                    index: r.index,
+                    target: r.target,
+                    lane_key: pk.clone(),
+                    group: None,
+                    body: r.payload,
+                    attributes: Vec::new(),
+                    dedup_id: dedup_id(&unique_id),
+                    partition_key: pk,
+                };
+                if m.size() > self.max_message_bytes {
+                    failed.push((
+                        m.index,
+                        self.too_large(
+                            "message_too_large",
+                            &format!(
+                                "a record of {} bytes (data and partition key), the most is {}",
+                                m.size(),
+                                self.max_message_bytes
+                            ),
+                        ),
+                    ));
+                } else {
+                    msgs.push(m);
+                }
+                continue;
+            }
             let body = if r.binary {
-                base64::engine::general_purpose::STANDARD.encode(&r.payload)
+                base64::engine::general_purpose::STANDARD
+                    .encode(&r.payload)
+                    .into_bytes()
             } else {
                 match String::from_utf8(r.payload) {
-                    Ok(s) => s,
+                    Ok(s) => s.into_bytes(),
                     Err(_) => {
                         failed.push((
                             r.index,
@@ -135,6 +185,7 @@ impl Prepare {
                 body,
                 attributes,
                 dedup_id: dedup_id(&unique_id),
+                partition_key: None,
             };
             let reserved = e
                 .routing
@@ -206,9 +257,14 @@ impl Prepare {
         Ok(t)
     }
 
-    async fn ready(&self, index: usize, e: &Event) -> SinkResult<Ready> {
+    async fn ready(
+        &self,
+        index: usize,
+        e: &Event,
+        pks: &mut KeyCache,
+    ) -> SinkResult<Ready> {
         let target = self.target_of(e)?;
-        let key = match e.routing.as_ref().and_then(|r| r.key.clone()) {
+        let mut key = match e.routing.as_ref().and_then(|r| r.key.clone()) {
             Some(k) if !k.is_empty() => Some(k),
             _ => self
                 .key
@@ -216,7 +272,11 @@ impl Prepare {
                 .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
                 .filter(|k| !k.is_empty()),
         };
-        let group = self.fifo.then(|| {
+        if key.is_none() && self.shape == Shape::Record {
+            key = Some(self.default_key_of(e, pks)?);
+        }
+        let fifo = self.fifo && self.shape == Shape::Attributes;
+        let group = fifo.then(|| {
             self.group
                 .as_ref()
                 .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
@@ -233,6 +293,43 @@ impl Prepare {
             payload,
             binary,
         })
+    }
+
+    /// The default key of a record: the table, then `|` and each primary
+    /// key value. No lookup, a table without a primary key, or an event
+    /// without a row (DDL, TRUNCATE, a dropped collection): the table.
+    /// A table the lookup does not know yet fails the batch (it replays).
+    fn default_key_of(
+        &self,
+        e: &Event,
+        pks: &mut KeyCache,
+    ) -> SinkResult<String> {
+        let table = e.source.full_table_name();
+        let no_row = e.ddl.is_some()
+            || e.op == deltaforge_core::Op::Truncate
+            || (e.after.is_none() && e.before.is_none());
+        let Some(lookup) = self.default_key.as_ref().filter(|_| !no_row) else {
+            return Ok(table);
+        };
+        if !pks.contains_key(&table) {
+            let cols = lookup(&table)
+                .map_err(|err| {
+                    SinkError::Other(anyhow::anyhow!(
+                        "sink {}: the schema of {table} cannot be read: {err}",
+                        self.sink_id
+                    ))
+                })?
+                .ok_or_else(|| {
+                    SinkError::Other(anyhow::anyhow!(
+                        "sink {}: no schema yet for source table {table}",
+                        self.sink_id
+                    ))
+                })?;
+            pks.insert(table.clone(), cols.primary_key);
+        }
+        let pk = &pks[&table];
+        row_key(e, &table, pk)
+            .map_err(|why| self.too_large("key_missing", &why))
     }
 
     /// The payload, and whether it is binary (base64 in the body).
@@ -340,7 +437,8 @@ fn invalid_attribute(name: &str, value: &str) -> Option<String> {
 /// (the queue name), an ARN's last field (the topic name), else the target.
 pub(crate) fn registry_topic(target: &str) -> &str {
     if target.starts_with("arn:") {
-        return target.rsplit(':').next().unwrap_or(target);
+        let last = target.rsplit(':').next().unwrap_or(target);
+        return last.rsplit('/').next().unwrap_or(last);
     }
     if target.contains("://") {
         return target
@@ -350,6 +448,55 @@ pub(crate) fn registry_topic(target: &str) -> &str {
             .unwrap_or(target);
     }
     target
+}
+
+/// `table`, then `|` and each value of `pk`: from the after image, else
+/// (a column the after image does not carry, as under a MySQL MINIMAL row
+/// image) from the before image. Strings as they are, other values as JSON
+/// text. A column that neither image carries is an error.
+pub(crate) fn row_key(
+    e: &Event,
+    table: &str,
+    pk: &[String],
+) -> Result<String, String> {
+    if pk.is_empty() {
+        return Ok(table.to_string());
+    }
+    let images: Vec<_> = [e.after.as_ref(), e.before.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r,
+                deltaforge_core::canonical::view::row_view(r, e.type_mapping),
+            )
+        })
+        .collect();
+    let mut key = table.to_string();
+    for col in pk {
+        let value = images.iter().find_map(|(image, view)| {
+            if let Some(deltaforge_core::CanonicalValue::Unchanged) =
+                image.get(col)
+            {
+                return None;
+            }
+            match view.get(col) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v),
+            }
+        });
+        let Some(v) = value else {
+            return Err(format!(
+                "the primary key column {col} has no value in the row"
+            ));
+        };
+        key.push('|');
+        match v {
+            serde_json::Value::String(s) => key.push_str(s),
+            other => key.push_str(&other.to_string()),
+        }
+    }
+    Ok(key)
 }
 
 fn raw(e: &Event) -> bool {
@@ -374,7 +521,238 @@ mod tests {
             content_type: "application/json",
             max_message_bytes: 262_144,
             max_attributes: 10,
+            shape: Shape::Attributes,
+            default_key: None,
         }
+    }
+
+    /// A Kinesis-shaped `Prepare` (raw bytes, no attributes).
+    fn record_prep(key: Option<&str>) -> Prepare {
+        let mut p = prep(false, key);
+        p.shape = Shape::Record;
+        p.max_message_bytes = 1_048_576;
+        p
+    }
+
+    /// A table lookup that gives `pk` as every table's primary key.
+    fn lookup(pk: &[&str]) -> crate::elasticsearch::EsSchemaResolver {
+        let pk: Vec<String> = pk.iter().map(|s| s.to_string()).collect();
+        std::sync::Arc::new(move |_t: &str| {
+            Ok(Some(crate::clickhouse::TableColumns {
+                columns: vec![],
+                primary_key: pk.clone(),
+            }))
+        })
+    }
+
+    fn body_text(m: &CloudMessage) -> &str {
+        std::str::from_utf8(&m.body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn record_shape_has_raw_bytes_and_no_attributes() {
+        let e = row();
+        let (msgs, failed) = record_prep(Some("${source.table}"))
+            .prepare(std::slice::from_ref(&e))
+            .await
+            .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let m = &msgs[0];
+        assert!(m.attributes.is_empty());
+        let want = crate::payload::native_json(
+            EnvelopeType::Native.build().as_ref(),
+            &e,
+            Default::default(),
+            "s",
+        )
+        .unwrap();
+        assert_eq!(m.body, want);
+        assert_eq!(m.partition_key.as_deref(), Some("orders"));
+        assert_eq!(m.lane_key.as_deref(), Some("orders"));
+    }
+
+    #[tokio::test]
+    async fn record_shape_keeps_avro_bytes_raw() {
+        let (url, _seen) = crate::test_registry::start().await;
+        let mut p = avro_prep(&url, "orders-stream");
+        p.shape = Shape::Record;
+        let (msgs, failed) = p.prepare(&[row()]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].body[0], 0, "raw wire format, not base64");
+        assert!(msgs[0].attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_key_uses_the_table_and_primary_key() {
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id", "name"]));
+        let ins = row();
+        let mut del = row();
+        del.op = deltaforge_core::Op::Delete;
+        del.before = del.after.take();
+        let (msgs, failed) = p.prepare(&[ins, del]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        for m in &msgs {
+            assert_eq!(m.partition_key.as_deref(), Some("shop.orders|7|Ada"));
+            assert_eq!(m.lane_key.as_deref(), Some("shop.orders|7|Ada"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_without_a_primary_key_uses_the_table() {
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&[]));
+        let (msgs, _) = p.prepare(&[row()]).await.unwrap();
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop.orders"));
+    }
+
+    #[tokio::test]
+    async fn no_lookup_uses_the_table() {
+        let (msgs, _) = record_prep(None).prepare(&[row()]).await.unwrap();
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop.orders"));
+        assert_eq!(msgs[0].lane_key.as_deref(), Some("shop.orders"));
+    }
+
+    #[tokio::test]
+    async fn a_table_with_no_schema_yet_is_retryable() {
+        let mut p = record_prep(None);
+        p.default_key = Some(std::sync::Arc::new(|_t: &str| Ok(None)));
+        let e = p.prepare(&[row()]).await.unwrap_err();
+        assert!(!e.is_dlq_eligible(), "{e}");
+        let mut p = record_prep(None);
+        p.default_key =
+            Some(std::sync::Arc::new(|_t: &str| Err(anyhow::anyhow!("down"))));
+        assert!(!p.prepare(&[row()]).await.unwrap_err().is_dlq_eligible());
+    }
+
+    #[tokio::test]
+    async fn a_missing_primary_key_value_is_a_per_event_failure() {
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id", "region"]));
+        let (msgs, failed) = p.prepare(&[row()]).await.unwrap();
+        assert!(msgs.is_empty());
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].1.is_dlq_eligible());
+        let dbg = format!("{:?}", failed[0].1);
+        assert!(
+            dbg.contains("region") && dbg.contains("key_missing"),
+            "{dbg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ddl_and_truncate_events_use_the_table() {
+        use deltaforge_core::canonical::TypeMapping;
+        // MySQL DDL: table `_ddl`, no row; the lookup knows no such table.
+        let mut mysql_ddl = row();
+        mysql_ddl.source.table = "_ddl".into();
+        let mysql_ddl = Event::new_ddl(
+            deltaforge_core::EventId::mysql_row_server(
+                1,
+                "binlog.000001",
+                9,
+                0,
+            ),
+            mysql_ddl.source,
+            serde_json::json!({"sql": "ALTER TABLE shop.orders ADD COLUMN x INT"}),
+            TypeMapping::V2,
+            1,
+            0,
+        );
+        let mut p = record_prep(None);
+        p.default_key = Some(std::sync::Arc::new(|_t: &str| Ok(None)));
+        let (msgs, failed) = p.prepare(&[mysql_ddl]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop._ddl"));
+        // PostgreSQL TRUNCATE (a DDL event on the table) and a MongoDB drop
+        // (Op::Truncate, no row) on a table with a primary key.
+        let pg_truncate = Event::new_ddl(
+            deltaforge_core::EventId::mysql_row_server(
+                1,
+                "binlog.000001",
+                10,
+                0,
+            ),
+            row().source,
+            serde_json::json!({"sql": "TRUNCATE shop.orders"}),
+            TypeMapping::V2,
+            1,
+            0,
+        );
+        let mut mongo_drop = row();
+        mongo_drop.op = deltaforge_core::Op::Truncate;
+        mongo_drop.after = None;
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id"]));
+        let (msgs, failed) =
+            p.prepare(&[pg_truncate, mongo_drop]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        for m in &msgs {
+            assert_eq!(m.partition_key.as_deref(), Some("shop.orders"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_minimal_image_update_takes_the_key_from_the_before_image() {
+        use deltaforge_core::canonical::{
+            CanonicalRow, CanonicalValue, DbValue,
+        };
+        let mut e = row();
+        e.op = deltaforge_core::Op::Update;
+        e.before = e.after.clone();
+        e.after = Some(
+            CanonicalRow::new(vec![
+                ("id".to_string(), CanonicalValue::Unchanged),
+                (
+                    "name".to_string(),
+                    CanonicalValue::Db(DbValue::Text("x".into())),
+                ),
+            ])
+            .unwrap(),
+        );
+        let mut p = record_prep(None);
+        p.default_key = Some(lookup(&["id"]));
+        let (msgs, failed) = p.prepare(&[e]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].partition_key.as_deref(), Some("shop.orders|7"));
+    }
+
+    #[tokio::test]
+    async fn record_shape_drops_routing_headers() {
+        let mut e = row();
+        e.routing = Some(deltaforge_core::EventRouting {
+            headers: Some(
+                [
+                    ("df-key".to_string(), "x".to_string()),
+                    ("bad name".to_string(), String::new()),
+                ]
+                .into(),
+            ),
+            ..Default::default()
+        });
+        let (msgs, failed) = record_prep(None).prepare(&[e]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(msgs[0].attributes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_record_target_ending_in_fifo_is_not_fifo() {
+        let mut p = record_prep(None);
+        p.target = CompiledTemplate::parse("orders.fifo").unwrap();
+        p.fifo = true;
+        let (msgs, _) = p.prepare(&[row()]).await.unwrap();
+        assert_eq!(msgs[0].group, None);
+    }
+
+    #[test]
+    fn registry_topic_of_a_stream_arn() {
+        assert_eq!(
+            registry_topic(
+                "arn:aws:kinesis:us-east-1:000000000000:stream/orders"
+            ),
+            "orders"
+        );
+        assert_eq!(registry_topic("arn:aws:sns:us-east-1:1:events"), "events");
     }
 
     fn row() -> Event {
@@ -487,7 +865,8 @@ mod tests {
         assert_eq!(attr("df-event-id"), Some(e.idempotency_key()));
         assert_eq!(attr("df-key").as_deref(), Some("orders"));
         assert_eq!(attr("content-type").as_deref(), Some("application/json"));
-        let body: serde_json::Value = serde_json::from_str(&m.body).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(body_text(m)).unwrap();
         assert!(body.is_object());
     }
 
@@ -529,7 +908,7 @@ mod tests {
         let (msgs, failed) = p.prepare(&[row()]).await.unwrap();
         assert!(failed.is_empty(), "{failed:?}");
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&msgs[0].body)
+            .decode(body_text(&msgs[0]))
             .unwrap();
         assert_eq!(bytes[0], 0, "the registry wire format's magic byte");
         assert!(

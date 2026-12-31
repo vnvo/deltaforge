@@ -140,6 +140,7 @@ Calling `ev.route()` **replaces** any previous routing on that event - it does n
 | Redis | `df-key` field in stream entry | `df-headers` field (JSON) |
 | NATS | `df-key` NATS header | Individual NATS headers |
 | SQS, SNS | `df-key` message attribute (and the default FIFO message group) | Individual message attributes (at most 10 in all) |
+| Kinesis | The partition key | Not sent (records have no attributes) |
 
 ## Resolution Order
 

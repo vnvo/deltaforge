@@ -4,6 +4,7 @@
 //! rustls with the `ring` provider (the provider the rest of the process
 //! uses).
 
+use super::deliver::CallError;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::SharedCredentialsProvider;
@@ -92,6 +93,8 @@ pub(crate) fn retryable_code(code: &str) -> bool {
             | "KmsThrottled"
             | "Throttled"
             | "ThrottledException"
+            | "ProvisionedThroughputExceededException"
+            | "LimitExceededException"
     )
 }
 
@@ -112,6 +115,45 @@ pub(crate) fn region_of_target(target: &str) -> Option<String> {
     let (service, region) = (parts.next()?, parts.next()?);
     (matches!(service, "sqs" | "sns") && host.ends_with(".amazonaws.com"))
         .then(|| region.to_string())
+}
+
+/// The class of a failed AWS call: a retryable code, or an HTTP status of
+/// 429 or 5xx, is worth a resend; so is a connection fault or a timeout. A
+/// request that could not be built, or a dispatch that failed before the
+/// request was sent (no credentials, no endpoint), is fatal; so is any
+/// other service error.
+pub(crate) fn classify<E>(
+    e: aws_smithy_runtime_api::client::result::SdkError<
+        E,
+        aws_smithy_runtime_api::client::orchestrator::HttpResponse,
+    >,
+) -> CallError
+where
+    E: aws_smithy_types::error::metadata::ProvideErrorMetadata
+        + std::error::Error
+        + Send
+        + Sync
+        + 'static,
+{
+    use aws_smithy_runtime_api::client::result::SdkError;
+    use aws_smithy_types::error::display::DisplayErrorContext;
+    match &e {
+        SdkError::ServiceError(s) => {
+            let code = s.err().code().unwrap_or_default().to_string();
+            let msg = s.err().message().unwrap_or_default().to_string();
+            let status = s.raw().status().as_u16();
+            if retryable_code(&code) || retryable_status(status) {
+                CallError::Retryable(format!("{code}: {msg}"))
+            } else {
+                CallError::Fatal(format!("{code}: {msg}"))
+            }
+        }
+        SdkError::ConstructionFailure(_) => CallError::Fatal(format!("{e:?}")),
+        SdkError::DispatchFailure(d) if !(d.is_io() || d.is_timeout()) => {
+            CallError::Fatal(DisplayErrorContext(&e).to_string())
+        }
+        _ => CallError::Retryable(DisplayErrorContext(&e).to_string()),
+    }
 }
 
 #[cfg(test)]
