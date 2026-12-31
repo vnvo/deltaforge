@@ -8,6 +8,7 @@ pub mod health;
 mod jobs;
 mod online;
 pub mod schema;
+pub mod schema_loader;
 pub mod selection;
 pub mod source;
 pub mod txn;
