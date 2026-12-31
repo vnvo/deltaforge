@@ -87,6 +87,7 @@ impl CloudSink<PubsubBackend> {
             max_message_bytes: cfg.max_message_bytes,
             send_timeout_secs: cfg.send_timeout_secs,
             required: cfg.required,
+            target_prefix: Some(format!("projects/{}/topics/", cfg.project)),
         };
         let connect = PubsubConnect {
             id: cfg.id.clone(),
@@ -123,8 +124,10 @@ impl Backend for PubsubBackend {
     const KIND: &'static str = "pubsub";
     const MAX_COUNT: usize = 1000;
     const SHAPE: Shape = Shape::Message;
-    const MAX_CALL_BYTES: Option<usize> = Some(10_000_000);
-    const DEFAULT_MESSAGE_BYTES: usize = 10_000_000;
+    // Headroom under the 10 MB request limit for the topic name and the
+    // request framing.
+    const MAX_CALL_BYTES: Option<usize> = Some(9_500_000);
+    const DEFAULT_MESSAGE_BYTES: usize = 9_000_000;
     const ATTR_KIND: AttrKind = AttrKind::Pubsub;
     const MAX_ATTRIBUTES: usize = 100;
     type Connect = PubsubConnect;
@@ -196,11 +199,69 @@ impl CloudClient for PubsubBackend {
     }
 }
 
-/// The official publisher: one `Publisher` per topic from one
-/// `BasePublisher` (shared connections).
+/// The most distinct ordering keys one `Publisher` serves before the next
+/// call gets a new one: the client keeps a task per key it has seen, so a
+/// publisher per topic for the life of the sink would grow without bound
+/// under per-row keys. A key's calls run one after another, each fully
+/// resolved, so a new publisher never reorders a key.
+const MAX_KEYS_PER_PUBLISHER: usize = 10_000;
+
+/// One publisher per topic, replaced after `limit` distinct ordering keys
+/// (checked at the start of a call) or when it is evicted.
+struct PublisherCache<P> {
+    limit: usize,
+    map: HashMap<String, (P, std::collections::HashSet<u64>)>,
+}
+
+impl<P: Clone> PublisherCache<P> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            map: HashMap::new(),
+        }
+    }
+
+    /// The publisher of `topic` for a call with these ordering keys.
+    fn get<'k>(
+        &mut self,
+        topic: &str,
+        keys: impl Iterator<Item = &'k str>,
+        make: impl FnOnce() -> P,
+    ) -> P {
+        use std::hash::{Hash, Hasher};
+        if self
+            .map
+            .get(topic)
+            .is_some_and(|(_, seen)| seen.len() >= self.limit)
+        {
+            self.map.remove(topic);
+        }
+        let (p, seen) = self
+            .map
+            .entry(topic.to_string())
+            .or_insert_with(|| (make(), Default::default()));
+        for k in keys.filter(|k| !k.is_empty()) {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut h);
+            seen.insert(h.finish());
+        }
+        p.clone()
+    }
+
+    fn peek(&self, topic: &str) -> Option<P> {
+        self.map.get(topic).map(|(p, _)| p.clone())
+    }
+
+    fn evict(&mut self, topic: &str) {
+        self.map.remove(topic);
+    }
+}
+
+/// The official publisher: publishers per topic from one `BasePublisher`
+/// (shared connections), each batching up to a whole call.
 struct GcpPublisher {
     base: google_cloud_pubsub::client::BasePublisher,
-    publishers: Mutex<HashMap<String, google_cloud_pubsub::client::Publisher>>,
+    publishers: Mutex<PublisherCache<google_cloud_pubsub::client::Publisher>>,
 }
 
 impl GcpPublisher {
@@ -251,15 +312,27 @@ impl GcpPublisher {
             .map_err(|e| fatal("the publisher client", &e))?;
         Ok(Self {
             base,
-            publishers: Mutex::new(HashMap::new()),
+            publishers: Mutex::new(PublisherCache::new(MAX_KEYS_PER_PUBLISHER)),
         })
     }
 
-    fn publisher(&self, topic: &str) -> google_cloud_pubsub::client::Publisher {
-        let mut map = self.publishers.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(topic.to_string())
-            .or_insert_with(|| self.base.publisher(topic.to_string()).build())
-            .clone()
+    fn publisher<'k>(
+        &self,
+        topic: &str,
+        keys: impl Iterator<Item = &'k str>,
+    ) -> google_cloud_pubsub::client::Publisher {
+        let mut cache =
+            self.publishers.lock().unwrap_or_else(|p| p.into_inner());
+        cache.get(topic, keys, || {
+            // One request per key and call: a call holds at most 1,000
+            // messages and fewer bytes than this.
+            self.base
+                .publisher(topic.to_string())
+                .set_message_count_threshold(1000)
+                .set_byte_threshold(9_500_000)
+                .set_delay_threshold(Duration::from_millis(1))
+                .build()
+        })
     }
 }
 
@@ -270,7 +343,8 @@ impl Publish for GcpPublisher {
         topic: &str,
         msgs: Vec<Outgoing>,
     ) -> Vec<Published> {
-        let p = self.publisher(topic);
+        let p =
+            self.publisher(topic, msgs.iter().map(|m| m.ordering_key.as_str()));
         let futures: Vec<_> = msgs
             .into_iter()
             .map(|m| {
@@ -283,8 +357,18 @@ impl Publish for GcpPublisher {
                 p.publish(msg)
             })
             .collect();
-        futures::future::join_all(futures)
-            .await
+        let results = futures::future::join_all(futures).await;
+        // A publisher whose background task stopped answers every publish
+        // with `Shutdown`: the next call gets a new one.
+        if results.iter().any(|r| {
+            matches!(r, Err(google_cloud_pubsub::error::PublishError::Shutdown))
+        }) {
+            self.publishers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .evict(topic);
+        }
+        results
             .into_iter()
             .map(|r| match r {
                 Ok(_) => Published::Ok,
@@ -294,7 +378,14 @@ impl Publish for GcpPublisher {
     }
 
     fn resume(&self, topic: &str, ordering_key: &str) {
-        self.publisher(topic).resume_publish(ordering_key);
+        let p = self
+            .publishers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .peek(topic);
+        if let Some(p) = p {
+            p.resume_publish(ordering_key);
+        }
     }
 }
 
@@ -323,15 +414,18 @@ fn classify(e: &google_cloud_pubsub::error::PublishError) -> Published {
                 };
             }
             if let Some(s) = err.http_status_code() {
-                return if crate::cloud::aws::retryable_status(s) {
+                // As the client's own retry rules.
+                return if matches!(s, 429 | 500 | 502 | 503 | 504) {
                     Published::Retry(text)
                 } else {
                     Published::Fatal(text)
                 };
             }
-            if err.is_authentication() {
-                Published::Fatal(text)
-            } else if err.is_timeout()
+            // The client's own retry loop ran out of time on a retryable
+            // fault; a token fetch that failed before the call is transient.
+            if err.is_exhausted()
+                || err.is_transient_and_before_rpc()
+                || err.is_timeout()
                 || err.is_io()
                 || err.is_connect()
                 || err.is_transport()
@@ -533,6 +627,55 @@ mod tests {
             classify(&PublishError::Shutdown),
             Published::Retry(_)
         ));
+    }
+
+    #[test]
+    fn a_publisher_is_replaced_after_many_keys_and_on_eviction() {
+        let made = std::cell::Cell::new(0usize);
+        let mut cache = PublisherCache::new(10);
+        let get = |cache: &mut PublisherCache<usize>,
+                   keys: std::ops::Range<u32>| {
+            let keys: Vec<String> = keys.map(|k| format!("k{k}")).collect();
+            cache.get("t", keys.iter().map(String::as_str), || {
+                made.set(made.get() + 1);
+                made.get()
+            })
+        };
+        assert_eq!(get(&mut cache, 0..6), 1);
+        // Under the limit at the start of the call: the same publisher,
+        // even when this call takes it over the limit.
+        assert_eq!(get(&mut cache, 6..12), 1);
+        // Over the limit: a new publisher for the next call.
+        assert_eq!(get(&mut cache, 0..3), 2);
+        // Repeated keys do not count again.
+        assert_eq!(get(&mut cache, 0..3), 2);
+        cache.evict("t");
+        assert_eq!(get(&mut cache, 0..1), 3);
+    }
+
+    #[test]
+    fn exhausted_retries_and_auth_before_rpc_are_retryable() {
+        use google_cloud_gax::error::rpc::{Code, Status};
+        use google_cloud_pubsub::error::PublishError;
+        let wrap =
+            |e: google_cloud_pubsub::Error| PublishError::Rpc(Arc::new(e));
+        let unavailable = google_cloud_pubsub::Error::service(
+            Status::default().set_code(Code::Unavailable),
+        );
+        assert!(matches!(
+            classify(&wrap(google_cloud_pubsub::Error::exhausted(unavailable))),
+            Published::Retry(_)
+        ));
+        let http = |s: u16| {
+            google_cloud_pubsub::Error::http(
+                s,
+                Default::default(),
+                Default::default(),
+            )
+        };
+        assert!(matches!(classify(&wrap(http(503))), Published::Retry(_)));
+        assert!(matches!(classify(&wrap(http(429))), Published::Retry(_)));
+        assert!(matches!(classify(&wrap(http(501))), Published::Fatal(_)));
     }
 
     #[test]

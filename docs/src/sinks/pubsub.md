@@ -31,7 +31,8 @@ only after the topic accepted every message of it.
   key, so they are sent one batch at a time.
 - An update that changes the primary key values moves the row to a new key;
   the order between the old and the new key is not kept.
-- A key over 1,024 bytes is replaced by its SHA-256 (64 hex characters).
+- A key over 1,024 bytes is replaced by its SHA-256 (64 hex characters),
+  in the ordering key and in the `df-key` attribute.
 
 ## Configuration
 
@@ -58,7 +59,7 @@ sinks:
 | `encoding` | string or object | `json` | `json`, `avro` or `protobuf` (with a schema registry) |
 | `json_wide_integers` | string | `string` | Native JSON only: 64-bit integers as exact decimal strings (`string`) or JSON numbers (`number`); see [Data Types](../types.md) |
 | `max_in_flight` | integer | 8 | Calls at the same time (never two for one key) |
-| `max_message_bytes` | integer | 10000000 | The largest message: data, attributes and ordering key |
+| `max_message_bytes` | integer | 9000000 | The largest message: data, attributes and ordering key (below the 10 MB request limit, for the request framing) |
 | `send_timeout_secs` | integer | 30 | How long a batch may take, resends included (also the client's own retry limit) |
 | `required` | bool | `true` | Whether the checkpoint waits for this sink |
 | `filter` | object | none | Events this sink takes |
@@ -77,8 +78,10 @@ set.
   routing headers. At most 100 attributes. A routing header name must have
   1 to 256 bytes and must not start with `goog`; a value can have at most
   1,024 bytes.
-- **Calls:** at most 1,000 messages and 10 MB.
+- **Calls:** at most 1,000 messages and 9.5 MB; the client sends one
+  request per ordering key and call.
 - **Routing:** an event's routing override (outbox) sets the topic and key.
+  A topic name without `projects/` is a topic of the configured `project`.
 
 ## Failures
 
@@ -86,7 +89,7 @@ set.
 |-----------|--------|
 | A table whose schema is not known yet (default key) | The batch fails and the pipeline retries it |
 | A schema registry that cannot be reached | The batch fails and the pipeline retries it (no event goes to the dead letter queue) |
-| `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `ABORTED`, `UNKNOWN`, a timeout or a connection error | The client retries; then the sink resumes the key and sends the whole call again, with backoff until `send_timeout_secs`; then the pipeline retries the batch |
+| `UNAVAILABLE`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `INTERNAL`, `ABORTED`, `UNKNOWN`, HTTP 429, 500, 502, 503 or 504, a timeout, a connection error, or a failed token fetch | The client retries; then the sink resumes the key and sends the whole call again, with backoff until `send_timeout_secs`; then the pipeline retries the batch |
 | A paused ordering key (an earlier message of the key failed) | The key is resumed and the whole call is sent again |
 | A missing topic, permission denied, an invalid request | The pipeline stops (fatal) |
 | An invalid service account key | The pipeline stops (fatal) at the first batch |

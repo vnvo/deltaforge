@@ -65,6 +65,9 @@ pub(crate) struct Prepare {
     /// default key of a record: the table and the row's primary key values.
     pub default_key: Option<crate::row_key::TableResolver>,
     pub attr_kind: AttrKind,
+    /// Put before a routing topic override that is not a full name
+    /// (Pub/Sub: `projects/{project}/topics/`).
+    pub target_prefix: Option<String>,
 }
 
 /// An event in progress: its target, key and payload.
@@ -170,7 +173,14 @@ impl Prepare {
                 ("content-type".to_string(), self.content_type.to_string()),
             ];
             if let Some(k) = &r.key {
-                attributes.push(("df-key".to_string(), k.clone()));
+                // Pub/Sub: the key as the ordering key (hashed when over the
+                // attribute value limit).
+                let v = if self.attr_kind == AttrKind::Pubsub {
+                    super::ids::ordering_key(k)
+                } else {
+                    k.clone()
+                };
+                attributes.push(("df-key".to_string(), v));
             }
             if r.binary && !message {
                 attributes
@@ -257,7 +267,10 @@ impl Prepare {
     /// The target of `e`: the routing override, else the template.
     pub(crate) fn target_of(&self, e: &Event) -> SinkResult<String> {
         if let Some(t) = e.routing.as_ref().and_then(|r| r.effective_topic()) {
-            return Ok(t.to_string());
+            return Ok(match &self.target_prefix {
+                Some(p) if !t.starts_with("projects/") => format!("{p}{t}"),
+                _ => t.to_string(),
+            });
         }
         let t = self
             .target
@@ -482,6 +495,7 @@ mod tests {
             shape: Shape::Attributes,
             default_key: None,
             attr_kind: AttrKind::Aws,
+            target_prefix: None,
         }
     }
 
@@ -559,6 +573,37 @@ mod tests {
         assert_eq!(idx, [0, 1, 2, 3]);
         assert!(failed.iter().all(|(_, e)| e.is_dlq_eligible()));
         assert_eq!(msgs.iter().map(|m| m.index).collect::<Vec<_>>(), [4]);
+    }
+
+    #[tokio::test]
+    async fn a_long_pubsub_key_is_hashed_in_the_key_attribute_too() {
+        let long = "x".repeat(1100);
+        let (msgs, failed) =
+            message_prep(Some(&long)).prepare(&[row()]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let pk = msgs[0].partition_key.clone().unwrap();
+        assert_eq!(pk.len(), 64);
+        assert!(msgs[0].attributes.contains(&("df-key".into(), pk)));
+    }
+
+    #[tokio::test]
+    async fn a_topic_override_gets_the_project_path() {
+        let mut p = message_prep(None);
+        p.target_prefix = Some("projects/p/topics/".into());
+        let with = |t: &str| {
+            let mut e = row();
+            e.routing = Some(deltaforge_core::EventRouting {
+                topic: Some(t.into()),
+                ..Default::default()
+            });
+            e
+        };
+        let (msgs, _) = p
+            .prepare(&[with("orders"), with("projects/q/topics/x")])
+            .await
+            .unwrap();
+        assert_eq!(msgs[0].target, "projects/p/topics/orders");
+        assert_eq!(msgs[1].target, "projects/q/topics/x");
     }
 
     #[test]

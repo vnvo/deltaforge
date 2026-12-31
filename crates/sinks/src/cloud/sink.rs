@@ -26,6 +26,7 @@ pub(crate) struct CloudOpts<'a> {
     pub max_message_bytes: Option<usize>,
     pub send_timeout_secs: Option<u32>,
     pub required: Option<bool>,
+    pub target_prefix: Option<String>,
 }
 
 impl<'a> CloudOpts<'a> {
@@ -40,6 +41,7 @@ impl<'a> CloudOpts<'a> {
             max_message_bytes: aws.max_message_bytes,
             send_timeout_secs: aws.send_timeout_secs,
             required: aws.required,
+            target_prefix: None,
         }
     }
 }
@@ -132,6 +134,7 @@ impl<B: Backend> CloudSink<B> {
             max_message_bytes: max_bytes,
             max_attributes: B::MAX_ATTRIBUTES,
             attr_kind: B::ATTR_KIND,
+            target_prefix: opts.target_prefix.clone(),
             shape: B::SHAPE,
             default_key,
         };
