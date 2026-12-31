@@ -68,6 +68,7 @@ parallel   sinks/postgres_sink_tests        -p sinks --test postgres_sink_tests 
 parallel   sinks/mysql_sink_tests           -p sinks --test mysql_sink_tests -- --include-ignored --test-threads=4
 parallel   sinks/kafka_tls_e2e              -p sinks --test kafka_tls_e2e
 parallel   sinks/http_tls_e2e               -p sinks --test http_tls_e2e
+parallel   sinks/sns_sink_tests             -p sinks --test sns_sink_tests -- --include-ignored
 parallel   sinks/sqs_sink_tests             -p sinks --test sqs_sink_tests -- --include-ignored
 parallel   sinks/redis_nats_tls_e2e         -p sinks --test redis_nats_tls_e2e
 # The durable_v2 sink's live matrix (publish/recover, fencing, rollup fallback,
@@ -179,6 +180,7 @@ workspace  schema-sensing/cache_hit_comparison
 workspace  secrets/leak_prevention
 workspace  sinks/http_sink_tests
 workspace  sinks/s3_local_e2e
+workspace  sinks/cloud_test_common
 workspace  sinks/sink_test_common
 workspace  sources/test_common
 workspace  storage/storage_tests
