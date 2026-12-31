@@ -4,6 +4,9 @@ Azure Event Hubs has a Kafka endpoint. DeltaForge writes to it with the
 [Kafka sink](kafka.md) (`type: kafka`); there is no separate sink type. An
 event hub is a Kafka topic.
 
+DeltaForge's tests use the Event Hubs emulator (2.2.1). The settings for the
+real service below come from Microsoft's Event Hubs documentation.
+
 ## Delivery promise
 
 - **At least once.** After a restart or a failed batch, records can arrive
@@ -77,7 +80,8 @@ client_conf:
 - The emulator advertises its Kafka listener as port 9092: map host port
   9092 to it. Another host port fails.
 - The emulator accepts neither `lz4` nor `gzip`: set `compression.type: none`.
-- It has no Kafka transactions.
+- It has no Kafka transactions. A sink with `exactly_once: true` fails at
+  start, but only after about 8 minutes of retries (`init_transactions`).
 
 DeltaForge's release tests run the Kafka sink against the emulator
 (`sinks/event_hubs_kafka_tests`): order per key, the default key, and the

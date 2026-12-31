@@ -55,18 +55,20 @@ static EMULATOR: OnceCell<Emulator> = OnceCell::const_new();
 #[dtor]
 fn cleanup() {
     if let Some(e) = EMULATOR.get() {
+        // `-v`: Azurite's `/data` volume too.
         for id in [e.emulator.id(), e.azurite.id()] {
             std::process::Command::new("docker")
-                .args(["rm", "-f", id])
+                .args(["rm", "-f", "-v", id])
                 .output()
                 .ok();
         }
-        // The suite's own network (the containers are gone now).
-        std::process::Command::new("docker")
-            .args(["network", "rm", &network_name()])
-            .output()
-            .ok();
     }
+    // The suite's own network, also after a failed start (an error if it
+    // does not exist is ignored).
+    std::process::Command::new("docker")
+        .args(["network", "rm", &network_name()])
+        .output()
+        .ok();
 }
 
 /// The test process's container network.
@@ -77,6 +79,13 @@ fn network_name() -> String {
 async fn emulator() -> &'static Emulator {
     EMULATOR
         .get_or_init(|| async {
+            // The emulator needs host port 9092; say so when it is taken.
+            if let Err(e) = std::net::TcpListener::bind("0.0.0.0:9092") {
+                panic!(
+                    "host port 9092 is in use ({e}): the Event Hubs emulator needs it \
+                     (stop a local Kafka, for example the dev compose stack)"
+                );
+            }
             let tag = std::process::id();
             let network = network_name();
             let azurite_name = format!("df-azurite-{tag}");
@@ -95,7 +104,6 @@ async fn emulator() -> &'static Emulator {
                 "mcr.microsoft.com/azure-messaging/eventhubs-emulator",
                 "2.2.1@sha256:be413f0d59541621879e6d197d73f64f3b3ac5fa45861641fdc1430252b8b44b",
             )
-            .with_mapped_port(free_port(), 5300.tcp())
             .with_mapped_port(9092, 9092.tcp())
             .with_network(network)
             .with_env_var("ACCEPT_EULA", "Y")
@@ -109,20 +117,16 @@ async fn emulator() -> &'static Emulator {
             .start()
             .await
             .expect("start the Event Hubs emulator");
-            let health = emulator.get_host_port_ipv4(5300).await.unwrap();
-            let kafka = emulator.get_host_port_ipv4(9092).await.unwrap();
+            // Ready when the Kafka endpoint answers a metadata request for
+            // a configured event hub (the emulator's health check can stay
+            // unhealthy for a while after start).
+            let kafka = "127.0.0.1:9092".to_string();
             let deadline = Instant::now() + Duration::from_secs(120);
-            loop {
-                let ok = reqwest::get(format!("http://127.0.0.1:{health}/health"))
-                    .await
-                    .is_ok_and(|r| r.status().is_success());
-                if ok {
-                    break;
-                }
+            while partitions(&kafka, "orders").await.is_none() {
                 if Instant::now() > deadline {
                     let logs = emulator.stdout_to_vec().await.unwrap_or_default();
                     panic!(
-                        "the Event Hubs emulator is not healthy within 120 s:\n{}",
+                        "the Event Hubs emulator answers no Kafka metadata within 120 s:\n{}",
                         String::from_utf8_lossy(&logs)
                     );
                 }
@@ -131,19 +135,10 @@ async fn emulator() -> &'static Emulator {
             Emulator {
                 emulator,
                 azurite,
-                kafka: format!("127.0.0.1:{kafka}"),
+                kafka,
             }
         })
         .await
-}
-
-/// A host port no process listens on now.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// SASL over plaintext with the emulator's connection string.
@@ -193,20 +188,55 @@ fn sink_with(
     .with_table_resolver(lookup))
 }
 
+/// A consumer of the emulator (no group membership: partitions are
+/// assigned directly, so tests that run at the same time never rebalance
+/// each other).
+fn consumer(kafka: &str) -> StreamConsumer {
+    let mut cfg = ClientConfig::new();
+    cfg.set("bootstrap.servers", kafka)
+        .set("group.id", "cg1")
+        .set("enable.auto.commit", "false");
+    for k in [
+        "security.protocol",
+        "sasl.mechanism",
+        "sasl.username",
+        "sasl.password",
+    ] {
+        cfg.set(k, sasl()[k].as_str().unwrap());
+    }
+    cfg.create().unwrap()
+}
+
+/// The partition count of `topic`, if the endpoint answers within 2 s.
+async fn partitions(kafka: &str, topic: &str) -> Option<i32> {
+    let c = consumer(kafka);
+    let topic = topic.to_string();
+    tokio::task::spawn_blocking(move || {
+        let md = c
+            .fetch_metadata(Some(&topic), Duration::from_secs(2))
+            .ok()?;
+        let t = md.topics().iter().find(|t| t.name() == topic)?;
+        (t.error().is_none() && !t.partitions().is_empty())
+            .then(|| t.partitions().len() as i32)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Every record of `topic` from the start: (key, native body), within 30 s,
 /// then 3 s of quiet once `n` arrived.
 async fn read(topic: &str, n: usize) -> Vec<(String, Value)> {
+    use rdkafka::{Offset, TopicPartitionList};
     let e = emulator().await;
-    let mut cfg = ClientConfig::new();
-    cfg.set("bootstrap.servers", &e.kafka)
-        .set("group.id", "cg1")
-        .set("auto.offset.reset", "earliest")
-        .set("enable.auto.commit", "false");
-    for (k, v) in sasl().as_object().unwrap() {
-        cfg.set(k, v.as_str().unwrap());
+    let count = partitions(&e.kafka, topic).await.expect("topic metadata");
+    let c = consumer(&e.kafka);
+    let mut tpl = TopicPartitionList::new();
+    for p in 0..count {
+        tpl.add_partition_offset(topic, p, Offset::Beginning)
+            .unwrap();
     }
-    let c: StreamConsumer = cfg.create().unwrap();
-    c.subscribe(&[topic]).unwrap();
+    c.assign(&tpl).unwrap();
     let mut out = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
