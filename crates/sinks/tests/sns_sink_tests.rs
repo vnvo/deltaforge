@@ -102,6 +102,7 @@ spec:
         "p",
         None,
         resolved.for_sink("t"),
+        None,
     )
     .unwrap()
 }

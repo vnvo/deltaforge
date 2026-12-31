@@ -24,6 +24,7 @@ impl CloudSink<SqsBackend> {
         pipeline: &str,
         source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
         creds: &crate::ResolvedSinkCreds,
+        table_resolver: Option<crate::row_key::TableResolver>,
     ) -> anyhow::Result<Self> {
         Self::new(
             &cfg.id,
@@ -33,7 +34,7 @@ impl CloudSink<SqsBackend> {
             pipeline,
             source_schemas,
             creds,
-            None,
+            table_resolver,
         )
     }
 }

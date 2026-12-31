@@ -19,10 +19,6 @@ use super::deliver::CloudMessage;
 use super::ids::{dedup_id, unique_ids};
 use crate::row_key::{DefaultKey, KeyError};
 
-/// The FIFO message group of a message without a key: one group, so the
-/// queue keeps every such message in order.
-pub(crate) const DEFAULT_GROUP: &str = "deltaforge";
-
 /// The form of a service's messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
@@ -270,7 +266,7 @@ impl Prepare {
                 .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
                 .filter(|k| !k.is_empty()),
         };
-        if key.is_none() && self.shape == Shape::Record {
+        if key.is_none() {
             key = Some(self.default_key_of(e, dk)?);
         }
         let fifo = self.fifo && self.shape == Shape::Attributes;
@@ -280,7 +276,7 @@ impl Prepare {
                 .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
                 .filter(|g| !g.is_empty())
                 .or_else(|| key.clone())
-                .unwrap_or_else(|| DEFAULT_GROUP.to_string())
+                .unwrap_or_else(|| e.source.full_table_name())
         });
         let (payload, binary) = self.payload(e, &target).await?;
         Ok(Ready {
@@ -845,11 +841,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fifo_message_without_a_key_uses_one_group() {
-        let (msgs, _) = prep(true, None).prepare(&[row()]).await.unwrap();
-        assert_eq!(msgs[0].group.as_deref(), Some("deltaforge"));
-        assert_eq!(msgs[0].lane_key.as_deref(), Some("deltaforge"));
+    async fn a_fifo_message_without_a_key_uses_the_row_key() {
+        let mut p = prep(true, None);
+        p.default_key = Some(lookup(&["id"]));
+        let (msgs, _) = p.prepare(&[row()]).await.unwrap();
+        assert_eq!(msgs[0].group.as_deref(), Some("shop.orders|7"));
+        assert_eq!(msgs[0].lane_key.as_deref(), Some("shop.orders|7"));
+        assert!(
+            msgs[0]
+                .attributes
+                .contains(&("df-key".into(), "shop.orders|7".into()))
+        );
         assert_eq!(msgs[0].dedup_id.len(), 64);
+        let (msgs, _) = prep(true, None).prepare(&[row()]).await.unwrap();
+        assert_eq!(msgs[0].group.as_deref(), Some("shop.orders"));
     }
 
     #[tokio::test]

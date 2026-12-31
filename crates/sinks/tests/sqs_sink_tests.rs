@@ -40,6 +40,14 @@ async fn create_queue(c: &aws_sdk_sqs::Client, name: &str) -> String {
 /// A sink from YAML `extra` (beside `id`, `queue_url`, the endpoint and the
 /// credential references), with its secrets resolved as a pipeline does.
 async fn sink(queue_url: &str, extra: &str) -> SqsSink {
+    sink_with(queue_url, extra, None).await
+}
+
+async fn sink_with(
+    queue_url: &str,
+    extra: &str,
+    lookup: Option<sinks::elasticsearch::EsSchemaResolver>,
+) -> SqsSink {
     let m = ministack().await;
     let yaml = format!(
         r#"
@@ -84,6 +92,7 @@ spec:
         "p",
         None,
         resolved.for_sink("q"),
+        lookup,
     )
     .unwrap()
 }
@@ -194,6 +203,7 @@ fn plain_sink(yaml: &str) -> SqsSink {
         "p",
         None,
         &sinks::ResolvedSinkCreds::default(),
+        None,
     )
     .unwrap()
 }
@@ -231,4 +241,57 @@ async fn a_sink_without_a_region_stops() {
     let e = s.send_batch(&[make_test_event(1)]).await.unwrap_err();
     assert!(matches!(e, deltaforge_core::SinkError::Fatal { .. }), "{e}");
     assert!(e.to_string().contains("region"), "{e}");
+}
+
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_fifo_queue_without_a_key_groups_by_row() {
+    let c = client(&ministack().await.endpoint).await;
+    let url = create_queue(&c, "byrow.fifo").await;
+    let lookup: sinks::elasticsearch::EsSchemaResolver =
+        std::sync::Arc::new(|_t: &str| {
+            Ok(Some(sinks::clickhouse::TableColumns {
+                columns: vec![],
+                primary_key: vec!["id".into()],
+            }))
+        });
+    let s = sink_with(&url, "", Some(lookup)).await;
+    let events: Vec<Event> = (1..=10)
+        .map(|i| {
+            let mut e = make_test_event(i);
+            e.after = Some(deltaforge_core::canonical::fixture::row(
+                serde_json::json!({"id": 1 + i % 2, "n": i}),
+            ));
+            e
+        })
+        .collect();
+    s.send_batch(&events).await.unwrap();
+    let got = receive(&c, &url, 10).await;
+    assert_eq!(got.len(), 10);
+    let mut by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for m in &got {
+        let group = m
+            .attributes()
+            .and_then(|a| a.get(&MessageSystemAttributeName::MessageGroupId))
+            .cloned()
+            .unwrap_or_default();
+        by_group
+            .entry(group)
+            .or_default()
+            .push(attr(m, "df-event-id").unwrap());
+    }
+    for row in [1i64, 2] {
+        let want: Vec<String> = events
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| 1 + (*i as i64 + 1) % 2 == row)
+            .map(|(_, e)| e.idempotency_key())
+            .collect();
+        assert_eq!(
+            by_group.get(&format!("testdb.table|{row}")),
+            Some(&want),
+            "row {row}: groups {:?}",
+            by_group.keys().collect::<Vec<_>>()
+        );
+    }
 }

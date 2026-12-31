@@ -470,18 +470,23 @@ fn build_clickhouse_resolver(
 }
 
 /// Build the table lookup (columns and primary key) if the pipeline has an
-/// Elasticsearch sink (the `_id` and the mapping) or a Kinesis sink (the
-/// default partition key).
+/// Elasticsearch sink (the `_id` and the mapping), or a Kinesis, SQS or SNS
+/// sink (the default key).
 fn build_table_resolver(
     spec: &deltaforge_config::PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
 ) -> Option<sinks::elasticsearch::EsSchemaResolver> {
     use deltaforge_config::SinkCfg;
 
-    let needed =
-        spec.spec.sinks.iter().any(|s| {
-            matches!(s, SinkCfg::Elasticsearch(_) | SinkCfg::Kinesis(_))
-        });
+    let needed = spec.spec.sinks.iter().any(|s| {
+        matches!(
+            s,
+            SinkCfg::Elasticsearch(_)
+                | SinkCfg::Kinesis(_)
+                | SinkCfg::Sqs(_)
+                | SinkCfg::Sns(_)
+        )
+    });
     if !needed {
         return None;
     }

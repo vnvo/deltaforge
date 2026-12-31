@@ -12,7 +12,7 @@ queue accepted every message of it.
 - **FIFO queue** (the URL ends in `.fifo`): order per message group, and
   the queue drops a message whose deduplication id it received in the last
   5 minutes. The sink sets `MessageGroupId` (the `message_group` template,
-  else the `key`, else `deltaforge` for one group) and
+  else the key) and
   `MessageDeduplicationId` (the SHA-256 of the event id, so a message sent
   again is dropped).
 - **Standard queue:** no order and no deduplication by the queue. Use a FIFO
@@ -41,7 +41,7 @@ sinks:
 | `endpoint` | string | none | An endpoint override (a VPC endpoint or an emulator) |
 | `role_arn` | string | none | A role to assume with the resolved credentials |
 | `access_key_id_ref`, `secret_access_key_ref`, `session_token_ref` | secret reference | none | Credentials from a secret store (both of the first two, or neither) |
-| `key` | string | none | The message key (`${path}` template): the `df-key` attribute and the default FIFO group |
+| `key` | string | table and primary key | The message key (`${path}` template): the `df-key` attribute and the default FIFO group. Without it: the table and the row's primary key values (`db.table\|v1\|v2`); the table name for a table without a primary key and for DDL |
 | `message_group` | string | the key | The FIFO message group (`${path}` template) |
 | `envelope` | object | `native` | `native`, `debezium` or `cloudevents` |
 | `encoding` | string or object | `json` | `json`, `avro` or `protobuf` (with a schema registry) |
@@ -59,8 +59,7 @@ provider chain (environment, profile, web identity, ECS and EC2 roles).
 - **Body:** the encoded event. JSON as text; Avro and Protobuf (the schema
   registry wire format) as base64, with the attribute `df-encoding: base64`.
   The registry subject uses the queue name (the last part of the queue URL) as its topic name.
-- **Attributes:** `df-event-id`, `content-type`, `df-key` (when there is a
-  key), `df-encoding` (base64 bodies), then the event's routing headers.
+- **Attributes:** `df-event-id`, `content-type`, `df-key`, `df-encoding` (base64 bodies), then the event's routing headers.
   SQS takes at most 10 attributes. A routing header must have a valid
   attribute name (`A-Z a-z 0-9 _ - .`, not `AWS.` or `Amazon.`), a value
   that is not empty, and a name the sink does not set itself.

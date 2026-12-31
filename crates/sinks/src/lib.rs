@@ -348,6 +348,7 @@ fn build_sinks_impl(
                             pipeline,
                             source_schemas.clone(),
                             secrets.for_sink(&cfg.id),
+                            es_resolver.clone(),
                         )?) as ArcDynSink,
                         cfg.aws.filter.clone(),
                     ),
@@ -358,6 +359,7 @@ fn build_sinks_impl(
                             pipeline,
                             source_schemas.clone(),
                             secrets.for_sink(&cfg.id),
+                            es_resolver.clone(),
                         )?) as ArcDynSink,
                         cfg.aws.filter.clone(),
                     ),
@@ -491,6 +493,7 @@ pub fn build_sink(
             pipeline,
             None,
             &ResolvedSinkCreds::default(),
+            None,
         )?) as ArcDynSink,
         SinkCfg::Sns(c) => Arc::new(sns::SnsSink::from_cfg(
             c,
@@ -498,6 +501,7 @@ pub fn build_sink(
             pipeline,
             None,
             &ResolvedSinkCreds::default(),
+            None,
         )?) as ArcDynSink,
         SinkCfg::Kinesis(c) => Arc::new(kinesis::KinesisSink::from_cfg(
             c,
