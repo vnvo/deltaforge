@@ -87,6 +87,9 @@ impl SinkOwnership {
         )
     }
 }
+// Used by the SQS sink (next task); the allow goes with it.
+#[allow(dead_code)]
+pub(crate) mod cloud;
 mod payload;
 
 use deltaforge_config::{PipelineSpec, SinkCfg, SinkFilter};
