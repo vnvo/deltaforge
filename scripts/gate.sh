@@ -140,7 +140,7 @@ check_manifest() {
 check_vendor_manifest() {
   local ok=0 dir kind level listed warn f
   listed=$(awk '$1 == "crate" {print $2}' "$VENDOR_MANIFEST" | sort)
-  warn=$(awk '$1 == "crate" && $3 == "warn" {print $2}' "$VENDOR_MANIFEST")
+  warn=$(awk '$1 == "crate" && ($3 == "warn" || $3 == "lib") {print $2}' "$VENDOR_MANIFEST")
   for dir in $(sed -n '/^\[patch\./,/^\[/p' Cargo.toml |
     grep -o 'path *= *"vendor/[^"]*"' | sed 's/.*"\(.*\)"/\1/'); do
     grep -qx "$dir" <<<"$listed" ||
@@ -151,7 +151,7 @@ check_vendor_manifest() {
       crate)
         [ -f "$dir/Cargo.toml" ] || { echo "vendor: $dir has no Cargo.toml"; ok=1; }
         case $level in
-          strict | warn) ;;
+          strict | warn | lib) ;;
           *) echo "vendor: $dir has unknown level '$level'"; ok=1 ;;
         esac
         ;;
@@ -161,7 +161,7 @@ check_vendor_manifest() {
         ;;
       patched)
         grep -qx "$dir" <<<"$warn" ||
-          { echo "vendor: patched file for $dir, which is not a warn crate"; ok=1; }
+          { echo "vendor: patched file for $dir, which is not a warn or lib crate"; ok=1; }
         [ -f "$dir/$level" ] || { echo "vendor: patched file $dir/$level does not exist"; ok=1; }
         ;;
       *) echo "vendor: unknown entry '$kind'"; ok=1 ;;
@@ -542,6 +542,16 @@ vendor_crates() {
     if [ "$level" = strict ]; then
       vendor_step "$name" fmt "$target" "$copy" cargo fmt -- --check
       vendor_step "$name" clippy "$target" "$copy" cargo clippy --all-targets -- -D warnings
+    elif [ "$level" = lib ]; then
+      # The library only: the crate's own tests need what the gate cannot
+      # build (see the manifest); the workspace tests cover the patch.
+      vendor_step "$name" check "$target" "$copy" cargo check
+      vendor_step "$name" lint "$target" "$copy" env VENDOR_LINT_LIB=1 \
+        "$ROOT/scripts/vendor-lint.sh" "$OUT/vendor_${name}_findings.txt" \
+        $(awk -v d="$dir" '$1 == "patched" && $2 == d {print $3}' "$VENDOR_MANIFEST")
+      [ ! -s "$OUT/vendor_${name}_findings.txt" ] ||
+        echo "vendor/$name/upstream-findings (not failing): $(cat "$OUT/vendor_${name}_findings.txt")" \
+          >> "$OUT/summary"
     else
       vendor_step "$name" check "$target" "$copy" cargo check --all-targets
       vendor_step "$name" lint "$target" "$copy" "$ROOT/scripts/vendor-lint.sh" \
@@ -551,7 +561,7 @@ vendor_crates() {
         echo "vendor/$name/upstream-findings (not failing): $(cat "$OUT/vendor_${name}_findings.txt")" \
           >> "$OUT/summary"
     fi
-    vendor_step "$name" test "$target" "$copy" cargo test
+    [ "$level" = lib ] || vendor_step "$name" test "$target" "$copy" cargo test
     while read -r xname xcmd; do
       vendor_step "$name" "$xname" "$target-$xname" "$copy" bash -c "$xcmd"
     done < <(awk -v d="$dir" '$1 == "extra" && $2 == d {$1 = ""; $2 = ""; print substr($0, 3)}' \

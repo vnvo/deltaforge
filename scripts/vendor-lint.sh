@@ -18,7 +18,10 @@ fmt_files=$(cargo fmt --check 2>&1 | sed -n "s|^Diff in $PWD/\(.*\):[0-9]*:$|\1|
 
 clippy_json=$(mktemp)
 trap 'rm -f "$clippy_json"' EXIT
-cargo clippy --all-targets --message-format=json > "$clippy_json"
+# VENDOR_LINT_LIB=1 (a `lib` crate): the library only, not its tests.
+targets=--all-targets
+[ -n "${VENDOR_LINT_LIB:-}" ] && targets=--lib
+cargo clippy "$targets" --message-format=json > "$clippy_json"
 clippy_rc=$?
 # file:line level code, one per distinct finding.
 clippy=$(jq -r 'select(.reason == "compiler-message") | .message

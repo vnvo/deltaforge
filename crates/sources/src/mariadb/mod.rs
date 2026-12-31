@@ -62,6 +62,30 @@ mod tests {
         }
     }
 
+    /// The SQL connection's ed25519 nonce: `mysql_async` takes it from
+    /// `AuthSwitchRequest::plugin_data()`, which (vendored mysql_common
+    /// patch) keeps a nonce that ends in a zero byte whole; a password
+    /// scramble still drops its terminator.
+    #[test]
+    fn an_ed25519_nonce_ending_in_zero_keeps_all_32_bytes() {
+        use mysql_common::packets::AuthSwitchRequest;
+        let mut nonce = [7u8; 32];
+        nonce[31] = 0;
+        let r = AuthSwitchRequest::new(&b"client_ed25519"[..], &nonce[..]);
+        assert_eq!(r.plugin_data(), &nonce[..]);
+        let mut scramble = vec![9u8; 20];
+        scramble.push(0);
+        for plugin in [
+            &b"mysql_native_password"[..],
+            b"caching_sha2_password",
+            b"sha256_password",
+            b"mysql_old_password",
+        ] {
+            let r = AuthSwitchRequest::new(plugin, &scramble[..]);
+            assert_eq!(r.plugin_data(), &scramble[..20], "{plugin:?}");
+        }
+    }
+
     /// The binlog stream's ed25519 response (vendored client) is the one
     /// the catalog connection's driver sends.
     #[test]
