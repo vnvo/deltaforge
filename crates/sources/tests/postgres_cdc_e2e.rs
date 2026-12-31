@@ -5346,6 +5346,11 @@ async fn logical_message_ids_are_replay_stable() -> Result<()> {
 /// The Relation-proven event schema (`pg_event_v2`) and its Relation
 /// bindings (design `docs/design/postgres-catalog-capture.md`).
 mod event_schema_identity {
+    /// The tests of this module read and set process-wide probe state
+    /// (catalog probe counters, activation windows on or off, stream hooks):
+    /// they run one at a time.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     use super::*;
     use deltaforge_config::OnSchemaDrift;
     use schema_registry::SourceSchema;
@@ -5558,6 +5563,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn identical_content_under_two_oids_shares_a_fingerprint()
     -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esoids", &[ORDERS]).await?;
         let (ev, _) = es
             .run(
@@ -5620,6 +5626,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn retained_rows_bind_to_their_own_relation() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esretain", &[ORDERS]).await?;
         let (ev, _) = es
             .run(
@@ -5662,6 +5669,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_typmod_change_in_stream_is_drift() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
         let backend: storage::ArcStorageBackend = fault.clone();
         let es = Es::over("estypmod", &[ORDERS], backend).await?;
@@ -5714,6 +5722,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_key_flag_change_in_stream_is_drift() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("eskey", &[ORDERS]).await?;
         let (ev, ended) = es
             .run(
@@ -5738,6 +5747,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_replica_identity_change_while_stopped_is_drift() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esident", &[ORDERS]).await?;
         let _ = es
             .run(
@@ -5762,6 +5772,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_user_type_rename_is_not_drift() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new(
             "esenum",
             &[
@@ -5810,6 +5821,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn the_binding_state_machine_converges_after_a_crash() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let _off = WindowsOff::new();
         let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
         let backend: storage::ArcStorageBackend = fault.clone();
@@ -5849,6 +5861,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_failed_window_commit_writes_nothing_and_converges() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
         let backend: storage::ArcStorageBackend = fault.clone();
         let es = Es::over("eswincrash", &[ORDERS], backend).await?;
@@ -5884,6 +5897,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_conflicting_binding_fails_closed() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esconflict", &[ORDERS]).await?;
         let _ = es
             .run(
@@ -5931,6 +5945,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn legacy_history_upgrades_once() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("eslegacy", &[ORDERS]).await?;
         let oid = es.oid().await?;
         let legacy = serde_json::json!({
@@ -6061,6 +6076,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn annotations_are_capture_time_and_deduplicated() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esann", &[ORDERS]).await?;
         let _ = es
             .run(
@@ -6107,6 +6123,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn an_annotation_failure_is_degraded_then_resolved() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         use deltaforge_core::incident::{ReasonCode, SafetyState};
         let fault = Arc::new(FaultBackend::wrap(make_storage_backend().await));
         let backend: storage::ArcStorageBackend = fault.clone();
@@ -6151,6 +6168,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_first_sight_captures_without_a_stamp() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new(
             "esfirst",
             &[
@@ -6202,6 +6220,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn steady_dml_causes_no_catalog_captures() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("essteady", &[ORDERS]).await?;
         sources::catalog_probe::reset();
         let mut writes: Vec<String> = (1..=300)
@@ -6234,6 +6253,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_generated_column_added_mid_stream_is_refused() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         use deltaforge_core::incident::ReasonCode;
         let es = Es::new("esgen", &[ORDERS]).await?;
         let (ev, ended) = es
@@ -6368,6 +6388,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn first_sights_share_one_window() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         // The source runs on this test's thread (current-thread runtime),
         // so a thread-local recorder sees the window's metrics.
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
@@ -6437,6 +6458,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn the_next_window_is_captured_ahead() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let ddl = tables_ddl(260);
         let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
         let txn = format!(
@@ -6495,6 +6517,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_window_writes_what_tables_write_one_at_a_time() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let ddl = tables_ddl(5);
         let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
         let writes: Vec<String> = (1..=5)
@@ -6542,6 +6565,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_window_spans_transactions_in_order() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let mut ddl = tables_ddl(2);
         ddl.push(ORDERS.to_string());
         let ddl: Vec<&str> = ddl.iter().map(String::as_str).collect();
@@ -6758,6 +6782,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_server_restart_during_a_window_capture_reconnects() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         a_dead_stream_during_first_sight_reconnects(
             "esdeadsrvw",
             Fault::Unreachable,
@@ -6769,6 +6794,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_server_restart_during_a_table_capture_reconnects() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         let _off = WindowsOff::new();
         a_dead_stream_during_first_sight_reconnects(
             "esdeadsrvt",
@@ -6781,6 +6807,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_killed_walsender_during_a_window_capture_reconnects()
     -> Result<()> {
+        let _serial = SERIAL.lock().await;
         a_dead_stream_during_first_sight_reconnects(
             "esdeadwsw",
             Fault::WalsenderKilled,
@@ -6792,6 +6819,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_killed_walsender_during_a_table_capture_reconnects() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         let _off = WindowsOff::new();
         a_dead_stream_during_first_sight_reconnects(
             "esdeadwst",
@@ -6824,6 +6852,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_killed_walsender_during_a_window_capture_reconnects_promptly()
     -> Result<()> {
+        let _serial = SERIAL.lock().await;
         a_killed_walsender_reconnects_without_the_proof_wait("esdeadwswp").await
     }
 
@@ -6831,6 +6860,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_killed_walsender_during_a_table_capture_reconnects_promptly()
     -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let _off = WindowsOff::new();
         a_killed_walsender_reconnects_without_the_proof_wait("esdeadwstp").await
     }
@@ -6841,6 +6871,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn an_unreachable_catalog_on_a_live_stream_fails_closed() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esdeadcat", &[ORDERS]).await?;
         let (ev, ended, _) = es
             .run_through(Fault::CatalogOnly, Duration::from_secs(5))
@@ -6858,6 +6889,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_slot_taken_by_another_consumer_fails_closed() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let es = Es::new("esdeadtaken", &[ORDERS]).await?;
         let (ev, ended, _) = es
             .run_through(Fault::SlotTaken, Duration::from_secs(45))
@@ -6987,6 +7019,7 @@ mod event_schema_identity {
     #[tokio::test]
     #[ignore = "requires docker"]
     async fn a_reconnect_re_proves_known_tables_in_one_batch() -> Result<()> {
+        let _serial = SERIAL.lock().await;
         let second: Vec<String> = (1..=5)
             .map(|i| format!("INSERT INTO w{i} VALUES ({}, 'y')", 10 + i))
             .collect();
@@ -7010,6 +7043,7 @@ mod event_schema_identity {
     #[ignore = "requires docker"]
     async fn a_table_changed_across_a_reconnect_is_captured_again() -> Result<()>
     {
+        let _serial = SERIAL.lock().await;
         let between = ["ALTER TABLE w1 ALTER COLUMN sku SET DEFAULT 'q'"];
         let second = [
             "INSERT INTO w1 VALUES (11, 'y')",
