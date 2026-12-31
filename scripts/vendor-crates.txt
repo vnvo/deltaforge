@@ -11,8 +11,11 @@
 #           clippy findings fatal in the crate's `patched` files and for any
 #           clippy error, listed in the gate summary but not failing in the
 #           untouched upstream files (scripts/vendor-lint.sh)
+#   lib:    as warn, for the library only (cargo check, the lint without
+#           --all-targets) and no cargo test: for a crate whose own tests
+#           cannot run in the gate; workspace tests must cover its patch
 # patched <dir> <file>
-#   a file of a `warn` crate changed by a DeltaForge patch, held to the
+#   a file of a `warn` or `lib` crate changed by a DeltaForge patch, held to the
 #   strict rules; every `src/...rs` named in the crate's DELTAFORGE-PATCH.md
 #   must be listed
 # extra <dir> <name> <command...>
@@ -47,3 +50,9 @@ patched vendor/mysql-binlog-connector-rust src/lib.rs
 patched vendor/mysql-binlog-connector-rust src/network/auth_plugin_switch_packet.rs
 patched vendor/mysql-binlog-connector-rust src/mariadb_fixture_tests.rs
 patched vendor/mysql-binlog-connector-rust src/network/packet_channel.rs
+
+# mysql_common: its tests need `--features test`, which downloads and builds
+# MySQL's C++ sources. The patch is covered by
+# sources::mariadb::tests::an_ed25519_nonce_ending_in_zero_keeps_all_32_bytes.
+crate vendor/mysql_common lib
+patched vendor/mysql_common src/packets/mod.rs

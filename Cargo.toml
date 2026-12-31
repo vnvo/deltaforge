@@ -86,5 +86,8 @@ strip = false
 # Patched copy of the binlog parser: correct FULL TableMap metadata
 # (signedness, per-column collations, geometry types, primary-key order).
 # See vendor/mysql-binlog-connector-rust/DELTAFORGE-PATCH.md.
+# Patched mysql_common: keeps an ed25519 nonce that ends in a zero byte
+# whole (upstream 0.38.2 fix). See vendor/mysql_common/DELTAFORGE-PATCH.md.
 [patch.crates-io]
 mysql-binlog-connector-rust = { path = "vendor/mysql-binlog-connector-rust" }
+mysql_common = { path = "vendor/mysql_common" }
