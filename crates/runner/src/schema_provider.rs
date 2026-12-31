@@ -281,7 +281,22 @@ fn extract_column_infos(
             // MariaDB JSON: a text column with its json_valid check.
             let json_check =
                 c.get("json_check").and_then(|v| v.as_bool()) == Some(true);
-            let data_type = if json_check {
+            // MongoDB: a column's kind, as the type names the encoders
+            // know (`kind` is the MongoDB source's shape; it has no SQL
+            // type, and `data_type` stays out of it so the database sinks
+            // never read one as declared DDL).
+            let mongo_kind = c.get("kind").and_then(|v| v.as_str()).map(|k| {
+                match k {
+                    "int64" => "bigint",
+                    "uuid" => "uuid",
+                    "json" => "json",
+                    _ => "text",
+                }
+                .to_string()
+            });
+            let data_type = if let Some(t) = mongo_kind {
+                t
+            } else if json_check {
                 "json".to_string()
             } else {
                 c.get("data_type")
@@ -755,6 +770,26 @@ pub fn build_elasticsearch_schema_resolver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mongodb_columns_have_encoder_types() {
+        // The MongoDB shape: key columns with a kind, then the document.
+        let schema = serde_json::json!({
+            "columns": [
+                {"name": "region", "kind": "int64"},
+                {"name": "_id", "kind": "text"},
+                {"name": "u", "kind": "uuid"},
+                {"name": "document", "kind": "json"},
+            ],
+            "primary_key": ["region", "_id", "u"],
+        });
+        let cols = extract_column_infos(&schema);
+        let types: Vec<&str> =
+            cols.iter().map(|c| c.data_type.as_str()).collect();
+        assert_eq!(types, ["bigint", "text", "uuid", "json"]);
+        assert!(cols[3].is_json_like);
+        assert!(!cols[0].is_json_like);
+    }
 
     #[test]
     fn test_is_json_type() {

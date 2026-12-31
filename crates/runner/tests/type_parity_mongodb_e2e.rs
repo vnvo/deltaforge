@@ -278,6 +278,26 @@ async fn mongodb_documents_keep_parity_across_snapshot_cdc_and_sinks() {
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         };
+        // An int64 key is a 64-bit integer in every typed sink (JSON writes
+        // 64-bit integers as strings by default: `wide_integers`).
+        if *coll == "types" {
+            let want = match s {
+                Sink::Json => "string",
+                Sink::Avro => "long",
+                Sink::Protobuf => "int64",
+                Sink::Parquet | Sink::ParquetLegacy => "Int64",
+            };
+            let got: BTreeSet<String> = recs
+                .iter()
+                .filter_map(mg_after)
+                .map(|(t, _)| t.as_str().unwrap_or_default().to_string())
+                .collect();
+            if got != BTreeSet::from([want.to_string()]) {
+                failures.push(format!(
+                    "{name}: the int64 _id is typed {got:?}, want {want}"
+                ));
+            }
+        }
         let mut by: BTreeMap<(String, String), Vec<(Value, Value)>> =
             BTreeMap::new();
         for (key_type, doc) in recs.iter().filter_map(mg_after) {

@@ -263,9 +263,12 @@ The source records a schema version for each key shape of a collection
   class `key_type_changed`): in the target, integer 5 and string `"5"`
   would be one row. The pipeline stops, and no row is lost or merged.
   Kafka, S3 and HTTP sinks take both versions.
-- **A shard key refine or reshard** adds a key column. On a target table
-  with rows the sink cannot know the new column's values and stops the
-  pipeline: resync the collection (a table job with `resync`).
+- **A shard key refine or reshard** adds or removes key columns. On a
+  target table with rows the sink cannot know the rows' new key and stops
+  the pipeline (`target_schema_change`, class `key_changed`) before it
+  changes the table: resync the collection (a table job with `resync`).
+  A document without a shard key field has a key without that column, and
+  so is the same change.
 - An update that changes a shard key value is applied as a delete of the
   old key and an insert of the new key.
 

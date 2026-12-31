@@ -348,6 +348,33 @@ pub(crate) struct Refused {
     pub action: String,
 }
 
+/// A key change of a table whose key types are fixed
+/// ([`TableDef::fixed_key_types`]: a MongoDB collection) that has rows: a
+/// shard key refine or reshard adds or removes a key column, and the sink
+/// cannot know the rows' values of the new key.
+pub(crate) fn key_change_refused(
+    def: &TableDef,
+    has_rows: bool,
+    key_changed: bool,
+) -> Option<Refused> {
+    if !(def.fixed_key_types && has_rows && key_changed) {
+        return None;
+    }
+    Some(Refused {
+        class: "key_changed",
+        columns: def.key.clone(),
+        change: format!(
+            "the key columns changed to {:?} (a shard key refine or reshard) \
+             on a target table that has rows",
+            def.key
+        ),
+        action:
+            "resync the collection (a table job with resync) into an empty \
+                 or new target table, then resume"
+                .into(),
+    })
+}
+
 /// A type change of a key column of a table whose key types are fixed
 /// ([`TableDef::fixed_key_types`]), refused even when it widens.
 pub(crate) fn key_type_refused(
@@ -392,6 +419,9 @@ pub(crate) fn plan_changes(
     else {
         return Ok(Vec::new());
     };
+    if let Some(r) = key_change_refused(def, has_rows, key_changed) {
+        return Err(r);
+    }
     if has_rows && !missing.is_empty() && !extra.is_empty() {
         return Err(Refused {
             class: "possible_rename",
@@ -671,6 +701,31 @@ mod tests {
 
     fn no_defaults() -> std::collections::BTreeMap<String, Option<String>> {
         Default::default()
+    }
+
+    #[test]
+    fn a_key_change_of_a_fixed_key_table_with_rows_is_refused() {
+        // A reshard from (region, _id) to (_id): a key column goes away.
+        let mut def =
+            src_def(&[("_id", "bigint"), ("document", "jsonb")], &["_id"]);
+        def.fixed_key_types = true;
+        let e = table(
+            &[
+                ("region", "bigint"),
+                ("_id", "bigint"),
+                ("document", "jsonb"),
+            ],
+            &["region", "_id"],
+        );
+        let r = plan_changes(&def, &e, true, &no_defaults(), Some("t_pkey"))
+            .unwrap_err();
+        assert_eq!(r.class, "key_changed");
+        assert!(r.action.contains("resync"), "{}", r.action);
+        // An empty target takes the new key.
+        assert!(
+            plan_changes(&def, &e, false, &no_defaults(), Some("t_pkey"))
+                .is_ok()
+        );
     }
 
     #[test]
