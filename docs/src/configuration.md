@@ -474,6 +474,10 @@ sinks:
 
 See [SQS](sinks/sqs.md) and [SNS](sinks/sns.md): `queue_url` or `topic_arn` (`${path}` templates), `region`, `endpoint`, `role_arn`, the `*_ref` credentials, `key`, `message_group`, `envelope`, `encoding`, `max_in_flight`, `max_message_bytes`, `send_timeout_secs`.
 
+### Google Cloud Pub/Sub
+
+See [Pub/Sub](sinks/pubsub.md): `project`, `topic` (`${path}` template), `endpoint`, `credentials_json_ref`, `ordering` (default true), `key` (default: the table and primary key), `envelope`, `encoding`, `max_in_flight`, `max_message_bytes`, `send_timeout_secs`.
+
 ### Amazon Kinesis
 
 See [Kinesis](sinks/kinesis.md): `stream_name` or `stream_arn` (`${path}` templates), `region`, `endpoint`, `role_arn`, the `*_ref` credentials, `key` (default: the table and primary key), `envelope`, `encoding`, `max_in_flight`, `max_message_bytes`, `send_timeout_secs`.

@@ -141,6 +141,7 @@ Calling `ev.route()` **replaces** any previous routing on that event - it does n
 | NATS | `df-key` NATS header | Individual NATS headers |
 | SQS, SNS | `df-key` message attribute (and the default FIFO message group) | Individual message attributes (at most 10 in all) |
 | Kinesis | The partition key | Not sent (records have no attributes) |
+| Pub/Sub | The ordering key and the `df-key` attribute | Individual attributes (at most 100 in all) |
 
 ## Resolution Order
 

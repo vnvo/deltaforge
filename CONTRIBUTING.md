@@ -6,7 +6,8 @@ engine; this guide covers the local workflow and the checks a change must pass.
 ## Prerequisites
 
 - **Rust** — the project builds and is tested on the current `stable` toolchain
-  (the release images use Rust 1.91). `rust-toolchain.toml` pins `stable`.
+  (`rust-toolchain.toml` pins it; the release images build with that toolchain). The
+  minimum is Rust 1.93.
 - **Docker** — required for the integration test suites (databases,
   Kafka, S3 servers, Elasticsearch, etc.).
 

@@ -21,7 +21,7 @@
   <a href="https://coveralls.io/github/vnvo/deltaforge?branch=main">
     <img src="https://coveralls.io/repos/github/vnvo/deltaforge/badge.svg?branch=main" alt="Coverage Status">
   </a>
-  <img src="https://img.shields.io/badge/rustc-1.91+-orange.svg" alt="MSRV">
+  <img src="https://img.shields.io/badge/rustc-1.93+-orange.svg" alt="MSRV">
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License">
 </p>
 
@@ -170,6 +170,7 @@ Output: `{"schema":null,"payload":{...}}`
   - NATS JetStream sink (via `async_nats`) — server-side dedup via `Nats-Msg-Id`
   - Amazon SQS and SNS sinks: standard or FIFO (order per group, deduplication by the event id)
   - Amazon Kinesis sink: order per partition key (default: the table and primary key)
+  - Google Cloud Pub/Sub sink: order per ordering key (default: the table and primary key)
   - HTTP/Webhook sink — POST/PUT to any URL with custom headers, URL templates, batch mode
   - S3 / object-storage sink — Parquet or JSON Lines to any S3-compatible store (AWS S3, MinIO); Hive-partitioned by table + UTC date, atomic multipart-complete visibility, size/count/age file rolling, DDL-derived typed columns (native Decimal128, List/Map), per-row DLQ
   - ClickHouse sink — HTTP + RowBinary; change-log (`MergeTree`) or current-state upsert (`ReplacingMergeTree`) selected by target engine; auto table creation from source DDL; per-row DLQ
@@ -444,7 +445,7 @@ spec:
 | `inline` | JavaScript code for batch processing |
 | `limits` | CPU, memory, and timeout limits |
 | **`spec.sinks`** | One or more sinks - see [Sinks](docs/src/sinks/README.md) |
-| `type` | `kafka`, `redis`, `nats`, `http`, `s3`, `clickhouse`, `elasticsearch`, `postgres`, `mysql`, `sqs`, `sns` or `kinesis` |
+| `type` | `kafka`, `redis`, `nats`, `http`, `s3`, `clickhouse`, `elasticsearch`, `postgres`, `mysql`, `sqs`, `sns`, `kinesis` or `pubsub` |
 | `config.envelope` | Output format: `native`, `debezium`, or `cloudevents` - see [Envelopes](docs/src/envelopes.md) |
 | `config.encoding` | Wire encoding: `json` (default) or `avro` (with Schema Registry) - see [Envelopes](docs/src/envelopes.md) |
 | `config.required` | Whether sink must ack for checkpoint (`true` default) |

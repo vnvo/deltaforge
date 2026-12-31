@@ -58,7 +58,7 @@ sinks:
 **Debezium consumers with `schemas.enable=false`:** this is the shape they read. Kafka Connect's `JsonConverter` with `schemas.enable=false` emits the change object itself (`before`, `after`, `source`, `op`, `ts_ms`), with no `schema`/`payload` wrapper, so use the native envelope (not `debezium`) for these consumers. Check two differences:
 
 - The `source` block carries DeltaForge's fields, not every field a Debezium connector writes there.
-- Message keys. On the Kafka, SQS, SNS and Kinesis sinks, the default key is the table and the row's primary key values as text: `db.table|v1|v2`. Each value comes from the after image, else the before image, so the insert, the updates and the delete of a row get the same key. A table without a primary key, a DDL event, a TRUNCATE and an event built by a processor use the table name. An update that changes the primary key values moves the row to a new key. A key template such as `key: "${after.id}"` has no value for a delete (`after: null`): Kafka then sends an empty key, and SQS, SNS and Kinesis use the default key. Either way the delete gets a key different from the row's earlier events; use the default key when deletes must keep the row's key.
+- Message keys. On the Kafka, SQS, SNS, Kinesis and Pub/Sub sinks, the default key is the table and the row's primary key values as text: `db.table|v1|v2`. Each value comes from the after image, else the before image, so the insert, the updates and the delete of a row get the same key. A table without a primary key, a DDL event, a TRUNCATE and an event built by a processor use the table name. An update that changes the primary key values moves the row to a new key. A key template such as `key: "${after.id}"` has no value for a delete (`after: null`): Kafka then sends an empty key, and SQS, SNS, Kinesis and Pub/Sub use the default key. Either way the delete gets a key different from the row's earlier events; use the default key when deletes must keep the row's key.
 
 **When to use:**
 - Maximum performance with lowest overhead
@@ -307,7 +307,7 @@ sinks:
 
 **Content-Type:** `application/x-protobuf`
 
-The Kafka, Redis, NATS, HTTP, SQS, SNS and Kinesis sinks take `protobuf` (SQS and SNS carry it as base64 text; Kinesis as bytes). It has the same settings as `avro` (see the [Avro configuration table](#configuration)): subject strategies, registry authentication and TLS, the type conversion policies and `schema_cache_bytes`. The registry request cap and the first-registration behavior are the same.
+The Kafka, Redis, NATS, HTTP, SQS, SNS, Kinesis and Pub/Sub sinks take `protobuf` (SQS and SNS carry it as base64 text; Kinesis and Pub/Sub as bytes). It has the same settings as `avro` (see the [Avro configuration table](#configuration)): subject strategies, registry authentication and TLS, the type conversion policies and `schema_cache_bytes`. The registry request cap and the first-registration behavior are the same.
 
 #### Schema
 
