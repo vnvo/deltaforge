@@ -13,7 +13,7 @@ use metrics::counter;
 use tokio_util::sync::CancellationToken;
 
 use super::deliver::{CloudClient, Limits, deliver};
-use super::prepare::{Prepare, Shape};
+use super::prepare::{AttrKind, Prepare, Shape};
 
 /// A service's client and limits.
 #[async_trait]
@@ -28,6 +28,9 @@ pub trait Backend: CloudClient + Sized + 'static {
     const MAX_CALL_BYTES: Option<usize> = None;
     /// The largest message by default.
     const DEFAULT_MESSAGE_BYTES: usize = 262_144;
+    /// The service's attribute rules and most attributes.
+    const ATTR_KIND: AttrKind = AttrKind::Aws;
+    const MAX_ATTRIBUTES: usize = 10;
     async fn connect(sdk: &aws_config::SdkConfig) -> Self;
 }
 
@@ -35,8 +38,6 @@ pub trait Backend: CloudClient + Sized + 'static {
 const DEFAULT_IN_FLIGHT: usize = 8;
 /// How long a batch may take by default, resends included.
 const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most message attributes SQS and SNS take.
-const MAX_ATTRIBUTES: usize = 10;
 
 pub struct CloudSink<B: Backend> {
     id: String,
@@ -98,7 +99,8 @@ impl<B: Backend> CloudSink<B> {
             )?,
             content_type: super::content_type(encoding),
             max_message_bytes: max_bytes,
-            max_attributes: MAX_ATTRIBUTES,
+            max_attributes: B::MAX_ATTRIBUTES,
+            attr_kind: B::ATTR_KIND,
             shape: B::SHAPE,
             default_key,
         };

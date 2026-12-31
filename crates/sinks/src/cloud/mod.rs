@@ -7,7 +7,7 @@ pub(crate) mod aws;
 pub mod deliver;
 pub(crate) mod ids;
 pub(crate) mod prepare;
-pub use prepare::Shape;
+pub use prepare::{AttrKind, Shape};
 pub mod sink;
 
 use std::sync::Arc;
