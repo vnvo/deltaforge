@@ -71,6 +71,10 @@ pub(crate) struct TableDef {
     /// The source's default expression of each column (from its catalog),
     /// for a column added to a table that has rows.
     pub defaults: std::collections::BTreeMap<String, Option<String>>,
+    /// The key column types may not change (a MongoDB collection: a key
+    /// value's type is part of its identity, so a widened key column would
+    /// merge different keys).
+    pub fixed_key_types: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,6 +448,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         }
     }
 

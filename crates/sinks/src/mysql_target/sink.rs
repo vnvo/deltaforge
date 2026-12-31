@@ -256,6 +256,7 @@ impl MySqlSink {
             key: table.primary_key.clone(),
             full_row,
             defaults: table.defaults.clone(),
+            fixed_key_types: reference.connector == "mongodb",
         });
         if !reference.fingerprint.is_empty() {
             if state.defs.len() >= 4096 {
@@ -1223,6 +1224,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         })
     }
 

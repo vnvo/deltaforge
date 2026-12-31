@@ -71,6 +71,7 @@ pub(crate) fn build_steps<'a>(
                 key: Vec::new(),
                 full_row: false,
                 defaults: Default::default(),
+                fixed_key_types: false,
             });
             defs.push(def);
             first_event.push(i);

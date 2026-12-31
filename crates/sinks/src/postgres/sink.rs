@@ -306,6 +306,7 @@ impl PostgresSink {
             key: table.primary_key.clone(),
             full_row,
             defaults: table.defaults.clone(),
+            fixed_key_types: reference.connector == "mongodb",
         });
         if !reference.fingerprint.is_empty() {
             state.defs.insert(reference, Arc::clone(&def));

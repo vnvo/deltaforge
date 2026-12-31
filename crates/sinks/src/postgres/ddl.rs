@@ -348,6 +348,32 @@ pub(crate) struct Refused {
     pub action: String,
 }
 
+/// A type change of a key column of a table whose key types are fixed
+/// ([`TableDef::fixed_key_types`]), refused even when it widens.
+pub(crate) fn key_type_refused(
+    def: &TableDef,
+    retyped: &[(String, String, String)],
+) -> Option<Refused> {
+    if !def.fixed_key_types {
+        return None;
+    }
+    let (col, old, new) =
+        retyped.iter().find(|(c, _, _)| def.key.contains(c))?;
+    Some(Refused {
+        class: "key_type_changed",
+        columns: vec![col.clone()],
+        change: format!(
+            "key column {col} changed from {old} to {new}: the source has keys \
+             of another type, and in the target they could merge with existing \
+             keys"
+        ),
+        action: "make every key of the collection one type at the source, or \
+                 send the collection to a new target table (start under a new \
+                 sink or table name), then resync"
+            .into(),
+    })
+}
+
 /// The statements that change `existing` into `def`, or why that cannot be
 /// exact. `defaults` are the source's default expressions of the columns.
 pub(crate) fn plan_changes(
@@ -443,6 +469,9 @@ pub(crate) fn plan_changes(
                 });
             }
         }
+    }
+    if let Some(r) = key_type_refused(def, &retyped) {
+        return Err(r);
     }
     for (col, old, new) in &retyped {
         if !widens(old, new) {
@@ -548,6 +577,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         }
     }
 
@@ -624,6 +654,7 @@ mod tests {
             key: key.iter().map(|k| k.to_string()).collect(),
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         }
     }
 
@@ -640,6 +671,22 @@ mod tests {
 
     fn no_defaults() -> std::collections::BTreeMap<String, Option<String>> {
         Default::default()
+    }
+
+    #[test]
+    fn a_key_type_change_of_a_fixed_key_table_is_refused() {
+        // A MongoDB collection: integer keys, then a string key. Text holds
+        // every integer, but integer 5 and string "5" would become one row.
+        let mut def =
+            src_def(&[("_id", "text"), ("document", "jsonb")], &["_id"]);
+        def.fixed_key_types = true;
+        let e = table(&[("_id", "bigint"), ("document", "jsonb")], &["_id"]);
+        let r = plan_changes(&def, &e, true, &no_defaults(), None).unwrap_err();
+        assert_eq!(r.class, "key_type_changed");
+        assert_eq!(r.columns, ["_id"]);
+        // Other sources keep the widening.
+        def.fixed_key_types = false;
+        assert!(plan_changes(&def, &e, true, &no_defaults(), None).is_ok());
     }
 
     #[test]

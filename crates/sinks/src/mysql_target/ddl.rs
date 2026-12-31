@@ -390,6 +390,9 @@ pub(crate) fn plan_changes(
         .iter()
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
+    if let Some(r) = crate::postgres::ddl::key_type_refused(def, &retyped) {
+        return Err(r);
+    }
     for (col, old, new) in &retyped {
         let _ = have.get(col.as_str());
         if !widens(old, new) {
@@ -450,6 +453,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         };
         let sql = create_table_sql(&def, "shop", "deltaforge:p/s");
         assert_eq!(sql[0], "CREATE DATABASE IF NOT EXISTS `shop`");
@@ -470,6 +474,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         }
     }
 
