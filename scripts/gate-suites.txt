@@ -193,6 +193,8 @@ workspace  storage/storage_tests
 # their runtime is acceptable there; the canaries stay release-only (they
 # overlap the MinIO S3 coverage and are heavier).
 release    sinks/kafka_sink_tests           -p sinks --test kafka_sink_tests
+# Event Hubs emulator: host port 9092 (the emulator advertises it).
+release    sinks/event_hubs_kafka_tests     -p sinks --test event_hubs_kafka_tests -- --include-ignored
 release    sinks/nats_sink_tests            -p sinks --test nats_sink_tests
 release    sinks/redis_sink_tests           -p sinks --test redis_sink_tests
 release    sinks/elasticsearch_sink_tests   -p sinks --test elasticsearch_sink_tests
