@@ -168,6 +168,7 @@ Output: `{"schema":null,"payload":{...}}`
   - Kafka producer sink (via `rdkafka`) - transactional atomic-batch delivery via the transactional producer (`read_committed` consumers never see a partial batch); at-least-once across restart, so dedup on event `id` for exactly-once end to end
   - Redis stream sink — idempotency keys for consumer-side dedup
   - NATS JetStream sink (via `async_nats`) — server-side dedup via `Nats-Msg-Id`
+  - Amazon SQS and SNS sinks: standard or FIFO (order per group, deduplication by the event id)
   - HTTP/Webhook sink — POST/PUT to any URL with custom headers, URL templates, batch mode
   - S3 / object-storage sink — Parquet or JSON Lines to any S3-compatible store (AWS S3, MinIO); Hive-partitioned by table + UTC date, atomic multipart-complete visibility, size/count/age file rolling, DDL-derived typed columns (native Decimal128, List/Map), per-row DLQ
   - ClickHouse sink — HTTP + RowBinary; change-log (`MergeTree`) or current-state upsert (`ReplacingMergeTree`) selected by target engine; auto table creation from source DDL; per-row DLQ
@@ -442,7 +443,7 @@ spec:
 | `inline` | JavaScript code for batch processing |
 | `limits` | CPU, memory, and timeout limits |
 | **`spec.sinks`** | One or more sinks - see [Sinks](docs/src/sinks/README.md) |
-| `type` | `kafka`, `redis`, `nats`, `http`, `s3`, or `clickhouse` |
+| `type` | `kafka`, `redis`, `nats`, `http`, `s3`, `clickhouse`, `elasticsearch`, `postgres`, `mysql`, `sqs` or `sns` |
 | `config.envelope` | Output format: `native`, `debezium`, or `cloudevents` - see [Envelopes](docs/src/envelopes.md) |
 | `config.encoding` | Wire encoding: `json` (default) or `avro` (with Schema Registry) - see [Envelopes](docs/src/envelopes.md) |
 | `config.required` | Whether sink must ack for checkpoint (`true` default) |

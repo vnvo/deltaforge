@@ -125,6 +125,7 @@
 ^crates/deltaforge-core/src/(envelope/|json_out\.rs$|routing\.rs$) ^sinks/|^runner/|^fleet-harness/
 # Shared test helpers.
 ^crates/sinks/tests/sink_test_common\.rs$                     ^sinks/(kafka_tls_e2e|nats_sink_tests|kafka_exactly_once|http_tls_e2e|http_sink_tests|redis_nats_tls_e2e|kafka_sink_tests|avro_encoding_tests|redis_sink_tests)$
+^crates/sinks/tests/cloud_test_common\.rs$                    ^sinks/(sqs_sink_tests|sns_sink_tests)$
 ^crates/runner/tests/ministack/                               ^runner/s3_ministack_(canary|durable_canary)$
 ^crates/fleet-harness/(qualification|configs)/                ^fleet-harness/
 # No suites: benchmarks, test data and build scripts (clippy and the

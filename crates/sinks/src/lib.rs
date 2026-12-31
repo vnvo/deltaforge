@@ -87,6 +87,8 @@ impl SinkOwnership {
         )
     }
 }
+#[doc(hidden)]
+pub mod cloud;
 mod payload;
 
 use deltaforge_config::{PipelineSpec, SinkCfg, SinkFilter};
@@ -108,6 +110,8 @@ pub mod preflight;
 pub mod redis;
 pub mod s3;
 pub mod secret_resolve;
+pub mod sns;
+pub mod sqs;
 pub use filter::FilteredSink;
 pub use http::HttpSink;
 pub use kafka::KafkaSink;
@@ -335,6 +339,26 @@ fn build_sinks_impl(
                         )?) as ArcDynSink,
                         cfg.filter.clone(),
                     ),
+                    SinkCfg::Sqs(cfg) => (
+                        Arc::new(sqs::SqsSink::from_cfg(
+                            cfg,
+                            cancel.clone(),
+                            pipeline,
+                            source_schemas.clone(),
+                            secrets.for_sink(&cfg.id),
+                        )?) as ArcDynSink,
+                        cfg.aws.filter.clone(),
+                    ),
+                    SinkCfg::Sns(cfg) => (
+                        Arc::new(sns::SnsSink::from_cfg(
+                            cfg,
+                            cancel.clone(),
+                            pipeline,
+                            source_schemas.clone(),
+                            secrets.for_sink(&cfg.id),
+                        )?) as ArcDynSink,
+                        cfg.aws.filter.clone(),
+                    ),
                     SinkCfg::Nats(cfg) => (
                         Arc::new(NatsSink::new(
                             cfg,
@@ -443,6 +467,20 @@ pub fn build_sink(
         )?) as ArcDynSink,
         SinkCfg::Redis(redis_cfg) => Arc::new(RedisSink::new(
             redis_cfg,
+            cancel,
+            pipeline,
+            None,
+            &ResolvedSinkCreds::default(),
+        )?) as ArcDynSink,
+        SinkCfg::Sqs(c) => Arc::new(sqs::SqsSink::from_cfg(
+            c,
+            cancel,
+            pipeline,
+            None,
+            &ResolvedSinkCreds::default(),
+        )?) as ArcDynSink,
+        SinkCfg::Sns(c) => Arc::new(sns::SnsSink::from_cfg(
+            c,
             cancel,
             pipeline,
             None,

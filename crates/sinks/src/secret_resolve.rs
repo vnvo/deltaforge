@@ -93,6 +93,12 @@ pub async fn resolve_sink_secrets(
             SinkCfg::S3(c) => resolve_s3(c, resolver).await?,
             SinkCfg::Postgres(c) => resolve_postgres(c, resolver).await?,
             SinkCfg::Mysql(c) => resolve_mysql(c, resolver).await?,
+            SinkCfg::Sqs(c) => {
+                resolve_aws("sqs", &c.id, &c.aws, resolver).await?
+            }
+            SinkCfg::Sns(c) => {
+                resolve_aws("sns", &c.id, &c.aws, resolver).await?
+            }
         };
         by_sink.insert(sink.sink_id().to_string(), creds);
     }
@@ -320,6 +326,33 @@ async fn resolve_kafka(
     .await?;
     resolve_encoding_sr("kafka", &cfg.id, &cfg.encoding, resolver, &mut creds)
         .await?;
+    Ok(creds)
+}
+
+async fn resolve_aws(
+    kind: &str,
+    id: &str,
+    aws: &deltaforge_config::AwsMessageCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<ResolvedSinkCreds> {
+    let mut creds = ResolvedSinkCreds::default();
+    let none: Option<String> = None;
+    for (field, reference) in [
+        ("access_key_id", &aws.access_key_id_ref),
+        ("secret_access_key", &aws.secret_access_key_ref),
+        ("session_token", &aws.session_token_ref),
+    ] {
+        resolve_field(&mut creds, kind, id, field, &none, reference, resolver)
+            .await?;
+    }
+    if creds.get("access_key_id").is_some()
+        != creds.get("secret_access_key").is_some()
+    {
+        anyhow::bail!(
+            "{kind} sink {id}: access_key_id_ref and secret_access_key_ref go together"
+        );
+    }
+    resolve_encoding_sr(kind, id, &aws.encoding, resolver, &mut creds).await?;
     Ok(creds)
 }
 

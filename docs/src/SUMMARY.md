@@ -29,6 +29,8 @@
     - [Elasticsearch](sinks/elasticsearch.md)
     - [PostgreSQL](sinks/postgres.md)
     - [MySQL](sinks/mysql.md)
+    - [Amazon SQS](sinks/sqs.md)
+    - [Amazon SNS](sinks/sns.md)
 - [Envelopes and Encodings](envelopes.md)
 - [Data Types](types.md)
 - [Dynamic Routing](routing.md)

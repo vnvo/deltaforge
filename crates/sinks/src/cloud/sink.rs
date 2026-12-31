@@ -1,0 +1,205 @@
+//! The `Sink` of a cloud message service: events are prepared, then
+//! delivered by the service's backend (`sqs.rs`, `sns.rs`).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use common::CompiledTemplate;
+use deltaforge_config::AwsMessageCfg;
+use deltaforge_core::encoding::avro::SourceSchemaProvider;
+use deltaforge_core::{BatchResult, Event, Sink, SinkResult};
+use metrics::counter;
+use tokio_util::sync::CancellationToken;
+
+use super::deliver::{CloudClient, Limits, deliver};
+use super::prepare::Prepare;
+
+/// A service's client and limits.
+#[async_trait]
+pub trait Backend: CloudClient + Sized + 'static {
+    /// The sink type (`sqs`, `sns`).
+    const KIND: &'static str;
+    /// The most messages in one call.
+    const MAX_COUNT: usize;
+    async fn connect(sdk: &aws_config::SdkConfig) -> Self;
+}
+
+/// Calls in flight per sink by default.
+const DEFAULT_IN_FLIGHT: usize = 8;
+/// The largest message by default (body and attributes).
+const DEFAULT_MESSAGE_BYTES: usize = 262_144;
+/// How long a batch may take by default, resends included.
+const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most message attributes SQS and SNS take.
+const MAX_ATTRIBUTES: usize = 10;
+
+pub struct CloudSink<B: Backend> {
+    id: String,
+    pipeline: String,
+    aws: AwsMessageCfg,
+    secrets: super::aws::AwsSecrets,
+    prepare: Prepare,
+    limits: Limits,
+    timeout: Duration,
+    backend: tokio::sync::OnceCell<B>,
+    /// The region of the target's text (an SQS URL or an ARN), if any.
+    target_region: Option<String>,
+    cancel: CancellationToken,
+}
+
+impl<B: Backend> CloudSink<B> {
+    pub(crate) fn new(
+        id: &str,
+        target: &str,
+        aws: &AwsMessageCfg,
+        cancel: CancellationToken,
+        pipeline: &str,
+        source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+        creds: &crate::ResolvedSinkCreds,
+    ) -> anyhow::Result<Self> {
+        let parse = |what: &str, t: &str| {
+            CompiledTemplate::parse(t).map_err(|e| {
+                anyhow::anyhow!(
+                    "{} sink {id}: invalid {what} template: {e}",
+                    B::KIND
+                )
+            })
+        };
+        let encoding = aws.encoding.to_encoding_type();
+        let max_bytes = aws.max_message_bytes.unwrap_or(DEFAULT_MESSAGE_BYTES);
+        let prepare = Prepare {
+            sink_id: id.to_string(),
+            target: parse("target", target)?,
+            key: aws.key.as_deref().map(|k| parse("key", k)).transpose()?,
+            group: aws
+                .message_group
+                .as_deref()
+                .map(|g| parse("message_group", g))
+                .transpose()?,
+            fifo: target.ends_with(".fifo"),
+            envelope: aws.envelope.to_envelope_type().build(),
+            json_opts: deltaforge_core::NativeOpts {
+                wide_integers: aws.json_wide_integers,
+            },
+            avro: super::registry_encoder(
+                &aws.encoding,
+                creds,
+                source_schemas,
+                pipeline,
+                id,
+            )?,
+            content_type: super::content_type(encoding),
+            max_message_bytes: max_bytes,
+            max_attributes: MAX_ATTRIBUTES,
+        };
+        Ok(Self {
+            id: id.to_string(),
+            pipeline: pipeline.to_string(),
+            aws: aws.clone(),
+            secrets: super::aws::AwsSecrets::from_creds(creds),
+            prepare,
+            limits: Limits {
+                max_count: B::MAX_COUNT,
+                max_bytes,
+                max_in_flight: aws
+                    .max_in_flight
+                    .unwrap_or(DEFAULT_IN_FLIGHT)
+                    .max(1),
+            },
+            timeout: aws
+                .send_timeout_secs
+                .map(|s| Duration::from_secs(u64::from(s)))
+                .unwrap_or(DEFAULT_SEND_TIMEOUT),
+            backend: tokio::sync::OnceCell::new(),
+            target_region: super::aws::region_of_target(target),
+            cancel,
+        })
+    }
+
+    /// The service client, made at the first batch. No region (from the
+    /// config, the target or the provider chain) is fatal.
+    async fn backend(&self) -> SinkResult<&B> {
+        self.backend
+            .get_or_try_init(|| async {
+                let sdk = super::aws::sdk_config(
+                    &self.aws,
+                    &self.secrets,
+                    self.target_region.as_deref(),
+                )
+                .await;
+                if sdk.region().is_none() {
+                    return Err(deltaforge_core::SinkError::Fatal {
+                        details: format!(
+                            "{} sink {}: no AWS region: set `region` (the target does not name one, \
+                             and the provider chain gives none)",
+                            B::KIND,
+                            self.id
+                        )
+                        .into(),
+                    });
+                }
+                Ok(B::connect(&sdk).await)
+            })
+            .await
+    }
+}
+
+#[async_trait]
+impl<B: Backend> Sink for CloudSink<B> {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn requires_complete_rows(&self) -> bool {
+        self.prepare.avro.is_some()
+    }
+
+    fn required(&self) -> bool {
+        self.aws.required.unwrap_or(true)
+    }
+
+    async fn send(&self, event: &Event) -> SinkResult<()> {
+        let r = self.send_batch(std::slice::from_ref(event)).await?;
+        match r.dlq_failures.into_iter().next() {
+            Some((_, e)) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    async fn send_batch(&self, events: &[Event]) -> SinkResult<BatchResult> {
+        if events.is_empty() {
+            return Ok(BatchResult::ok());
+        }
+        let (msgs, dlq_failures) = self.prepare.prepare(events).await?;
+        for (_, e) in &dlq_failures {
+            counter!("deltaforge_sink_routing_errors_total", "pipeline" => self.pipeline.clone(), "sink" => self.id.clone(), "kind" => e.kind()).increment(1);
+        }
+        let count = msgs.len() as u64;
+        let bytes: u64 = msgs.iter().map(|m| m.size() as u64).sum();
+        if !msgs.is_empty() {
+            deliver(
+                self.backend().await?,
+                msgs,
+                &self.limits,
+                self.timeout,
+                &self.cancel,
+                &self.id,
+            )
+            .await?;
+        }
+        counter!("deltaforge_sink_bytes_total", "pipeline" => self.pipeline.clone(), "sink" => self.id.clone()).increment(bytes);
+        counter!("deltaforge_sink_cloud_messages_total", "pipeline" => self.pipeline.clone(), "sink" => self.id.clone()).increment(count);
+        Ok(BatchResult { dlq_failures })
+    }
+
+    /// Every message of an acknowledged batch was accepted by the service:
+    /// nothing is buffered, and there is no watermark to record.
+    async fn barrier(
+        &self,
+        _kind: &deltaforge_core::BarrierKind,
+        _ctx: &deltaforge_core::SinkBatchContext,
+    ) -> SinkResult<()> {
+        Ok(())
+    }
+}

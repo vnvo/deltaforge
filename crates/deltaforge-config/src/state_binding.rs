@@ -220,6 +220,34 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.nats.username_ref", Credential),
     ("sinks.nats.password_ref", Credential),
     ("sinks.nats.token_ref", Credential),
+    // SQS.
+    ("sinks.sqs.queue_url", Recorded),
+    ("sinks.sqs.region", Recorded),
+    (
+        "sinks.sqs.endpoint",
+        Class::Special(Special::UrlWithoutQuery),
+    ),
+    ("sinks.sqs.role_arn", Operational),
+    ("sinks.sqs.access_key_id_ref", Credential),
+    ("sinks.sqs.secret_access_key_ref", Credential),
+    ("sinks.sqs.session_token_ref", Credential),
+    ("sinks.sqs.message_group", Recorded),
+    ("sinks.sqs.max_in_flight", Operational),
+    ("sinks.sqs.max_message_bytes", Operational),
+    // SNS.
+    ("sinks.sns.topic_arn", Recorded),
+    ("sinks.sns.region", Recorded),
+    (
+        "sinks.sns.endpoint",
+        Class::Special(Special::UrlWithoutQuery),
+    ),
+    ("sinks.sns.role_arn", Operational),
+    ("sinks.sns.access_key_id_ref", Credential),
+    ("sinks.sns.secret_access_key_ref", Credential),
+    ("sinks.sns.session_token_ref", Credential),
+    ("sinks.sns.message_group", Recorded),
+    ("sinks.sns.max_in_flight", Operational),
+    ("sinks.sns.max_message_bytes", Operational),
     // HTTP.
     ("sinks.http.url", Class::Special(Special::HttpUrl)),
     ("sinks.http.method", Recorded),
@@ -714,6 +742,8 @@ fn sink_type(sink: &SinkCfg) -> &'static str {
         SinkCfg::Elasticsearch(_) => "elasticsearch",
         SinkCfg::Postgres(_) => "postgres",
         SinkCfg::Mysql(_) => "mysql",
+        SinkCfg::Sqs(_) => "sqs",
+        SinkCfg::Sns(_) => "sns",
     }
 }
 
