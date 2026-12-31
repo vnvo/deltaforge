@@ -13,7 +13,7 @@ use metrics::counter;
 use tokio_util::sync::CancellationToken;
 
 use super::deliver::{CloudClient, Limits, deliver};
-use super::prepare::Prepare;
+use super::prepare::{Prepare, Shape};
 
 /// A service's client and limits.
 #[async_trait]
@@ -22,13 +22,17 @@ pub trait Backend: CloudClient + Sized + 'static {
     const KIND: &'static str;
     /// The most messages in one call.
     const MAX_COUNT: usize;
+    /// The form of the service's messages.
+    const SHAPE: Shape = Shape::Attributes;
+    /// The most bytes in one call (`None`: the largest message).
+    const MAX_CALL_BYTES: Option<usize> = None;
+    /// The largest message by default.
+    const DEFAULT_MESSAGE_BYTES: usize = 262_144;
     async fn connect(sdk: &aws_config::SdkConfig) -> Self;
 }
 
 /// Calls in flight per sink by default.
 const DEFAULT_IN_FLIGHT: usize = 8;
-/// The largest message by default (body and attributes).
-const DEFAULT_MESSAGE_BYTES: usize = 262_144;
 /// How long a batch may take by default, resends included.
 const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most message attributes SQS and SNS take.
@@ -49,6 +53,7 @@ pub struct CloudSink<B: Backend> {
 }
 
 impl<B: Backend> CloudSink<B> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: &str,
         target: &str,
@@ -57,6 +62,7 @@ impl<B: Backend> CloudSink<B> {
         pipeline: &str,
         source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
         creds: &crate::ResolvedSinkCreds,
+        default_key: Option<crate::elasticsearch::EsSchemaResolver>,
     ) -> anyhow::Result<Self> {
         let parse = |what: &str, t: &str| {
             CompiledTemplate::parse(t).map_err(|e| {
@@ -67,7 +73,8 @@ impl<B: Backend> CloudSink<B> {
             })
         };
         let encoding = aws.encoding.to_encoding_type();
-        let max_bytes = aws.max_message_bytes.unwrap_or(DEFAULT_MESSAGE_BYTES);
+        let max_bytes =
+            aws.max_message_bytes.unwrap_or(B::DEFAULT_MESSAGE_BYTES);
         let prepare = Prepare {
             sink_id: id.to_string(),
             target: parse("target", target)?,
@@ -77,7 +84,7 @@ impl<B: Backend> CloudSink<B> {
                 .as_deref()
                 .map(|g| parse("message_group", g))
                 .transpose()?,
-            fifo: target.ends_with(".fifo"),
+            fifo: B::SHAPE == Shape::Attributes && target.ends_with(".fifo"),
             envelope: aws.envelope.to_envelope_type().build(),
             json_opts: deltaforge_core::NativeOpts {
                 wide_integers: aws.json_wide_integers,
@@ -92,6 +99,8 @@ impl<B: Backend> CloudSink<B> {
             content_type: super::content_type(encoding),
             max_message_bytes: max_bytes,
             max_attributes: MAX_ATTRIBUTES,
+            shape: B::SHAPE,
+            default_key,
         };
         Ok(Self {
             id: id.to_string(),
@@ -101,7 +110,8 @@ impl<B: Backend> CloudSink<B> {
             prepare,
             limits: Limits {
                 max_count: B::MAX_COUNT,
-                max_bytes,
+                max_bytes: B::MAX_CALL_BYTES.unwrap_or(max_bytes),
+                one_per_key: B::SHAPE == Shape::Record,
                 max_in_flight: aws
                     .max_in_flight
                     .unwrap_or(DEFAULT_IN_FLIGHT)

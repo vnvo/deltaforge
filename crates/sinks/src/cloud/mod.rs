@@ -7,6 +7,7 @@ pub(crate) mod aws;
 pub mod deliver;
 pub(crate) mod ids;
 pub(crate) mod prepare;
+pub use prepare::Shape;
 pub mod sink;
 
 use std::sync::Arc;
@@ -71,4 +72,14 @@ pub(crate) fn content_type(encoding: EncodingType) -> &'static str {
         EncodingType::Avro => "avro/binary",
         EncodingType::Protobuf => "application/x-protobuf",
     }
+}
+
+/// The body of an SQS or SNS message. `prepare` makes it UTF-8 text; a
+/// body that is not text is a fault in the sink, so the call fails.
+pub(crate) fn text(
+    m: &deliver::CloudMessage,
+) -> Result<&str, deliver::CallError> {
+    std::str::from_utf8(&m.body).map_err(|_| {
+        deliver::CallError::Fatal("a message body is not UTF-8 text".into())
+    })
 }

@@ -22,17 +22,21 @@ pub struct CloudMessage {
     pub lane_key: Option<String>,
     /// The FIFO message group.
     pub group: Option<String>,
-    pub body: String,
+    /// The payload: UTF-8 text for SQS and SNS, raw bytes for Kinesis.
+    pub body: Vec<u8>,
     pub attributes: Vec<(String, String)>,
     pub dedup_id: String,
+    /// The Kinesis partition key (counted in the size).
+    pub partition_key: Option<String>,
 }
 
 impl CloudMessage {
-    /// The bytes a service counts: body and attributes.
+    /// The bytes a service counts: body, attributes and partition key.
     /// (Each attribute counts its name, its data type `String` and its
     /// value, as the services count them.)
     pub(crate) fn size(&self) -> usize {
         self.body.len()
+            + self.partition_key.as_ref().map_or(0, String::len)
             + self
                 .attributes
                 .iter()
@@ -50,6 +54,9 @@ pub(crate) struct Limits {
     pub max_count: usize,
     pub max_bytes: usize,
     pub max_in_flight: usize,
+    /// At most one message per order key in a call (Kinesis: `PutRecords`
+    /// does not keep the order of records inside one call).
+    pub one_per_key: bool,
 }
 
 /// What a call did.
@@ -133,7 +140,8 @@ pub(crate) async fn deliver<C: CloudClient>(
 }
 
 /// Consecutive runs of `lane` within the call limits (a message larger
-/// than `max_bytes` is a call of its own).
+/// than `max_bytes` is a call of its own). With `one_per_key`, a message
+/// whose order key is already in the run starts a new run.
 fn chunks<'a>(
     lane: &'a [CloudMessage],
     limits: &Limits,
@@ -145,6 +153,9 @@ fn chunks<'a>(
         let fits = out.last().is_some_and(|c| {
             c.len() < limits.max_count.max(1)
                 && bytes + size <= limits.max_bytes
+                && !(limits.one_per_key
+                    && m.lane_key.is_some()
+                    && c.iter().any(|o| o.lane_key == m.lane_key))
         });
         if fits {
             bytes += size;
@@ -245,9 +256,10 @@ mod tests {
             target: "q".into(),
             lane_key: Some(key.into()),
             group: None,
-            body: "x".repeat(bytes),
+            body: "x".repeat(bytes).into_bytes(),
             attributes: vec![],
             dedup_id: format!("d{index}"),
+            partition_key: None,
         }
     }
 
@@ -311,6 +323,7 @@ mod tests {
             max_count,
             max_bytes,
             max_in_flight,
+            one_per_key: false,
         }
     }
 
@@ -329,6 +342,30 @@ mod tests {
             "s",
         )
         .await
+    }
+
+    #[test]
+    fn one_per_key_chunks_never_hold_a_key_twice() {
+        let keys = ["a", "a", "b", "a", "c", "b"];
+        let lane: Vec<_> =
+            keys.iter().enumerate().map(|(i, k)| msg(i, k, 1)).collect();
+        let mut l = limits(500, 1 << 20, 1);
+        l.one_per_key = true;
+        let c: Vec<Vec<usize>> = chunks(&lane, &l)
+            .iter()
+            .map(|c| c.iter().map(|m| m.index).collect())
+            .collect();
+        assert_eq!(c, vec![vec![0], vec![1, 2], vec![3, 4, 5]]);
+        // Without the rule, one chunk.
+        l.one_per_key = false;
+        assert_eq!(chunks(&lane, &l).len(), 1);
+    }
+
+    #[test]
+    fn size_counts_the_partition_key() {
+        let mut m = msg(0, "k", 10);
+        m.partition_key = Some("abc".into());
+        assert_eq!(m.size(), 13);
     }
 
     #[test]

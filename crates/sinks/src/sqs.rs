@@ -13,17 +13,7 @@ use crate::cloud::deliver::{
     CallError, CallOutcome, CloudClient, CloudMessage,
 };
 use crate::cloud::sink::{Backend, CloudSink};
-
-/// The HTTP status of a raw response.
-trait HttpStatus {
-    fn status_code(&self) -> u16;
-}
-
-impl HttpStatus for aws_sdk_sqs::config::http::HttpResponse {
-    fn status_code(&self) -> u16 {
-        self.status().as_u16()
-    }
-}
+use crate::cloud::text;
 
 pub type SqsSink = CloudSink<SqsBackend>;
 
@@ -43,6 +33,7 @@ impl CloudSink<SqsBackend> {
             pipeline,
             source_schemas,
             creds,
+            None,
         )
     }
 }
@@ -71,7 +62,7 @@ impl CloudClient for SqsBackend {
         for (i, m) in msgs.iter().enumerate() {
             let mut b = SendMessageBatchRequestEntry::builder()
                 .id(i.to_string())
-                .message_body(&m.body);
+                .message_body(text(m)?);
             if fifo {
                 b = b
                     .set_message_group_id(m.group.clone())
@@ -115,45 +106,7 @@ impl CloudClient for SqsBackend {
                         .collect(),
                 })
             }
-            Err(e) => Err(classify(e)),
+            Err(e) => Err(crate::cloud::aws::classify(e)),
         }
-    }
-}
-
-fn classify<E, R>(e: aws_sdk_sqs::error::SdkError<E, R>) -> CallError
-where
-    E: aws_sdk_sqs::error::ProvideErrorMetadata
-        + std::error::Error
-        + Send
-        + Sync
-        + 'static,
-    R: std::fmt::Debug + HttpStatus,
-{
-    use aws_sdk_sqs::error::SdkError;
-    match &e {
-        SdkError::ServiceError(s) => {
-            let code = s.err().code().unwrap_or_default().to_string();
-            let msg = s.err().message().unwrap_or_default().to_string();
-            let status = s.raw().status_code();
-            if crate::cloud::aws::retryable_code(&code)
-                || crate::cloud::aws::retryable_status(status)
-            {
-                CallError::Retryable(format!("{code}: {msg}"))
-            } else {
-                CallError::Fatal(format!("{code}: {msg}"))
-            }
-        }
-        SdkError::ConstructionFailure(_) => CallError::Fatal(format!("{e:?}")),
-        // A connection or timeout fault is worth a resend; a dispatch that
-        // failed before the request was sent (no credentials, no endpoint)
-        // is not.
-        SdkError::DispatchFailure(d) if !(d.is_io() || d.is_timeout()) => {
-            CallError::Fatal(
-                aws_sdk_sqs::error::DisplayErrorContext(&e).to_string(),
-            )
-        }
-        _ => CallError::Retryable(
-            aws_sdk_sqs::error::DisplayErrorContext(&e).to_string(),
-        ),
     }
 }
