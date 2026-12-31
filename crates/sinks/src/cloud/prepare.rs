@@ -1,0 +1,413 @@
+//! Events into cloud messages: the target, key and group (routing override
+//! first, then the templates), the payload (the configured envelope and
+//! encoding; Avro and Protobuf as base64 text), the attributes and the
+//! per-event limits.
+
+use base64::Engine as _;
+use common::CompiledTemplate;
+use deltaforge_core::encoding::avro::AvroEncoder;
+use deltaforge_core::envelope::Envelope;
+use deltaforge_core::incident::{
+    CauseCode, Component, EvidenceKey as K, ReasonCode, Retryability,
+    SafetyState,
+};
+use deltaforge_core::{
+    Event, IncidentDraft, NativeOpts, SinkError, SinkResult,
+};
+
+use super::deliver::CloudMessage;
+use super::ids::{dedup_id, unique_ids};
+
+/// The FIFO message group of a message without a key: one group, so the
+/// queue keeps every such message in order.
+pub(crate) const DEFAULT_GROUP: &str = "deltaforge";
+
+/// How a sink turns events into messages.
+pub(crate) struct Prepare {
+    pub sink_id: String,
+    /// The queue, topic or stream (a `${path}` template).
+    pub target: CompiledTemplate,
+    pub key: Option<CompiledTemplate>,
+    /// The FIFO message group (default: the key).
+    pub group: Option<CompiledTemplate>,
+    pub fifo: bool,
+    pub envelope: Box<dyn Envelope>,
+    pub json_opts: NativeOpts,
+    /// The registry encoder (Avro or Protobuf), if any.
+    pub avro: Option<AvroEncoder>,
+    /// The `content-type` attribute.
+    pub content_type: &'static str,
+    pub max_message_bytes: usize,
+    pub max_attributes: usize,
+}
+
+/// An event in progress: its target, key and payload.
+struct Ready {
+    index: usize,
+    target: String,
+    key: Option<String>,
+    group: Option<String>,
+    payload: Vec<u8>,
+    binary: bool,
+}
+
+impl Prepare {
+    /// The messages of `events` (in order) and the events that failed on
+    /// their own (DLQ-eligible).
+    pub(crate) async fn prepare(
+        &self,
+        events: &[Event],
+    ) -> (Vec<CloudMessage>, Vec<(usize, SinkError)>) {
+        let mut failed = Vec::new();
+        if let Some(encoder) = &self.avro {
+            encoder
+                .resolve_ahead(
+                    events
+                        .iter()
+                        .filter(|e| !raw(e))
+                        .filter_map(|e| self.target_of(e).ok().map(|t| (t, e))),
+                )
+                .await;
+        }
+        let mut ready = Vec::with_capacity(events.len());
+        for (index, e) in events.iter().enumerate() {
+            match self.ready(index, e).await {
+                Ok(r) => ready.push(r),
+                Err(err) => failed.push((index, err)),
+            }
+        }
+        let evs: Vec<&Event> = ready.iter().map(|r| &events[r.index]).collect();
+        let payloads: Vec<&[u8]> =
+            ready.iter().map(|r| r.payload.as_slice()).collect();
+        let ids = unique_ids(&evs, &payloads);
+        let mut msgs = Vec::with_capacity(ready.len());
+        for (r, unique_id) in ready.into_iter().zip(ids) {
+            let e = &events[r.index];
+            let body = if r.binary {
+                base64::engine::general_purpose::STANDARD.encode(&r.payload)
+            } else {
+                match String::from_utf8(r.payload) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        failed.push((
+                            r.index,
+                            self.too_large(
+                                "payload_not_text",
+                                "the payload is not UTF-8 text",
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            };
+            let mut attributes = vec![
+                ("df-event-id".to_string(), unique_id.clone()),
+                ("content-type".to_string(), self.content_type.to_string()),
+            ];
+            if let Some(k) = &r.key {
+                attributes.push(("df-key".to_string(), k.clone()));
+            }
+            if r.binary {
+                attributes
+                    .push(("df-encoding".to_string(), "base64".to_string()));
+            }
+            if let Some(h) = e.routing.as_ref().and_then(|r| r.headers.as_ref())
+            {
+                let mut h: Vec<_> =
+                    h.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                h.sort();
+                attributes.extend(h);
+            }
+            let lane_key = if self.fifo {
+                r.group.clone()
+            } else {
+                r.key.clone()
+            };
+            let m = CloudMessage {
+                index: r.index,
+                target: r.target,
+                lane_key,
+                group: r.group,
+                body,
+                attributes,
+                dedup_id: dedup_id(&unique_id),
+                unique_id,
+            };
+            if m.attributes.len() > self.max_attributes {
+                failed.push((
+                    m.index,
+                    self.too_large(
+                        "too_many_attributes",
+                        &format!(
+                            "{} message attributes, the most is {}",
+                            m.attributes.len(),
+                            self.max_attributes
+                        ),
+                    ),
+                ));
+            } else if m.size() > self.max_message_bytes {
+                failed.push((
+                    m.index,
+                    self.too_large(
+                        "message_too_large",
+                        &format!(
+                            "a message of {} bytes, the most is {}",
+                            m.size(),
+                            self.max_message_bytes
+                        ),
+                    ),
+                ));
+            } else {
+                msgs.push(m);
+            }
+        }
+        failed.sort_by_key(|(i, _)| *i);
+        (msgs, failed)
+    }
+
+    /// The target of `e`: the routing override, else the template.
+    pub(crate) fn target_of(&self, e: &Event) -> SinkResult<String> {
+        if let Some(t) = e.routing.as_ref().and_then(|r| r.effective_topic()) {
+            return Ok(t.to_string());
+        }
+        let t = self
+            .target
+            .resolve_strict(&crate::payload::RouteView::new(e))
+            .map_err(|err| SinkError::Routing {
+                details: err.to_string().into(),
+            })?;
+        if t.is_empty() {
+            return Err(SinkError::Routing {
+                details: "the target resolved to an empty name".into(),
+            });
+        }
+        Ok(t)
+    }
+
+    async fn ready(&self, index: usize, e: &Event) -> SinkResult<Ready> {
+        let target = self.target_of(e)?;
+        let key = match e.routing.as_ref().and_then(|r| r.key.clone()) {
+            Some(k) if !k.is_empty() => Some(k),
+            _ => self
+                .key
+                .as_ref()
+                .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
+                .filter(|k| !k.is_empty()),
+        };
+        let group = self.fifo.then(|| {
+            self.group
+                .as_ref()
+                .map(|t| t.resolve_lenient(&crate::payload::RouteView::new(e)))
+                .filter(|g| !g.is_empty())
+                .or_else(|| key.clone())
+                .unwrap_or_else(|| DEFAULT_GROUP.to_string())
+        });
+        let (payload, binary) = self.payload(e, &target).await?;
+        Ok(Ready {
+            index,
+            target,
+            key,
+            group,
+            payload,
+            binary,
+        })
+    }
+
+    /// The payload, and whether it is binary (base64 in the body).
+    async fn payload(
+        &self,
+        e: &Event,
+        target: &str,
+    ) -> SinkResult<(Vec<u8>, bool)> {
+        if raw(e) {
+            return crate::payload::raw_payload(
+                e,
+                self.json_opts,
+                &self.sink_id,
+            )
+            .map(|p| (p, false));
+        }
+        let Some(encoder) = &self.avro else {
+            return crate::payload::native_json(
+                self.envelope.as_ref(),
+                e,
+                self.json_opts,
+                &self.sink_id,
+            )
+            .map(|p| (p, false));
+        };
+        if e.ddl.is_some() {
+            let bytes = encoder
+                .encode_ddl(target, e)
+                .await
+                .map_err(|err| err.into_sink_error_for(&self.sink_id))?;
+            return Ok((bytes.to_vec(), true));
+        }
+        let env = self.envelope.wrap(e, self.json_opts).map_err(|err| {
+            deltaforge_core::encoding::EncodingError::from(err)
+                .into_sink_error_for(&self.sink_id)
+        })?;
+        let bytes = encoder
+            .encode_event(target, e, &env)
+            .await
+            .map_err(|err| err.into_sink_error_for(&self.sink_id))?;
+        Ok((bytes.to_vec(), true))
+    }
+
+    /// A message the service cannot take: a `sink_conversion_failed`
+    /// incident over a serialization error (DLQ-eligible).
+    fn too_large(&self, class: &str, details: &str) -> SinkError {
+        let draft = IncidentDraft::new(
+            ReasonCode::SinkConversionFailed,
+            Component::Sink {
+                id: self.sink_id.clone(),
+            },
+            Retryability::OperatorAction,
+            SafetyState::HaltedSafe,
+            CauseCode::SinkSerialization,
+        )
+        .discriminate("class", class)
+        .with_evidence(|ev| {
+            ev.text(K::SinkId, &self.sink_id)
+                .text(K::ReasonClass, class);
+        });
+        SinkError::incident(
+            draft,
+            SinkError::Serialization {
+                details: format!("sink {}: {details}", self.sink_id).into(),
+            },
+        )
+    }
+}
+
+fn raw(e: &Event) -> bool {
+    e.routing.as_ref().is_some_and(|r| r.raw_payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaforge_core::envelope::EnvelopeType;
+
+    fn prep(fifo: bool, key: Option<&str>) -> Prepare {
+        Prepare {
+            sink_id: "s".into(),
+            target: CompiledTemplate::parse("orders-q").unwrap(),
+            key: key.map(|k| CompiledTemplate::parse(k).unwrap()),
+            group: None,
+            fifo,
+            envelope: EnvelopeType::Native.build(),
+            json_opts: Default::default(),
+            avro: None,
+            content_type: "application/json",
+            max_message_bytes: 262_144,
+            max_attributes: 10,
+        }
+    }
+
+    fn row() -> Event {
+        crate::test_registry::row_event()
+    }
+
+    #[tokio::test]
+    async fn json_messages_carry_the_event_id_and_key() {
+        let e = row();
+        let (msgs, failed) = prep(false, Some("${source.table}"))
+            .prepare(std::slice::from_ref(&e))
+            .await;
+        assert!(failed.is_empty());
+        let m = &msgs[0];
+        assert_eq!(m.target, "orders-q");
+        assert_eq!(m.lane_key.as_deref(), Some("orders"));
+        let attr = |k: &str| {
+            m.attributes
+                .iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(attr("df-event-id"), Some(e.idempotency_key()));
+        assert_eq!(attr("df-key").as_deref(), Some("orders"));
+        assert_eq!(attr("content-type").as_deref(), Some("application/json"));
+        let body: serde_json::Value = serde_json::from_str(&m.body).unwrap();
+        assert!(body.is_object());
+    }
+
+    #[tokio::test]
+    async fn a_routing_override_wins() {
+        let mut e = row();
+        e.routing = Some(deltaforge_core::EventRouting {
+            topic: Some("q2".into()),
+            key: Some("k".into()),
+            headers: Some([("a".to_string(), "b".to_string())].into()),
+            ..Default::default()
+        });
+        let (msgs, _) =
+            prep(false, Some("${source.table}")).prepare(&[e]).await;
+        assert_eq!(msgs[0].target, "q2");
+        assert_eq!(msgs[0].lane_key.as_deref(), Some("k"));
+        assert!(msgs[0].attributes.contains(&("a".into(), "b".into())));
+    }
+
+    #[tokio::test]
+    async fn avro_bodies_are_base64() {
+        use base64::Engine as _;
+        let (url, _seen) = crate::test_registry::start().await;
+        let mut p = prep(false, None);
+        p.content_type = "avro/binary";
+        p.avro = Some(
+            AvroEncoder::with_source_schemas(
+                &url,
+                deltaforge_core::encoding::avro::SubjectStrategy::TopicName,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let (msgs, failed) = p.prepare(&[row()]).await;
+        assert!(failed.is_empty(), "{failed:?}");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&msgs[0].body)
+            .unwrap();
+        assert_eq!(bytes[0], 0, "the registry wire format's magic byte");
+        assert!(
+            msgs[0]
+                .attributes
+                .contains(&("df-encoding".into(), "base64".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fifo_message_without_a_key_uses_one_group() {
+        let (msgs, _) = prep(true, None).prepare(&[row()]).await;
+        assert_eq!(msgs[0].group.as_deref(), Some("deltaforge"));
+        assert_eq!(msgs[0].lane_key.as_deref(), Some("deltaforge"));
+        assert_eq!(msgs[0].dedup_id.len(), 64);
+    }
+
+    #[tokio::test]
+    async fn too_many_attributes_or_bytes_fail_only_that_event() {
+        let ok = row();
+        let mut many = row();
+        many.routing = Some(deltaforge_core::EventRouting {
+            headers: Some(
+                (0..9).map(|i| (format!("h{i}"), "v".to_string())).collect(),
+            ),
+            ..Default::default()
+        });
+        let mut big = row();
+        big.routing = Some(deltaforge_core::EventRouting {
+            headers: Some([("pad".to_string(), "x".repeat(300))].into()),
+            ..Default::default()
+        });
+        let mut p = prep(false, None);
+        p.max_message_bytes = 600;
+        let (msgs, failed) = p.prepare(&[ok, many, big]).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].index, 0);
+        let idx: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
+        assert_eq!(idx, [1, 2]);
+        assert!(failed.iter().all(|(_, e)| e.is_dlq_eligible()));
+    }
+}
