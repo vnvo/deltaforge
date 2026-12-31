@@ -68,6 +68,7 @@ parallel   sinks/postgres_sink_tests        -p sinks --test postgres_sink_tests 
 parallel   sinks/mysql_sink_tests           -p sinks --test mysql_sink_tests -- --include-ignored --test-threads=4
 parallel   sinks/kafka_tls_e2e              -p sinks --test kafka_tls_e2e
 parallel   sinks/http_tls_e2e               -p sinks --test http_tls_e2e
+parallel   sinks/pubsub_sink_tests          -p sinks --test pubsub_sink_tests -- --include-ignored
 parallel   sinks/kinesis_sink_tests         -p sinks --test kinesis_sink_tests -- --include-ignored
 parallel   sinks/sns_sink_tests             -p sinks --test sns_sink_tests -- --include-ignored
 parallel   sinks/sqs_sink_tests             -p sinks --test sqs_sink_tests -- --include-ignored
