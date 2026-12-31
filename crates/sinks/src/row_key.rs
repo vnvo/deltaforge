@@ -83,42 +83,72 @@ impl DefaultKey {
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
-    pub(crate) fn key(&self, e: &Event) -> Result<String, KeyError> {
-        let table = e.source.full_table_name();
-        let no_row = e.ddl.is_some()
-            || e.op == deltaforge_core::Op::Truncate
-            || (e.after.is_none() && e.before.is_none());
-        let Some(lookup) = self.lookup.as_ref().filter(|_| !no_row) else {
-            return Ok(table);
-        };
-        let cached = self
-            .cache
+    /// Whether `e`'s key needs the lookup: a row of a source table. An
+    /// event without a row (DDL, TRUNCATE, a dropped collection) or built by
+    /// a processor (`synthetic`: its row is not the table's) uses the table.
+    fn needs_lookup(&self, e: &Event) -> bool {
+        self.lookup.is_some()
+            && e.ddl.is_none()
+            && e.synthetic.is_none()
+            && e.op != deltaforge_core::Op::Truncate
+            && (e.after.is_some() || e.before.is_some())
+    }
+
+    fn cached(&self, table: &str) -> Option<Vec<String>> {
+        self.cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .get(&table)
-            .cloned();
-        let pk = match cached {
-            Some(pk) => pk,
-            None => {
-                let cols = lookup(&table)
-                    .map_err(|err| {
-                        KeyError::NotReady(format!(
-                            "the schema of {table} cannot be read: {err}"
-                        ))
-                    })?
-                    .ok_or_else(|| {
-                        KeyError::NotReady(format!(
-                            "no schema yet for source table {table}"
-                        ))
-                    })?;
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .insert(table.clone(), cols.primary_key.clone());
-                cols.primary_key
-            }
+            .get(table)
+            .cloned()
+    }
+
+    /// Look up `e`'s table (once per batch), without building the key.
+    pub(crate) fn ensure(&self, e: &Event) -> Result<(), KeyError> {
+        let Some(lookup) =
+            self.lookup.as_ref().filter(|_| self.needs_lookup(e))
+        else {
+            return Ok(());
         };
-        row_key(e, &table, &pk).map_err(KeyError::Missing)
+        let table = e.source.full_table_name();
+        if self.cached(&table).is_some() {
+            return Ok(());
+        }
+        let cols = lookup(&table)
+            .map_err(|err| {
+                KeyError::NotReady(format!(
+                    "the schema of {table} cannot be read: {err}"
+                ))
+            })?
+            .ok_or_else(|| {
+                KeyError::NotReady(format!(
+                    "no schema yet for source table {table}"
+                ))
+            })?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(table, cols.primary_key);
+        Ok(())
+    }
+
+    /// `e`'s key from the cache only: `None` when the table must be looked
+    /// up first (`ensure`). It never calls the lookup, so it is safe on
+    /// threads without a runtime.
+    pub(crate) fn key_if_cached(
+        &self,
+        e: &Event,
+    ) -> Option<Result<String, KeyError>> {
+        let table = e.source.full_table_name();
+        if !self.needs_lookup(e) {
+            return Some(Ok(table));
+        }
+        let pk = self.cached(&table)?;
+        Some(row_key(e, &table, &pk).map_err(KeyError::Missing))
+    }
+
+    pub(crate) fn key(&self, e: &Event) -> Result<String, KeyError> {
+        self.ensure(e)?;
+        self.key_if_cached(e).expect("ensure looked the table up")
     }
 }
 
@@ -137,22 +167,20 @@ pub(crate) fn row_key(
     let images: Vec<_> = [e.after.as_ref(), e.before.as_ref()]
         .into_iter()
         .flatten()
-        .map(|r| {
-            (
-                r,
-                deltaforge_core::canonical::view::row_view(r, e.type_mapping),
-            )
-        })
         .collect();
     let mut key = table.to_string();
     for col in pk {
-        let value = images.iter().find_map(|(image, view)| {
+        let value = images.iter().find_map(|image| {
             if let Some(deltaforge_core::CanonicalValue::Unchanged) =
                 image.get(col)
             {
                 return None;
             }
-            match view.get(col) {
+            match deltaforge_core::canonical::view::column_view(
+                image,
+                col,
+                e.type_mapping,
+            ) {
                 None | Some(serde_json::Value::Null) => None,
                 Some(v) => Some(v),
             }
@@ -164,7 +192,7 @@ pub(crate) fn row_key(
         };
         key.push('|');
         match v {
-            serde_json::Value::String(s) => key.push_str(s),
+            serde_json::Value::String(s) => key.push_str(&s),
             other => key.push_str(&other.to_string()),
         }
     }
@@ -222,6 +250,37 @@ mod tests {
         dk.begin_batch();
         dk.key(&row()).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn synthetic_events_use_the_table() {
+        // A transaction processor's grouped event: the source of its first
+        // row, a row without the primary key.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dk = DefaultKey::new(Some(lookup(&["id"], calls.clone())));
+        let mut e = row();
+        e.synthetic = Some("tx".into());
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            serde_json::json!({"transaction": {"id": "1"}, "tables": ["shop.orders"]}),
+        ));
+        assert_eq!(dk.key(&e).unwrap(), "shop.orders");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no lookup");
+    }
+
+    #[test]
+    fn ensure_fills_the_cache_and_key_if_cached_reads_only_the_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let dk = DefaultKey::new(Some(lookup(&["id"], calls.clone())));
+        assert!(dk.key_if_cached(&row()).is_none(), "not looked up yet");
+        dk.ensure(&row()).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dk.key_if_cached(&row()).unwrap().unwrap(), "shop.orders|7");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // No lookup needed (no resolver): known at once.
+        let none = DefaultKey::new(None);
+        assert_eq!(none.key_if_cached(&row()).unwrap().unwrap(), "shop.orders");
+        let nr = DefaultKey::new(Some(Arc::new(|_t: &str| Ok(None))));
+        assert!(matches!(nr.ensure(&row()), Err(KeyError::NotReady(_))));
     }
 
     #[test]

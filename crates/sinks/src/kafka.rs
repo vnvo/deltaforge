@@ -1159,7 +1159,18 @@ impl KafkaSink {
                 return Some(Err(err.into_sink_error_for(&self.id)));
             }
         };
-        let key = match self.key_of(e) {
+        // On an encoding thread (no runtime): the default key only from the
+        // cache that `check_default_keys` filled; a miss is prepared by the
+        // delivery task.
+        let key = if self.has_explicit_key(e) {
+            self.key_of(e)
+        } else {
+            match self.default_key.key_if_cached(e)? {
+                Ok(k) => Ok(k),
+                Err(err) => Err(crate::row_key::key_error(&self.id, err)),
+            }
+        };
+        let key = match key {
             Ok(k) => k,
             Err(err) => return Some(Err(err)),
         };
@@ -1307,11 +1318,9 @@ impl KafkaSink {
             if self.has_explicit_key(e) {
                 continue;
             }
-            if let Err(err @ crate::row_key::KeyError::NotReady(_)) =
-                self.default_key.key(e)
-            {
-                return Err(crate::row_key::key_error(&self.id, err));
-            }
+            self.default_key
+                .ensure(e)
+                .map_err(|err| crate::row_key::key_error(&self.id, err))?;
         }
         Ok(())
     }
@@ -2859,6 +2868,17 @@ mod default_key_tests {
     }
 
     #[tokio::test]
+    async fn a_processor_event_without_a_key_uses_the_table() {
+        let s = sink(json!({}), Some(&["id"]));
+        let mut e = row();
+        e.synthetic = Some("tx".into());
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            json!({"transaction": {"id": "1"}}),
+        ));
+        assert_eq!(s.resolve_key(&e).unwrap(), "shop.orders");
+    }
+
+    #[tokio::test]
     async fn replay_and_live_keys_match() {
         let lookup: crate::row_key::TableResolver = Arc::new(|_t: &str| {
             Ok(Some(crate::clickhouse::TableColumns {
@@ -3528,10 +3548,23 @@ mod tests {
         async fn records_prepared_on_several_threads_are_the_sequential_ones() {
             let url = registry().await;
             let events = batch(301, 157);
-            let one = sink(&url, None).unwrap();
-            let four = sink(&url, Some(4)).unwrap();
+            // Both with the default key's table lookup (primary key `id`).
+            let pk: crate::row_key::TableResolver = Arc::new(|_t: &str| {
+                Ok(Some(crate::clickhouse::TableColumns {
+                    columns: vec![],
+                    primary_key: vec!["id".into()],
+                }))
+            });
+            let one = sink(&url, None)
+                .unwrap()
+                .with_table_resolver(Some(pk.clone()));
+            let four =
+                sink(&url, Some(4)).unwrap().with_table_resolver(Some(pk));
             // Registered by the sequential path (a cache miss waits).
             four.encode_event(&events[0], "orders").await.unwrap();
+            // As the delivery task does before preparing: the tables' keys.
+            four.check_default_keys(&events).unwrap();
+            one.check_default_keys(&events).unwrap();
 
             let ahead = four.prepare_parallel(&events);
             assert_eq!(ahead.len(), events.len());

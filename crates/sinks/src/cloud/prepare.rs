@@ -635,6 +635,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_processor_event_without_a_key_uses_the_table() {
+        let mut p = prep(true, None);
+        p.default_key = Some(lookup(&["id"]));
+        let mut e = row();
+        e.synthetic = Some("tx".into());
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            serde_json::json!({"transaction": {"id": "1"}}),
+        ));
+        let (msgs, failed) = p.prepare(&[e]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].group.as_deref(), Some("shop.orders"));
+    }
+
+    #[tokio::test]
     async fn record_shape_drops_routing_headers() {
         let mut e = row();
         e.routing = Some(deltaforge_core::EventRouting {
