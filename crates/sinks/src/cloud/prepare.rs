@@ -17,6 +17,7 @@ use deltaforge_core::{
 
 use super::deliver::CloudMessage;
 use super::ids::{dedup_id, unique_ids};
+use crate::row_key::{DefaultKey, KeyError};
 
 /// The FIFO message group of a message without a key: one group, so the
 /// queue keeps every such message in order.
@@ -53,11 +54,8 @@ pub(crate) struct Prepare {
     pub shape: Shape,
     /// The table lookup (`namespace.table` to its primary key) for the
     /// default key of a record: the table and the row's primary key values.
-    pub default_key: Option<crate::elasticsearch::EsSchemaResolver>,
+    pub default_key: Option<crate::row_key::TableResolver>,
 }
-
-/// The primary key of each table seen in one batch.
-type KeyCache = std::collections::HashMap<String, Vec<String>>;
 
 /// An event in progress: its target, key and payload.
 struct Ready {
@@ -91,9 +89,9 @@ impl Prepare {
                 .await;
         }
         let mut ready = Vec::with_capacity(events.len());
-        let mut pks = KeyCache::new();
+        let dk = DefaultKey::new(self.default_key.clone());
         for (index, e) in events.iter().enumerate() {
-            match self.ready(index, e, &mut pks).await {
+            match self.ready(index, e, &dk).await {
                 Ok(r) => ready.push(r),
                 Err(err) if err.is_dlq_eligible() => failed.push((index, err)),
                 Err(err) => return Err(err),
@@ -261,7 +259,7 @@ impl Prepare {
         &self,
         index: usize,
         e: &Event,
-        pks: &mut KeyCache,
+        dk: &DefaultKey,
     ) -> SinkResult<Ready> {
         let target = self.target_of(e)?;
         let mut key = match e.routing.as_ref().and_then(|r| r.key.clone()) {
@@ -273,7 +271,7 @@ impl Prepare {
                 .filter(|k| !k.is_empty()),
         };
         if key.is_none() && self.shape == Shape::Record {
-            key = Some(self.default_key_of(e, pks)?);
+            key = Some(self.default_key_of(e, dk)?);
         }
         let fifo = self.fifo && self.shape == Shape::Attributes;
         let group = fifo.then(|| {
@@ -295,41 +293,18 @@ impl Prepare {
         })
     }
 
-    /// The default key of a record: the table, then `|` and each primary
-    /// key value. No lookup, a table without a primary key, or an event
-    /// without a row (DDL, TRUNCATE, a dropped collection): the table.
-    /// A table the lookup does not know yet fails the batch (it replays).
-    fn default_key_of(
-        &self,
-        e: &Event,
-        pks: &mut KeyCache,
-    ) -> SinkResult<String> {
-        let table = e.source.full_table_name();
-        let no_row = e.ddl.is_some()
-            || e.op == deltaforge_core::Op::Truncate
-            || (e.after.is_none() && e.before.is_none());
-        let Some(lookup) = self.default_key.as_ref().filter(|_| !no_row) else {
-            return Ok(table);
-        };
-        if !pks.contains_key(&table) {
-            let cols = lookup(&table)
-                .map_err(|err| {
-                    SinkError::Other(anyhow::anyhow!(
-                        "sink {}: the schema of {table} cannot be read: {err}",
-                        self.sink_id
-                    ))
-                })?
-                .ok_or_else(|| {
-                    SinkError::Other(anyhow::anyhow!(
-                        "sink {}: no schema yet for source table {table}",
-                        self.sink_id
-                    ))
-                })?;
-            pks.insert(table.clone(), cols.primary_key);
-        }
-        let pk = &pks[&table];
-        row_key(e, &table, pk)
-            .map_err(|why| self.too_large("key_missing", &why))
+    /// The default key: the table and the row's primary key values
+    /// (`crate::row_key`). A table the lookup does not know yet fails the
+    /// batch (it replays); a row without a primary key value fails only
+    /// that event.
+    fn default_key_of(&self, e: &Event, dk: &DefaultKey) -> SinkResult<String> {
+        dk.key(e).map_err(|err| match err {
+            KeyError::NotReady(why) => SinkError::Other(anyhow::anyhow!(
+                "sink {}: {why}",
+                self.sink_id
+            )),
+            KeyError::Missing(why) => self.too_large("key_missing", &why),
+        })
     }
 
     /// The payload, and whether it is binary (base64 in the body).
@@ -448,55 +423,6 @@ pub(crate) fn registry_topic(target: &str) -> &str {
             .unwrap_or(target);
     }
     target
-}
-
-/// `table`, then `|` and each value of `pk`: from the after image, else
-/// (a column the after image does not carry, as under a MySQL MINIMAL row
-/// image) from the before image. Strings as they are, other values as JSON
-/// text. A column that neither image carries is an error.
-pub(crate) fn row_key(
-    e: &Event,
-    table: &str,
-    pk: &[String],
-) -> Result<String, String> {
-    if pk.is_empty() {
-        return Ok(table.to_string());
-    }
-    let images: Vec<_> = [e.after.as_ref(), e.before.as_ref()]
-        .into_iter()
-        .flatten()
-        .map(|r| {
-            (
-                r,
-                deltaforge_core::canonical::view::row_view(r, e.type_mapping),
-            )
-        })
-        .collect();
-    let mut key = table.to_string();
-    for col in pk {
-        let value = images.iter().find_map(|(image, view)| {
-            if let Some(deltaforge_core::CanonicalValue::Unchanged) =
-                image.get(col)
-            {
-                return None;
-            }
-            match view.get(col) {
-                None | Some(serde_json::Value::Null) => None,
-                Some(v) => Some(v),
-            }
-        });
-        let Some(v) = value else {
-            return Err(format!(
-                "the primary key column {col} has no value in the row"
-            ));
-        };
-        key.push('|');
-        match v {
-            serde_json::Value::String(s) => key.push_str(s),
-            other => key.push_str(&other.to_string()),
-        }
-    }
-    Ok(key)
 }
 
 fn raw(e: &Event) -> bool {

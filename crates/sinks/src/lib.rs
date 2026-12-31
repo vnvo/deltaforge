@@ -109,6 +109,7 @@ pub mod nats;
 pub mod postgres;
 pub mod preflight;
 pub mod redis;
+pub(crate) mod row_key;
 pub mod s3;
 pub mod secret_resolve;
 pub mod sns;
