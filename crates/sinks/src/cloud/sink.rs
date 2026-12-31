@@ -13,12 +13,43 @@ use metrics::counter;
 use tokio_util::sync::CancellationToken;
 
 use super::deliver::{CloudClient, Limits, deliver};
-use super::prepare::{Prepare, Shape};
+use super::prepare::{AttrKind, Prepare, Shape};
+
+/// The settings every cloud sink shares, from its own config struct.
+pub(crate) struct CloudOpts<'a> {
+    pub key: Option<&'a str>,
+    pub message_group: Option<&'a str>,
+    pub envelope: &'a deltaforge_config::EnvelopeCfg,
+    pub encoding: &'a deltaforge_config::EncodingCfg,
+    pub json_wide_integers: deltaforge_core::canonical::render::WideIntegers,
+    pub max_in_flight: Option<usize>,
+    pub max_message_bytes: Option<usize>,
+    pub send_timeout_secs: Option<u32>,
+    pub required: Option<bool>,
+    pub target_prefix: Option<String>,
+}
+
+impl<'a> CloudOpts<'a> {
+    pub(crate) fn from_aws(aws: &'a AwsMessageCfg) -> Self {
+        Self {
+            key: aws.key.as_deref(),
+            message_group: aws.message_group.as_deref(),
+            envelope: &aws.envelope,
+            encoding: &aws.encoding,
+            json_wide_integers: aws.json_wide_integers,
+            max_in_flight: aws.max_in_flight,
+            max_message_bytes: aws.max_message_bytes,
+            send_timeout_secs: aws.send_timeout_secs,
+            required: aws.required,
+            target_prefix: None,
+        }
+    }
+}
 
 /// A service's client and limits.
 #[async_trait]
 pub trait Backend: CloudClient + Sized + 'static {
-    /// The sink type (`sqs`, `sns`).
+    /// The sink type (`sqs`, `sns`, `kinesis`, `pubsub`).
     const KIND: &'static str;
     /// The most messages in one call.
     const MAX_COUNT: usize;
@@ -28,27 +59,30 @@ pub trait Backend: CloudClient + Sized + 'static {
     const MAX_CALL_BYTES: Option<usize> = None;
     /// The largest message by default.
     const DEFAULT_MESSAGE_BYTES: usize = 262_144;
-    async fn connect(sdk: &aws_config::SdkConfig) -> Self;
+    /// The service's attribute rules and most attributes.
+    const ATTR_KIND: AttrKind = AttrKind::Aws;
+    const MAX_ATTRIBUTES: usize = 10;
+    /// What the client is made from (endpoint, region, credentials).
+    type Connect: Send + Sync + 'static;
+    /// The client, made at the first batch. A setting that cannot work (no
+    /// region, bad credentials) is fatal.
+    async fn connect(c: &Self::Connect) -> SinkResult<Self>;
 }
 
 /// Calls in flight per sink by default.
 const DEFAULT_IN_FLIGHT: usize = 8;
 /// How long a batch may take by default, resends included.
 const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
-/// The most message attributes SQS and SNS take.
-const MAX_ATTRIBUTES: usize = 10;
 
 pub struct CloudSink<B: Backend> {
     id: String,
     pipeline: String,
-    aws: AwsMessageCfg,
-    secrets: super::aws::AwsSecrets,
+    required: bool,
+    connect: B::Connect,
     prepare: Prepare,
     limits: Limits,
     timeout: Duration,
     backend: tokio::sync::OnceCell<B>,
-    /// The region of the target's text (an SQS URL or an ARN), if any.
-    target_region: Option<String>,
     cancel: CancellationToken,
 }
 
@@ -57,7 +91,8 @@ impl<B: Backend> CloudSink<B> {
     pub(crate) fn new(
         id: &str,
         target: &str,
-        aws: &AwsMessageCfg,
+        opts: CloudOpts<'_>,
+        connect: B::Connect,
         cancel: CancellationToken,
         pipeline: &str,
         source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
@@ -72,25 +107,24 @@ impl<B: Backend> CloudSink<B> {
                 )
             })
         };
-        let encoding = aws.encoding.to_encoding_type();
+        let encoding = opts.encoding.to_encoding_type();
         let max_bytes =
-            aws.max_message_bytes.unwrap_or(B::DEFAULT_MESSAGE_BYTES);
+            opts.max_message_bytes.unwrap_or(B::DEFAULT_MESSAGE_BYTES);
         let prepare = Prepare {
             sink_id: id.to_string(),
             target: parse("target", target)?,
-            key: aws.key.as_deref().map(|k| parse("key", k)).transpose()?,
-            group: aws
+            key: opts.key.map(|k| parse("key", k)).transpose()?,
+            group: opts
                 .message_group
-                .as_deref()
                 .map(|g| parse("message_group", g))
                 .transpose()?,
             fifo: B::SHAPE == Shape::Attributes && target.ends_with(".fifo"),
-            envelope: aws.envelope.to_envelope_type().build(),
+            envelope: opts.envelope.to_envelope_type().build(),
             json_opts: deltaforge_core::NativeOpts {
-                wide_integers: aws.json_wide_integers,
+                wide_integers: opts.json_wide_integers,
             },
             avro: super::registry_encoder(
-                &aws.encoding,
+                opts.encoding,
                 creds,
                 source_schemas,
                 pipeline,
@@ -98,59 +132,40 @@ impl<B: Backend> CloudSink<B> {
             )?,
             content_type: super::content_type(encoding),
             max_message_bytes: max_bytes,
-            max_attributes: MAX_ATTRIBUTES,
+            max_attributes: B::MAX_ATTRIBUTES,
+            attr_kind: B::ATTR_KIND,
+            target_prefix: opts.target_prefix.clone(),
             shape: B::SHAPE,
             default_key,
         };
         Ok(Self {
             id: id.to_string(),
             pipeline: pipeline.to_string(),
-            aws: aws.clone(),
-            secrets: super::aws::AwsSecrets::from_creds(creds),
+            required: opts.required.unwrap_or(true),
+            connect,
             prepare,
             limits: Limits {
                 max_count: B::MAX_COUNT,
                 max_bytes: B::MAX_CALL_BYTES.unwrap_or(max_bytes),
                 one_per_key: B::SHAPE == Shape::Record,
-                max_in_flight: aws
+                max_in_flight: opts
                     .max_in_flight
                     .unwrap_or(DEFAULT_IN_FLIGHT)
                     .max(1),
             },
-            timeout: aws
+            timeout: opts
                 .send_timeout_secs
                 .map(|s| Duration::from_secs(u64::from(s)))
                 .unwrap_or(DEFAULT_SEND_TIMEOUT),
             backend: tokio::sync::OnceCell::new(),
-            target_region: super::aws::region_of_target(target),
             cancel,
         })
     }
 
-    /// The service client, made at the first batch. No region (from the
-    /// config, the target or the provider chain) is fatal.
+    /// The service client, made at the first batch.
     async fn backend(&self) -> SinkResult<&B> {
         self.backend
-            .get_or_try_init(|| async {
-                let sdk = super::aws::sdk_config(
-                    &self.aws,
-                    &self.secrets,
-                    self.target_region.as_deref(),
-                )
-                .await;
-                if sdk.region().is_none() {
-                    return Err(deltaforge_core::SinkError::Fatal {
-                        details: format!(
-                            "{} sink {}: no AWS region: set `region` (the target does not name one, \
-                             and the provider chain gives none)",
-                            B::KIND,
-                            self.id
-                        )
-                        .into(),
-                    });
-                }
-                Ok(B::connect(&sdk).await)
-            })
+            .get_or_try_init(|| B::connect(&self.connect))
             .await
     }
 }
@@ -166,7 +181,7 @@ impl<B: Backend> Sink for CloudSink<B> {
     }
 
     fn required(&self) -> bool {
-        self.aws.required.unwrap_or(true)
+        self.required
     }
 
     async fn send(&self, event: &Event) -> SinkResult<()> {

@@ -2785,6 +2785,24 @@ fn uncertain_commit(attempts: u32, reason: &str) -> SinkError {
 }
 
 #[cfg(test)]
+impl KafkaSink {
+    /// Whether the producer holds no record. librdkafka's out-queue also
+    /// counts connection events until the poll thread takes them (about
+    /// every 100 ms), so a count above zero can pass on its own; an
+    /// enqueued record stays until its message timeout (300 s). So: zero
+    /// within 2 s.
+    async fn nothing_enqueued(&self) -> bool {
+        for _ in 0..40 {
+            if self.producer().in_flight_count() == 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
 mod default_key_tests {
     use super::*;
     use serde_json::json;
@@ -2856,10 +2874,21 @@ mod default_key_tests {
             &crate::ResolvedSinkCreds::default(),
         )
         .unwrap()
-        .with_table_resolver(Some(Arc::new(|_t: &str| Ok(None))));
-        let e = s.send_batch(&[row(), row()]).await.unwrap_err();
+        // The first event's table is known, the second's is not: the batch
+        // must fail before the first record is enqueued.
+        .with_table_resolver(Some(Arc::new(|t: &str| {
+            Ok(
+                (t == "shop.orders").then(|| crate::clickhouse::TableColumns {
+                    columns: vec![],
+                    primary_key: vec!["id".into()],
+                }),
+            )
+        })));
+        let mut later = row();
+        later.source.table = "later".into();
+        let e = s.send_batch(&[row(), later]).await.unwrap_err();
         assert!(!e.is_dlq_eligible(), "{e}");
-        assert_eq!(s.producer().in_flight_count(), 0, "nothing enqueued");
+        assert!(s.nothing_enqueued().await, "nothing enqueued");
 
         let s = sink(json!({}), Some(&["id", "region"]));
         let r = s.send_batch(&[row()]).await.unwrap();
@@ -3527,11 +3556,7 @@ mod tests {
                 })
                 .collect();
             let result = sink.send_batch(&events).await.unwrap();
-            assert_eq!(
-                sink.producer().in_flight_count(),
-                0,
-                "nothing enqueued"
-            );
+            assert!(sink.nothing_enqueued().await, "nothing enqueued");
             let failed: Vec<usize> =
                 result.dlq_failures.iter().map(|(i, _)| *i).collect();
             assert_eq!(failed, (0..24).collect::<Vec<_>>());
@@ -3703,11 +3728,7 @@ mod tests {
                 let sink = sink(&url, workers).unwrap();
                 let err = sink.send_batch(&events).await.expect_err("refused");
                 assert!(!err.is_dlq_eligible(), "{err}");
-                assert_eq!(
-                    sink.producer().in_flight_count(),
-                    0,
-                    "nothing enqueued"
-                );
+                assert!(sink.nothing_enqueued().await, "nothing enqueued");
                 seen.push((
                     calls.load(std::sync::atomic::Ordering::SeqCst),
                     err.to_string().replace(&url, "<registry>"),

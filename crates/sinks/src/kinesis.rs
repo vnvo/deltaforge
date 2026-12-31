@@ -49,7 +49,10 @@ impl CloudSink<KinesisBackend> {
         Self::new(
             &cfg.id,
             target,
-            &cfg.aws,
+            crate::cloud::sink::CloudOpts::from_aws(&cfg.aws),
+            crate::cloud::aws::AwsConnect::new(
+                "kinesis", &cfg.id, &cfg.aws, creds, target,
+            ),
             cancel,
             pipeline,
             source_schemas,
@@ -69,8 +72,10 @@ impl Backend for KinesisBackend {
     const MAX_CALL_BYTES: Option<usize> = Some(5_242_880);
     const DEFAULT_MESSAGE_BYTES: usize = 1_048_576;
 
-    async fn connect(sdk: &aws_config::SdkConfig) -> Self {
-        Self(aws_sdk_kinesis::Client::new(sdk))
+    type Connect = crate::cloud::aws::AwsConnect;
+
+    async fn connect(c: &Self::Connect) -> deltaforge_core::SinkResult<Self> {
+        Ok(Self(aws_sdk_kinesis::Client::new(&c.sdk().await?)))
     }
 }
 

@@ -135,6 +135,17 @@ spec:
         topic_arn: "arn:aws:sns:us-east-1:1:orders"
         region: us-east-1
         max_in_flight: 2
+    - type: pubsub
+      config:
+        id: ps
+        project: proj
+        topic: orders
+        endpoint: "http://pubsub:8085"
+        ordering: true
+        credentials_json_ref: {provider: env, location: PLANTED_GCP}
+        max_in_flight: 4
+        max_message_bytes: 1000
+        send_timeout_secs: 10
     - type: kinesis
       config:
         id: kn

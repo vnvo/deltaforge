@@ -32,6 +32,7 @@
     - [Amazon SQS](sinks/sqs.md)
     - [Amazon SNS](sinks/sns.md)
     - [Amazon Kinesis](sinks/kinesis.md)
+    - [Google Cloud Pub/Sub](sinks/pubsub.md)
 - [Envelopes and Encodings](envelopes.md)
 - [Data Types](types.md)
 - [Dynamic Routing](routing.md)

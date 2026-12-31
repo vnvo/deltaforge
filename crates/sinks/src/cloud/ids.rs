@@ -48,9 +48,29 @@ pub(crate) fn partition_key(key: &str) -> String {
     }
 }
 
+/// A Pub/Sub ordering key: `key` when it has 1 to 1,024 bytes, else the
+/// lowercase hex SHA-256 of `key` (64 characters).
+pub(crate) fn ordering_key(key: &str) -> String {
+    if (1..=1024).contains(&key.len()) {
+        key.to_string()
+    } else {
+        hex::encode(Sha256::digest(key.as_bytes()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_ordering_key_is_hashed() {
+        let ok = "a".repeat(1024);
+        assert_eq!(ordering_key(&ok), ok);
+        let long = "a".repeat(1025);
+        let h = ordering_key(&long);
+        assert_eq!(h.len(), 64);
+        assert!(h.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn a_long_partition_key_is_hashed() {

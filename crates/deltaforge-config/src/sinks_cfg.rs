@@ -435,6 +435,49 @@ pub struct KinesisSinkCfg {
     pub aws: AwsMessageCfg,
 }
 
+/// A Google Cloud Pub/Sub topic as target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PubsubSinkCfg {
+    pub id: String,
+    /// The Google Cloud project.
+    pub project: String,
+    /// The topic name (a `${path}` template).
+    pub topic: String,
+    /// An endpoint override (an emulator or a private endpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// A service account key (JSON) as a secret reference (default: the
+    /// application default credentials).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_json_ref: Option<secrets::SecretReference>,
+    /// Set the ordering key on every message (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ordering: Option<bool>,
+    /// The message key (a `${path}` template): the ordering key and the
+    /// `df-key` attribute.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub envelope: EnvelopeCfg,
+    #[serde(default)]
+    pub encoding: EncodingCfg,
+    #[serde(default)]
+    pub json_wide_integers: deltaforge_core::canonical::render::WideIntegers,
+    /// Calls in flight per sink (different keys; default 8).
+    #[serde(default)]
+    pub max_in_flight: Option<usize>,
+    /// The largest message, data and attributes (default 10000000).
+    #[serde(default)]
+    pub max_message_bytes: Option<usize>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    /// How long a batch may take, resends included (default 30).
+    #[serde(default)]
+    pub send_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SinkFilter>,
+}
+
 // Sink Configurations
 // ============================================================================
 
@@ -458,6 +501,8 @@ pub enum SinkCfg {
     Sns(SnsSinkCfg),
     /// An Amazon Kinesis data stream (`docs/src/sinks/kinesis.md`).
     Kinesis(KinesisSinkCfg),
+    /// A Google Cloud Pub/Sub topic (`docs/src/sinks/pubsub.md`).
+    Pubsub(PubsubSinkCfg),
 }
 
 impl SinkCfg {
@@ -477,6 +522,7 @@ impl SinkCfg {
             Self::Sqs(c) => c.aws.required,
             Self::Sns(c) => c.aws.required,
             Self::Kinesis(c) => c.aws.required,
+            Self::Pubsub(c) => c.required,
         }
         .unwrap_or(true)
     }
@@ -495,6 +541,7 @@ impl SinkCfg {
             Self::Sqs(c) => &c.id,
             Self::Sns(c) => &c.id,
             Self::Kinesis(c) => &c.id,
+            Self::Pubsub(c) => &c.id,
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
@@ -511,6 +558,7 @@ impl SinkCfg {
             Self::Sqs(c) => avro(&c.aws.encoding),
             Self::Sns(c) => avro(&c.aws.encoding),
             Self::Kinesis(c) => avro(&c.aws.encoding),
+            Self::Pubsub(c) => avro(&c.encoding),
             Self::S3(c) => c.format == S3FileFormat::Parquet,
             Self::ClickHouse(_) => true,
             // An unchanged TOAST value is left out of the update: the
@@ -1703,6 +1751,28 @@ mod tests {
         };
         assert!(k2.stream_arn.is_some());
         assert_eq!(k2.aws.max_message_bytes, Some(2000));
+    }
+
+    #[test]
+    fn pubsub_config_parses_and_prints_no_secret() {
+        let y = r#"
+- type: pubsub
+  config:
+    id: g
+    project: proj
+    topic: "orders-${source.table}"
+    ordering: false
+    credentials_json_ref: {provider: env, location: GCP_KEY}
+"#;
+        let sinks: Vec<SinkCfg> = serde_yaml::from_str(y).unwrap();
+        let SinkCfg::Pubsub(g) = &sinks[0] else {
+            panic!("{:?}", sinks[0])
+        };
+        assert_eq!(g.project, "proj");
+        assert_eq!(g.ordering, Some(false));
+        assert!(g.credentials_json_ref.is_some());
+        assert_eq!(sinks[0].sink_id(), "g");
+        assert!(sinks[0].required());
     }
 
     fn event(synthetic: Option<&str>) -> deltaforge_core::Event {

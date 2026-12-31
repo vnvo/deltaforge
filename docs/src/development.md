@@ -10,7 +10,7 @@ Use this guide to build, test, and extend DeltaForge. It covers local workflows,
 All contributions are welcome and highly appreciated.
 
 ## Local prerequisites
-- Rust toolchain 1.89+ (install via [`rustup`](https://rustup.rs)).
+- Rust toolchain 1.93+ (install via [`rustup`](https://rustup.rs)).
 - Optional: Docker or Podman for running the dev dependency stack and the container image.
 
 ## Workspace layout

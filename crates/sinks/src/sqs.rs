@@ -29,7 +29,14 @@ impl CloudSink<SqsBackend> {
         Self::new(
             &cfg.id,
             &cfg.queue_url,
-            &cfg.aws,
+            crate::cloud::sink::CloudOpts::from_aws(&cfg.aws),
+            crate::cloud::aws::AwsConnect::new(
+                "sqs",
+                &cfg.id,
+                &cfg.aws,
+                creds,
+                &cfg.queue_url,
+            ),
             cancel,
             pipeline,
             source_schemas,
@@ -46,8 +53,10 @@ impl Backend for SqsBackend {
     const KIND: &'static str = "sqs";
     const MAX_COUNT: usize = 10;
 
-    async fn connect(sdk: &aws_config::SdkConfig) -> Self {
-        Self(aws_sdk_sqs::Client::new(sdk))
+    type Connect = crate::cloud::aws::AwsConnect;
+
+    async fn connect(c: &Self::Connect) -> deltaforge_core::SinkResult<Self> {
+        Ok(Self(aws_sdk_sqs::Client::new(&c.sdk().await?)))
     }
 }
 

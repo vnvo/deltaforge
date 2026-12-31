@@ -88,7 +88,7 @@ Not validated for this release. They may work, but they are outside the supporte
 | MariaDB (source) | **10.11, 11.4, 11.8** | A separate `mariadb` source type: binlog CDC with MariaDB GTIDs. **Minimum MariaDB 10.11**: the source refuses an older server, and MySQL, before it reads anything. Every MariaDB live suite runs on each of the three versions. See [MariaDB](sources/mariadb.md). |
 | Kafka (sink) | Tested on **Confluent Platform 7.5 and 7.7** (`cp-kafka`) | The transactional producer (`exactly_once: true`) needs a broker with transaction support (the Kafka 2.5+ protocol floor). Other broker versions and distributions are untested - validate during onboarding. |
 
-Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasticsearch, SQS, SNS, Kinesis) are supported as documented on their per-sink pages; run your target versions through a disposable pipeline during onboarding.
+Other sinks (Redis, NATS, HTTP, S3-compatible object storage, ClickHouse, Elasticsearch, SQS, SNS, Kinesis, Pub/Sub) are supported as documented on their per-sink pages; run your target versions through a disposable pipeline during onboarding.
 
 ## Topology: single owner per source
 
@@ -124,7 +124,7 @@ Preflight connects to every sink endpoint, to the Schema Registry of each sink t
 
 | Endpoint | What preflight does |
 | --- | --- |
-| HTTP, ClickHouse, Elasticsearch, S3, SQS, SNS, Kinesis, Schema Registry, Vault | TCP connect and TLS handshake (TCP connect only for `http://`) |
+| HTTP, ClickHouse, Elasticsearch, S3, SQS, SNS, Kinesis, Pub/Sub, Schema Registry, Vault | TCP connect and TLS handshake (TCP connect only for `http://`) |
 | Redis | TCP connect and TLS handshake for `rediss://` |
 | NATS | TCP connect, the server's `INFO` line, then the TLS handshake for `tls://` |
 | Kafka | A metadata request with the producer's connection and security settings (TLS, SASL) |

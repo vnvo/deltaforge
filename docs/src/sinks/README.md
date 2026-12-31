@@ -41,6 +41,7 @@ sinks:
 | | [`sqs`](sqs.md) | Amazon SQS queue, standard or FIFO (order per group, deduplication by event id) |
 | | [`sns`](sns.md) | Amazon SNS topic, standard or FIFO (order per group, deduplication by event id) |
 | | [`kinesis`](kinesis.md) | Amazon Kinesis data stream (order per partition key; default key: table and primary key) |
+| | [`pubsub`](pubsub.md) | Google Cloud Pub/Sub topic (order per ordering key; default key: table and primary key) |
 
 ## Multiple sinks in one pipeline
 
@@ -128,6 +129,7 @@ This architecture avoids the common CDC pitfall where the slowest sink becomes a
 | SQS, SNS (FIFO) | At-least-once + service dedup | `MessageDeduplicationId` from the event id, 5-minute window; order per message group | None within 5 minutes; dedup by `df-event-id` after that |
 | SQS, SNS (standard) | At-least-once, no order | `df-event-id` attribute | Dedup by `df-event-id` |
 | Kinesis | At-least-once, order per partition key | `event_id` in the native envelope, `id` in CloudEvents | Dedup by the event id |
+| Pub/Sub | At-least-once, order per ordering key (subscription with message ordering) | `df-event-id` attribute | Dedup by `df-event-id` |
 
 Kafka with `exactly_once: true` is the one sink that is exactly-once end to end (for `read_committed` consumers). Every other sink is at-least-once; NATS/Redis add a dedup mechanism, and reaching exactly-once end to end there requires consumer cooperation (dedup on the event `id`).
 

@@ -108,6 +108,7 @@ pub mod mysql_target;
 pub mod nats;
 pub mod postgres;
 pub mod preflight;
+pub mod pubsub;
 pub mod redis;
 pub(crate) mod row_key;
 pub mod s3;
@@ -366,6 +367,17 @@ fn build_sinks_impl(
                         )?) as ArcDynSink,
                         cfg.aws.filter.clone(),
                     ),
+                    SinkCfg::Pubsub(cfg) => (
+                        Arc::new(pubsub::PubsubSink::from_cfg(
+                            cfg,
+                            cancel.clone(),
+                            pipeline,
+                            source_schemas.clone(),
+                            secrets.for_sink(&cfg.id),
+                            es_resolver.clone(),
+                        )?) as ArcDynSink,
+                        cfg.filter.clone(),
+                    ),
                     SinkCfg::Kinesis(cfg) => (
                         Arc::new(kinesis::KinesisSink::from_cfg(
                             cfg,
@@ -499,6 +511,14 @@ pub fn build_sink(
             None,
         )?) as ArcDynSink,
         SinkCfg::Sns(c) => Arc::new(sns::SnsSink::from_cfg(
+            c,
+            cancel,
+            pipeline,
+            None,
+            &ResolvedSinkCreds::default(),
+            None,
+        )?) as ArcDynSink,
+        SinkCfg::Pubsub(c) => Arc::new(pubsub::PubsubSink::from_cfg(
             c,
             cancel,
             pipeline,

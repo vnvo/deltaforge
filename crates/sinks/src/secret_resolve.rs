@@ -102,6 +102,7 @@ pub async fn resolve_sink_secrets(
             SinkCfg::Kinesis(c) => {
                 resolve_aws("kinesis", &c.id, &c.aws, resolver).await?
             }
+            SinkCfg::Pubsub(c) => resolve_pubsub(c, resolver).await?,
         };
         by_sink.insert(sink.sink_id().to_string(), creds);
     }
@@ -356,6 +357,27 @@ async fn resolve_aws(
         );
     }
     resolve_encoding_sr(kind, id, &aws.encoding, resolver, &mut creds).await?;
+    Ok(creds)
+}
+
+async fn resolve_pubsub(
+    cfg: &deltaforge_config::PubsubSinkCfg,
+    resolver: &dyn SecretResolver,
+) -> Result<ResolvedSinkCreds> {
+    let mut creds = ResolvedSinkCreds::default();
+    let none: Option<String> = None;
+    resolve_field(
+        &mut creds,
+        "pubsub",
+        &cfg.id,
+        "credentials_json",
+        &none,
+        &cfg.credentials_json_ref,
+        resolver,
+    )
+    .await?;
+    resolve_encoding_sr("pubsub", &cfg.id, &cfg.encoding, resolver, &mut creds)
+        .await?;
     Ok(creds)
 }
 

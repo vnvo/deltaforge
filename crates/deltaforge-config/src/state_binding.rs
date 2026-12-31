@@ -260,6 +260,17 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.kinesis.access_key_id_ref", Credential),
     ("sinks.kinesis.secret_access_key_ref", Credential),
     ("sinks.kinesis.session_token_ref", Credential),
+    // Pub/Sub.
+    ("sinks.pubsub.project", Recorded),
+    ("sinks.pubsub.topic", Recorded),
+    ("sinks.pubsub.ordering", Recorded),
+    (
+        "sinks.pubsub.endpoint",
+        Class::Special(Special::UrlWithoutQuery),
+    ),
+    ("sinks.pubsub.credentials_json_ref", Credential),
+    ("sinks.pubsub.max_in_flight", Operational),
+    ("sinks.pubsub.max_message_bytes", Operational),
     // Always printed by the shared AWS config; the sink refuses a value.
     ("sinks.kinesis.message_group", Recorded),
     ("sinks.kinesis.max_in_flight", Operational),
@@ -761,6 +772,7 @@ fn sink_type(sink: &SinkCfg) -> &'static str {
         SinkCfg::Sqs(_) => "sqs",
         SinkCfg::Sns(_) => "sns",
         SinkCfg::Kinesis(_) => "kinesis",
+        SinkCfg::Pubsub(_) => "pubsub",
     }
 }
 

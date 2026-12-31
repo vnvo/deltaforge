@@ -28,6 +28,19 @@ pub enum Shape {
     /// Kinesis: the payload bytes as they are, no attributes, a partition
     /// key.
     Record,
+    /// Pub/Sub: the payload bytes as they are, message attributes, an
+    /// ordering key.
+    Message,
+}
+
+/// The attribute rules of a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrKind {
+    /// SQS and SNS message attributes.
+    Aws,
+    /// Pub/Sub attributes: a name of 1 to 256 bytes, not starting with
+    /// `goog`; a value of at most 1,024 bytes.
+    Pubsub,
 }
 
 /// How a sink turns events into messages.
@@ -51,6 +64,10 @@ pub(crate) struct Prepare {
     /// The table lookup (`namespace.table` to its primary key) for the
     /// default key of a record: the table and the row's primary key values.
     pub default_key: Option<crate::row_key::TableResolver>,
+    pub attr_kind: AttrKind,
+    /// Put before a routing topic override that is not a full name
+    /// (Pub/Sub: `projects/{project}/topics/`).
+    pub target_prefix: Option<String>,
 }
 
 /// An event in progress: its target, key and payload.
@@ -129,7 +146,10 @@ impl Prepare {
                 }
                 continue;
             }
-            let body = if r.binary {
+            let message = self.shape == Shape::Message;
+            let body = if message {
+                r.payload
+            } else if r.binary {
                 base64::engine::general_purpose::STANDARD
                     .encode(&r.payload)
                     .into_bytes()
@@ -153,9 +173,16 @@ impl Prepare {
                 ("content-type".to_string(), self.content_type.to_string()),
             ];
             if let Some(k) = &r.key {
-                attributes.push(("df-key".to_string(), k.clone()));
+                // Pub/Sub: the key as the ordering key (hashed when over the
+                // attribute value limit).
+                let v = if self.attr_kind == AttrKind::Pubsub {
+                    super::ids::ordering_key(k)
+                } else {
+                    k.clone()
+                };
+                attributes.push(("df-key".to_string(), v));
             }
-            if r.binary {
+            if r.binary && !message {
                 attributes
                     .push(("df-encoding".to_string(), "base64".to_string()));
             }
@@ -179,7 +206,11 @@ impl Prepare {
                 body,
                 attributes,
                 dedup_id: dedup_id(&unique_id),
-                partition_key: None,
+                partition_key: if message {
+                    r.key.as_deref().map(super::ids::ordering_key)
+                } else {
+                    None
+                },
             };
             let reserved = e
                 .routing
@@ -193,10 +224,11 @@ impl Prepare {
                     "invalid_attribute",
                     &format!("the routing header {name} has a name the sink sets itself"),
                 )));
-            } else if let Some(why) = m
-                .attributes
-                .iter()
-                .find_map(|(k, v)| invalid_attribute(k, v))
+            } else if let Some(why) =
+                m.attributes.iter().find_map(|(k, v)| match self.attr_kind {
+                    AttrKind::Aws => invalid_attribute(k, v),
+                    AttrKind::Pubsub => invalid_pubsub_attribute(k, v),
+                })
             {
                 failed
                     .push((m.index, self.too_large("invalid_attribute", &why)));
@@ -235,7 +267,10 @@ impl Prepare {
     /// The target of `e`: the routing override, else the template.
     pub(crate) fn target_of(&self, e: &Event) -> SinkResult<String> {
         if let Some(t) = e.routing.as_ref().and_then(|r| r.effective_topic()) {
-            return Ok(t.to_string());
+            return Ok(match &self.target_prefix {
+                Some(p) if !t.starts_with("projects/") => format!("{p}{t}"),
+                _ => t.to_string(),
+            });
         }
         let t = self
             .target
@@ -399,12 +434,31 @@ fn invalid_attribute(name: &str, value: &str) -> Option<String> {
     })
 }
 
+/// Why a Pub/Sub attribute is not valid, if it is not: a name of 1 to 256
+/// bytes that does not start with `goog`; a value of at most 1,024 bytes.
+fn invalid_pubsub_attribute(name: &str, value: &str) -> Option<String> {
+    if !(1..=256).contains(&name.len()) || name.starts_with("goog") {
+        return Some(format!("the attribute name {name:?} is not valid"));
+    }
+    (value.len() > 1024).then(|| {
+        format!(
+            "the attribute {name} has a value of {} bytes, the most is 1024",
+            value.len()
+        )
+    })
+}
+
 /// The registry topic of a target: an SQS queue URL's last path segment
 /// (the queue name), an ARN's last field (the topic name), else the target.
 pub(crate) fn registry_topic(target: &str) -> &str {
     if target.starts_with("arn:") {
         let last = target.rsplit(':').next().unwrap_or(target);
         return last.rsplit('/').next().unwrap_or(last);
+    }
+    if let Some(rest) = target.strip_prefix("projects/")
+        && let Some((_, topic)) = rest.split_once("/topics/")
+    {
+        return topic;
     }
     if target.contains("://") {
         return target
@@ -440,7 +494,121 @@ mod tests {
             max_attributes: 10,
             shape: Shape::Attributes,
             default_key: None,
+            attr_kind: AttrKind::Aws,
+            target_prefix: None,
         }
+    }
+
+    /// A Pub/Sub-shaped `Prepare` (raw bytes, attributes, ordering key).
+    fn message_prep(key: Option<&str>) -> Prepare {
+        let mut p = prep(false, key);
+        p.shape = Shape::Message;
+        p.attr_kind = AttrKind::Pubsub;
+        p.max_attributes = 100;
+        p.max_message_bytes = 10_000_000;
+        p
+    }
+
+    #[tokio::test]
+    async fn message_shape_has_raw_bytes_and_attributes() {
+        let e = row();
+        let (msgs, failed) = message_prep(Some("${source.table}"))
+            .prepare(std::slice::from_ref(&e))
+            .await
+            .unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let m = &msgs[0];
+        let want = crate::payload::native_json(
+            EnvelopeType::Native.build().as_ref(),
+            &e,
+            Default::default(),
+            "s",
+        )
+        .unwrap();
+        assert_eq!(m.body, want);
+        let names: Vec<&str> =
+            m.attributes.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["df-event-id", "content-type", "df-key"]);
+        assert_eq!(m.partition_key.as_deref(), Some("orders"));
+        assert_eq!(m.lane_key.as_deref(), Some("orders"));
+        assert_eq!(m.group, None);
+
+        let (url, _seen) = crate::test_registry::start().await;
+        let mut p = avro_prep(&url, "projects/p/topics/orders");
+        p.shape = Shape::Message;
+        p.attr_kind = AttrKind::Pubsub;
+        p.max_attributes = 100;
+        let (msgs, failed) = p.prepare(&[row()]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(msgs[0].body[0], 0, "raw wire format, not base64");
+        assert!(msgs[0].attributes.iter().all(|(k, _)| k != "df-encoding"));
+    }
+
+    #[tokio::test]
+    async fn pubsub_attribute_rules() {
+        let with = |h: Vec<(String, String)>| {
+            let mut e = row();
+            e.routing = Some(deltaforge_core::EventRouting {
+                headers: Some(h.into_iter().collect()),
+                ..Default::default()
+            });
+            e
+        };
+        let events = [
+            with(vec![("goog-x".into(), "v".into())]),
+            with(vec![("n".repeat(257), "v".into())]),
+            with(vec![("big".into(), "v".repeat(1025))]),
+            with(
+                (0..98)
+                    .map(|i| (format!("h{i}"), "v".to_string()))
+                    .collect(),
+            ),
+            with(vec![
+                ("empty".into(), String::new()),
+                ("trace id".into(), "x".into()),
+            ]),
+        ];
+        let (msgs, failed) = message_prep(None).prepare(&events).await.unwrap();
+        let idx: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
+        assert_eq!(idx, [0, 1, 2, 3]);
+        assert!(failed.iter().all(|(_, e)| e.is_dlq_eligible()));
+        assert_eq!(msgs.iter().map(|m| m.index).collect::<Vec<_>>(), [4]);
+    }
+
+    #[tokio::test]
+    async fn a_long_pubsub_key_is_hashed_in_the_key_attribute_too() {
+        let long = "x".repeat(1100);
+        let (msgs, failed) =
+            message_prep(Some(&long)).prepare(&[row()]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let pk = msgs[0].partition_key.clone().unwrap();
+        assert_eq!(pk.len(), 64);
+        assert!(msgs[0].attributes.contains(&("df-key".into(), pk)));
+    }
+
+    #[tokio::test]
+    async fn a_topic_override_gets_the_project_path() {
+        let mut p = message_prep(None);
+        p.target_prefix = Some("projects/p/topics/".into());
+        let with = |t: &str| {
+            let mut e = row();
+            e.routing = Some(deltaforge_core::EventRouting {
+                topic: Some(t.into()),
+                ..Default::default()
+            });
+            e
+        };
+        let (msgs, _) = p
+            .prepare(&[with("orders"), with("projects/q/topics/x")])
+            .await
+            .unwrap();
+        assert_eq!(msgs[0].target, "projects/p/topics/orders");
+        assert_eq!(msgs[1].target, "projects/q/topics/x");
+    }
+
+    #[test]
+    fn registry_topic_of_a_pubsub_topic_path() {
+        assert_eq!(registry_topic("projects/p/topics/orders"), "orders");
     }
 
     /// A Kinesis-shaped `Prepare` (raw bytes, no attributes).
