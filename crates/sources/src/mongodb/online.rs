@@ -199,6 +199,8 @@ async fn shard_key(
 /// What a lane's reader needs.
 #[derive(Clone)]
 pub(crate) struct Reader {
+    /// The registered versions of the collections' key shapes.
+    pub versions: Arc<super::versions::Versions>,
     /// The source's id (for its incidents).
     pub source_id: String,
     /// The deployment is a sharded cluster: rows carry the shard key.
@@ -342,7 +344,14 @@ impl Reader {
             let mut rows = Vec::with_capacity(docs.len());
             let mut keys = Vec::with_capacity(docs.len());
             for d in &docs {
-                let (ev, key) = self.row(db, name, d, view, &shard_key)?;
+                let (mut ev, key) = self.row(db, name, d, view, &shard_key)?;
+                // A copied row has the version of its key columns, as a
+                // change of the same document does.
+                let cols = snapshot_key(d, &shard_key)
+                    .map_err(|e| anyhow!("{db}.{name}: {e}"))?;
+                let stamp = self.versions.of(db, name, &cols).await?;
+                ev.schema_version = Some(stamp.fingerprint.to_string());
+                ev.schema_sequence = Some(stamp.sequence);
                 rows.push(ev);
                 keys.push(key);
             }
@@ -652,6 +661,7 @@ mod tests {
         .await
         .unwrap();
         let reader = Reader {
+            versions: super::super::versions::for_tests().await,
             source_id: "mongo".into(),
             sharded: false,
             client: client.clone(),
@@ -735,6 +745,7 @@ mod tests {
         .await
         .unwrap();
         let reader = Reader {
+            versions: super::super::versions::for_tests().await,
             source_id: "mongo".into(),
             sharded: false,
             client: client.clone(),

@@ -208,7 +208,11 @@ impl Harness {
         }
     }
 
-    fn source(&self, c: &Cluster, snapshot: SnapshotCfg) -> MongodbSource {
+    async fn source(
+        &self,
+        c: &Cluster,
+        snapshot: SnapshotCfg,
+    ) -> MongodbSource {
         MongodbSource {
             id: "mongo".into(),
             pipeline: "test".into(),
@@ -221,6 +225,14 @@ impl Harness {
             snapshot_cohort: Default::default(),
             backend: Arc::clone(&self.backend),
             lineage_seen: Default::default(),
+            registry: storage::DurableSchemaRegistry::new(Arc::clone(
+                &self.backend,
+            ))
+            .await
+            .unwrap(),
+            registry_scope: sources::registry_scope::SharedRegistryScope::new(
+                "mongo",
+            ),
         }
     }
 
@@ -239,7 +251,7 @@ impl Harness {
         c: &Cluster,
         snapshot: SnapshotCfg,
     ) -> (SourceHandle, Receiver<SourceItem>) {
-        let src = self.source(c, snapshot);
+        let src = self.source(c, snapshot).await;
         let (tx, rx) =
             test_common::committing_channel(&src, &self.ckpt, &src.id, 256);
         (src.run(tx, Arc::clone(&self.ckpt)).await, rx)

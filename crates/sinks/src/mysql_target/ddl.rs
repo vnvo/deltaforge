@@ -311,6 +311,11 @@ pub(crate) fn plan_changes(
     else {
         return Ok((Vec::new(), true));
     };
+    if let Some(r) =
+        crate::postgres::ddl::key_change_refused(def, has_rows, key_changed)
+    {
+        return Err(r);
+    }
     if has_rows && !missing.is_empty() && !extra.is_empty() {
         return Err(Refused {
             class: "possible_rename",
@@ -390,6 +395,9 @@ pub(crate) fn plan_changes(
         .iter()
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
+    if let Some(r) = crate::postgres::ddl::key_type_refused(def, &retyped) {
+        return Err(r);
+    }
     for (col, old, new) in &retyped {
         let _ = have.get(col.as_str());
         if !widens(old, new) {
@@ -450,6 +458,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         };
         let sql = create_table_sql(&def, "shop", "deltaforge:p/s");
         assert_eq!(sql[0], "CREATE DATABASE IF NOT EXISTS `shop`");
@@ -458,6 +467,23 @@ mod tests {
             "CREATE TABLE `shop`.`t` (`id` BIGINT, PRIMARY KEY (`id`)) ENGINE=InnoDB \
              DEFAULT CHARSET=utf8mb4 COMMENT='deltaforge:p/s'"
         );
+    }
+
+    #[test]
+    fn a_key_change_of_a_fixed_key_table_with_rows_is_refused() {
+        let mut d = def(&[("id", "BIGINT"), ("document", "JSON")]);
+        d.fixed_key_types = true;
+        let mut e = table(&[
+            ("region", "bigint"),
+            ("id", "bigint"),
+            ("document", "json"),
+        ]);
+        e.key = vec!["region".into(), "id".into()];
+        assert_eq!(
+            plan_changes(&d, &e, true).unwrap_err().class,
+            "key_changed"
+        );
+        assert!(plan_changes(&d, &e, false).is_ok());
     }
 
     fn def(cols: &[(&str, &str)]) -> TableDef {
@@ -470,6 +496,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         }
     }
 

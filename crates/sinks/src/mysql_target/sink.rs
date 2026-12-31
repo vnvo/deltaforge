@@ -256,6 +256,7 @@ impl MySqlSink {
             key: table.primary_key.clone(),
             full_row,
             defaults: table.defaults.clone(),
+            fixed_key_types: reference.connector == "mongodb",
         });
         if !reference.fingerprint.is_empty() {
             if state.defs.len() >= 4096 {
@@ -1062,6 +1063,84 @@ impl Sink for MySqlSink {
         )))
     }
 
+    /// Every batch commits its rows and its progress row in one target
+    /// transaction, so nothing is buffered at a barrier. A snapshot
+    /// generation's start moves the committed position into the generation
+    /// (a transaction that writes only the progress row), so later batches
+    /// order after it across a restart.
+    async fn barrier(
+        &self,
+        kind: &deltaforge_core::BarrierKind,
+        ctx: &SinkBatchContext,
+    ) -> SinkResult<()> {
+        use deltaforge_core::{BarrierKind, StartDecision};
+        let BarrierKind::GenerationStart(_) = kind else {
+            return Ok(());
+        };
+        let start = ctx.durable_watermark.as_deref().ok_or_else(|| {
+            fatal(format!(
+                "mysql sink {}: a generation start barrier without a durable \
+                 position",
+                self.id
+            ))
+        })?;
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        let recorded = match self
+            .comparator
+            .generation_start(state.committed.as_deref(), start)
+        {
+            (StartDecision::Already, _) => return Ok(()),
+            (StartDecision::Move, Some(recorded)) => recorded,
+            _ => {
+                return Err(fatal(format!(
+                    "mysql sink {}: the snapshot generation cannot start from \
+                     the committed position",
+                    self.id
+                )));
+            }
+        };
+        if state.conn.is_none() {
+            let (conn, flavor) =
+                open(&self.opts).await.map_err(|e| SinkError::Connect {
+                    details: format!("mysql sink {}: connect: {e}", self.id)
+                        .into(),
+                })?;
+            state.conn = Some(conn);
+            state.flavor = flavor;
+            state.verified.clear();
+        }
+        let fence = state.fence;
+        let conn = state.conn.as_mut().expect("connected");
+        let mut tx = conn
+            .start_transaction(TxOpts::default())
+            .await
+            .map_err(|e| db_error(&self.id, "begin", e))?;
+        let held = progress::commit(
+            &mut tx,
+            &self.progress_table,
+            &self.pipeline,
+            &self.id,
+            fence,
+            ctx.checkpoint.as_bytes(),
+            &recorded,
+        )
+        .await
+        .map_err(|e| db_error(&self.id, "write the progress row", e))?;
+        if !held {
+            return Err(fatal(format!(
+                "mysql sink {}: another server claimed the target's progress \
+                 row (fence {fence} is stale); this server stops",
+                self.id
+            )));
+        }
+        tx.commit()
+            .await
+            .map_err(|e| db_error(&self.id, "commit", e))?;
+        state.committed = Some(recorded);
+        Ok(())
+    }
+
     async fn send_batch_with_context(
         &self,
         events: &[Event],
@@ -1145,6 +1224,7 @@ mod tests {
             key: vec!["id".into()],
             full_row: false,
             defaults: Default::default(),
+            fixed_key_types: false,
         })
     }
 

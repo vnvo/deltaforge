@@ -384,6 +384,8 @@ pub async fn build_source(
                 snapshot_cohort: Default::default(),
                 backend: Arc::clone(&backend),
                 lineage_seen: Default::default(),
+                registry,
+                registry_scope,
             }))
         }
         SourceCfg::Postgres(c) => {
@@ -503,8 +505,14 @@ pub fn build_schema_loader(
     registry_scope: registry_scope::SharedRegistryScope,
 ) -> Option<ArcSchemaLoader> {
     match &pipeline.spec.source {
-        // A MongoDB collection has no catalog schema.
-        SourceCfg::Mongodb(_) => None,
+        // A MongoDB collection has no catalog schema: the source registers
+        // its key shapes, and the loader reads those versions only.
+        SourceCfg::Mongodb(_) => {
+            Some(Arc::new(mongodb::schema_loader::MongodbSchemaLoader::new(
+                registry,
+                registry_scope,
+            )))
+        }
         SourceCfg::Postgres(_) => {
             Some(Arc::new(postgres::PostgresSchemaLoader::new(
                 dsn.clone(),

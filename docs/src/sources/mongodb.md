@@ -242,6 +242,36 @@ it; `mongos` merges the changes of all shards in cluster time order.
   `mongos` and uses 300 seconds: keep the value at 300 or more on each
   shard.
 
+## Database sinks
+
+The [PostgreSQL](../sinks/postgres.md) and [MySQL](../sinks/mysql.md) sinks
+keep one target table per collection: the key columns are the primary key,
+and `document` holds the whole document (`jsonb` in PostgreSQL, `JSON` in
+MySQL).
+
+The source records a schema version for each key shape of a collection
+(the names and types of its key columns), and every row carries it:
+
+| Key value | Column type |
+|-----------|-------------|
+| int32 or int64 | 64-bit integer (`bigint`, `BIGINT`) |
+| string, or any other type as its canonical Extended JSON (an ObjectId is `{"$oid": "..."}`) | text (`text`; `VARCHAR(768)` as a MySQL key) |
+| UUID binary (subtype 4) | `uuid` (`CHAR(36)` in MySQL) |
+
+- **Keep one key type per collection.** A key of another type is a new
+  schema version that the database sinks refuse (`target_schema_change`,
+  class `key_type_changed`): in the target, integer 5 and string `"5"`
+  would be one row. The pipeline stops, and no row is lost or merged.
+  Kafka, S3 and HTTP sinks take both versions.
+- **A shard key refine or reshard** adds or removes key columns. On a
+  target table with rows the sink cannot know the rows' new key and stops
+  the pipeline (`target_schema_change`, class `key_changed`) before it
+  changes the table: resync the collection (a table job with `resync`).
+  A document without a shard key field has a key without that column, and
+  so is the same change.
+- An update that changes a shard key value is applied as a delete of the
+  old key and an insert of the new key.
+
 ## Exactly-once and durable sinks
 
 The source's positions are ordered, so exactly-once sinks (the Kafka sink

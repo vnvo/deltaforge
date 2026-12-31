@@ -306,6 +306,7 @@ impl PostgresSink {
             key: table.primary_key.clone(),
             full_row,
             defaults: table.defaults.clone(),
+            fixed_key_types: reference.connector == "mongodb",
         });
         if !reference.fingerprint.is_empty() {
             state.defs.insert(reference, Arc::clone(&def));
@@ -1054,6 +1055,78 @@ impl Sink for PostgresSink {
             "postgres sink {}: writes only whole batches with their context",
             self.id
         )))
+    }
+
+    /// Every batch commits its rows and its progress row in one target
+    /// transaction, so nothing is buffered at a barrier. A snapshot
+    /// generation's start moves the committed position into the generation
+    /// (a transaction that writes only the progress row), so later batches
+    /// order after it across a restart.
+    async fn barrier(
+        &self,
+        kind: &deltaforge_core::BarrierKind,
+        ctx: &SinkBatchContext,
+    ) -> SinkResult<()> {
+        use deltaforge_core::{BarrierKind, StartDecision};
+        let BarrierKind::GenerationStart(_) = kind else {
+            return Ok(());
+        };
+        let start = ctx.durable_watermark.as_deref().ok_or_else(|| {
+            fatal(format!(
+                "postgres sink {}: a generation start barrier without a \
+                 durable position",
+                self.id
+            ))
+        })?;
+        let mut guard = self.state.lock().await;
+        let state = &mut *guard;
+        let recorded = match self
+            .comparator
+            .generation_start(state.committed.as_deref(), start)
+        {
+            (StartDecision::Already, _) => return Ok(()),
+            (StartDecision::Move, Some(recorded)) => recorded,
+            _ => {
+                return Err(fatal(format!(
+                    "postgres sink {}: the snapshot generation cannot start \
+                     from the committed position",
+                    self.id
+                )));
+            }
+        };
+        self.client(state).await?;
+        let fence = state.fence;
+        let client = state.client.as_mut().expect("connected");
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| db_error(&self.id, "begin", e))?;
+        match progress::commit(
+            &tx,
+            &self.progress_table,
+            &self.pipeline,
+            &self.id,
+            fence,
+            ctx.checkpoint.as_bytes(),
+            Some(&recorded),
+        )
+        .await
+        .map_err(|e| db_error(&self.id, "write the progress row", e))?
+        {
+            Ok(()) => {}
+            Err(Fenced) => {
+                return Err(fatal(format!(
+                    "postgres sink {}: another server claimed the target's \
+                     progress row (fence {fence} is stale); this server stops",
+                    self.id
+                )));
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| db_error(&self.id, "commit", e))?;
+        state.committed = Some(recorded);
+        Ok(())
     }
 
     async fn send_batch_with_context(
