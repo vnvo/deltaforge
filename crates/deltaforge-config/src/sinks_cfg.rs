@@ -420,6 +420,21 @@ pub struct SnsSinkCfg {
     pub aws: AwsMessageCfg,
 }
 
+/// An Amazon Kinesis data stream as target: exactly one of `stream_name`
+/// and `stream_arn`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KinesisSinkCfg {
+    pub id: String,
+    /// The stream name (a `${path}` template).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_name: Option<String>,
+    /// The stream ARN (a `${path}` template); it names the region.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_arn: Option<String>,
+    #[serde(flatten)]
+    pub aws: AwsMessageCfg,
+}
+
 // Sink Configurations
 // ============================================================================
 
@@ -441,6 +456,8 @@ pub enum SinkCfg {
     Sqs(SqsSinkCfg),
     /// An Amazon SNS topic (`docs/src/sinks/sns.md`).
     Sns(SnsSinkCfg),
+    /// An Amazon Kinesis data stream (`docs/src/sinks/kinesis.md`).
+    Kinesis(KinesisSinkCfg),
 }
 
 impl SinkCfg {
@@ -459,6 +476,7 @@ impl SinkCfg {
             Self::Mysql(c) => c.required,
             Self::Sqs(c) => c.aws.required,
             Self::Sns(c) => c.aws.required,
+            Self::Kinesis(c) => c.aws.required,
         }
         .unwrap_or(true)
     }
@@ -476,6 +494,7 @@ impl SinkCfg {
             Self::Mysql(c) => &c.id,
             Self::Sqs(c) => &c.id,
             Self::Sns(c) => &c.id,
+            Self::Kinesis(c) => &c.id,
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
@@ -491,6 +510,7 @@ impl SinkCfg {
             Self::Nats(c) => avro(&c.encoding),
             Self::Sqs(c) => avro(&c.aws.encoding),
             Self::Sns(c) => avro(&c.aws.encoding),
+            Self::Kinesis(c) => avro(&c.aws.encoding),
             Self::S3(c) => c.format == S3FileFormat::Parquet,
             Self::ClickHouse(_) => true,
             // An unchanged TOAST value is left out of the update: the
@@ -1652,6 +1672,37 @@ mod tests {
             panic!("{:?}", sinks[1])
         };
         assert_eq!(t.aws.max_in_flight, Some(4));
+    }
+
+    #[test]
+    fn kinesis_config_parses_and_prints_no_secret() {
+        let y = r#"
+- type: kinesis
+  config:
+    id: k
+    stream_name: "orders"
+    key: "${source.table}"
+    access_key_id_ref: {provider: env, location: AK}
+    secret_access_key_ref: {provider: env, location: SK}
+- type: kinesis
+  config:
+    id: k2
+    stream_arn: "arn:aws:kinesis:eu-west-1:1:stream/orders"
+    max_message_bytes: 2000
+"#;
+        let sinks: Vec<SinkCfg> = serde_yaml::from_str(y).unwrap();
+        let SinkCfg::Kinesis(k) = &sinks[0] else {
+            panic!("{:?}", sinks[0])
+        };
+        assert_eq!(k.stream_name.as_deref(), Some("orders"));
+        assert_eq!(k.stream_arn, None);
+        assert_eq!(sinks[0].sink_id(), "k");
+        assert!(sinks[0].required());
+        let SinkCfg::Kinesis(k2) = &sinks[1] else {
+            panic!("{:?}", sinks[1])
+        };
+        assert!(k2.stream_arn.is_some());
+        assert_eq!(k2.aws.max_message_bytes, Some(2000));
     }
 
     fn event(synthetic: Option<&str>) -> deltaforge_core::Event {

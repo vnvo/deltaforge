@@ -99,6 +99,9 @@ pub async fn resolve_sink_secrets(
             SinkCfg::Sns(c) => {
                 resolve_aws("sns", &c.id, &c.aws, resolver).await?
             }
+            SinkCfg::Kinesis(c) => {
+                resolve_aws("kinesis", &c.id, &c.aws, resolver).await?
+            }
         };
         by_sink.insert(sink.sink_id().to_string(), creds);
     }

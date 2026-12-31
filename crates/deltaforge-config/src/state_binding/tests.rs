@@ -135,6 +135,19 @@ spec:
         topic_arn: "arn:aws:sns:us-east-1:1:orders"
         region: us-east-1
         max_in_flight: 2
+    - type: kinesis
+      config:
+        id: kn
+        stream_name: orders
+        region: us-east-1
+        endpoint: "http://ministack:4566"
+        role_arn: "arn:aws:iam::1:role/df"
+        access_key_id_ref: {provider: env, location: PLANTED_AK}
+        secret_access_key_ref: {provider: env, location: PLANTED_SK}
+        session_token_ref: {provider: env, location: PLANTED_ST}
+        max_in_flight: 4
+        max_message_bytes: 1000
+        send_timeout_secs: 10
     - type: http
       config:
         id: h

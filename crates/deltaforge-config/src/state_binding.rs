@@ -248,6 +248,22 @@ const RULES: &[(&str, Class)] = &[
     ("sinks.sns.message_group", Recorded),
     ("sinks.sns.max_in_flight", Operational),
     ("sinks.sns.max_message_bytes", Operational),
+    // Kinesis.
+    ("sinks.kinesis.stream_name", Recorded),
+    ("sinks.kinesis.stream_arn", Recorded),
+    ("sinks.kinesis.region", Recorded),
+    (
+        "sinks.kinesis.endpoint",
+        Class::Special(Special::UrlWithoutQuery),
+    ),
+    ("sinks.kinesis.role_arn", Operational),
+    ("sinks.kinesis.access_key_id_ref", Credential),
+    ("sinks.kinesis.secret_access_key_ref", Credential),
+    ("sinks.kinesis.session_token_ref", Credential),
+    // Always printed by the shared AWS config; the sink refuses a value.
+    ("sinks.kinesis.message_group", Recorded),
+    ("sinks.kinesis.max_in_flight", Operational),
+    ("sinks.kinesis.max_message_bytes", Operational),
     // HTTP.
     ("sinks.http.url", Class::Special(Special::HttpUrl)),
     ("sinks.http.method", Recorded),
@@ -744,6 +760,7 @@ fn sink_type(sink: &SinkCfg) -> &'static str {
         SinkCfg::Mysql(_) => "mysql",
         SinkCfg::Sqs(_) => "sqs",
         SinkCfg::Sns(_) => "sns",
+        SinkCfg::Kinesis(_) => "kinesis",
     }
 }
 

@@ -93,6 +93,8 @@ pub(crate) fn retryable_code(code: &str) -> bool {
             | "KmsThrottled"
             | "Throttled"
             | "ThrottledException"
+            | "ProvisionedThroughputExceededException"
+            | "LimitExceededException"
     )
 }
 

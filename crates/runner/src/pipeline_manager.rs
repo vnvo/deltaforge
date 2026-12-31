@@ -357,6 +357,7 @@ fn build_avro_provider(
             SinkCfg::Http(c) => &c.encoding,
             SinkCfg::Sqs(c) => &c.aws.encoding,
             SinkCfg::Sns(c) => &c.aws.encoding,
+            SinkCfg::Kinesis(c) => &c.aws.encoding,
             SinkCfg::S3(_) => return None,
             SinkCfg::Elasticsearch(_) => return None,
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
@@ -468,19 +469,20 @@ fn build_clickhouse_resolver(
     ))
 }
 
-/// Build an Elasticsearch column resolver if the pipeline has an ES sink.
-fn build_elasticsearch_resolver(
+/// Build the table lookup (columns and primary key) if the pipeline has an
+/// Elasticsearch sink (the `_id` and the mapping) or a Kinesis sink (the
+/// default partition key).
+fn build_table_resolver(
     spec: &deltaforge_config::PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
 ) -> Option<sinks::elasticsearch::EsSchemaResolver> {
     use deltaforge_config::SinkCfg;
 
-    let has_es = spec
-        .spec
-        .sinks
-        .iter()
-        .any(|s| matches!(s, SinkCfg::Elasticsearch(_)));
-    if !has_es {
+    let needed =
+        spec.spec.sinks.iter().any(|s| {
+            matches!(s, SinkCfg::Elasticsearch(_) | SinkCfg::Kinesis(_))
+        });
+    if !needed {
         return None;
     }
     let loader = schema_loader.as_ref()?;
@@ -1547,7 +1549,7 @@ impl PipelineManager {
             build_clickhouse_resolver(&spec, &schema_loader);
 
         // Build Elasticsearch column resolver if any sink is an ES sink
-        let es_resolver = build_elasticsearch_resolver(&spec, &schema_loader);
+        let es_resolver = build_table_resolver(&spec, &schema_loader);
 
         // Build every non-durable sink. Durable_v2 S3 sinks are deferred (the
         // builder fails closed on them via the public API): they are built below,

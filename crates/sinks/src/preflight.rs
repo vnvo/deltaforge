@@ -7,7 +7,7 @@
 use std::time::SystemTime;
 
 use deltaforge_config::{
-    EncodingCfg, PipelineSpec, SinkCfg, SnsSinkCfg, SqsSinkCfg,
+    EncodingCfg, KinesisSinkCfg, PipelineSpec, SinkCfg, SnsSinkCfg, SqsSinkCfg,
 };
 use df_tls::TlsCfg;
 use df_tls::probe::{self, Failure, Prelude, ProbeError};
@@ -172,11 +172,12 @@ pub async fn check_sink(
             out.push(check);
         }
         SinkCfg::Sqs(SqsSinkCfg { aws, .. })
-        | SinkCfg::Sns(SnsSinkCfg { aws, .. }) => {
-            let service = if matches!(sink, SinkCfg::Sqs(_)) {
-                "sqs"
-            } else {
-                "sns"
+        | SinkCfg::Sns(SnsSinkCfg { aws, .. })
+        | SinkCfg::Kinesis(KinesisSinkCfg { aws, .. }) => {
+            let service = match sink {
+                SinkCfg::Sqs(_) => "sqs",
+                SinkCfg::Sns(_) => "sns",
+                _ => "kinesis",
             };
             let url = match &aws.endpoint {
                 Some(e) => e.clone(),
@@ -265,6 +266,7 @@ fn schema_registry(sink: &SinkCfg) -> Option<(&str, Option<&TlsCfg>)> {
         SinkCfg::Http(c) => &c.encoding,
         SinkCfg::Sqs(c) => &c.aws.encoding,
         SinkCfg::Sns(c) => &c.aws.encoding,
+        SinkCfg::Kinesis(c) => &c.aws.encoding,
         SinkCfg::S3(_)
         | SinkCfg::ClickHouse(_)
         | SinkCfg::Elasticsearch(_)
