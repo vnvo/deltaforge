@@ -111,6 +111,29 @@ pub fn column_types(
                 .collect()
         }
         "postgresql" | "postgres" => postgres_columns(schema_json)?,
+        "mongodb" => {
+            use crate::mongodb::schema::{MongoKind, MongoTableSchema};
+            let schema: MongoTableSchema =
+                serde_json::from_value(schema_json.clone()).map_err(|e| {
+                    anyhow!("registered MongoDB schema unreadable: {e}")
+                })?;
+            schema
+                .columns
+                .iter()
+                .map(|c| {
+                    let t = match c.kind {
+                        MongoKind::Int64 => ColumnType::Int {
+                            width: deltaforge_core::canonical::IntWidth::W64,
+                            unsigned: false,
+                        },
+                        MongoKind::Text => ColumnType::Text,
+                        MongoKind::Uuid => ColumnType::Uuid,
+                        MongoKind::Json => ColumnType::Json,
+                    };
+                    (c.name.clone(), t)
+                })
+                .collect()
+        }
         other => bail!("no declared types for connector {other:?}"),
     };
     Ok(ColumnTypes::new(fingerprint, sequence, columns))
@@ -268,6 +291,40 @@ fn builtin_type_oid_of(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mongodb_types_are_declared() {
+        use deltaforge_core::canonical::{CanonicalValue, DbValue, IntWidth};
+        let s = serde_json::to_value(
+            crate::mongodb::schema::schema_of(&[
+                (
+                    "region".into(),
+                    CanonicalValue::Db(DbValue::Int {
+                        value: 1,
+                        width: IntWidth::W32,
+                    }),
+                ),
+                (
+                    "_id".into(),
+                    CanonicalValue::Db(DbValue::Text(
+                        "{\"$oid\":\"x\"}".into(),
+                    )),
+                ),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        let t = column_types("mongodb", &s, "f".into(), None).unwrap();
+        assert_eq!(
+            t.get("region"),
+            Some(&ColumnType::Int {
+                width: deltaforge_core::canonical::IntWidth::W64,
+                unsigned: false
+            })
+        );
+        assert_eq!(t.get("_id"), Some(&ColumnType::Text));
+        assert_eq!(t.get("document"), Some(&ColumnType::Json));
+    }
+
     use super::*;
     use deltaforge_core::canonical::IntWidth;
     use serde_json::json;
