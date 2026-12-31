@@ -43,6 +43,8 @@ pub(super) struct JobCtx<'a> {
     pub replica_set: [u8; 12],
     /// The deployment is a sharded cluster.
     pub sharded: bool,
+    /// The registered versions of the collections' key shapes.
+    pub versions: &'a Arc<super::versions::Versions>,
     pub client: &'a mongodb::Client,
     /// The stream's position after its last whole transaction.
     pub position: MongoPos,
@@ -247,6 +249,7 @@ impl MongodbSource {
                 page_size: self.snapshot.discovery_page_size,
                 lanes: self.snapshot.max_parallel_tables,
                 reader: online::Reader {
+                    versions: Arc::clone(c.versions),
                     source_id: self.id.clone(),
                     sharded: c.sharded,
                     client: c.client.clone(),

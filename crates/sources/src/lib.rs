@@ -384,6 +384,8 @@ pub async fn build_source(
                 snapshot_cohort: Default::default(),
                 backend: Arc::clone(&backend),
                 lineage_seen: Default::default(),
+                registry,
+                registry_scope,
             }))
         }
         SourceCfg::Postgres(c) => {

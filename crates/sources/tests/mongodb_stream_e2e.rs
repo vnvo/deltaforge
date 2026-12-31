@@ -84,6 +84,7 @@ impl Mongo {
 
 struct Harness {
     ckpt: Arc<dyn CheckpointStore>,
+    backend: storage::ArcStorageBackend,
     collections: Vec<String>,
     before_images: BeforeImages,
 }
@@ -92,12 +93,13 @@ impl Harness {
     fn new(collections: &[&str]) -> Self {
         Self {
             ckpt: Arc::new(MemCheckpointStore::new().unwrap()),
+            backend: Arc::new(storage::MemoryStorageBackend::new()),
             collections: collections.iter().map(|s| s.to_string()).collect(),
             before_images: BeforeImages::Off,
         }
     }
 
-    fn source(&self, m: &Mongo) -> MongodbSource {
+    async fn source(&self, m: &Mongo) -> MongodbSource {
         MongodbSource {
             id: "mongo".into(),
             pipeline: "test".into(),
@@ -108,13 +110,21 @@ impl Harness {
             json_mode: JsonMode::Relaxed,
             snapshot: Default::default(),
             snapshot_cohort: Default::default(),
-            backend: Arc::new(storage::MemoryStorageBackend::new()),
+            backend: Arc::clone(&self.backend),
             lineage_seen: Default::default(),
+            registry: storage::DurableSchemaRegistry::new(Arc::clone(
+                &self.backend,
+            ))
+            .await
+            .unwrap(),
+            registry_scope: sources::registry_scope::SharedRegistryScope::new(
+                "mongo",
+            ),
         }
     }
 
     async fn start(&self, m: &Mongo) -> (SourceHandle, Receiver<SourceItem>) {
-        let src = self.source(m);
+        let src = self.source(m).await;
         let (tx, rx) =
             test_common::committing_channel(&src, &self.ckpt, &src.id, 256);
         let handle = src.run(tx, Arc::clone(&self.ckpt)).await;
@@ -126,7 +136,7 @@ impl Harness {
 
     /// The source's end when it stops by itself.
     async fn stopped(&self, m: &Mongo) -> deltaforge_core::SourceResult<()> {
-        let src = self.source(m);
+        let src = self.source(m).await;
         let (tx, _rx) =
             test_common::committing_channel(&src, &self.ckpt, &src.id, 256);
         let handle = src.run(tx, Arc::clone(&self.ckpt)).await;
@@ -658,4 +668,52 @@ async fn a_dropped_database_is_truncated_and_the_stream_goes_on() {
         .unwrap();
     let s = read(&mut rx, 1).await;
     assert_eq!(rows(&s), vec![(Op::Create, "orders".into())]);
+}
+
+/// Every row carries the registered schema version of its collection's key
+/// shape: the same version as the registry's latest of the collection.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn rows_carry_a_registered_version() {
+    let m = mongo("8.0").await;
+    m.collection("shop", "orders").await;
+    let h = Harness::new(&["shop.orders"]);
+    let (_handle, mut rx) = h.start(&m).await;
+    let orders = m.shop().collection::<Document>("orders");
+    orders.insert_one(doc! {"_id": 1, "qty": 1}).await.unwrap();
+    orders
+        .update_one(doc! {"_id": 1}, doc! {"$set": {"qty": 2}})
+        .await
+        .unwrap();
+    let mut stamps = Vec::new();
+    while stamps.len() < 2 {
+        let item = timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("an item in 30 s")
+            .expect("the source is running");
+        if let SourceItem::Event(e) = item {
+            stamps.push((e.schema_version.clone(), e.schema_sequence));
+        }
+    }
+    assert_eq!(stamps[0], stamps[1]);
+    let (Some(fp), Some(seq)) = stamps[0].clone() else {
+        panic!("rows without a schema version: {stamps:?}")
+    };
+    let registry = storage::DurableSchemaRegistry::new(Arc::clone(&h.backend))
+        .await
+        .unwrap();
+    let lineage =
+        storage::adapters::source_lineage::load(&h.backend, "acme", "mongo")
+            .await
+            .unwrap()
+            .expect("a recorded lineage");
+    let key = storage::adapters::schema_key::SchemaKey::new(
+        "acme",
+        "mongo",
+        lineage.current.descriptor.lineage_hash(),
+        "shop",
+        "orders",
+    );
+    let latest = registry.get_latest(&key).await.unwrap().expect("a version");
+    assert_eq!((latest.hash.as_str(), latest.sequence), (fp.as_str(), seq));
 }

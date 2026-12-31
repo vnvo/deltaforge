@@ -35,6 +35,7 @@ use super::generation::{OnlinePrep, Start};
 use super::online::{self as online, Mg, MongoPos, MongoTx};
 use super::selection::{Scope, Selection};
 use super::txn::{Grouping, Out, Txns};
+use super::versions::Versions;
 use crate::credentials::ProtectedDsn;
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::snapshot_generation::PersistedLineage;
@@ -66,6 +67,10 @@ pub struct MongodbSource {
     /// The deployment this source last connected to (hex): the lineage a
     /// sink's generation start is checked against.
     pub lineage_seen: Arc<std::sync::OnceLock<String>>,
+    /// The schema registry: one version per collection key shape.
+    pub registry: Arc<storage::DurableSchemaRegistry>,
+    /// The pipeline's registry scope (shared with its schema loader).
+    pub registry_scope: crate::registry_scope::SharedRegistryScope,
 }
 
 /// What a stream error means.
@@ -371,6 +376,8 @@ struct Emit<'a> {
     replica_set: [u8; 12],
     /// The deployment is a sharded cluster.
     sharded: bool,
+    /// The registered versions of the collections' key shapes.
+    versions: Arc<Versions>,
     tx_id: Option<String>,
     /// The last committed position: a commit's, an idle boundary's, or the
     /// stream's start.
@@ -496,6 +503,7 @@ impl Emit<'_> {
                 lineage: &self.lineage,
                 replica_set: self.replica_set,
                 sharded: self.sharded,
+                versions: &self.versions,
                 client,
                 position: MongoPos::of(&self.last),
                 cancel,
@@ -552,7 +560,32 @@ impl Emit<'_> {
             }
             Out::Row(d, cp) => {
                 self.note(&d);
-                let ev = self.event(*d, &cp)?;
+                // The version of the row's key shape (after the change; a
+                // delete's key).
+                let stamp = match &d.change {
+                    Change::Row {
+                        db,
+                        coll,
+                        op,
+                        key,
+                        after_key,
+                        ..
+                    } => Some(
+                        self.versions
+                            .of(
+                                db,
+                                coll,
+                                if *op == Op::Delete { key } else { after_key },
+                            )
+                            .await?,
+                    ),
+                    _ => None,
+                };
+                let mut ev = self.event(*d, &cp)?;
+                if let Some(s) = stamp {
+                    ev.schema_version = Some(s.fingerprint.to_string());
+                    ev.schema_sequence = Some(s.sequence);
+                }
                 self.send(SourceItem::event(ev)).await
             }
         }
@@ -714,14 +747,17 @@ impl MongodbSource {
         }
         let descriptor = LineageDescriptor::mongodb(replica_set)
             .map_err(SourceError::Other)?;
-        source_lineage::establish(
+        // The lineage, and the registry scope the schema versions are
+        // registered under (shared with the pipeline's schema loader).
+        crate::registry_scope::establish_scope(
             &self.backend,
+            &self.registry_scope,
             &self.tenant,
             &self.id,
             descriptor,
         )
         .await
-        .map_err(SourceError::Other)?;
+        .map_err(|e| SourceError::Other(anyhow::anyhow!("{e}")))?;
         Ok(())
     }
 
@@ -894,6 +930,10 @@ impl MongodbSource {
             ));
         }
         self.record_lineage(&lineage).await?;
+        let versions = Arc::new(Versions::new(
+            Arc::clone(&self.registry),
+            self.registry_scope.clone(),
+        ));
         let sel = Selection::new(&self.collections)
             .map_err(|e| SourceError::Incompatible { details: e.into() })?;
         // The snapshot decision is the generation driver's.
@@ -1062,6 +1102,7 @@ impl MongodbSource {
                     page_size: self.snapshot.discovery_page_size,
                     lanes: self.snapshot.max_parallel_tables,
                     reader: online::Reader {
+                        versions: Arc::clone(&versions),
                         source_id: self.id.clone(),
                         sharded: server.topology == Topology::Sharded,
                         client: client.clone(),
@@ -1092,6 +1133,7 @@ impl MongodbSource {
             lineage: lineage.clone(),
             replica_set: server.lineage,
             sharded: server.topology == Topology::Sharded,
+            versions: Arc::clone(&versions),
             tx_id: None,
             seen: start_cp.cluster_time,
             last: start_cp,
