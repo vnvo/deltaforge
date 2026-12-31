@@ -5,7 +5,8 @@ batch commits in one target transaction together with the sink's progress
 row, so every source change is applied exactly once and a source
 transaction is never visible half applied in the target.
 
-Sources: MySQL, MariaDB and PostgreSQL. Target: PostgreSQL (tested with
+Sources: MySQL, MariaDB, PostgreSQL and MongoDB (see
+[MongoDB source](../sources/mongodb.md#database-sinks)). Target: PostgreSQL (tested with
 PostgreSQL 17).
 
 ## Configuration
@@ -103,6 +104,11 @@ claimed one.
 - A pipeline whose sink committed progress before and now finds no
   progress row (the table was dropped, or `dsn` points at another
   database) refuses to start rather than apply changes again.
+- An initial snapshot (a source `snapshot` block with mode `initial` or
+  `always`) moves the committed position into the snapshot's generation at
+  its start, in a transaction that writes only the progress row, so its
+  rows and the changes after it order after the earlier position across a
+  restart.
 
 ## Target tables
 
@@ -125,6 +131,12 @@ transaction as the rows, at the position of the change in the batch:
 | A column dropped | `DROP COLUMN` |
 | A type widened (a wider integer, `real` to `double precision`, more fractional digits, a longer bit string, an integer, `numeric`, `uuid`, `date` or `boolean` to `text`) | `ALTER COLUMN ... TYPE` |
 | The primary key changed | The primary key is replaced (PostgreSQL refuses it when the rows break the new key) |
+
+A MongoDB source's key columns keep their types: a change of a key column's
+type (for example integer `_id` values, then a string `_id`) is never
+widened, because in the target the new keys could merge with existing ones.
+It stops the pipeline with incident `target_schema_change` (class
+`key_type_changed`).
 
 A change that cannot be made exactly stops the pipeline with incident
 `target_schema_change`, before any row of the batch: columns that

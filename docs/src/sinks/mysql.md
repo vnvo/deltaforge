@@ -5,7 +5,8 @@ MySQL or MariaDB database. Each batch commits in one target transaction
 together with the sink's progress row, so every source change is applied
 exactly once and a source transaction is never visible half applied.
 
-Sources: MySQL, MariaDB and PostgreSQL. Target: MySQL 8.0.19 or later
+Sources: MySQL, MariaDB, PostgreSQL and MongoDB (see
+[MongoDB source](../sources/mongodb.md#database-sinks)). Target: MySQL 8.0.19 or later
 (tested with MySQL 8.4); MariaDB 10.6 or later (tested with 10.6 and 11.4;
 the upsert form is chosen from the server).
 
@@ -88,7 +89,9 @@ claims its progress row at start (the fence goes up by one), and each batch
 transaction ends with an update of the row that holds only while the fence
 is still the claimed one. A restart skips what the target committed; after
 a takeover, the old server's next commit fails and writes nothing (its
-transaction is rolled back at once). A failed batch commits nothing.
+transaction is rolled back at once). A failed batch commits nothing. An
+initial snapshot moves the committed position into its generation at its
+start, as for the PostgreSQL sink.
 
 ## Target tables
 
@@ -110,6 +113,12 @@ version with the target table and changes the table:
 | A column dropped | `DROP COLUMN` |
 | A type widened (a wider integer, a longer `varchar` or `varbinary`, a larger `text` or `blob` type, more `decimal` digits, `float` to `double`, more fractional seconds, a longer `bit`, `enum` or `set` labels added at the end) | `MODIFY COLUMN` |
 | The primary key changed | The primary key is replaced (MySQL refuses it when the rows break the new key) |
+
+A MongoDB source's key columns keep their types: a change of a key column's
+type (for example integer `_id` values, then a string `_id`) is never
+widened, because in the target the new keys could merge with existing ones.
+It stops the pipeline with incident `target_schema_change` (class
+`key_type_changed`).
 
 MySQL commits DDL at once, so a schema change cannot be in the transaction
 of the rows. When a table's version changes in the middle of a batch, the
