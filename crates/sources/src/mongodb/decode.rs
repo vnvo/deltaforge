@@ -20,7 +20,12 @@ pub enum Change {
         db: String,
         coll: String,
         op: Op,
+        /// The key columns of the change (`documentKey`: before an update).
         key: Vec<(String, CanonicalValue)>,
+        /// The key columns of the document after the change: `key` with
+        /// the values of the post-image. They differ when an update changes
+        /// a shard key value (`documentKey` holds the old one).
+        after_key: Vec<(String, CanonicalValue)>,
         /// The `_id`'s window key ([`super::values::id_key`]).
         window_key: crate::online_snapshot::Key,
         before: Option<CanonicalValue>,
@@ -155,11 +160,16 @@ pub fn decode(
             let image = |d: &RawDocument| {
                 document_value(d, mode).map_err(DecodeError::Malformed)
             };
-            let after = match op {
+            let post = match op {
                 "delete" => None,
-                _ => Some(image(
-                    doc_field(raw, "fullDocument")?.ok_or_else(missing)?,
-                )?),
+                _ => Some(doc_field(raw, "fullDocument")?.ok_or_else(missing)?),
+            };
+            let after = post.map(image).transpose()?;
+            let after_key = match post {
+                Some(p) => {
+                    key_after(key_doc, p).map_err(DecodeError::Malformed)?
+                }
+                None => key.clone(),
             };
             let before = match op {
                 "insert" => None,
@@ -187,6 +197,7 @@ pub fn decode(
                 coll,
                 op,
                 key,
+                after_key,
                 window_key,
                 before,
                 after,
@@ -232,6 +243,29 @@ type Fields = Vec<(String, RawBson)>;
 pub struct Splits {
     /// The fragments so far: `(of, next fragment, fields)`.
     open: Option<(i64, i64, Fields)>,
+}
+
+/// The key columns of `post` (a post-image) for the fields of
+/// `document_key`: a field the post-image does not have is left out.
+fn key_after(
+    document_key: &RawDocument,
+    post: &RawDocument,
+) -> Result<Vec<(String, CanonicalValue)>, String> {
+    let mut out = Vec::new();
+    for item in document_key {
+        let (name, _) =
+            item.map_err(|e| format!("a document key is not valid BSON: {e}"))?;
+        if let Some(v) = post
+            .get(name)
+            .map_err(|e| format!("a post-image is not valid BSON: {e}"))?
+        {
+            out.push((name.to_string(), super::values::key_value(v)?));
+        }
+    }
+    if out.is_empty() {
+        return Err("a post-image has none of the document key fields".into());
+    }
+    Ok(out)
 }
 
 fn int(d: &RawDocument, k: &str) -> Option<i64> {
@@ -387,6 +421,35 @@ pub(crate) mod tests {
                 .change,
             Change::Ignore
         ));
+    }
+
+    #[test]
+    fn a_shard_key_change_takes_the_new_key_from_the_post_image() {
+        let e = ev(
+            "update",
+            rawdoc! {
+                "documentKey": {"region": -2, "_id": 1},
+                "fullDocument": {"_id": 1, "region": -3, "v": 1},
+            },
+        );
+        let d =
+            decode(&e, &sel(), JsonMode::Relaxed, BeforeImages::Off).unwrap();
+        let Change::Row { key, after_key, .. } = d.change else {
+            panic!("{:?}", d.change)
+        };
+        let names = |k: &[(String, CanonicalValue)]| {
+            k.iter()
+                .map(|(n, v)| format!("{n}={v:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(names(&key), names(&after_key));
+        assert!(names(&key)[0].contains("-2"), "{:?}", names(&key));
+        assert!(
+            names(&after_key)[0].contains("-3"),
+            "{:?}",
+            names(&after_key)
+        );
+        assert!(names(&after_key)[1].starts_with("_id="));
     }
 
     #[test]

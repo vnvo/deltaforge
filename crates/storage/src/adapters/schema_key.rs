@@ -64,8 +64,9 @@ pub enum LineageDescriptor {
     Mariadb {
         topology: String,
     },
-    /// A MongoDB replica set: its `replicaSetId` (24 lowercase hex digits),
-    /// minted by the server when the set is created.
+    /// A MongoDB deployment: the `replicaSetId` of a replica set, or the
+    /// `clusterId` of a sharded cluster (24 lowercase hex digits each),
+    /// minted by the server when the deployment is created.
     Mongodb {
         replica_set: String,
     },
@@ -122,8 +123,8 @@ impl LineageDescriptor {
         })
     }
 
-    /// Verified MongoDB lineage: the replica set id as 24 lowercase hex
-    /// digits, not all zero.
+    /// Verified MongoDB lineage: the replica set id or the cluster id as 24
+    /// lowercase hex digits, not all zero.
     pub fn mongodb(replica_set: &str) -> anyhow::Result<Self> {
         anyhow::ensure!(
             replica_set.len() == 24

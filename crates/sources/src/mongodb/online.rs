@@ -13,10 +13,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use deltaforge_core::canonical::CanonicalValue;
+use deltaforge_core::incident::{ActionCode, ReasonCode};
 use deltaforge_core::{
     Event, Op, SourceError, SourceInfo, SourcePosition, TypeMapping,
 };
-use mongodb::bson::{RawDocumentBuf, doc};
+use mongodb::bson::{RawDocument, RawDocumentBuf, doc};
 use mongodb::options::Hint;
 use tokio::sync::mpsc;
 
@@ -135,9 +137,72 @@ pub(crate) async fn history_window_secs(client: &mongodb::Client) -> u64 {
         .unwrap_or(300)
 }
 
+/// The first `_id` window key that one chunk read returned twice: two
+/// documents with one `_id` on different shards of a sharded collection.
+pub(crate) fn repeated_id(keys: &[Key]) -> Option<&Key> {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    keys.iter().find(|k| !seen.insert(*k))
+}
+
+/// The key columns of a copied document, as a change event's `documentKey`
+/// gives them: the shard key fields the document has (`shard_key`, in
+/// shard key order, without `_id`), then `_id`. A shard key field inside a
+/// sub-document is refused.
+pub(crate) fn snapshot_key(
+    d: &RawDocument,
+    shard_key: &[String],
+) -> Result<Vec<(String, CanonicalValue)>, String> {
+    let mut out = Vec::with_capacity(shard_key.len() + 1);
+    for f in shard_key {
+        if f.contains('.') {
+            return Err(format!(
+                "the shard key field {f} is inside a sub-document; such \
+                 shard keys are not supported"
+            ));
+        }
+        if let Some(v) = d
+            .get(f)
+            .map_err(|e| format!("a document is not valid BSON: {e}"))?
+        {
+            out.push((f.clone(), key_value(v)?));
+        }
+    }
+    let id = d
+        .get("_id")
+        .map_err(|e| format!("a document is not valid BSON: {e}"))?
+        .ok_or_else(|| "a document has no _id".to_string())?;
+    out.push(("_id".to_string(), key_value(id)?));
+    Ok(out)
+}
+
+/// The shard key fields of `db.coll` other than `_id`, in order (empty for
+/// a collection that is not sharded).
+async fn shard_key(
+    client: &mongodb::Client,
+    db: &str,
+    coll: &str,
+) -> anyhow::Result<Vec<String>> {
+    let found = client
+        .database("config")
+        .collection::<mongodb::bson::Document>("collections")
+        .find_one(doc! {"_id": format!("{db}.{coll}")})
+        .await
+        .with_context(|| {
+            format!("read the shard key of {db}.{coll} (config.collections)")
+        })?;
+    Ok(found
+        .and_then(|d| d.get_document("key").ok().cloned())
+        .map(|k| k.keys().filter(|f| *f != "_id").cloned().collect())
+        .unwrap_or_default())
+}
+
 /// What a lane's reader needs.
 #[derive(Clone)]
 pub(crate) struct Reader {
+    /// The source's id (for its incidents).
+    pub source_id: String,
+    /// The deployment is a sharded cluster: rows carry the shard key.
+    pub sharded: bool,
     pub client: mongodb::Client,
     pub lineage: PersistedLineage,
     pub tenant: String,
@@ -179,6 +244,13 @@ impl Reader {
             .map(id_of)
             .transpose()
             .map_err(|e| anyhow!("{db}.{name}: {e}"))?;
+        // A sharded collection's rows carry its shard key, as its change
+        // events' `documentKey` does.
+        let shard_key = if self.sharded {
+            shard_key(&self.client, db, name).await?
+        } else {
+            Vec::new()
+        };
         loop {
             // The read is at the time the stream received through: the
             // stream has passed (or soon passes) the chunk's bound without
@@ -225,6 +297,33 @@ impl Reader {
                 tokio::time::sleep(VISIBLE_PAUSE).await;
                 continue;
             }
+            // Documents in `_id` order: one `_id` twice (on two shards)
+            // cannot be copied exactly; the skip below could drop either.
+            let ids: Vec<Key> = docs
+                .iter()
+                .filter_map(|d| {
+                    d.get("_id").ok().flatten().and_then(|v| id_key(v).ok())
+                })
+                .collect();
+            if let Some(k) = repeated_id(&ids) {
+                let id = k.first().cloned().flatten().unwrap_or_default();
+                return Err(super::source::source_incident(
+                    &self.source_id,
+                    ReasonCode::MongodbDuplicateId,
+                    "duplicate_id",
+                    Some(&format!("{db}.{name}")),
+                    ActionCode::Resnapshot,
+                    SourceError::Schema {
+                        details: format!(
+                            "collection {db}.{name}: two documents have _id {id}; a \
+                             sharded collection needs a unique _id across shards for \
+                             the copy"
+                        )
+                        .into(),
+                    },
+                )
+                .into());
+            }
             // Exactly `after` (type, value and field order; a NaN too):
             // never a different document with an equal value.
             if let (Some(a), Some(first)) = (&req.after, docs.first())
@@ -243,7 +342,7 @@ impl Reader {
             let mut rows = Vec::with_capacity(docs.len());
             let mut keys = Vec::with_capacity(docs.len());
             for d in &docs {
-                let (ev, key) = self.row(db, name, d, view)?;
+                let (ev, key) = self.row(db, name, d, view, &shard_key)?;
                 rows.push(ev);
                 keys.push(key);
             }
@@ -265,6 +364,7 @@ impl Reader {
         coll: &str,
         d: &RawDocumentBuf,
         view: (u32, u32),
+        shard_key: &[String],
     ) -> anyhow::Result<(Event, Key)> {
         let schema = |details: String| SourceError::Schema {
             details: format!("{db}.{coll}: {details}").into(),
@@ -275,7 +375,7 @@ impl Reader {
             .ok_or_else(|| schema("a document has no _id".into()))?;
         let key = id_key(id).map_err(schema)?;
         let after = super::source::row(
-            &[("_id".to_string(), key_value(id).map_err(schema)?)],
+            &snapshot_key(d, shard_key).map_err(schema)?,
             document_value(d, self.json_mode).map_err(schema)?,
         )?;
         let id_text = key[0].clone().unwrap_or_default();
@@ -450,6 +550,34 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_with_a_repeated_id_is_refused() {
+        let k = |s: &str| vec![Some(s.to_string())];
+        assert_eq!(repeated_id(&[k("1"), k("2"), k("2")]), Some(&k("2")));
+        assert_eq!(repeated_id(&[k("1"), k("2")]), None);
+    }
+
+    #[test]
+    fn snapshot_key_columns_follow_the_shard_key() {
+        use mongodb::bson::rawdoc;
+        let d = rawdoc! {"_id": 7, "region": -1, "qty": 3};
+        let names = |cols: Vec<(String, CanonicalValue)>| {
+            cols.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
+        };
+        assert_eq!(names(snapshot_key(&d, &[]).unwrap()), ["_id"]);
+        assert_eq!(
+            names(snapshot_key(&d, &["region".to_string()]).unwrap()),
+            ["region", "_id"]
+        );
+        // A shard key field the document does not have is left out.
+        assert_eq!(
+            names(snapshot_key(&d, &["zone".to_string()]).unwrap()),
+            ["_id"]
+        );
+        let e = snapshot_key(&d, &["a.b".to_string()]).unwrap_err();
+        assert!(e.contains("a.b"), "{e}");
+    }
+
+    #[test]
     fn a_view_older_than_the_stream_is_read_again() {
         assert!(!admit((10, 1), (10, 2)));
         assert!(admit((10, 2), (10, 2)));
@@ -524,6 +652,8 @@ mod tests {
         .await
         .unwrap();
         let reader = Reader {
+            source_id: "mongo".into(),
+            sharded: false,
             client: client.clone(),
             lineage: PersistedLineage::Mongodb {
                 replica_set: [1u8; 12],
@@ -605,6 +735,8 @@ mod tests {
         .await
         .unwrap();
         let reader = Reader {
+            source_id: "mongo".into(),
+            sharded: false,
             client: client.clone(),
             lineage: PersistedLineage::Mongodb {
                 replica_set: [1u8; 12],

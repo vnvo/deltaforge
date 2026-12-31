@@ -41,6 +41,8 @@ pub(super) struct JobCtx<'a> {
     pub run: &'a str,
     pub lineage: &'a str,
     pub replica_set: [u8; 12],
+    /// The deployment is a sharded cluster.
+    pub sharded: bool,
     pub client: &'a mongodb::Client,
     /// The stream's position after its last whole transaction.
     pub position: MongoPos,
@@ -245,6 +247,8 @@ impl MongodbSource {
                 page_size: self.snapshot.discovery_page_size,
                 lanes: self.snapshot.max_parallel_tables,
                 reader: online::Reader {
+                    source_id: self.id.clone(),
+                    sharded: c.sharded,
                     client: c.client.clone(),
                     lineage,
                     tenant: self.tenant.clone(),

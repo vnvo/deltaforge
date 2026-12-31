@@ -1,4 +1,5 @@
-//! Preflight of a MongoDB source: the server (7.0+, a replica set), the
+//! Preflight of a MongoDB source: the server (7.0+, a replica set or a
+//! sharded cluster), the
 //! privileges, the images of each selected collection and the oplog window.
 
 use deltaforge_config::{BeforeImages, MongodbSrcCfg};
@@ -6,7 +7,7 @@ use mongodb::Client;
 use mongodb::bson::{Document, doc};
 
 use super::selection::Selection;
-use super::source::check_server;
+use super::source::{Topology, check_server};
 
 /// The oplog window below which the preflight warns.
 const MIN_WINDOW_SECS: i64 = 3600;
@@ -38,6 +39,33 @@ pub async fn oplog_window_secs(client: &Client) -> Option<i64> {
     Some(last - first)
 }
 
+/// The preflight warning about the oplog window (`window`: the window read
+/// from a replica set). The oplog of a sharded cluster is not visible
+/// through `mongos`.
+pub(crate) fn window_warning(
+    topology: Topology,
+    window: Option<i64>,
+) -> Option<String> {
+    match (topology, window) {
+        (Topology::Sharded, _) => Some(
+            "mongodb: the oplog window of a sharded cluster is not visible through \
+             mongos; check it on each shard (rs.printReplicationInfo()) and size each \
+             oplog above the longest expected stop"
+                .into(),
+        ),
+        (Topology::ReplicaSet, Some(w)) if w < MIN_WINDOW_SECS => Some(format!(
+            "mongodb: the oplog holds {w} s of changes; a source stopped longer than that \
+             cannot resume (size the oplog above the longest expected stop)"
+        )),
+        (Topology::ReplicaSet, Some(_)) => None,
+        (Topology::ReplicaSet, None) => Some(
+            "mongodb: cannot read the oplog window (local.oplog.rs); check it with \
+             rs.printReplicationInfo()"
+                .into(),
+        ),
+    }
+}
+
 /// The collection specifications of `db`.
 async fn list(
     client: &Client,
@@ -61,10 +89,13 @@ pub async fn run_preflight(uri: &str, cfg: &MongodbSrcCfg) -> Report {
             return r;
         }
     };
-    if let Err(e) = check_server(&client).await {
-        r.hard_errors.push(format!("mongodb: {e}"));
-        return r;
-    }
+    let server = match check_server(&client).await {
+        Ok(s) => s,
+        Err(e) => {
+            r.hard_errors.push(format!("mongodb: {e}"));
+            return r;
+        }
+    };
     let sel = match Selection::new(&cfg.collections) {
         Ok(s) => s,
         Err(e) => {
@@ -125,17 +156,32 @@ pub async fn run_preflight(uri: &str, cfg: &MongodbSrcCfg) -> Report {
             ));
         }
     }
-    match oplog_window_secs(&client).await {
-        Some(w) if w < MIN_WINDOW_SECS => r.warnings.push(format!(
-            "mongodb: the oplog holds {w} s of changes; a source stopped longer than that \
-             cannot resume (size the oplog above the longest expected stop)"
-        )),
-        Some(_) => {}
-        None => r.warnings.push(
-            "mongodb: cannot read the oplog window (local.oplog.rs); check it with \
-             rs.printReplicationInfo()"
-                .into(),
-        ),
-    }
+    let window = match server.topology {
+        Topology::ReplicaSet => oplog_window_secs(&client).await,
+        Topology::Sharded => None,
+    };
+    r.warnings.extend(window_warning(server.topology, window));
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_warning_follows_the_topology() {
+        let w = window_warning(Topology::Sharded, None).unwrap();
+        assert!(w.contains("each shard"), "{w}");
+        assert!(window_warning(Topology::ReplicaSet, Some(7200)).is_none());
+        assert!(
+            window_warning(Topology::ReplicaSet, Some(60))
+                .unwrap()
+                .contains("60 s")
+        );
+        assert!(
+            window_warning(Topology::ReplicaSet, None)
+                .unwrap()
+                .contains("rs.printReplicationInfo")
+        );
+    }
 }

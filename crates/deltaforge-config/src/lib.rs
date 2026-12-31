@@ -1170,7 +1170,8 @@ pub enum JsonMode {
 #[serde(deny_unknown_fields)]
 pub struct MongodbSrcCfg {
     pub id: String,
-    /// Inline connection string (`mongodb://...`, may embed credentials).
+    /// Inline connection string (`mongodb://...`, may embed credentials):
+    /// a replica set member, or `mongos` of a sharded cluster.
     /// Exactly one of `uri` or `uri_secret` must be set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uri: Option<String>,

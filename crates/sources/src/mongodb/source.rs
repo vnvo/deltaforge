@@ -34,7 +34,7 @@ use super::decode::{Change, DecodeError, Decoded, Splits, decode};
 use super::generation::{OnlinePrep, Start};
 use super::online::{self as online, Mg, MongoPos, MongoTx};
 use super::selection::{Scope, Selection};
-use super::txn::{Out, Txns};
+use super::txn::{Grouping, Out, Txns};
 use crate::credentials::ProtectedDsn;
 use crate::durable_checkpoint::{DurableWatermark, WmPos};
 use crate::snapshot_generation::PersistedLineage;
@@ -63,7 +63,7 @@ pub struct MongodbSource {
     pub snapshot_cohort: crate::SnapshotCohortSlot,
     /// The snapshot state (generations, plans, jobs).
     pub backend: storage::ArcStorageBackend,
-    /// The replica set this source last connected to (hex): the lineage a
+    /// The deployment this source last connected to (hex): the lineage a
     /// sink's generation start is checked against.
     pub lineage_seen: Arc<std::sync::OnceLock<String>>,
 }
@@ -136,9 +136,44 @@ pub fn tick_before(t: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
+/// How the deployment is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Topology {
+    ReplicaSet,
+    /// A sharded cluster, reached through `mongos`.
+    Sharded,
+}
+
 /// What the server checks found.
 pub(crate) struct Server {
-    pub(crate) replica_set: [u8; 12],
+    /// The deployment's id: the replica set id, or the cluster id of a
+    /// sharded cluster (both ObjectIds).
+    pub(crate) lineage: [u8; 12],
+    pub(crate) topology: Topology,
+}
+
+/// The topology of a `hello` reply: `mongos` answers `msg: isdbgrid`, a
+/// replica set member has `setName`.
+pub(crate) fn topology_of(hello: &Document) -> SourceResult<Topology> {
+    if hello.get_str("msg") == Ok("isdbgrid") {
+        Ok(Topology::Sharded)
+    } else if hello.contains_key("configsvr") {
+        Err(SourceError::Incompatible {
+            details:
+                "the server is a config server of a sharded cluster; give \
+                      the source the address of mongos"
+                    .into(),
+        })
+    } else if hello.get_str("setName").is_ok() {
+        Ok(Topology::ReplicaSet)
+    } else {
+        Err(SourceError::Incompatible {
+            details:
+                "the server is not a replica set member or mongos; change \
+                      streams need a replica set or a sharded cluster"
+                    .into(),
+        })
+    }
 }
 
 /// The start position of an opened stream: one tick before its resume
@@ -172,29 +207,21 @@ fn connect_error(what: &str, e: mongodb::error::Error) -> SourceError {
     }
 }
 
-/// The server's version (7.0+), its topology (a replica set; a sharded
-/// cluster comes later) and its replica set id.
+/// Whether a replica set member's `serverStatus` shows a shard of a sharded
+/// cluster (a `sharding` section): its stream has that shard's changes only.
+pub(crate) fn shard_member(status: &Document) -> bool {
+    status.contains_key("sharding")
+}
+
+/// The server's version (7.0+), its topology and its lineage (the replica
+/// set id, or the cluster id of a sharded cluster).
 pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
     let admin = client.database("admin");
     let hello = admin
         .run_command(doc! {"hello": 1})
         .await
         .map_err(|e| connect_error("hello", e))?;
-    if hello.get_str("msg") == Ok("isdbgrid") {
-        return Err(SourceError::Incompatible {
-            details: "the server is a sharded cluster (mongos); sharded clusters are \
-                      not supported yet"
-                .into(),
-        });
-    }
-    if hello.get_str("setName").is_err() {
-        return Err(SourceError::Incompatible {
-            details:
-                "the server is not a replica set member; change streams need a \
-                      replica set"
-                    .into(),
-        });
-    }
+    let topology = topology_of(&hello)?;
     let build = admin
         .run_command(doc! {"buildInfo": 1})
         .await
@@ -213,6 +240,35 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             .into(),
         });
     }
+    if topology == Topology::ReplicaSet {
+        let status = admin
+            .run_command(doc! {"serverStatus": 1})
+            .await
+            .map_err(|e| SourceError::Permission {
+                details: format!(
+                    "serverStatus (the clusterMonitor role has it): {e}"
+                )
+                .into(),
+            })?;
+        if shard_member(&status) {
+            return Err(SourceError::Incompatible {
+                details:
+                    "the server is a shard of a sharded cluster: its change \
+                          stream has the changes of this shard only; give the \
+                          source the address of mongos"
+                        .into(),
+            });
+        }
+    }
+    let lineage = match topology {
+        Topology::ReplicaSet => replica_set_id(&admin).await?,
+        Topology::Sharded => cluster_id(client).await?,
+    };
+    Ok(Server { lineage, topology })
+}
+
+/// The replica set id (`replSetGetConfig`).
+async fn replica_set_id(admin: &mongodb::Database) -> SourceResult<[u8; 12]> {
     let cfg = admin
         .run_command(doc! {"replSetGetConfig": 1})
         .await
@@ -222,15 +278,77 @@ pub(crate) async fn check_server(client: &Client) -> SourceResult<Server> {
             )
             .into(),
         })?;
-    let replica_set = cfg
+    Ok(cfg
         .get_document("config")
         .and_then(|c| c.get_document("settings"))
         .and_then(|s| s.get_object_id("replicaSetId"))
         .map_err(|e| SourceError::Incompatible {
             details: format!("the replica set has no replicaSetId: {e}").into(),
         })?
-        .bytes();
-    Ok(Server { replica_set })
+        .bytes())
+}
+
+/// The cluster id of a sharded cluster (`config.version`).
+async fn cluster_id(client: &Client) -> SourceResult<[u8; 12]> {
+    let version = client
+        .database("config")
+        .collection::<Document>("version")
+        .find_one(doc! {})
+        .await
+        .map_err(|e| SourceError::Permission {
+            details: format!(
+                "read config.version (the cluster id; the clusterMonitor role has it): {e}"
+            )
+            .into(),
+        })?;
+    Ok(version
+        .as_ref()
+        .ok_or_else(|| "config.version is empty".to_string())
+        .and_then(|d| d.get_object_id("clusterId").map_err(|e| e.to_string()))
+        .map_err(|e| SourceError::Incompatible {
+            details: format!("the sharded cluster has no clusterId: {e}")
+                .into(),
+        })?
+        .bytes())
+}
+
+/// An incident of the MongoDB source `source_id` that halts it until the
+/// operator acts.
+pub(crate) fn source_incident(
+    source_id: &str,
+    reason: ReasonCode,
+    class: &str,
+    table: Option<&str>,
+    action: ActionCode,
+    cause: SourceError,
+) -> SourceError {
+    let cause_code = match reason {
+        ReasonCode::MongodbLineageChanged => CauseCode::SourceLineage,
+        ReasonCode::MongodbHistoryLost => CauseCode::SourceCheckpoint,
+        _ => CauseCode::SourceSchema,
+    };
+    let mut draft = IncidentDraft::new(
+        reason,
+        Component::Source {
+            id: source_id.to_string(),
+        },
+        Retryability::OperatorAction,
+        SafetyState::HaltedSafe,
+        cause_code,
+    )
+    .discriminate("class", class);
+    if let Some(t) = table {
+        draft = draft.discriminate("table", t);
+    }
+    let draft = draft
+        .with_evidence(|e| {
+            e.text(K::SourceId, source_id).text(K::ReasonClass, class);
+            if let Some(t) = table {
+                e.text(K::Table, t);
+            }
+        })
+        .with_actions(&[action]);
+    SourceError::incident(draft, cause)
 }
 
 /// The row of a change: the key columns and `document`.
@@ -251,6 +369,8 @@ struct Emit<'a> {
     tx: &'a SourceTx,
     lineage: String,
     replica_set: [u8; 12],
+    /// The deployment is a sharded cluster.
+    sharded: bool,
     tx_id: Option<String>,
     /// The last committed position: a commit's, an idle boundary's, or the
     /// stream's start.
@@ -375,6 +495,7 @@ impl Emit<'_> {
                 run: job_run,
                 lineage: &self.lineage,
                 replica_set: self.replica_set,
+                sharded: self.sharded,
                 client,
                 position: MongoPos::of(&self.last),
                 cancel,
@@ -444,12 +565,15 @@ impl Emit<'_> {
                 coll,
                 op,
                 key,
+                after_key,
                 before,
                 after,
                 ..
             } => {
+                // An update of a shard key value: the before row has the
+                // old key, the after row the new one.
                 let before = before.map(|v| row(&key, v)).transpose()?;
-                let after = after.map(|v| row(&key, v)).transpose()?;
+                let after = after.map(|v| row(&after_key, v)).transpose()?;
                 (db, coll, op, before, after)
             }
             Change::Truncate { db, coll } => {
@@ -609,33 +733,7 @@ impl MongodbSource {
         action: ActionCode,
         cause: SourceError,
     ) -> SourceError {
-        let cause_code = match reason {
-            ReasonCode::MongodbLineageChanged => CauseCode::SourceLineage,
-            ReasonCode::MongodbHistoryLost => CauseCode::SourceCheckpoint,
-            _ => CauseCode::SourceSchema,
-        };
-        let mut draft = IncidentDraft::new(
-            reason,
-            Component::Source {
-                id: self.id.clone(),
-            },
-            Retryability::OperatorAction,
-            SafetyState::HaltedSafe,
-            cause_code,
-        )
-        .discriminate("class", class);
-        if let Some(t) = table {
-            draft = draft.discriminate("table", t);
-        }
-        let draft = draft
-            .with_evidence(|e| {
-                e.text(K::SourceId, &self.id).text(K::ReasonClass, class);
-                if let Some(t) = table {
-                    e.text(K::Table, t);
-                }
-            })
-            .with_actions(&[action]);
-        SourceError::incident(draft, cause)
+        source_incident(&self.id, reason, class, table, action, cause)
     }
 
     fn token(raw: &[u8]) -> SourceResult<ResumeToken> {
@@ -757,7 +855,7 @@ impl MongodbSource {
             .await
             .map_err(|e| connect_error("connect", e))?;
         let server = check_server(&client).await?;
-        let lineage = hex::encode(server.replica_set);
+        let lineage = hex::encode(server.lineage);
         let _ = self.lineage_seen.set(lineage.clone());
         let stored = chkpt.get_raw(&self.id).await.map_err(|e| {
             SourceError::Checkpoint {
@@ -788,7 +886,7 @@ impl MongodbSource {
                 ActionCode::UseNewSourceId,
                 SourceError::Lineage {
                     details: format!(
-                        "the checkpoint belongs to replica set {}, the server is {lineage}",
+                        "the checkpoint belongs to deployment {}, the server is {lineage}",
                         cp.lineage
                     )
                     .into(),
@@ -803,7 +901,7 @@ impl MongodbSource {
             .decide_snapshot(
                 &chkpt,
                 PersistedLineage::Mongodb {
-                    replica_set: server.replica_set,
+                    replica_set: server.lineage,
                 },
             )
             .await?;
@@ -817,7 +915,7 @@ impl MongodbSource {
                         if anchor.lineage != lineage {
                             return Err(SourceError::Lineage {
                                 details: "the completed snapshot belongs to \
-                                          another replica set"
+                                          another deployment"
                                     .into(),
                             });
                         }
@@ -913,7 +1011,12 @@ impl MongodbSource {
             .map_err(|e| SourceError::Checkpoint {
                 details: format!("initialize the sink checkpoints: {e}").into(),
             })?;
-        let mut txns = Txns::resumed(start_cp.cluster_time, start_cp.seq);
+        let grouping = match server.topology {
+            Topology::ReplicaSet => Grouping::Session,
+            Topology::Sharded => Grouping::Sharded,
+        };
+        let mut txns =
+            Txns::resumed(grouping, start_cp.cluster_time, start_cp.seq);
         // An idle boundary's time (or a start one tick before a token's): a
         // later change at or before it fails closed.
         let mut floor =
@@ -959,6 +1062,8 @@ impl MongodbSource {
                     page_size: self.snapshot.discovery_page_size,
                     lanes: self.snapshot.max_parallel_tables,
                     reader: online::Reader {
+                        source_id: self.id.clone(),
+                        sharded: server.topology == Topology::Sharded,
                         client: client.clone(),
                         lineage: p.control.lineage.clone(),
                         tenant: self.tenant.clone(),
@@ -976,14 +1081,17 @@ impl MongodbSource {
         if chunked.is_none() {
             boundary.publish(capture_start);
         }
-        self.oplog_window(&client).await;
+        if server.topology == Topology::ReplicaSet {
+            self.oplog_window(&client).await;
+        }
         let mut window_at = Instant::now();
-        info!(source_id = %self.id, replica_set = %lineage, origin = ?origin, "mongodb change stream open");
+        info!(source_id = %self.id, lineage = %lineage, topology = ?server.topology, origin = ?origin, "mongodb change stream open");
         let mut emit = Emit {
             src: self,
             tx: &tx,
             lineage: lineage.clone(),
-            replica_set: server.replica_set,
+            replica_set: server.lineage,
+            sharded: server.topology == Topology::Sharded,
             tx_id: None,
             seen: start_cp.cluster_time,
             last: start_cp,
@@ -1227,10 +1335,14 @@ impl MongodbSource {
                         bytes,
                     );
                     emit.idle_boundary(cp).await?;
-                    txns = Txns::resumed(ct, u32::MAX);
+                    txns = Txns::resumed(grouping, ct, u32::MAX);
                     floor = Some(ct);
                     last_idle = Instant::now();
-                    if window_at.elapsed() >= Duration::from_secs(300) {
+                    // The oplog of a sharded cluster is not visible
+                    // through mongos.
+                    if server.topology == Topology::ReplicaSet
+                        && window_at.elapsed() >= Duration::from_secs(300)
+                    {
                         self.oplog_window(&client).await;
                         window_at = Instant::now();
                     }
@@ -1361,6 +1473,36 @@ impl Source for MongodbSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_topology_comes_from_hello() {
+        assert_eq!(
+            topology_of(&doc! {"msg": "isdbgrid"}).unwrap(),
+            Topology::Sharded
+        );
+        assert_eq!(
+            topology_of(&doc! {"setName": "rs0"}).unwrap(),
+            Topology::ReplicaSet
+        );
+        let e = topology_of(&doc! {"isWritablePrimary": true}).unwrap_err();
+        assert!(
+            e.to_string().contains("replica set or a sharded cluster"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn members_of_a_sharded_cluster_are_refused() {
+        // A config server member: hello has configsvr.
+        let e =
+            topology_of(&doc! {"setName": "cfg", "configsvr": 2}).unwrap_err();
+        assert!(e.to_string().contains("mongos"), "{e}");
+        // A shard member: serverStatus has a sharding section.
+        assert!(shard_member(
+            &doc! {"sharding": {"configsvrConnectionString": "cfg/x"}}
+        ));
+        assert!(!shard_member(&doc! {"repl": {"setName": "rs0"}}));
+    }
 
     #[test]
     fn stream_errors_are_classified() {
