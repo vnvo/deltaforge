@@ -307,7 +307,7 @@ sinks:
 
 **Content-Type:** `application/x-protobuf`
 
-The Kafka, Redis, NATS and HTTP sinks take `protobuf`. It has the same settings as `avro` (see the [Avro configuration table](#configuration)): subject strategies, registry authentication and TLS, the type conversion policies and `schema_cache_bytes`. The registry request cap and the first-registration behavior are the same.
+The Kafka, Redis, NATS, HTTP, SQS and SNS sinks take `protobuf` (SQS and SNS carry it as base64 text). It has the same settings as `avro` (see the [Avro configuration table](#configuration)): subject strategies, registry authentication and TLS, the type conversion policies and `schema_cache_bytes`. The registry request cap and the first-registration behavior are the same.
 
 #### Schema
 
