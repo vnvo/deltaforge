@@ -55,6 +55,7 @@ parallel   runner/type_parity_mariadb_e2e      -p runner --test type_parity_mari
 parallel   runner/type_parity_postgres_e2e     -p runner --test type_parity_postgres_e2e
 parallel   runner/type_parity_pg_schemas_e2e   -p runner --test type_parity_pg_schemas_e2e
 parallel   runner/type_parity_s3_snapshot_e2e  -p runner --test type_parity_s3_snapshot_e2e
+parallel   runner/type_parity_mongodb_e2e      -p runner --test type_parity_mongodb_e2e
 # The measurement build's selection-cache override and instrumentation
 # (`perf-phases`; default builds are covered by the workspace step).
 parallel   sources/lib-perf-phases          -p sources --lib --features perf-phases -- --test-threads=1 perf_
