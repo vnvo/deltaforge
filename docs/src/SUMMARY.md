@@ -20,6 +20,7 @@
 - [Sinks](sinks/README.md)
     - [Redis](sinks/redis.md)
     - [Kafka](sinks/kafka.md)
+      - [Azure Event Hubs](sinks/event-hubs.md)
     - [NATS](sinks/nats.md)
     - [HTTP/Webhook](sinks/http.md)
     - [S3 (Parquet / JSON Lines)](sinks/s3.md)
