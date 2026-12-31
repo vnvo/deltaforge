@@ -1402,6 +1402,8 @@ fn format_pipeline_summary(ps: &deltaforge_config::PipelineSpec) -> String {
                 deltaforge_config::SinkCfg::Elasticsearch(_) => "elasticsearch",
                 deltaforge_config::SinkCfg::Postgres(_) => "postgres",
                 deltaforge_config::SinkCfg::Mysql(_) => "mysql",
+                deltaforge_config::SinkCfg::Sqs(_) => "sqs",
+                deltaforge_config::SinkCfg::Sns(_) => "sns",
             };
             format!("{kind}:{}", s.sink_id())
         })

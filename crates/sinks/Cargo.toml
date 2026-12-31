@@ -46,6 +46,11 @@ async-compression = { version = "0.4", features = ["tokio", "gzip", "zstd"] }
 bytes.workspace = true
 chrono.workspace = true
 base64.workspace = true
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-sqs = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-sdk-sns = { version = "1", default-features = false, features = ["rt-tokio"] }
+aws-smithy-http-client = { version = "1", default-features = false, features = ["rustls-ring"] }
+aws-credential-types = "1"
 
 [dev-dependencies]
 deltaforge-core = { path = "../deltaforge-core", features = ["test-fixtures"] }

@@ -6,7 +6,9 @@
 
 use std::time::SystemTime;
 
-use deltaforge_config::{EncodingCfg, PipelineSpec, SinkCfg};
+use deltaforge_config::{
+    EncodingCfg, PipelineSpec, SinkCfg, SnsSinkCfg, SqsSinkCfg,
+};
 use df_tls::TlsCfg;
 use df_tls::probe::{self, Failure, Prelude, ProbeError};
 use rustls::ClientConfig;
@@ -169,6 +171,28 @@ pub async fn check_sink(
             };
             out.push(check);
         }
+        SinkCfg::Sqs(SqsSinkCfg { aws, .. })
+        | SinkCfg::Sns(SnsSinkCfg { aws, .. }) => {
+            let service = if matches!(sink, SinkCfg::Sqs(_)) {
+                "sqs"
+            } else {
+                "sns"
+            };
+            let url = match &aws.endpoint {
+                Some(e) => e.clone(),
+                None => format!(
+                    "https://{service}.{}.amazonaws.com",
+                    aws.region.as_deref().unwrap_or("us-east-1")
+                ),
+            };
+            let tls = df_tls::TlsCfg::default();
+            let https = url.to_ascii_lowercase().starts_with("https://");
+            let config = crate::s3::preflight_tls_config(&component, &tls)
+                .map(|c| https.then_some(c));
+            out.push(
+                endpoint(&component, &url, config, &tls, Prelude::None).await,
+            );
+        }
         SinkCfg::S3(c) => {
             let url = match &c.endpoint {
                 Some(e) => e.clone(),
@@ -239,6 +263,8 @@ fn schema_registry(sink: &SinkCfg) -> Option<(&str, Option<&TlsCfg>)> {
         SinkCfg::Redis(c) => &c.encoding,
         SinkCfg::Nats(c) => &c.encoding,
         SinkCfg::Http(c) => &c.encoding,
+        SinkCfg::Sqs(c) => &c.aws.encoding,
+        SinkCfg::Sns(c) => &c.aws.encoding,
         SinkCfg::S3(_)
         | SinkCfg::ClickHouse(_)
         | SinkCfg::Elasticsearch(_)

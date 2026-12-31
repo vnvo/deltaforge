@@ -349,6 +349,77 @@ pub enum SubjectStrategy {
 }
 
 // ============================================================================
+// ============================================================================
+// Amazon SQS and SNS sink configuration
+// ============================================================================
+
+/// The settings the SQS and SNS sinks share. No inline secret: the AWS
+/// default provider chain, the `*_ref` secret references, or `role_arn`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AwsMessageCfg {
+    /// The AWS region (default: from the provider chain, or the queue URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// An endpoint override (an emulator or a VPC endpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// A role to assume with the resolved credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_id_ref: Option<secrets::SecretReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_access_key_ref: Option<secrets::SecretReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token_ref: Option<secrets::SecretReference>,
+    /// The message key (a `${path}` template): the `df-key` attribute and,
+    /// on FIFO, the default message group.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// The FIFO message group (a `${path}` template; default: the key).
+    #[serde(default)]
+    pub message_group: Option<String>,
+    #[serde(default)]
+    pub envelope: EnvelopeCfg,
+    #[serde(default)]
+    pub encoding: EncodingCfg,
+    #[serde(default)]
+    pub json_wide_integers: deltaforge_core::canonical::render::WideIntegers,
+    /// Calls in flight per sink (different keys; default 8).
+    #[serde(default)]
+    pub max_in_flight: Option<usize>,
+    /// The largest message, body and attributes (default 262144).
+    #[serde(default)]
+    pub max_message_bytes: Option<usize>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    /// How long a batch may take, resends included (default 30).
+    #[serde(default)]
+    pub send_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SinkFilter>,
+}
+
+/// An Amazon SQS queue as target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqsSinkCfg {
+    pub id: String,
+    /// The queue URL (a `${path}` template); a FIFO queue's ends in `.fifo`.
+    pub queue_url: String,
+    #[serde(flatten)]
+    pub aws: AwsMessageCfg,
+}
+
+/// An Amazon SNS topic as target.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnsSinkCfg {
+    pub id: String,
+    /// The topic ARN (a `${path}` template); a FIFO topic's ends in `.fifo`.
+    pub topic_arn: String,
+    #[serde(flatten)]
+    pub aws: AwsMessageCfg,
+}
+
 // Sink Configurations
 // ============================================================================
 
@@ -366,6 +437,10 @@ pub enum SinkCfg {
     Postgres(PostgresSinkCfg),
     /// A MySQL or MariaDB database as target (`docs/src/sinks/mysql.md`).
     Mysql(MysqlSinkCfg),
+    /// An Amazon SQS queue (`docs/src/sinks/sqs.md`).
+    Sqs(SqsSinkCfg),
+    /// An Amazon SNS topic (`docs/src/sinks/sns.md`).
+    Sns(SnsSinkCfg),
 }
 
 impl SinkCfg {
@@ -382,6 +457,8 @@ impl SinkCfg {
             Self::Elasticsearch(c) => c.required,
             Self::Postgres(c) => c.required,
             Self::Mysql(c) => c.required,
+            Self::Sqs(c) => c.aws.required,
+            Self::Sns(c) => c.aws.required,
         }
         .unwrap_or(true)
     }
@@ -397,6 +474,8 @@ impl SinkCfg {
             Self::Elasticsearch(c) => &c.id,
             Self::Postgres(c) => &c.id,
             Self::Mysql(c) => &c.id,
+            Self::Sqs(c) => &c.id,
+            Self::Sns(c) => &c.id,
         }
     }
     /// Whether the configured sink writes typed columns and so needs complete
@@ -410,6 +489,8 @@ impl SinkCfg {
             Self::Kafka(c) => avro(&c.encoding),
             Self::Redis(c) => avro(&c.encoding),
             Self::Nats(c) => avro(&c.encoding),
+            Self::Sqs(c) => avro(&c.aws.encoding),
+            Self::Sns(c) => avro(&c.aws.encoding),
             Self::S3(c) => c.format == S3FileFormat::Parquet,
             Self::ClickHouse(_) => true,
             // An unchanged TOAST value is left out of the update: the
@@ -1541,6 +1622,37 @@ impl SinkFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqs_and_sns_configs_parse_and_print_no_secret() {
+        let y = r#"
+- type: sqs
+  config:
+    id: q
+    queue_url: "https://sqs.us-east-1.amazonaws.com/1/orders.fifo"
+    region: us-east-1
+    key: "${source.table}"
+    access_key_id_ref: {provider: env, location: AK}
+    secret_access_key_ref: {provider: env, location: SK}
+- type: sns
+  config:
+    id: t
+    topic_arn: "arn:aws:sns:us-east-1:1:orders"
+    max_in_flight: 4
+"#;
+        let sinks: Vec<SinkCfg> = serde_yaml::from_str(y).unwrap();
+        let SinkCfg::Sqs(q) = &sinks[0] else {
+            panic!("{:?}", sinks[0])
+        };
+        assert!(q.queue_url.ends_with(".fifo"));
+        assert_eq!(q.aws.key.as_deref(), Some("${source.table}"));
+        assert_eq!(sinks[0].sink_id(), "q");
+        assert!(sinks[0].required());
+        let SinkCfg::Sns(t) = &sinks[1] else {
+            panic!("{:?}", sinks[1])
+        };
+        assert_eq!(t.aws.max_in_flight, Some(4));
+    }
 
     fn event(synthetic: Option<&str>) -> deltaforge_core::Event {
         use deltaforge_core::{Event, Op, SourceInfo, SourcePosition};

@@ -131,7 +131,6 @@ impl Prepare {
                 body,
                 attributes,
                 dedup_id: dedup_id(&unique_id),
-                unique_id,
             };
             if m.attributes.len() > self.max_attributes {
                 failed.push((

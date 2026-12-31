@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 /// One message, prepared for a service.
 #[derive(Debug, Clone)]
-pub(crate) struct CloudMessage {
+pub struct CloudMessage {
     /// The event's position in the coordinator batch.
     pub index: usize,
     /// The queue, topic or stream.
@@ -24,7 +24,6 @@ pub(crate) struct CloudMessage {
     pub group: Option<String>,
     pub body: String,
     pub attributes: Vec<(String, String)>,
-    pub unique_id: String,
     pub dedup_id: String,
 }
 
@@ -50,7 +49,7 @@ pub(crate) struct Limits {
 
 /// What a call did.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CallOutcome {
+pub enum CallOutcome {
     /// Every message accepted.
     All,
     /// The service refused these messages (indexes into the call).
@@ -59,7 +58,7 @@ pub(crate) enum CallOutcome {
 
 /// Why a call failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CallError {
+pub enum CallError {
     /// Throttling, a timeout, a server or connection error: send again.
     Retryable(String),
     /// Authentication, permission, a missing target, a malformed request.
@@ -68,7 +67,7 @@ pub(crate) enum CallError {
 
 /// A service client: one call sends messages of one target.
 #[async_trait::async_trait]
-pub(crate) trait CloudClient: Send + Sync {
+pub trait CloudClient: Send + Sync {
     async fn call(
         &self,
         target: &str,
@@ -212,7 +211,6 @@ mod tests {
             group: None,
             body: "x".repeat(bytes),
             attributes: vec![],
-            unique_id: format!("u{index}"),
             dedup_id: format!("d{index}"),
         }
     }

@@ -355,6 +355,8 @@ fn build_avro_provider(
             SinkCfg::Redis(c) => &c.encoding,
             SinkCfg::Nats(c) => &c.encoding,
             SinkCfg::Http(c) => &c.encoding,
+            SinkCfg::Sqs(c) => &c.aws.encoding,
+            SinkCfg::Sns(c) => &c.aws.encoding,
             SinkCfg::S3(_) => return None,
             SinkCfg::Elasticsearch(_) => return None,
             // ClickHouse has its own RowBinary encoding, not EncodingCfg.
