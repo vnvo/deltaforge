@@ -555,3 +555,33 @@ async fn a_resync_job_makes_a_drifted_target_exact() -> Result<()> {
     mgr.delete("mirror").await?;
     Ok(())
 }
+
+/// Rows that exist before the start are copied by an initial snapshot (a
+/// generation start barrier reaches the sink), then changes stream.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires docker"]
+async fn an_initial_snapshot_follows_into_the_target() -> Result<()> {
+    let (_pg, port) = start_postgres().await;
+    let src = client(port, "shop").await;
+    let dst = client(port, "mirror").await;
+    src.batch_execute(
+        "INSERT INTO orders VALUES (1, 'a', 1, NULL), (2, 'b', 2, NULL), (3, 'c', 3, NULL)",
+    )
+    .await?;
+    let mut s = spec(port);
+    if let deltaforge_config::SourceCfg::Postgres(c) = &mut s.spec.source {
+        c.snapshot = deltaforge_config::SnapshotCfg {
+            mode: deltaforge_config::SnapshotMode::Initial,
+            ..Default::default()
+        };
+    }
+    let mgr = manager().await;
+    mgr.start_pipeline(s).await?;
+    until_running(&mgr).await;
+    until_equal(&mgr, &src, &dst).await;
+    src.batch_execute("INSERT INTO orders VALUES (4, 'd', 4, NULL)")
+        .await?;
+    until_equal(&mgr, &src, &dst).await;
+    mgr.delete("mirror").await?;
+    Ok(())
+}
