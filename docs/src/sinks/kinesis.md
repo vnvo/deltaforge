@@ -27,7 +27,8 @@ after the stream accepted every record of it.
   no primary key uses the table name, so its records keep their order but
   go to one shard. A key value the after image does not carry (a MySQL
   MINIMAL row image) comes from the before image.
-- An event without a row (DDL, TRUNCATE, a dropped collection) uses the
+- An event without a row (DDL, TRUNCATE, a dropped collection), or an
+  event built by a processor (for example a transaction group), uses the
   table name (`db._ddl` for MySQL DDL).
 - An update that changes the primary key values moves the row to a new
   key. The order between the old key and the new key is not kept, so a

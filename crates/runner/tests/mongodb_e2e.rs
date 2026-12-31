@@ -26,7 +26,9 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const KAFKA_NAME: &str = "df-mongo-e2e-kafka";
-const KAFKA_PORT: u16 = 9391;
+/// The Kafka host port: used by no other suite (the gate runs this suite
+/// beside the serial ones; `throughput_e2e` holds 9391).
+const KAFKA_PORT: u16 = 9404;
 
 static IDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 

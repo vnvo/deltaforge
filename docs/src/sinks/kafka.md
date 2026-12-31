@@ -60,6 +60,7 @@ sinks:
 | `id` | string | — | Sink identifier |
 | `brokers` | string | — | Comma-separated broker list |
 | `topic` | string | — | Destination topic |
+| `key` | string | table and primary key | The record key (`${path}` template). Without it: the table and the row's primary key values (`db.table\|v1\|v2`), the same for a row's insert, updates and delete; the table name for a table without a primary key, for DDL and TRUNCATE, and for events built by a processor. After an update of primary key values, order between the old and the new key is not kept |
 | `required` | bool | `true` | Gates checkpoints |
 | `exactly_once` | bool | `false` | Exactly-once delivery for `read_committed` consumers (see below) |
 | `progress_topic` | string | `deltaforge.progress` | Compacted topic holding each exactly-once sink's committed position |
@@ -338,6 +339,8 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 | **Network partition** | Timeouts, partial failures | Retries; may produce duplicates | Restore network; idempotence prevents dups |
 | **Producer fenced** | `ProducerFenced` error | **Fatal** — pipeline stops immediately | Ensure only one instance per pipeline; restart after resolving |
 | **Transaction timeout** | `transaction.timeout.ms` exceeded | Transaction aborted; batch retried | Increase timeout or reduce batch size |
+| **Default key: table schema not known yet** | A table of the batch is not in the schema lookup | Fails the batch before any record is sent (no transaction begins); retried | Wait for the source to load the schema |
+| **Default key: no primary key value** | A row lacks a value in a primary key column | That event goes to the DLQ when one is set, else the pipeline stops (`key_missing`) | Set `key`, or fix the row source |
 | **TLS errors** | `certificate verify failed`, handshake failure | **Fatal**: the sink stops with the cause, no retry | Correct the CA, the certificate or the host name |
 
 ### Failure scenarios and data guarantees

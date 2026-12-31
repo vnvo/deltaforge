@@ -470,18 +470,24 @@ fn build_clickhouse_resolver(
 }
 
 /// Build the table lookup (columns and primary key) if the pipeline has an
-/// Elasticsearch sink (the `_id` and the mapping) or a Kinesis sink (the
-/// default partition key).
+/// Elasticsearch sink (the `_id` and the mapping), or a Kafka, Kinesis, SQS
+/// or SNS sink (the default key).
 fn build_table_resolver(
     spec: &deltaforge_config::PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
 ) -> Option<sinks::elasticsearch::EsSchemaResolver> {
     use deltaforge_config::SinkCfg;
 
-    let needed =
-        spec.spec.sinks.iter().any(|s| {
-            matches!(s, SinkCfg::Elasticsearch(_) | SinkCfg::Kinesis(_))
-        });
+    let needed = spec.spec.sinks.iter().any(|s| {
+        matches!(
+            s,
+            SinkCfg::Elasticsearch(_)
+                | SinkCfg::Kinesis(_)
+                | SinkCfg::Sqs(_)
+                | SinkCfg::Sns(_)
+                | SinkCfg::Kafka(_)
+        )
+    });
     if !needed {
         return None;
     }
@@ -804,6 +810,7 @@ async fn build_exactly_once_sinks(
             source_schemas.clone(),
             secrets.for_sink(&cfg.id),
             comparator,
+            build_table_resolver(spec, schema_loader),
         )
         .await
         .with_context(|| format!("start exactly-once Kafka sink {}", cfg.id))?;
@@ -1584,7 +1591,7 @@ impl PipelineManager {
             avro_source_schemas,
             arrow_schema_resolver.clone(),
             clickhouse_resolver,
-            es_resolver,
+            es_resolver.clone(),
             Some(ownership),
             &sink_secrets,
         )
@@ -2091,6 +2098,7 @@ impl PipelineManager {
                         &pipeline_name,
                         replay_source_schemas.clone(),
                         &sink_secrets,
+                        es_resolver.clone(),
                     ),
                 ),
             );
@@ -2987,6 +2995,7 @@ fn replay_sink_factory(
         Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
     >,
     secrets: &Arc<sinks::ResolvedSinkSecrets>,
+    table_resolver: Option<sinks::elasticsearch::EsSchemaResolver>,
 ) -> crate::replay_controller::ReplaySinkFactory {
     let cfgs: HashMap<String, deltaforge_config::KafkaSinkCfg> = spec
         .spec
@@ -3008,15 +3017,17 @@ fn replay_sink_factory(
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("no exactly-once sink '{id}'"))?;
         let creds = secrets.for_sink(id);
-        let sink: deltaforge_core::ArcDynSink =
-            Arc::new(sinks::kafka::KafkaSink::new_replay(
+        let sink: deltaforge_core::ArcDynSink = Arc::new(
+            sinks::kafka::KafkaSink::new_replay(
                 cfg,
                 cancel.clone(),
                 &pipeline,
                 source_schemas.clone(),
                 creds,
                 job,
-            )?);
+            )?
+            .with_table_resolver(table_resolver.clone()),
+        );
         Ok(match &cfg.filter {
             Some(f) if f.is_active() => {
                 sinks::FilteredSink::wrap(sink, f.clone())

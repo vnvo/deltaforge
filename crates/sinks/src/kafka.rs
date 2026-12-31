@@ -398,6 +398,9 @@ pub struct KafkaSink {
 
     topic_template: CompiledTemplate,
     key_template: Option<CompiledTemplate>,
+    /// The key of an event without a routing key or a `key` template: the
+    /// table and the row's primary key values.
+    default_key: crate::row_key::DefaultKey,
 
     /// Envelope for wrapping events (Native, Debezium, CloudEvents)
     envelope: Box<dyn Envelope>,
@@ -932,6 +935,7 @@ impl KafkaSink {
             topic: cfg.topic.clone(),
             topic_template,
             key_template,
+            default_key: crate::row_key::DefaultKey::new(None),
             envelope: envelope_type.build(),
             json_opts: deltaforge_core::NativeOpts {
                 wide_integers: cfg.json_wide_integers,
@@ -1155,7 +1159,21 @@ impl KafkaSink {
                 return Some(Err(err.into_sink_error_for(&self.id)));
             }
         };
-        let key = self.resolve_key(e);
+        // On an encoding thread (no runtime): the default key only from the
+        // cache that `check_default_keys` filled; a miss is prepared by the
+        // delivery task.
+        let key = if self.has_explicit_key(e) {
+            self.key_of(e)
+        } else {
+            match self.default_key.key_if_cached(e)? {
+                Ok(k) => Ok(k),
+                Err(err) => Err(crate::row_key::key_error(&self.id, err)),
+            }
+        };
+        let key = match key {
+            Ok(k) => k,
+            Err(err) => return Some(Err(err)),
+        };
         let headers = self.build_headers(e);
         Some(Ok((payload, topic, key, headers)))
     }
@@ -1246,26 +1264,65 @@ impl KafkaSink {
         Ok(resolved.into())
     }
 
-    /// Resolve key, lenient. Unresolvable = falls back to idempotency_key.
-    fn resolve_key(&self, event: &Event) -> String {
-        // 1. Check explicit routing override
-        if let Some(k) = event.routing.as_ref().and_then(|r| r.key.as_deref()) {
-            return k.to_string();
-        }
+    /// The table lookup for the default key (the runner's; `None`: the
+    /// default key is the table).
+    pub fn with_table_resolver(
+        mut self,
+        table_resolver: Option<crate::row_key::TableResolver>,
+    ) -> Self {
+        self.default_key = crate::row_key::DefaultKey::new(table_resolver);
+        self
+    }
 
-        // 2. Resolve key template if configured
+    /// Whether `event` has a routing key or the sink a `key` template, so
+    /// the default key does not apply.
+    fn has_explicit_key(&self, event: &Event) -> bool {
+        event
+            .routing
+            .as_ref()
+            .and_then(|r| r.key.as_deref())
+            .is_some()
+            || self.key_template.is_some()
+    }
+
+    /// The record key: the routing key, else the `key` template (lenient),
+    /// else the default key (the table and the row's primary key values).
+    fn resolve_key(
+        &self,
+        event: &Event,
+    ) -> Result<String, crate::row_key::KeyError> {
+        if let Some(k) = event.routing.as_ref().and_then(|r| r.key.as_deref()) {
+            return Ok(k.to_string());
+        }
         if let Some(ref tmpl) = self.key_template {
             if tmpl.is_static() {
-                return tmpl.resolve_lenient(&serde_json::Value::Null);
+                return Ok(tmpl.resolve_lenient(&serde_json::Value::Null));
             }
-            {
-                let event_json = crate::payload::RouteView::new(event);
-                return tmpl.resolve_lenient(&event_json);
-            }
+            let event_json = crate::payload::RouteView::new(event);
+            return Ok(tmpl.resolve_lenient(&event_json));
         }
+        self.default_key.key(event)
+    }
 
-        // 3. Default to idempotency key
-        event.idempotency_key()
+    /// `resolve_key` as a sink error.
+    fn key_of(&self, event: &Event) -> SinkResult<String> {
+        self.resolve_key(event)
+            .map_err(|err| crate::row_key::key_error(&self.id, err))
+    }
+
+    /// Start a batch: forget cached primary keys, then fail the batch (with
+    /// nothing enqueued) when a table of it is not known to the lookup yet.
+    fn check_default_keys(&self, events: &[Event]) -> SinkResult<()> {
+        self.default_key.begin_batch();
+        for e in events {
+            if self.has_explicit_key(e) {
+                continue;
+            }
+            self.default_key
+                .ensure(e)
+                .map_err(|err| crate::row_key::key_error(&self.id, err))?;
+        }
+        Ok(())
     }
 
     /// Build rdkafka OwnedHeaders from routing.headers.
@@ -1569,9 +1626,10 @@ impl Sink for KafkaSink {
                 .map(|_| ());
         }
 
+        self.check_default_keys(std::slice::from_ref(event))?;
         let topic = self.resolve_topic(event)?;
         let payload = self.encode_event(event, &topic).await?;
-        let key = self.resolve_key(event);
+        let key = self.key_of(event)?;
 
         let policy = RetryPolicy::new(
             Duration::from_millis(100),
@@ -2069,6 +2127,15 @@ impl KafkaSink {
         if events.is_empty() && !(step == TxnStep::Finish && *began) {
             return Ok((BatchResult::ok(), false));
         }
+        // A table the default key's lookup does not know yet fails the
+        // batch before any record is enqueued (and before a transaction
+        // begins); a split transaction already begun is aborted.
+        if let Err(e) = self.check_default_keys(events) {
+            if *began {
+                self.abort_after_failure();
+            }
+            return Err(e);
+        }
 
         // Prepare each event (topic, payload, key, headers). Per-event
         // DLQ-eligible errors (serialization, routing) are collected instead
@@ -2117,7 +2184,7 @@ impl KafkaSink {
                     async {
                         let topic = self.resolve_topic(e)?;
                         let payload = self.encode_event(e, &topic).await?;
-                        let key = self.resolve_key(e);
+                        let key = self.key_of(e)?;
                         let headers = self.build_headers(e);
                         Ok::<_, SinkError>((payload, topic, key, headers))
                     }
@@ -2714,6 +2781,138 @@ fn uncertain_commit(attempts: u32, reason: &str) -> SinkError {
              attempt(s): {reason}"
         )
         .into(),
+    }
+}
+
+#[cfg(test)]
+mod default_key_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cfg(extra: serde_json::Value) -> KafkaSinkCfg {
+        let mut v =
+            json!({"id": "k", "brokers": "127.0.0.1:1", "topic": "orders"});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn sink(extra: serde_json::Value, pk: Option<&[&str]>) -> KafkaSink {
+        let lookup = pk.map(|pk| {
+            let pk: Vec<String> = pk.iter().map(|s| s.to_string()).collect();
+            let r: crate::row_key::TableResolver = Arc::new(move |_t: &str| {
+                Ok(Some(crate::clickhouse::TableColumns {
+                    columns: vec![],
+                    primary_key: pk.clone(),
+                }))
+            });
+            r
+        });
+        KafkaSink::new(
+            &cfg(extra),
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap()
+        .with_table_resolver(lookup)
+    }
+
+    fn row() -> Event {
+        crate::test_registry::row_event()
+    }
+
+    #[tokio::test]
+    async fn the_default_key_is_the_table_and_primary_key() {
+        let s = sink(json!({}), Some(&["id"]));
+        assert_eq!(s.resolve_key(&row()).unwrap(), "shop.orders|7");
+        let s = sink(json!({}), None);
+        assert_eq!(s.resolve_key(&row()).unwrap(), "shop.orders");
+    }
+
+    #[tokio::test]
+    async fn a_template_or_routing_key_wins_over_the_default() {
+        let s = sink(json!({"key": "${source.table}"}), Some(&["id"]));
+        assert_eq!(s.resolve_key(&row()).unwrap(), "orders");
+        let mut e = row();
+        e.routing = Some(deltaforge_core::EventRouting {
+            key: Some("r".into()),
+            ..Default::default()
+        });
+        let s = sink(json!({}), Some(&["id"]));
+        assert_eq!(s.resolve_key(&e).unwrap(), "r");
+    }
+
+    #[tokio::test]
+    async fn a_key_not_ready_fails_the_batch_and_a_missing_value_is_per_event()
+    {
+        let s = KafkaSink::new(
+            &cfg(json!({})),
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap()
+        .with_table_resolver(Some(Arc::new(|_t: &str| Ok(None))));
+        let e = s.send_batch(&[row(), row()]).await.unwrap_err();
+        assert!(!e.is_dlq_eligible(), "{e}");
+        assert_eq!(s.producer().in_flight_count(), 0, "nothing enqueued");
+
+        let s = sink(json!({}), Some(&["id", "region"]));
+        let r = s.send_batch(&[row()]).await.unwrap();
+        assert_eq!(r.dlq_failures.len(), 1);
+        assert!(r.dlq_failures[0].1.is_dlq_eligible());
+    }
+
+    #[tokio::test]
+    async fn a_processor_event_without_a_key_uses_the_table() {
+        let s = sink(json!({}), Some(&["id"]));
+        let mut e = row();
+        e.synthetic = Some("tx".into());
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            json!({"transaction": {"id": "1"}}),
+        ));
+        assert_eq!(s.resolve_key(&e).unwrap(), "shop.orders");
+    }
+
+    #[tokio::test]
+    async fn replay_and_live_keys_match() {
+        let lookup: crate::row_key::TableResolver = Arc::new(|_t: &str| {
+            Ok(Some(crate::clickhouse::TableColumns {
+                columns: vec![],
+                primary_key: vec!["id".into()],
+            }))
+        });
+        let live = KafkaSink::new(
+            &cfg(json!({})),
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap()
+        .with_table_resolver(Some(lookup.clone()));
+        let replay = KafkaSink::new_replay(
+            &cfg(json!({})),
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+            "j1",
+        );
+        // A replay producer is transactional: without a broker it may not
+        // start; then the key rule is checked on the live sink only.
+        if let Ok(replay) = replay {
+            let replay = replay.with_table_resolver(Some(lookup));
+            assert_eq!(
+                replay.resolve_key(&row()).unwrap(),
+                live.resolve_key(&row()).unwrap()
+            );
+        }
+        assert_eq!(live.resolve_key(&row()).unwrap(), "shop.orders|7");
     }
 }
 
@@ -3349,10 +3548,23 @@ mod tests {
         async fn records_prepared_on_several_threads_are_the_sequential_ones() {
             let url = registry().await;
             let events = batch(301, 157);
-            let one = sink(&url, None).unwrap();
-            let four = sink(&url, Some(4)).unwrap();
+            // Both with the default key's table lookup (primary key `id`).
+            let pk: crate::row_key::TableResolver = Arc::new(|_t: &str| {
+                Ok(Some(crate::clickhouse::TableColumns {
+                    columns: vec![],
+                    primary_key: vec!["id".into()],
+                }))
+            });
+            let one = sink(&url, None)
+                .unwrap()
+                .with_table_resolver(Some(pk.clone()));
+            let four =
+                sink(&url, Some(4)).unwrap().with_table_resolver(Some(pk));
             // Registered by the sequential path (a cache miss waits).
             four.encode_event(&events[0], "orders").await.unwrap();
+            // As the delivery task does before preparing: the tables' keys.
+            four.check_default_keys(&events).unwrap();
+            one.check_default_keys(&events).unwrap();
 
             let ahead = four.prepare_parallel(&events);
             assert_eq!(ahead.len(), events.len());
@@ -3363,7 +3575,7 @@ mod tests {
                     (Ok((payload, topic, key, _)), Ok(bytes)) => {
                         assert_eq!(payload, bytes, "record {i}");
                         assert_eq!(topic, "orders");
-                        assert_eq!(key, one.resolve_key(e));
+                        assert_eq!(key, one.resolve_key(e).unwrap());
                     }
                     (Err(got), Err(want)) => {
                         assert_eq!(i, 157);
