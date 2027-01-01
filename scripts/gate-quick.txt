@@ -26,6 +26,11 @@
 ^\.github/                                -
 ^examples/wasm/                           -
 ^scripts/gate-quick\.txt$                 -
+# The suite manifest: a new suite comes with its test file (which selects
+# itself); `gate.sh --check` validates the manifest. A changed line of an
+# existing suite (its flags) is not rerun by this rule: run that suite by
+# hand with the new flags.
+^scripts/gate-suites\.txt$                -
 # The gate itself is tested by scripts/gate-selftest.sh and
 # scripts/gate-quick-selftest.sh, not by the suites.
 ^scripts/gate(-selftest|-quick-selftest)?\.sh$  -
