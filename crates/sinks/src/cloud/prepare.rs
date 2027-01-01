@@ -193,7 +193,7 @@ impl Prepare {
                 h.sort();
                 attributes.extend(h);
             }
-            let lane_key = if self.fifo {
+            let lane_key = if r.group.is_some() {
                 r.group.clone()
             } else {
                 r.key.clone()
@@ -304,7 +304,10 @@ impl Prepare {
         if key.is_none() {
             key = Some(self.default_key_of(e, dk)?);
         }
-        let fifo = self.fifo && self.shape == Shape::Attributes;
+        // FIFO by the resolved target (a template or a routing override can
+        // name a FIFO queue or topic), or by the configured one.
+        let fifo = self.shape == Shape::Attributes
+            && (self.fifo || target.ends_with(".fifo"));
         let group = fifo.then(|| {
             self.group
                 .as_ref()
@@ -604,6 +607,24 @@ mod tests {
             .unwrap();
         assert_eq!(msgs[0].target, "projects/p/topics/orders");
         assert_eq!(msgs[1].target, "projects/q/topics/x");
+    }
+
+    #[tokio::test]
+    async fn a_resolved_fifo_target_gets_a_group() {
+        // The template does not end in `.fifo`; the routing override does.
+        let mut e = row();
+        e.routing = Some(deltaforge_core::EventRouting {
+            topic: Some(
+                "https://sqs.us-east-1.amazonaws.com/1/orders.fifo".into(),
+            ),
+            ..Default::default()
+        });
+        let (msgs, failed) =
+            prep(false, None).prepare(&[e, row()]).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(msgs[0].group.is_some(), "a FIFO target gets a group");
+        assert_eq!(msgs[0].lane_key, msgs[0].group);
+        assert_eq!(msgs[1].group, None, "a standard target gets none");
     }
 
     #[test]

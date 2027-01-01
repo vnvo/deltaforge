@@ -318,7 +318,7 @@ fn legacy_commit(
     }
 }
 
-/// A batch holding only a commit boundary (non-aligned batching).
+/// A batch holding only a commit boundary (no rows).
 fn is_commit_only(b: &BuildingBatch) -> bool {
     b.raw.is_empty() && b.boundary.is_some()
 }
@@ -739,7 +739,9 @@ impl TxTracker {
 /// otherwise anything, or a commit-only batch.
 fn flushable(b: &BuildingBatch, respect_source_tx: bool) -> bool {
     if respect_source_tx {
-        b.committed_len > 0 && !b.mid_tx()
+        // Whole transactions only; a batch of no rows with a boundary (an
+        // empty or fully filtered transaction, a row-less boundary) too.
+        (b.committed_len > 0 || is_commit_only(b)) && !b.mid_tx()
     } else {
         !b.raw.is_empty() || is_commit_only(b)
     }
@@ -2578,10 +2580,12 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         reason: &'static str,
         cut_at: Instant,
     ) -> Result<Processed<Tok>> {
-        let legacy = !self.batch_cfg_eff.respect_source_tx.unwrap_or(true);
-        // Non-aligned batching: a commit-only batch's checkpoint is its
-        // commit boundary (each sink acknowledges it with no events).
-        let commit_only_cp = (legacy && is_commit_only(&b))
+        // A batch with no rows (a row-less boundary: the PostgreSQL idle
+        // checkpoint, a snapshot completion, an empty or fully filtered
+        // transaction): its checkpoint is its boundary, in aligned and
+        // non-aligned batching alike (each sink acknowledges it with no
+        // events), so the position is saved and the WAL feedback moves.
+        let commit_only_cp = is_commit_only(&b)
             .then(|| b.boundary.as_ref().map(|bd| bd.checkpoint.clone()))
             .flatten();
         // One trace per delivered batch: from its first event, through the
@@ -3217,7 +3221,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                          the pipeline restarts"
                     );
                 }
-                if held.contains(sink_id.as_str()) {
+                // Also a sink back from a failed or cancelled replay job:
+                // it missed the job's journaled live events, so its
+                // checkpoint stays until the pipeline restarts.
+                let replay_held = self
+                    .replay_gate
+                    .as_ref()
+                    .is_some_and(|g| g.is_held(sink_id));
+                if held.contains(sink_id.as_str()) || replay_held {
                     *succeeded = false;
                 }
             }
@@ -9425,8 +9436,21 @@ mod tests {
     fn boundary_coord(
         max_events: usize,
     ) -> (Coordinator<CheckpointMeta>, Arc<CtxSink>) {
+        let (c, s, _) = boundary_coord_store(max_events);
+        (c, s)
+    }
+
+    /// As [`boundary_coord`], with the checkpoint store (key `src::sink::ctx`).
+    fn boundary_coord_store(
+        max_events: usize,
+    ) -> (
+        Coordinator<CheckpointMeta>,
+        Arc<CtxSink>,
+        Arc<checkpoints::MemCheckpointStore>,
+    ) {
         use checkpoints::MemCheckpointStore;
         let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let kept = Arc::clone(&store);
         let sink = CtxSink::new();
         let sinks: Vec<ArcDynSink> = vec![Arc::clone(&sink) as ArcDynSink];
         let cp_fn = build_commit_fn(store, "src::sink::ctx".to_string());
@@ -9444,7 +9468,7 @@ mod tests {
             .commit_fn("ctx", cp_fn)
             .process_fn(batch_processor)
             .build();
-        (coord, sink)
+        (coord, sink, kept)
     }
 
     fn snapshot_completion_boundary() -> SourceItem {
@@ -10086,6 +10110,28 @@ mod tests {
         );
         assert_eq!(d[1].1, b"snap-done");
         assert_eq!(d[1].2.as_deref(), Some(&b"COMPLETED"[..]));
+    }
+
+    /// A row-less boundary (the PostgreSQL idle checkpoint, a snapshot
+    /// completion) is saved as the sink's checkpoint, so the source's WAL
+    /// feedback can move past it.
+    #[tokio::test]
+    async fn a_row_less_boundary_is_saved_as_the_checkpoint() {
+        use checkpoints::CheckpointStore as _;
+        let (coord, _sink, store) = boundary_coord_store(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_p, pause_rx) = tokio::sync::watch::channel(PauseState::default());
+        tx.send(standalone_row(1)).await.unwrap();
+        tx.send(snapshot_completion_boundary()).await.unwrap();
+        drop(tx);
+        coord.run(rx, cancel, pause_rx).await.unwrap();
+        let saved = store.get_raw("src::sink::ctx").await.unwrap().unwrap();
+        assert!(
+            saved.windows(9).any(|w| w == b"snap-done"),
+            "saved: {:?}",
+            String::from_utf8_lossy(&saved)
+        );
     }
 
     /// A checkpoint store whose writes always fail, to model a crash between sink

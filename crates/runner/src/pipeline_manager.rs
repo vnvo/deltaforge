@@ -2911,7 +2911,7 @@ impl PipelineManager {
             };
 
         // Cancellation is durable: now restore live delivery.
-        ctx.gate.include(targets.iter());
+        ctx.gate.include_held(targets.iter());
         ctx.pin.store(u64::MAX, Ordering::SeqCst);
         ctx.pause.send_modify(|s| s.replay = false);
         Ok(())

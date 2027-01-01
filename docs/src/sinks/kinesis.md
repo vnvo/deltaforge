@@ -62,7 +62,7 @@ sinks:
 | `json_wide_integers` | string | `string` | Native JSON only: 64-bit integers as exact decimal strings (`string`) or JSON numbers (`number`); see [Data Types](../types.md) |
 | `max_in_flight` | integer | 8 | Calls at the same time (never two for one key) |
 | `max_message_bytes` | integer | 1048576 | The largest record, data and partition key |
-| `send_timeout_secs` | integer | 30 | How long a batch may take, resends included |
+| `send_timeout_secs` | integer | 30 | How long a batch may take, resends included: a hard limit, also for a call that does not answer |
 | `required` | bool | `true` | Whether the checkpoint waits for this sink |
 | `filter` | object | none | Events this sink takes |
 

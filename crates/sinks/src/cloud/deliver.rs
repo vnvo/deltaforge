@@ -202,7 +202,27 @@ async fn send_chunk<C: CloudClient>(
                 "sink {sink_id}: cancelled"
             )));
         }
-        let why = match client.call(target, &chunk).await {
+        // Each call gets only the time left: `send_timeout_secs` is a hard
+        // deadline, also for a call that hangs.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let called = tokio::select! {
+            r = tokio::time::timeout(left, client.call(target, &chunk)) => r,
+            () = cancel.cancelled() => {
+                return Err(SinkError::Other(anyhow::anyhow!(
+                    "sink {sink_id}: cancelled"
+                )));
+            }
+        };
+        let Ok(called) = called else {
+            return Err(SinkError::Backpressure {
+                details: format!(
+                    "sink {sink_id} target {target}: not delivered in time: a call \
+                     did not finish before the send timeout"
+                )
+                .into(),
+            });
+        };
+        let why = match called {
             Ok(CallOutcome::All) => return Ok(()),
             Ok(CallOutcome::Some { refused }) => {
                 if let Some(group) = out_of_order(&chunk, &refused) {
@@ -366,6 +386,24 @@ mod tests {
         let mut m = msg(0, "k", 10);
         m.partition_key = Some("abc".into());
         assert_eq!(m.size(), 13);
+    }
+
+    #[tokio::test]
+    async fn a_hung_call_ends_at_the_send_timeout() {
+        let fake = Fake {
+            delay_ms: 5_000,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let e = run(&fake, vec![msg(0, "k", 1)], limits(10, 1000, 1), 200)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, SinkError::Backpressure { .. }), "{e}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
