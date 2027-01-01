@@ -29,7 +29,7 @@ use super::bulk::{
     BulkAction, ItemOutcome, build_bulk_body, parse_bulk_response,
 };
 use super::client::{ElasticsearchClient, EsTransport};
-use super::id::derive_id;
+use super::id::{derive_before_id, derive_id};
 use super::index::render_index;
 use super::mapping::build_mapping;
 use super::normalize::normalize_doc;
@@ -313,6 +313,31 @@ impl Sink for ElasticsearchSink {
                         continue;
                     }
                 };
+            // An update that changes the id moves the document: the old
+            // one is deleted at the same version, first.
+            let moved_from = match derive_before_id(
+                ev,
+                &self.id_fields,
+                &tc.primary_key,
+                &self.id_separator,
+            ) {
+                Some(Ok(old)) if old != id => Some(old),
+                Some(Ok(_)) | None => None,
+                Some(Err(e)) => {
+                    dlq.push((i, e));
+                    continue;
+                }
+            };
+            if let Some(old) = moved_from {
+                actions.push(BulkAction {
+                    index: alias.clone(),
+                    id: old,
+                    version,
+                    doc: None,
+                });
+                action_event_idx.push(i);
+                action_target.push(index.clone());
+            }
             actions.push(BulkAction {
                 index: alias,
                 id,
@@ -768,6 +793,168 @@ mod tests {
                     .find_map(|op| v[op]["_index"].as_str().map(str::to_string))
             })
             .collect()
+    }
+
+    /// The documents left after applying every recorded bulk action in
+    /// order (external versions: an older version never wins).
+    fn surviving(es: &MiniEs) -> BTreeSet<String> {
+        let mut docs: HashMap<String, (u64, bool)> = HashMap::new();
+        for body in es.bulk_bodies.lock().unwrap().iter() {
+            for l in String::from_utf8(body.clone()).unwrap().lines() {
+                let v: Value = serde_json::from_str(l).unwrap();
+                for (op, live) in [("index", true), ("delete", false)] {
+                    if let Some(a) = v.get(op) {
+                        let id = a["_id"].as_str().unwrap().to_string();
+                        let ver = a["version"].as_u64().unwrap();
+                        let e = docs.entry(id).or_insert((0, false));
+                        if ver >= e.0 {
+                            *e = (ver, live);
+                        }
+                    }
+                }
+            }
+        }
+        docs.into_iter()
+            .filter(|(_, (_, l))| *l)
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// An update that changes the primary key moves the document: the old
+    /// id is deleted (in one batch and across batches), an update that
+    /// keeps it deletes nothing, and a before image without the key is a
+    /// DLQ failure, never a stale document.
+    #[tokio::test]
+    async fn a_key_change_moves_the_document() {
+        for split in [false, true] {
+            let es = MiniEs::new();
+            let sink = sink_with(es.clone());
+            let batch = vec![
+                ev(
+                    Op::Create,
+                    json!({"id": 7, "amount": "1.00"}),
+                    json!(null),
+                    1,
+                ),
+                ev(
+                    Op::Update,
+                    json!({"id": 8, "amount": "1.00"}),
+                    json!({"id": 7, "amount": "1.00"}),
+                    2,
+                ),
+                ev(
+                    Op::Update,
+                    json!({"id": 8, "amount": "2.00"}),
+                    json!({"id": 8, "amount": "1.00"}),
+                    3,
+                ),
+                ev(
+                    Op::Create,
+                    json!({"id": 9, "amount": "1.00"}),
+                    json!(null),
+                    4,
+                ),
+                ev(
+                    Op::Delete,
+                    json!(null),
+                    json!({"id": 8, "amount": "2.00"}),
+                    5,
+                ),
+            ];
+            if split {
+                for e in &batch {
+                    let r =
+                        sink.send_batch(std::slice::from_ref(e)).await.unwrap();
+                    assert!(r.dlq_failures.is_empty());
+                }
+            } else {
+                let r = sink.send_batch(&batch).await.unwrap();
+                assert!(r.dlq_failures.is_empty(), "{:?}", r.dlq_failures);
+            }
+            assert_eq!(
+                surviving(&es),
+                BTreeSet::from(["9".to_string()]),
+                "split {split}"
+            );
+            let deletes: usize = es
+                .bulk_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    String::from_utf8_lossy(b).matches("\"delete\"").count()
+                })
+                .sum();
+            assert_eq!(deletes, 2, "the move and the delete only");
+        }
+        let es = MiniEs::new();
+        let sink = sink_with(es.clone());
+        let r = sink
+            .send_batch(&[ev(
+                Op::Update,
+                json!({"id": 8, "amount": "1.00"}),
+                json!({"amount": "1.00"}),
+                2,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(r.dlq_failures.len(), 1);
+    }
+
+    /// `id_fields` outside the primary key: an update with a before image
+    /// follows a changed id; one without it (PostgreSQL default replica
+    /// identity) is a DLQ failure, never a stale document. `id_fields`
+    /// inside the key need no before image.
+    #[tokio::test]
+    async fn custom_ids_are_followed_or_refused() {
+        let es = MiniEs::new();
+        let mut sink = sink_with(es.clone());
+        sink.id_fields = vec!["amount".into()];
+        let r = sink
+            .send_batch(&[
+                ev(
+                    Op::Create,
+                    json!({"id": 1, "amount": "1.00"}),
+                    json!(null),
+                    1,
+                ),
+                ev(
+                    Op::Update,
+                    json!({"id": 1, "amount": "2.00"}),
+                    json!({"id": 1, "amount": "1.00"}),
+                    2,
+                ),
+            ])
+            .await
+            .unwrap();
+        assert!(r.dlq_failures.is_empty(), "{:?}", r.dlq_failures);
+        assert_eq!(surviving(&es), BTreeSet::from(["2.00".to_string()]));
+        let r = sink
+            .send_batch(&[ev(
+                Op::Update,
+                json!({"id": 1, "amount": "3.00"}),
+                json!(null),
+                3,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(r.dlq_failures.len(), 1);
+        assert!(r.dlq_failures[0].1.to_string().contains("before image"));
+        assert_eq!(surviving(&es), BTreeSet::from(["2.00".to_string()]));
+
+        let es = MiniEs::new();
+        let mut sink = sink_with(es.clone());
+        sink.id_fields = vec!["id".into()];
+        let r = sink
+            .send_batch(&[ev(
+                Op::Update,
+                json!({"id": 1, "amount": "3.00"}),
+                json!(null),
+                3,
+            )])
+            .await
+            .unwrap();
+        assert!(r.dlq_failures.is_empty());
     }
 
     #[tokio::test]

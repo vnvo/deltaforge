@@ -53,8 +53,6 @@ pub fn project_row(
         Op::Delete => event.before.as_ref(),
         _ => event.after.as_ref(),
     };
-    let null = CanonicalValue::Null;
-    let mut buf = Vec::with_capacity(64);
 
     // A column the table does not have is refused, never dropped.
     if let Some(extra) = image.and_then(|r| {
@@ -68,10 +66,82 @@ pub fn project_row(
             got: "an undefined column".into(),
         });
     }
+    encode_row(
+        p,
+        event,
+        &|i, name| image.and_then(|m| m.get_hinted(i, name)),
+        op_str(event.op),
+        matches!(event.op, Op::Delete),
+        image,
+        fence,
+    )
+}
+
+/// The delete row of the old key of an update that changes primary key
+/// `pk` (upsert mode: without it the row would stay under its old key):
+/// the key columns from the before image, the others from the after image,
+/// `_op` `d` and `_deleted` 1 at the update's version. `None` when the
+/// update keeps its key or has no before image; an error when the before
+/// image lacks a key column (the old key cannot be known).
+pub fn project_moved_key(
+    p: &TableProjection,
+    event: &Event,
+    pk: &[String],
+    fence: &str,
+) -> Result<Option<Vec<u8>>, EncodeError> {
+    if event.op != Op::Update || pk.is_empty() {
+        return Ok(None);
+    }
+    let (Some(before), Some(after)) =
+        (event.before.as_ref(), event.after.as_ref())
+    else {
+        return Ok(None);
+    };
+    let mut moved = false;
+    for k in pk {
+        let old = match before.get(k) {
+            None | Some(CanonicalValue::Unchanged) => {
+                return Err(EncodeError::Type {
+                    expected: format!(
+                        "the old value of key column `{k}` (an update's before image)"
+                    ),
+                    got: "no value".into(),
+                });
+            }
+            Some(v) => v,
+        };
+        if after.get(k) != Some(old) {
+            moved = true;
+        }
+    }
+    if !moved {
+        return Ok(None);
+    }
+    let value = |i: usize, name: &str| {
+        if pk.iter().any(|k| k == name) {
+            before.get(name)
+        } else {
+            after.get_hinted(i, name)
+        }
+    };
+    encode_row(p, event, &value, "d", true, None, fence).map(Some)
+}
+
+/// One row: the user columns from `value`, then the meta columns, the
+/// extensions of `extensions_of` and the fence.
+fn encode_row<'a>(
+    p: &TableProjection,
+    event: &Event,
+    value: &dyn Fn(usize, &str) -> Option<&'a CanonicalValue>,
+    op: &str,
+    deleted: bool,
+    extensions_of: Option<&deltaforge_core::CanonicalRow>,
+    fence: &str,
+) -> Result<Vec<u8>, EncodeError> {
+    let null = CanonicalValue::Null;
+    let mut buf = Vec::with_capacity(64);
     for (i, (col, ty)) in p.columns.iter().enumerate() {
-        let v = image
-            .and_then(|m| m.get_hinted(i, &col.name))
-            .unwrap_or(&null);
+        let v = value(i, &col.name).unwrap_or(&null);
         encode_value(&mut buf, ty, col.nullable, v).map_err(|e| match e {
             EncodeError::Type { expected, got } => EncodeError::Type {
                 expected: format!("{expected} for column `{}`", col.name),
@@ -82,7 +152,6 @@ pub fn project_row(
     }
 
     // _op (String)
-    let op = op_str(event.op);
     write_varuint(&mut buf, op.len() as u64);
     buf.extend_from_slice(op.as_bytes());
 
@@ -92,14 +161,14 @@ pub fn project_row(
     buf.extend_from_slice(&version.to_le_bytes());
 
     // _deleted (UInt8)
-    buf.push(u8::from(matches!(event.op, Op::Delete)));
+    buf.push(u8::from(deleted));
 
     // _source_ts (DateTime64(3) = ts_ms as Int64)
     buf.extend_from_slice(&event.ts_ms.to_le_bytes());
 
     // Extensions (Nullable(String)): the delivered image's document
     // extensions as a canonical JSON object, NULL when it has none.
-    match image.filter(|r| !r.extensions().is_empty()) {
+    match extensions_of.filter(|r| !r.extensions().is_empty()) {
         None => buf.push(1),
         Some(r) => {
             buf.push(0);

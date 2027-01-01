@@ -8,8 +8,8 @@
 //! - fixed integers: little-endian
 //! - `String`: var-uint (LEB128) length prefix + bytes
 //! - `Nullable(T)`: 1 byte (`1` = null, `0` = present) then, if present, the value
-//! - `Decimal(P, S)`: the unscaled integer, little-endian, sized by P
-//!   (P ≤ 9 → Int32, ≤ 18 → Int64, else Int128)
+//! - `Decimal(P, S)`: the unscaled integer, little-endian two's complement,
+//!   sized by P (P ≤ 9 → Int32, ≤ 18 → Int64, ≤ 38 → Int128, ≤ 76 → Int256)
 //! - `DateTime64(3)`: `Int64` milliseconds since epoch
 //! - `Bool` / `UInt8`: 1 byte
 
@@ -205,20 +205,26 @@ pub fn encode_value(
             let DbValue::Decimal(Decimal::Finite(text)) = db else {
                 return Err(type_err(ty, v, "not a finite decimal"));
             };
-            let unscaled =
-                decimal_str_to_unscaled(text, *s, *p).ok_or_else(|| {
-                    type_err(
-                        ty,
-                        v,
-                        "more digits than the precision or scale keeps",
-                    )
-                })?;
-            if *p <= 9 {
-                buf.extend_from_slice(&(unscaled as i32).to_le_bytes());
-            } else if *p <= 18 {
-                buf.extend_from_slice(&(unscaled as i64).to_le_bytes());
+            let too_many = || {
+                type_err(ty, v, "more digits than the precision or scale keeps")
+            };
+            if *p > 76 {
+                return Err(type_err(ty, v, "a precision beyond 76"));
+            }
+            if *p > 38 {
+                let (neg, digits) =
+                    decimal_digits(text, *s, *p).ok_or_else(too_many)?;
+                buf.extend_from_slice(&int256_le(neg, &digits));
             } else {
-                buf.extend_from_slice(&unscaled.to_le_bytes()); // Int128, 16 bytes LE
+                let unscaled = decimal_str_to_unscaled(text, *s, *p)
+                    .ok_or_else(too_many)?;
+                if *p <= 9 {
+                    buf.extend_from_slice(&(unscaled as i32).to_le_bytes());
+                } else if *p <= 18 {
+                    buf.extend_from_slice(&(unscaled as i64).to_le_bytes());
+                } else {
+                    buf.extend_from_slice(&unscaled.to_le_bytes()); // Int128, 16 bytes LE
+                }
             }
         }
         ChType::String => {
@@ -259,6 +265,65 @@ fn write_bytes(buf: &mut Vec<u8>, b: &[u8]) {
 /// Canonical decimal text as the unscaled integer at scale `scale`, or
 /// `None` when it has more fraction digits than `scale` or more digits than
 /// `precision` (never truncated).
+/// The sign and unscaled digits of decimal `text` at `scale` (`"-1.5"` at
+/// scale 2 is `(true, "150")`): `None` for text that is not a decimal or
+/// needs more digits than `precision` or a finer fraction than `scale`.
+fn decimal_digits(
+    text: &str,
+    scale: u32,
+    precision: u32,
+) -> Option<(bool, String)> {
+    let neg = text.starts_with('-');
+    let t = text.strip_prefix('-').unwrap_or(text);
+    let (int_part, frac_part) = t.split_once('.').unwrap_or((t, ""));
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part
+            .bytes()
+            .chain(frac_part.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let frac_part = frac_part.trim_end_matches('0');
+    if frac_part.len() > scale as usize {
+        return None;
+    }
+    let int_part = int_part.trim_start_matches('0');
+    if int_part.len() + scale as usize > precision as usize {
+        return None;
+    }
+    let mut digits = format!("{int_part}{frac_part}");
+    digits.extend(std::iter::repeat_n('0', scale as usize - frac_part.len()));
+    Some((neg, digits))
+}
+
+/// The unscaled `digits` (at most 76) with sign `neg` as a 256-bit two's
+/// complement integer, little-endian (ClickHouse `Decimal256`).
+fn int256_le(neg: bool, digits: &str) -> [u8; 32] {
+    let mut limbs = [0u64; 4]; // little-endian 64-bit limbs
+    for d in digits.bytes() {
+        let mut carry = u128::from(d - b'0');
+        for limb in limbs.iter_mut() {
+            let x = u128::from(*limb) * 10 + carry;
+            *limb = x as u64;
+            carry = x >> 64;
+        }
+    }
+    if neg {
+        let mut carry = 1u128;
+        for limb in limbs.iter_mut() {
+            let x = u128::from(!*limb) + carry;
+            *limb = x as u64;
+            carry = x >> 64;
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, limb) in limbs.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&limb.to_le_bytes());
+    }
+    out
+}
+
 fn decimal_str_to_unscaled(
     text: &str,
     scale: u32,
@@ -360,6 +425,68 @@ mod tests {
         encode_value(&mut b, &ChType::Decimal { p: 12, s: 2 }, false, &d)
             .unwrap();
         assert_eq!(b, 1234i64.to_le_bytes().to_vec());
+    }
+
+    /// Each precision gets its ClickHouse width (4, 8, 16, 32 bytes), with
+    /// the exact two's complement value at the limits of each.
+    #[test]
+    fn decimal_width_follows_the_precision() {
+        let enc = |text: &str, p: u32, s: u32| {
+            let mut b = Vec::new();
+            let d = CanonicalValue::Db(DbValue::Decimal(
+                Decimal::parse(text).unwrap(),
+            ));
+            encode_value(&mut b, &ChType::Decimal { p, s }, false, &d)
+                .map(|_| b)
+        };
+        for (p, width) in [
+            (9, 4),
+            (10, 4 * 2),
+            (18, 8),
+            (19, 16),
+            (38, 16),
+            (39, 32),
+            (65, 32),
+            (76, 32),
+        ] {
+            assert_eq!(enc("1.25", p, 2).unwrap().len(), width, "p {p}");
+        }
+        // Decimal256: 1.25 at scale 2 is 125; -1.25 is its two's complement.
+        let mut want = [0u8; 32];
+        want[0] = 125;
+        assert_eq!(enc("1.25", 39, 2).unwrap(), want.to_vec());
+        let mut neg = [0xffu8; 32];
+        neg[0] = (-125i8) as u8;
+        assert_eq!(enc("-1.25", 39, 2).unwrap(), neg.to_vec());
+        assert_eq!(enc("-0.00", 65, 2).unwrap(), vec![0u8; 32]);
+        // 76 nines: 10^76 - 1, past 128 bits; compared with a u128 split.
+        let nines = "9".repeat(76);
+        let b = enc(&nines, 76, 0).unwrap();
+        let mut v = [0u64; 4];
+        for (i, limb) in v.iter_mut().enumerate() {
+            *limb = u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        let mut check = [0u64; 4];
+        for d in nines.bytes() {
+            let mut carry = u128::from(d - b'0');
+            for limb in check.iter_mut() {
+                let x = u128::from(*limb) * 10 + carry;
+                *limb = x as u64;
+                carry = x >> 64;
+            }
+            assert_eq!(carry, 0, "fits 256 bits");
+        }
+        assert_eq!(v, check);
+        assert!(v[3] < (1 << 63), "positive");
+        // 39 digits at Decimal(39, 0) fit; 40 do not; p > 76 is refused.
+        assert!(enc(&"9".repeat(39), 39, 0).is_ok());
+        assert!(enc(&"9".repeat(40), 39, 0).is_err());
+        assert!(enc("1", 77, 0).is_err());
+        // Different values give different bytes at every width.
+        for p in [9, 18, 38, 39, 76] {
+            assert_ne!(enc("0.01", p, 2).unwrap(), enc("-0.01", p, 2).unwrap());
+            assert_ne!(enc("1.00", p, 2).unwrap(), enc("0.10", p, 2).unwrap());
+        }
     }
 
     #[test]

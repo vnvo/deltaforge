@@ -140,7 +140,7 @@ impl DefaultKey {
     ) -> Option<Result<String, KeyError>> {
         let table = e.source.full_table_name();
         if !self.needs_lookup(e) {
-            return Some(Ok(table));
+            return Some(Ok(table_key(&table)));
         }
         let pk = self.cached(&table)?;
         Some(row_key(e, &table, &pk).map_err(KeyError::Missing))
@@ -154,21 +154,27 @@ impl DefaultKey {
 
 /// `table`, then `|` and each value of `pk`: from the after image, else
 /// (a column the after image does not carry, as under a MySQL MINIMAL row
-/// image) from the before image. Strings as they are, other values as JSON
-/// text. A column that neither image carries is an error.
+/// image) from the before image. Other values are JSON text; a string is
+/// itself unless it reads as JSON (`"7"`, `true`, `"x"` with its quotes),
+/// then its JSON text, so the string `"7"` and the number `7` differ. In
+/// the table and every value, `\` and `|` are escaped with `\`, so two
+/// different keys never give the same text (`("a|b", "c")` is `a\|b|c`,
+/// `("a", "b|c")` is `a|b\|c`). A column that neither image carries is an
+/// error.
 pub(crate) fn row_key(
     e: &Event,
     table: &str,
     pk: &[String],
 ) -> Result<String, String> {
     if pk.is_empty() {
-        return Ok(table.to_string());
+        return Ok(table_key(table));
     }
     let images: Vec<_> = [e.after.as_ref(), e.before.as_ref()]
         .into_iter()
         .flatten()
         .collect();
-    let mut key = table.to_string();
+    let mut key = String::with_capacity(table.len() + 16 * pk.len());
+    push_escaped(&mut key, table);
     for col in pk {
         let value = images.iter().find_map(|image| {
             if let Some(deltaforge_core::CanonicalValue::Unchanged) =
@@ -191,12 +197,35 @@ pub(crate) fn row_key(
             ));
         };
         key.push('|');
-        match v {
-            serde_json::Value::String(s) => key.push_str(&s),
-            other => key.push_str(&other.to_string()),
-        }
+        let text = match v {
+            serde_json::Value::String(s)
+                if serde_json::from_str::<serde_json::Value>(&s).is_err() =>
+            {
+                s
+            }
+            other => other.to_string(),
+        };
+        push_escaped(&mut key, &text);
     }
     Ok(key)
+}
+
+/// The key of an event without key values: the table, escaped as in
+/// [`row_key`] (a table `a|b` never shares a key with row `b` of table `a`).
+fn table_key(table: &str) -> String {
+    let mut key = String::with_capacity(table.len());
+    push_escaped(&mut key, table);
+    key
+}
+
+/// `text` onto `key` with `\` before every `\` and `|`.
+fn push_escaped(key: &mut String, text: &str) {
+    for c in text.chars() {
+        if matches!(c, '\\' | '|') {
+            key.push('\\');
+        }
+        key.push(c);
+    }
 }
 
 #[cfg(test)]
@@ -294,5 +323,100 @@ mod tests {
         assert!(dk.key(&row()).is_err());
         assert!(dk.key(&row()).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A row of `table` with text columns `cols`.
+    fn text_row(table: &str, cols: &[(&str, serde_json::Value)]) -> Event {
+        use deltaforge_core::canonical::{
+            CanonicalRow, CanonicalValue, DbValue,
+        };
+        let mut e = row();
+        e.source.table = table.into();
+        let values = cols
+            .iter()
+            .map(|(n, v)| {
+                let cv = match v {
+                    serde_json::Value::String(s) => {
+                        CanonicalValue::Db(DbValue::Text(s.clone()))
+                    }
+                    serde_json::Value::Number(n) => CanonicalValue::Db(
+                        DbValue::int(
+                            n.as_i64().unwrap(),
+                            deltaforge_core::canonical::IntWidth::W64,
+                        )
+                        .unwrap(),
+                    ),
+                    serde_json::Value::Bool(b) => {
+                        CanonicalValue::Db(DbValue::Bool(*b))
+                    }
+                    _ => unreachable!(),
+                };
+                (n.to_string(), cv)
+            })
+            .collect();
+        e.after = Some(CanonicalRow::new(values).unwrap());
+        e
+    }
+
+    /// Different key values (separators, escapes, a string and a number of
+    /// the same text, a table with a separator) never give the same key;
+    /// the same values always give the same key; plain values keep their
+    /// text.
+    #[test]
+    fn different_keys_never_share_a_text() {
+        use serde_json::json;
+        type Case<'a> =
+            (&'a str, Vec<(&'a str, serde_json::Value)>, Vec<&'a str>);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "items",
+                vec![("a", json!("a|b")), ("b", json!("c"))],
+                vec!["a", "b"],
+            ),
+            (
+                "items",
+                vec![("a", json!("a")), ("b", json!("b|c"))],
+                vec!["a", "b"],
+            ),
+            (
+                "items",
+                vec![("a", json!("a\\")), ("b", json!("|c"))],
+                vec!["a", "b"],
+            ),
+            (
+                "items",
+                vec![("a", json!("a\\|")), ("b", json!("c"))],
+                vec!["a", "b"],
+            ),
+            (
+                "items",
+                vec![("a", json!("a")), ("b", json!("\\|c"))],
+                vec!["a", "b"],
+            ),
+            ("items", vec![("a", json!("7"))], vec!["a"]),
+            ("items", vec![("a", json!(7))], vec!["a"]),
+            ("items", vec![("a", json!("\"7\""))], vec!["a"]),
+            ("items", vec![("a", json!("true"))], vec!["a"]),
+            ("items", vec![("a", json!(true))], vec!["a"]),
+            ("items", vec![("a", json!(" 7"))], vec!["a"]),
+            ("items|7", vec![("a", json!(1))], vec![]),
+            ("items", vec![("a", json!("7|"))], vec!["a"]),
+        ];
+        let mut seen = std::collections::HashMap::new();
+        for (table, cols, pk) in &cases {
+            let e = text_row(table, cols);
+            let pk: Vec<String> = pk.iter().map(|s| s.to_string()).collect();
+            let full = e.source.full_table_name();
+            let k = row_key(&e, &full, &pk).unwrap();
+            assert_eq!(k, row_key(&e, &full, &pk).unwrap(), "stable");
+            if let Some(other) = seen.insert(k.clone(), (table, cols)) {
+                panic!("{k}: {other:?} and {:?}", (table, cols));
+            }
+        }
+        let e = text_row("items", &[("a", json!("abc")), ("b", json!(12))]);
+        assert_eq!(
+            row_key(&e, "shop.items", &["a".into(), "b".into()]).unwrap(),
+            "shop.items|abc|12"
+        );
     }
 }

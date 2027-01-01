@@ -28,7 +28,7 @@ use tracing::warn;
 use super::ClickHouseSchemaResolver;
 use super::client::{ChTransport, ClickHouseClient, is_fence_rejection};
 use super::ownership::{ChDestination, mode_name};
-use super::project::{TableProjection, project_row};
+use super::project::{TableProjection, project_moved_key, project_row};
 use super::types::map_column;
 use crate::ownership_guard::OwnershipGuard;
 
@@ -96,6 +96,21 @@ impl ClickHouseSink {
                      `{}`, which collides with the sink's meta, fence or \
                      extension column (configure `extensions_column`)",
                     self.id, c.name
+                )
+                .into(),
+            });
+        }
+        // Upsert replaces rows by primary key: a table without one would
+        // give every row the same key (`ORDER BY tuple()`), so later rows
+        // replace unrelated ones. Refused before any row is delivered.
+        if matches!(self.mode, ChMode::Upsert)
+            && resolved.primary_key.is_empty()
+        {
+            return Err(SinkError::Fatal {
+                details: format!(
+                    "clickhouse sink {}: source table '{key}' has no primary \
+                     key; upsert mode needs one (use mode: changelog)",
+                    self.id
                 )
                 .into(),
             });
@@ -263,8 +278,27 @@ impl Sink for ClickHouseSink {
         }
         for (i, ev) in events.iter().enumerate() {
             let proj = &projections[i].projection;
-            match project_row(proj, ev, &claims[fences[i]].fence) {
-                Ok(bytes) => {
+            let fence = &claims[fences[i]].fence;
+            // Upsert: an update that changes the key also deletes the row
+            // under its old key (the same version), else it would stay.
+            let moved = match self.mode {
+                ChMode::Upsert => project_moved_key(
+                    proj,
+                    ev,
+                    &projections[i].primary_key,
+                    fence,
+                ),
+                ChMode::Changelog => Ok(None),
+            };
+            match moved
+                .and_then(|m| project_row(proj, ev, fence).map(|row| (m, row)))
+            {
+                Ok((moved, row)) => {
+                    let mut bytes = moved.unwrap_or_default();
+                    if !bytes.is_empty() {
+                        rows += 1;
+                    }
+                    bytes.extend_from_slice(&row);
                     batch_key.add(ev, &bytes);
                     body.extend_from_slice(&bytes);
                     rows += 1;
@@ -1114,6 +1148,138 @@ mod tests {
             assert!(matches!(err, SinkError::Fatal { .. }), "{name}: {err:?}");
             assert!(ch.tables.lock().unwrap().is_empty(), "{name}: no table");
             assert!(ch.inserts.lock().unwrap().is_empty());
+        }
+    }
+
+    /// `(id, version, deleted)` of each row of the recorded inserts (an
+    /// `id`-only table: id(8) _op(2) _version(8) _deleted(1) _source_ts(8)
+    /// extensions NULL(1) fence(33)).
+    fn rows_of(ch: &MiniCh) -> Vec<(i64, u64, u8)> {
+        let mut out = Vec::new();
+        for body in ch.inserts.lock().unwrap().iter() {
+            for r in body.chunks(61) {
+                assert_eq!(r.len(), 61);
+                let id = i64::from_le_bytes(r[0..8].try_into().unwrap());
+                let ver = u64::from_le_bytes(r[10..18].try_into().unwrap());
+                out.push((id, ver, r[18]));
+            }
+        }
+        out
+    }
+
+    fn at(
+        op: Op,
+        before: Option<Value>,
+        after: Option<Value>,
+        ts: i64,
+    ) -> Event {
+        let mut e = ev(json!({"id": 0}));
+        e.op = op;
+        e.before = before.map(fixture::row);
+        e.after = after.map(fixture::row);
+        e.ts_ms = ts;
+        e
+    }
+
+    /// Upsert: an update that changes the key writes a delete row for the
+    /// old key at its version; the replacing table keeps only new rows.
+    /// An update that keeps the key adds nothing; a before image without
+    /// the key is a DLQ failure.
+    #[tokio::test]
+    async fn a_key_change_deletes_the_old_key() {
+        let ch = MiniCh::new();
+        let sink = sink_with(ch.clone());
+        let res = sink
+            .send_batch(&[
+                at(Op::Create, None, Some(json!({"id": 7})), 1),
+                at(
+                    Op::Update,
+                    Some(json!({"id": 7})),
+                    Some(json!({"id": 8})),
+                    2,
+                ),
+                at(
+                    Op::Update,
+                    Some(json!({"id": 8})),
+                    Some(json!({"id": 8})),
+                    3,
+                ),
+                at(Op::Create, None, Some(json!({"id": 9})), 4),
+                at(Op::Delete, Some(json!({"id": 8})), None, 5),
+            ])
+            .await
+            .unwrap();
+        assert!(res.dlq_failures.is_empty(), "{:?}", res.dlq_failures);
+        let rows = rows_of(&ch);
+        assert_eq!(
+            rows,
+            vec![
+                (7, 1, 0),
+                (7, 2, 1),
+                (8, 2, 0),
+                (8, 3, 0),
+                (9, 4, 0),
+                (8, 5, 1)
+            ]
+        );
+        // ReplacingMergeTree(_version, _deleted): the highest version per
+        // key, gone when it is a delete.
+        let mut last: HashMap<i64, (u64, u8)> = HashMap::new();
+        for (id, v, d) in rows {
+            let e = last.entry(id).or_insert((0, 0));
+            if v >= e.0 {
+                *e = (v, d);
+            }
+        }
+        let mut alive: Vec<i64> = last
+            .into_iter()
+            .filter(|(_, (_, d))| *d == 0)
+            .map(|(k, _)| k)
+            .collect();
+        alive.sort();
+        assert_eq!(alive, vec![9]);
+        let res = sink
+            .send_batch(&[at(
+                Op::Update,
+                Some(json!({})),
+                Some(json!({"id": 3})),
+                6,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(res.dlq_failures.len(), 1);
+    }
+
+    /// Upsert needs a primary key: a keyless table is refused before any
+    /// row; changelog takes it.
+    #[tokio::test]
+    async fn upsert_refuses_a_keyless_table() {
+        for (mode, refused) in
+            [(ChMode::Upsert, true), (ChMode::Changelog, false)]
+        {
+            let ch = MiniCh::new();
+            let mut sink = sink_with(ch.clone());
+            sink.mode = mode;
+            sink.resolver = Some(Arc::new(|_k: &str| {
+                Ok(Some(TableColumns {
+                    columns: vec![id_col()],
+                    primary_key: vec![],
+                }))
+            }));
+            let res = sink.send_batch(&[ev(json!({"id": 1}))]).await;
+            if refused {
+                let e = res.unwrap_err();
+                assert!(e.to_string().contains("no primary key"), "{e}");
+                assert!(ch.inserts.lock().unwrap().is_empty());
+            } else {
+                assert!(
+                    res.is_ok()
+                        || !res
+                            .unwrap_err()
+                            .to_string()
+                            .contains("no primary key")
+                );
+            }
         }
     }
 

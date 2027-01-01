@@ -12,21 +12,67 @@
 
 use deltaforge_core::{Event, SinkError};
 
-/// The row body carrying the id values (`after` for insert/update,
-/// `before` for deletes, which have no `after`), as its path view (exact
-/// integers).
-fn row(ev: &Event) -> Option<serde_json::Value> {
-    ev.after.as_ref().or(ev.before.as_ref()).map(|r| {
-        serde_json::Value::Object(deltaforge_core::canonical::view::row_view(
-            r,
-            ev.type_mapping,
-        ))
-    })
+/// `image` as its path view (exact integers).
+fn view(
+    ev: &Event,
+    image: &deltaforge_core::CanonicalRow,
+) -> serde_json::Value {
+    serde_json::Value::Object(deltaforge_core::canonical::view::row_view(
+        image,
+        ev.type_mapping,
+    ))
 }
 
-/// Compute the `_id` for an event. `id_fields` overrides `pk` when non-empty.
+/// Compute the `_id` for an event from the row body carrying the id values
+/// (`after` for insert/update, `before` for deletes, which have no
+/// `after`). `id_fields` overrides `pk` when non-empty.
 pub fn derive_id(
     ev: &Event,
+    id_fields: &[String],
+    pk: &[String],
+    sep: &str,
+) -> Result<String, SinkError> {
+    let image = ev.after.as_ref().or(ev.before.as_ref());
+    id_of(ev, image, id_fields, pk, sep)
+}
+
+/// The `_id` the row had before an update (from its `before` image):
+/// `None` for another event, or an update without a before image whose id
+/// comes from primary key columns only (unchanged: a key change carries
+/// the old key). An error when the old id cannot be known. An update that
+/// changes the id moves the document: the caller deletes the old one.
+pub fn derive_before_id(
+    ev: &Event,
+    id_fields: &[String],
+    pk: &[String],
+    sep: &str,
+) -> Option<Result<String, SinkError>> {
+    if ev.op != deltaforge_core::Op::Update {
+        return None;
+    }
+    match ev.before.as_ref() {
+        Some(before) => Some(id_of(ev, Some(before), id_fields, pk, sep)),
+        // Without a before image only a primary key change is announced
+        // (a PostgreSQL source then sends the old key): an id built from
+        // other fields may have changed unseen, so the old document cannot
+        // be found.
+        None if id_fields.iter().any(|f| !pk.contains(f)) => {
+            Some(Err(SinkError::Serialization {
+                details: "elasticsearch _id: id_fields hold columns outside \
+                          the primary key and this update has no before image, \
+                          so a changed _id cannot be followed (give the source \
+                          table full before images, for example PostgreSQL \
+                          REPLICA IDENTITY FULL)"
+                    .into(),
+            }))
+        }
+        None => None,
+    }
+}
+
+fn id_of(
+    ev: &Event,
+    image: Option<&deltaforge_core::CanonicalRow>,
     id_fields: &[String],
     pk: &[String],
     sep: &str,
@@ -39,14 +85,13 @@ pub fn derive_id(
                 .into(),
         });
     }
-    let obj = row(ev).ok_or_else(|| SinkError::Serialization {
+    let image = image.ok_or_else(|| SinkError::Serialization {
         details: "elasticsearch _id: event has no row body".into(),
     })?;
+    let obj = view(ev, image);
     let mut parts = Vec::with_capacity(fields.len());
     for f in fields {
-        if let Some(deltaforge_core::CanonicalValue::Unchanged) =
-            ev.after.as_ref().and_then(|r| r.get(f))
-        {
+        if let Some(deltaforge_core::CanonicalValue::Unchanged) = image.get(f) {
             return Err(SinkError::Serialization {
                 details: format!("elasticsearch _id: field '{f}' was not sent by the source (unchanged TOAST or a partial MySQL row image)").into(),
             });

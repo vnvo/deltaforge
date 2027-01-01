@@ -1202,18 +1202,125 @@ mod tests {
     #[test]
     fn the_truncated_table_comes_from_the_statement() {
         let e = ddl_event("_ddl", None, "TRUNCATE TABLE `shop`.`items`");
-        let s = truncated_source(&e);
+        let s = truncated_source(&e).unwrap();
         assert_eq!((s.db.as_str(), s.table.as_str()), ("shop", "items"));
         let e = ddl_event("_ddl", None, "truncate items");
-        assert_eq!(truncated_source(&e).table, "items");
+        assert_eq!(truncated_source(&e).unwrap().table, "items");
         assert!(is_truncate_ddl(&e));
         // A PostgreSQL truncate names the table on the event.
         let e = ddl_event("orders", Some("public"), "TRUNCATE");
-        assert_eq!(truncated_source(&e).table, "orders");
+        assert_eq!(truncated_source(&e).unwrap().table, "orders");
         assert!(!is_truncate_ddl(&ddl_event(
             "t",
             None,
             "ALTER TABLE t ADD x int"
         )));
+    }
+
+    /// Quoted names with spaces, dots, quotes and keywords are read whole;
+    /// a statement that cannot be read exactly is refused, never guessed.
+    #[test]
+    fn a_truncate_never_names_another_table() {
+        let ok = [
+            (
+                "TRUNCATE TABLE `shop`.`orders archive`",
+                "shop",
+                "orders archive",
+            ),
+            (
+                "TRUNCATE `shop`.`orders archive`;",
+                "shop",
+                "orders archive",
+            ),
+            ("truncate table `sh.op`.`a.b`", "sh.op", "a.b"),
+            ("TRUNCATE TABLE `a``b`.`c``d`", "a`b", "c`d"),
+            ("TRUNCATE TABLE \"s p\".\"o\"\"x\"", "s p", "o\"x"),
+            ("TRUNCATE TABLE `table`", "", "table"),
+            ("TRUNCATE table_x", "", "table_x"),
+            ("  TRUNCATE\n TABLE\t`shop` . `x`", "", ""),
+        ];
+        for (sql, db, table) in ok {
+            let e = ddl_event("_ddl", None, sql);
+            match truncated_source(&e) {
+                Ok(s) if table.is_empty() => panic!("{sql}: read as {s:?}"),
+                Ok(s) => {
+                    assert_eq!(s.table, table, "{sql}");
+                    if !db.is_empty() {
+                        assert_eq!(s.db, db, "{sql}");
+                    }
+                }
+                Err(_) => assert!(table.is_empty(), "{sql} refused"),
+            }
+        }
+        for bad in [
+            "TRUNCATE TABLE `orders",
+            "TRUNCATE TABLE `shop`.`orders` x",
+            "TRUNCATE TABLE a, b",
+            "TRUNCATE TABLE ``",
+            "TRUNCATE TABLE shop.",
+        ] {
+            assert!(
+                truncated_source(&ddl_event("_ddl", None, bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    /// A truncate after comments is a truncate: by the source's scope, and
+    /// by its text without one; a versioned comment is code.
+    #[test]
+    fn a_commented_truncate_is_a_truncate() {
+        for sql in [
+            "/* maintenance */ TRUNCATE TABLE shop.orders",
+            "-- x\nTRUNCATE shop.orders",
+            "# x\n /* a */ /* b */ truncate table `shop`.`orders`",
+        ] {
+            let e = ddl_event("_ddl", None, sql);
+            assert!(is_truncate_ddl(&e), "{sql}");
+            let s = truncated_source(&e).unwrap();
+            assert_eq!(
+                (s.db.as_str(), s.table.as_str()),
+                ("shop", "orders"),
+                "{sql}"
+            );
+        }
+        let mut e = ddl_event("_ddl", None, "/*!50000 TRUNCATE shop.orders */");
+        assert!(!is_truncate_ddl(&e), "no scope: not read as text");
+        e.ddl = Some(serde_json::json!({
+            "sql": "/*!50000 TRUNCATE shop.orders */",
+            "scope": "same_shape",
+            "objects": [{"kind": "table", "database": "shop", "name": "orders"}],
+        }));
+        assert!(is_truncate_ddl(&e));
+        assert_eq!(truncated_source(&e).unwrap().table, "orders");
+        for sql in ["/* TRUNCATE x */ ALTER TABLE t ADD c INT", "--TRUNCATE x"]
+        {
+            assert!(!is_truncate_ddl(&ddl_event("_ddl", None, sql)), "{sql}");
+        }
+    }
+
+    /// The source's attributed objects name the table exactly, whatever
+    /// the statement text; several tables are refused.
+    #[test]
+    fn attributed_objects_name_the_truncated_table() {
+        let mut e =
+            ddl_event("_ddl", None, "TRUNCATE TABLE `shop`.`orders archive`");
+        e.ddl = Some(serde_json::json!({
+            "sql": "TRUNCATE TABLE `shop`.`orders archive`",
+            "objects": [{"kind": "table", "database": "shop", "name": "orders archive"}],
+        }));
+        let s = truncated_source(&e).unwrap();
+        assert_eq!(
+            (s.db.as_str(), s.table.as_str()),
+            ("shop", "orders archive")
+        );
+        e.ddl = Some(serde_json::json!({
+            "sql": "TRUNCATE x",
+            "objects": [
+                {"kind": "table", "database": "a", "name": "x"},
+                {"kind": "table", "database": "b", "name": "x"},
+            ],
+        }));
+        assert!(truncated_source(&e).is_err());
     }
 }

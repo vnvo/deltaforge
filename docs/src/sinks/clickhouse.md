@@ -54,7 +54,9 @@ ORDER BY id;                        -- ORDER BY = source primary key
 ```
 
 ClickHouse's merge keeps the row with the max `_version` per key and drops
-deletes. Query current state with `FINAL`:
+deletes. An update that changes the primary key also writes a delete row
+for the old key at the update's version. `upsert` needs a source primary key:
+a table without one is refused (use `changelog`). Query current state with `FINAL`:
 
 ```sql
 SELECT * FROM analytics.orders FINAL;

@@ -477,6 +477,16 @@ async fn case_a_foreign_or_different_table_is_refused(url: &str) {
         .await
         .unwrap_err();
     assert_eq!(reason(&err), Some(ReasonCode::SinkDestinationConflict));
+    // A truncate never empties a table the sink does not own.
+    let mut t = event(Op::Truncate, None, None);
+    t.schema_version = None;
+    let err = s.send_batch_with_context(&[t], &ctx(1)).await.unwrap_err();
+    assert_eq!(reason(&err), Some(ReasonCode::SinkDestinationConflict));
+    let n: Option<i64> = c
+        .query_first("SELECT COUNT(*) FROM mirror.users")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1), "the foreign row is kept");
     c.query_drop("DELETE FROM mirror.users").await.unwrap();
     c.query_drop("ALTER TABLE mirror.users COMMENT = 'deltaforge:p/a', MODIFY email TEXT")
         .await

@@ -252,7 +252,9 @@ async fn a_postgres_table_follows_into_mysql() -> Result<()> {
         "CREATE TABLE items (id uuid PRIMARY KEY, at timestamptz(6), price numeric(10,2), \
          ok boolean, doc jsonb, note text, nums int[]);
          ALTER TABLE items REPLICA IDENTITY FULL;
-         CREATE PUBLICATION mpub FOR TABLE items;",
+         CREATE TABLE codes (k text PRIMARY KEY);
+         ALTER TABLE codes REPLICA IDENTITY FULL;
+         CREATE PUBLICATION mpub FOR TABLE items, codes;",
     )
     .await?;
     sources::postgres::postgres_publication::register(
@@ -261,7 +263,7 @@ async fn a_postgres_table_follows_into_mysql() -> Result<()> {
     )
     .await?;
     let source = format!(
-        "    type: postgres\n    config:\n      id: pg-src\n      dsn: \"{pg_dsn}\"\n      slot: mslot\n      publication: mpub\n      tables: [public.items]"
+        "    type: postgres\n    config:\n      id: pg-src\n      dsn: \"{pg_dsn}\"\n      slot: mslot\n      publication: mpub\n      tables: [public.items, public.codes]"
     );
     let mgr = manager().await;
     mgr.start_pipeline(spec("pm", &source, &my_dsn)).await?;
@@ -291,6 +293,22 @@ async fn a_postgres_table_follows_into_mysql() -> Result<()> {
     .await;
     c.batch_execute("DELETE FROM items").await?;
     until(&mgr, "pm", &my_dsn, "SELECT id FROM mirror.items", Vec::new).await;
+    // Text keys that differ in case or trailing spaces stay different rows.
+    c.batch_execute("INSERT INTO codes VALUES ('A'), ('a'), ('a ')")
+        .await?;
+    until(
+        &mgr,
+        "pm",
+        &my_dsn,
+        "SELECT HEX(k) FROM mirror.codes ORDER BY k",
+        || {
+            ["41", "61", "6120"]
+                .iter()
+                .map(|h| vec![Some(h.to_string())])
+                .collect()
+        },
+    )
+    .await;
     mgr.delete("pm").await?;
     Ok(())
 }

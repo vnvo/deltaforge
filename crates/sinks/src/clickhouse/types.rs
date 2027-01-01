@@ -52,10 +52,12 @@ pub fn map_column(c: &ColDesc) -> ChType {
             }
         }
         "float" | "double" | "real" => ChType::Float64,
-        "decimal" | "numeric" => {
-            let (p, s) = decimal_params(c);
-            ChType::Decimal { p, s }
-        }
+        // ClickHouse decimals stop at precision 76: a wider one (PostgreSQL
+        // numeric(100)) is its exact text.
+        "decimal" | "numeric" => match decimal_params(c) {
+            (p, _) if p > 76 => ChType::String,
+            (p, s) => ChType::Decimal { p, s },
+        },
         "date" | "datetime" | "timestamp" | "timestamptz" => {
             ChType::DateTime64_3
         }
@@ -161,6 +163,14 @@ mod tests {
         assert_eq!(map_column(&c), ChType::Decimal { p: 10, s: 2 });
         let c2 = col("numeric", "numeric(38)");
         assert_eq!(map_column(&c2), ChType::Decimal { p: 38, s: 0 });
+        assert_eq!(
+            map_column(&col("numeric", "numeric(76,2)")),
+            ChType::Decimal { p: 76, s: 2 }
+        );
+        assert_eq!(
+            map_column(&col("numeric", "numeric(77,2)")),
+            ChType::String
+        );
     }
 
     #[test]
