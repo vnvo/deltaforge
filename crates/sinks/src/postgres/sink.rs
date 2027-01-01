@@ -1266,6 +1266,39 @@ mod tests {
         }
     }
 
+    /// A truncate after comments is a truncate: by the source's scope, and
+    /// by its text without one; a versioned comment is code.
+    #[test]
+    fn a_commented_truncate_is_a_truncate() {
+        for sql in [
+            "/* maintenance */ TRUNCATE TABLE shop.orders",
+            "-- x\nTRUNCATE shop.orders",
+            "# x\n /* a */ /* b */ truncate table `shop`.`orders`",
+        ] {
+            let e = ddl_event("_ddl", None, sql);
+            assert!(is_truncate_ddl(&e), "{sql}");
+            let s = truncated_source(&e).unwrap();
+            assert_eq!(
+                (s.db.as_str(), s.table.as_str()),
+                ("shop", "orders"),
+                "{sql}"
+            );
+        }
+        let mut e = ddl_event("_ddl", None, "/*!50000 TRUNCATE shop.orders */");
+        assert!(!is_truncate_ddl(&e), "no scope: not read as text");
+        e.ddl = Some(serde_json::json!({
+            "sql": "/*!50000 TRUNCATE shop.orders */",
+            "scope": "same_shape",
+            "objects": [{"kind": "table", "database": "shop", "name": "orders"}],
+        }));
+        assert!(is_truncate_ddl(&e));
+        assert_eq!(truncated_source(&e).unwrap().table, "orders");
+        for sql in ["/* TRUNCATE x */ ALTER TABLE t ADD c INT", "--TRUNCATE x"]
+        {
+            assert!(!is_truncate_ddl(&ddl_event("_ddl", None, sql)), "{sql}");
+        }
+    }
+
     /// The source's attributed objects name the table exactly, whatever
     /// the statement text; several tables are refused.
     #[test]

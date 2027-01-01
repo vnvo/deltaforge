@@ -37,9 +37,10 @@ pub fn derive_id(
 }
 
 /// The `_id` the row had before an update (from its `before` image):
-/// `None` for another event or an update without a before image. An
-/// update that changes the id moves the document: the caller deletes the
-/// old one.
+/// `None` for another event, or an update without a before image whose id
+/// comes from primary key columns only (unchanged: a key change carries
+/// the old key). An error when the old id cannot be known. An update that
+/// changes the id moves the document: the caller deletes the old one.
 pub fn derive_before_id(
     ev: &Event,
     id_fields: &[String],
@@ -49,8 +50,24 @@ pub fn derive_before_id(
     if ev.op != deltaforge_core::Op::Update {
         return None;
     }
-    let before = ev.before.as_ref()?;
-    Some(id_of(ev, Some(before), id_fields, pk, sep))
+    match ev.before.as_ref() {
+        Some(before) => Some(id_of(ev, Some(before), id_fields, pk, sep)),
+        // Without a before image only a primary key change is announced
+        // (a PostgreSQL source then sends the old key): an id built from
+        // other fields may have changed unseen, so the old document cannot
+        // be found.
+        None if id_fields.iter().any(|f| !pk.contains(f)) => {
+            Some(Err(SinkError::Serialization {
+                details: "elasticsearch _id: id_fields hold columns outside \
+                          the primary key and this update has no before image, \
+                          so a changed _id cannot be followed (give the source \
+                          table full before images, for example PostgreSQL \
+                          REPLICA IDENTITY FULL)"
+                    .into(),
+            }))
+        }
+        None => None,
+    }
 }
 
 fn id_of(

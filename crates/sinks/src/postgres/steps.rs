@@ -337,7 +337,7 @@ fn truncate_target(
     sql: &str,
 ) -> Result<Option<(Option<String>, String)>, String> {
     let refuse = || format!("cannot read the table of truncate {sql:?}");
-    let mut rest = sql.trim_start();
+    let mut rest = skip_comments(sql);
     let word = |r: &str| -> usize {
         r.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
             .unwrap_or(r.len())
@@ -401,14 +401,43 @@ fn identifier(s: &str) -> Option<(String, &str)> {
     (n > 0).then(|| (s[..n].to_string(), &s[n..]))
 }
 
-/// A DDL event whose statement is a `TRUNCATE`.
+/// A DDL event whose statement is a `TRUNCATE`: as the source classified
+/// it (a MySQL or MariaDB DDL event of scope `same_shape`, which only a
+/// truncate has), else by its text after leading comments.
 pub(crate) fn is_truncate_ddl(e: &Event) -> bool {
-    e.ddl
-        .as_ref()
-        .and_then(|d| d["sql"].as_str())
-        .is_some_and(|sql| {
-            sql.trim_start()
-                .get(..8)
-                .is_some_and(|w| w.eq_ignore_ascii_case("truncate"))
-        })
+    let Some(ddl) = e.ddl.as_ref() else {
+        return false;
+    };
+    if ddl["scope"].as_str() == Some("same_shape") {
+        return true;
+    }
+    ddl["sql"].as_str().is_some_and(|sql| {
+        skip_comments(sql)
+            .get(..8)
+            .is_some_and(|w| w.eq_ignore_ascii_case("truncate"))
+    })
+}
+
+/// `sql` without its leading whitespace and comments (`/* */`, `-- `,
+/// `#`). A versioned comment (`/*!`) is code, not a comment: kept.
+fn skip_comments(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        if rest.starts_with("/*") && !rest.starts_with("/*!") {
+            match rest[2..].find("*/") {
+                Some(end) => rest = rest[2 + end + 2..].trim_start(),
+                None => return rest,
+            }
+        } else if rest.starts_with('#')
+            || (rest.starts_with("--")
+                && rest[2..].starts_with(|c: char| c.is_whitespace()))
+        {
+            match rest.find('\n') {
+                Some(end) => rest = rest[end + 1..].trim_start(),
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
 }

@@ -327,20 +327,26 @@ impl MySqlSink {
                 .is_some()
             };
         // A text key under a collation that is not exact (case or accent
-        // insensitive, padded) merges distinct source keys: refused (after
-        // the ownership check, which comes first).
+        // insensitive, padded) merges distinct source keys: refused, also
+        // when a schema change makes a text column part of the key or adds
+        // or retypes one (it takes the table default). After the ownership
+        // check, which comes first.
         if !matches!(
             ddl::compare(def, &existing, &self.marker, has_rows),
             Err(Mismatch::NotOwned { .. })
         ) {
-            let collations: Vec<(String, String)> = conn
-                .exec(ddl::KEY_COLLATIONS_SQL, (&db, &name))
+            let collations: Vec<(String, String)> =
+                conn.exec(ddl::COLLATIONS_SQL, (&db, &name)).await.map_err(
+                    |e| db_error(&self.id, "read the target catalog", e),
+                )?;
+            let table: Option<String> = conn
+                .exec_first(ddl::TABLE_COLLATION_SQL, (&db, &name))
                 .await
                 .map_err(|e| {
                     db_error(&self.id, "read the target catalog", e)
                 })?;
             if let Some((col, c)) =
-                collations.iter().find(|(_, c)| !ddl::is_exact_collation(c))
+                ddl::key_collation_problem(def, &collations, table.as_deref())
             {
                 return Err(self.conflict_incident(
                     def,
@@ -350,7 +356,8 @@ impl MySqlSink {
                         "mysql sink {}: key column {col} of target table {} has \
                          collation {c}, which merges keys that differ in case, \
                          accents or trailing spaces; use {} (or another binary \
-                         collation without padding)",
+                         collation without padding) for the key columns and the \
+                         table default",
                         self.id,
                         def.target,
                         ddl::exact_collation_of(flavor)

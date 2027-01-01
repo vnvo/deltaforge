@@ -55,7 +55,10 @@ table.
 - Tables the sink creates use a binary collation without padding
   (`utf8mb4_0900_bin`; MariaDB `utf8mb4_nopad_bin`), so text keys compare as
   the source's values do (`A`, `a` and `a ` are three rows). An existing table
-  whose text key has another collation is refused (class `key_collation`).
+  is refused (class `key_collation`) when a text key column, or the table's
+  default collation (which an added or retyped column takes), is another
+  collation; this is checked again at every schema change, for example when
+  a text column becomes part of the key.
 - Changes apply in source order, as multi-row statements in which no key
   repeats.
 - The session is strict (`STRICT_ALL_TABLES`) and in UTC: a value the column

@@ -901,6 +901,62 @@ mod tests {
         assert_eq!(r.dlq_failures.len(), 1);
     }
 
+    /// `id_fields` outside the primary key: an update with a before image
+    /// follows a changed id; one without it (PostgreSQL default replica
+    /// identity) is a DLQ failure, never a stale document. `id_fields`
+    /// inside the key need no before image.
+    #[tokio::test]
+    async fn custom_ids_are_followed_or_refused() {
+        let es = MiniEs::new();
+        let mut sink = sink_with(es.clone());
+        sink.id_fields = vec!["amount".into()];
+        let r = sink
+            .send_batch(&[
+                ev(
+                    Op::Create,
+                    json!({"id": 1, "amount": "1.00"}),
+                    json!(null),
+                    1,
+                ),
+                ev(
+                    Op::Update,
+                    json!({"id": 1, "amount": "2.00"}),
+                    json!({"id": 1, "amount": "1.00"}),
+                    2,
+                ),
+            ])
+            .await
+            .unwrap();
+        assert!(r.dlq_failures.is_empty(), "{:?}", r.dlq_failures);
+        assert_eq!(surviving(&es), BTreeSet::from(["2.00".to_string()]));
+        let r = sink
+            .send_batch(&[ev(
+                Op::Update,
+                json!({"id": 1, "amount": "3.00"}),
+                json!(null),
+                3,
+            )])
+            .await
+            .unwrap();
+        assert_eq!(r.dlq_failures.len(), 1);
+        assert!(r.dlq_failures[0].1.to_string().contains("before image"));
+        assert_eq!(surviving(&es), BTreeSet::from(["2.00".to_string()]));
+
+        let es = MiniEs::new();
+        let mut sink = sink_with(es.clone());
+        sink.id_fields = vec!["id".into()];
+        let r = sink
+            .send_batch(&[ev(
+                Op::Update,
+                json!({"id": 1, "amount": "3.00"}),
+                json!(null),
+                3,
+            )])
+            .await
+            .unwrap();
+        assert!(r.dlq_failures.is_empty());
+    }
+
     #[tokio::test]
     async fn creates_the_index_with_its_marker_and_writes_through_the_alias() {
         let es = MiniEs::new();

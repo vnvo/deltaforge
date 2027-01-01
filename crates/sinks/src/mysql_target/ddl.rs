@@ -29,11 +29,69 @@ pub(crate) fn is_exact_collation(c: &str) -> bool {
     c == "binary" || c.ends_with("_0900_bin") || c.ends_with("_nopad_bin")
 }
 
-/// The key columns with a collation (text keys) of one table, and their
+/// The columns with a collation (text columns) of one table, and their
 /// collations.
-pub(crate) const KEY_COLLATIONS_SQL: &str = "SELECT COLUMN_NAME, COLLATION_NAME \
+pub(crate) const COLLATIONS_SQL: &str = "SELECT COLUMN_NAME, COLLATION_NAME \
      FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-     AND COLUMN_KEY = 'PRI' AND COLLATION_NAME IS NOT NULL";
+     AND COLLATION_NAME IS NOT NULL";
+
+/// The default collation of one table (what `ADD COLUMN` and `MODIFY`
+/// without `COLLATE` give a text column).
+pub(crate) const TABLE_COLLATION_SQL: &str = "SELECT TABLE_COLLATION FROM \
+     information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+
+/// Whether MySQL column type `ty` holds text (it has a collation).
+pub(crate) fn is_text_type(ty: &str) -> bool {
+    let t = ty.trim().to_ascii_lowercase();
+    [
+        "char",
+        "varchar",
+        "tinytext",
+        "text",
+        "mediumtext",
+        "longtext",
+        "enum",
+        "set",
+    ]
+    .iter()
+    .any(|b| {
+        t.strip_prefix(b)
+            .is_some_and(|r| r.is_empty() || r.starts_with(['(', ' ']))
+    })
+}
+
+/// Why the key of table version `def` would compare text inexactly on the
+/// existing table: a text key column (in `def`, so also one that becomes
+/// part of the key, is added or is retyped) whose existing collation, or
+/// the table's default collation (which an added or retyped column gets),
+/// is not exact. `columns` are the existing text columns and collations.
+pub(crate) fn key_collation_problem(
+    def: &TableDef,
+    columns: &[(String, String)],
+    table_collation: Option<&str>,
+) -> Option<(String, String)> {
+    let text_keys: Vec<&String> = def
+        .key
+        .iter()
+        .filter(|k| {
+            def.columns.iter().any(|(n, t)| n == *k && is_text_type(t))
+                || columns.iter().any(|(n, _)| n == *k)
+        })
+        .collect();
+    for k in &text_keys {
+        if let Some((_, c)) = columns.iter().find(|(n, _)| n == *k)
+            && !is_exact_collation(c)
+        {
+            return Some(((*k).clone(), c.clone()));
+        }
+    }
+    match table_collation {
+        Some(c) if !text_keys.is_empty() && !is_exact_collation(c) => {
+            Some(("(table default)".into(), c.to_string()))
+        }
+        _ => None,
+    }
+}
 
 /// The statements that create `def` (its database first), with the marker
 /// as the table comment and the exact collation of `flavor`.
@@ -502,6 +560,66 @@ mod tests {
             "{}",
             maria[1]
         );
+    }
+
+    /// A text key is checked on the existing column (also a column that
+    /// only now joins the key) and on the table default (added or retyped
+    /// columns take it); a table without text keys is not.
+    #[test]
+    fn text_keys_need_exact_collations() {
+        let def = |key: &[&str], cols: &[(&str, &str)]| TableDef {
+            target: "`shop`.`t`".into(),
+            columns: cols
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.to_string()))
+                .collect(),
+            key: key.iter().map(|k| k.to_string()).collect(),
+            full_row: false,
+            defaults: Default::default(),
+            fixed_key_types: false,
+        };
+        let ci = "utf8mb4_0900_ai_ci";
+        let bin = "utf8mb4_0900_bin";
+        let cols = |c: &str| vec![("code".to_string(), c.to_string())];
+        // An existing ci column promoted to the key.
+        let promoted = def(
+            &["id", "code"],
+            &[("id", "BIGINT"), ("code", "VARCHAR(20)")],
+        );
+        assert!(
+            key_collation_problem(&promoted, &cols(ci), Some(bin)).is_some()
+        );
+        assert!(
+            key_collation_problem(&promoted, &cols(bin), Some(bin)).is_none()
+        );
+        // A new or retyped text key column takes the table default.
+        let added = def(&["code"], &[("code", "VARCHAR(768)")]);
+        assert!(key_collation_problem(&added, &[], Some(ci)).is_some());
+        assert!(key_collation_problem(&added, &cols(bin), Some(ci)).is_some());
+        assert!(key_collation_problem(&added, &[], Some(bin)).is_none());
+        // No text key: any collation.
+        let ints = def(&["id"], &[("id", "BIGINT"), ("code", "TEXT")]);
+        assert!(key_collation_problem(&ints, &cols(ci), Some(ci)).is_none());
+        for t in [
+            "VARCHAR(1)",
+            "char(3)",
+            "TEXT",
+            "longtext",
+            "ENUM('a')",
+            "set('x')",
+        ] {
+            assert!(is_text_type(t), "{t}");
+        }
+        for t in [
+            "BIGINT",
+            "VARBINARY(8)",
+            "BINARY(16)",
+            "DATETIME(6)",
+            "JSON",
+            "BLOB",
+        ] {
+            assert!(!is_text_type(t), "{t}");
+        }
     }
 
     /// Only binary collations without padding compare keys exactly.
