@@ -44,7 +44,6 @@ use deltaforge_core::encoding::EncodingType;
 use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
 use deltaforge_core::envelope::Envelope;
 use deltaforge_core::{BatchResult, Event, Sink, SinkError, SinkResult};
-use futures::future::try_join_all;
 use metrics::{counter, gauge};
 use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;

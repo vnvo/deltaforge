@@ -1135,13 +1135,13 @@ fn make_sink_conf(
         secret_refs: Default::default(),
         filter: None,
     };
-    Ok(KafkaSink::new(
+    KafkaSink::new(
         &cfg,
         CancellationToken::new(),
         "",
         None,
         &sinks::ResolvedSinkCreds::default(),
-    )?)
+    )
 }
 
 /// A topic limited to `max_bytes` per record batch.
