@@ -346,8 +346,8 @@ fn source_connector(spec: &PipelineSpec) -> &'static str {
     }
 }
 
-/// Reads the highest commit version in the stored checkpoints of source
-/// `source_id` and its sinks.
+/// Reads the bound past every commit version delivered before the stored
+/// checkpoints of source `source_id` and its sinks.
 fn delivered_version(
     store: Arc<dyn CheckpointStore>,
     source_id: String,
@@ -357,12 +357,8 @@ fn delivered_version(
         let store = Arc::clone(&store);
         let source_id = source_id.clone();
         Box::pin(async move {
-            sources::stored_commit_version(
-                store.as_ref(),
-                &source_id,
-                connector,
-            )
-            .await
+            sources::stored_commit_bound(store.as_ref(), &source_id, connector)
+                .await
         })
     })
 }

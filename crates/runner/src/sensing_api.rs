@@ -177,15 +177,7 @@ impl SensingController for SensingApi {
         let promoted = sensor_state
             .promote(key, schema, crate::promoted_store::PromotedBy::Operator)
             .await
-            .map_err(|e| {
-                if e.downcast_ref::<crate::coordinator::PromotionCatchingUp>()
-                    .is_some()
-                {
-                    PipelineAPIError::Conflict(e.to_string())
-                } else {
-                    PipelineAPIError::Failed(e)
-                }
-            })?
+            .map_err(PipelineAPIError::Failed)?
             .ok_or_else(|| {
                 PipelineAPIError::NotFound(format!(
                     "candidate schema of {key} (no document was sensed \

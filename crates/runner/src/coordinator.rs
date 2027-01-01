@@ -919,8 +919,8 @@ pub struct SchemaSensorState {
     promoted: Option<crate::promoted_store::PromotedStore>,
     /// The encoders' copy of them, refreshed at each promotion.
     promoted_cache: Option<Arc<crate::promoted_store::PromotedCache>>,
-    /// The highest commit version the sinks acknowledged (their stored
-    /// checkpoints): a promotion never starts at or before it.
+    /// The bound past every commit version the sinks acknowledged (their
+    /// stored checkpoints): a promotion starts at or past it.
     delivered: Option<DeliveredVersion>,
     /// Closed when the pipeline is deleted: a promotion holds it shared for
     /// its whole write, and the delete waits for them before it removes
@@ -935,27 +935,12 @@ pub struct SchemaSensorState {
     auto_every: Duration,
 }
 
-/// Reads the highest commit version the sinks acknowledged.
+/// Reads the bound past every commit version the sinks acknowledged.
 pub type DeliveredVersion = Arc<
     dyn Fn() -> futures::future::BoxFuture<'static, anyhow::Result<Option<u64>>>
         + Send
         + Sync,
 >;
-
-/// A promotion refused because the stream has not yet passed what the sinks
-/// acknowledged before it started (a restart from a slower sink's
-/// checkpoint): a version starting now would change the schema of events
-/// already delivered.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the pipeline is catching up (sensed commit version {sensed}, the sinks \
-     acknowledged {delivered}): a promotion now would apply to events \
-     already delivered; try again once it has passed them"
-)]
-pub struct PromotionCatchingUp {
-    pub sensed: u64,
-    pub delivered: u64,
-}
 
 /// The automatic promotion policy's state.
 #[derive(Default)]
@@ -1121,17 +1106,11 @@ impl SchemaSensorState {
         // at or past the start and is encoded with the version, and one
         // sensed before is not. Nothing unstored is ever visible.
         let _sensing = self.sensing.write().await;
-        let sensed = self
-            .last_commit_version
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if let Some(delivered) = delivered
-            && sensed < delivered
-        {
-            return Err(PromotionCatchingUp { sensed, delivered }.into());
-        }
-        let v = store
-            .promote(key, schema, self.next_commit_version(), by)
-            .await?;
+        // Past every event sensed here and every event the sinks
+        // acknowledged before (after a restart from a slower sink's
+        // checkpoint, those are sent again and keep their version).
+        let from = self.next_commit_version().max(delivered.unwrap_or(0));
+        let v = store.promote(key, schema, from, by).await?;
         if let Some(cache) = &self.promoted_cache {
             cache.insert(key, &v);
         }
@@ -1197,10 +1176,6 @@ impl SchemaSensorState {
             {
                 Ok(Some(_)) => n += 1,
                 Ok(None) => {}
-                // Catching up after a restart: the next check tries again.
-                Err(e) if e.downcast_ref::<PromotionCatchingUp>().is_some() => {
-                    return Ok(n);
-                }
                 Err(e) => return Err(e),
             }
         }
@@ -11489,11 +11464,11 @@ mod sensing_tests {
         Arc::new(s)
     }
 
-    /// After a restart from a slower sink's checkpoint, a promotion waits
-    /// until the stream passed what the sinks acknowledged; then it starts
-    /// after it.
+    /// After a restart from a slower sink's checkpoint, a promotion starts
+    /// at the sinks' bound: the events sent again keep their version. A
+    /// caught-up pipeline starts after what it sensed.
     #[tokio::test]
-    async fn a_promotion_never_starts_before_what_the_sinks_acknowledged() {
+    async fn a_promotion_starts_past_what_the_sinks_acknowledged() {
         use crate::promoted_store::PromotedBy::Operator;
         let s = promoting_with(
             deltaforge_config::PromotionMode::Operator,
@@ -11501,11 +11476,18 @@ mod sensing_tests {
         );
         let key = format!("{}:meta", doc_event(0).source.full_table_name());
         s.observe_and_enrich(&mut [versioned(1, 300)]);
-        let err = s.promote(&key, None, Operator).await.unwrap_err();
-        assert!(err.downcast_ref::<PromotionCatchingUp>().is_some(), "{err}");
-        s.observe_and_enrich(&mut [versioned(2, 500)]);
         let v = s.promote(&key, None, Operator).await.unwrap().unwrap();
-        assert_eq!(v.from_version, 501);
+        assert_eq!(v.from_version, 500);
+        s.observe_and_enrich(&mut [versioned(2, 800)]);
+        let given: schema_sensing::DocSchema =
+            serde_json::from_value(serde_json::json!({"type": "json"}))
+                .unwrap();
+        let v = s
+            .promote(&key, Some(given), Operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.from_version, 801);
     }
 
     /// Once promotions are closed (the pipeline is deleted), none is

@@ -290,9 +290,10 @@ as untyped document columns and processor extensions.
 Each version records `from_version`: the first event commit version it applies
 to (the last one the pipeline sensed + 1). An event uses the last version whose
 `from_version` is at or below its own commit version, so a replay uses the same
-version as the first delivery. A version never starts at or before the highest
-commit version the sinks acknowledged: after a restart or a takeover (also from a
-slower sink's checkpoint), a promotion waits until the pipeline has sensed past it
+version as the first delivery. A version starts past every commit version the
+sinks acknowledged (their stored checkpoints) and every one sensed: after a restart
+or a takeover from a slower sink's checkpoint, the events sent again keep their
+version. After a restart, a promotion waits until the pipeline has sensed an event
 (`409` before). Deleting the pipeline
 removes its promoted schemas. The counter
 `deltaforge_sensing_promotions_total{pipeline,by}` counts promotions.

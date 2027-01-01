@@ -737,6 +737,41 @@ pub fn checkpoint_commit_version(connector: &str, raw: &[u8]) -> Option<u64> {
     }
 }
 
+/// A bound above the commit version of every event delivered before a
+/// stream checkpoint of source `connector` (exclusive: an event at the
+/// bound or past it was not delivered). MySQL, MariaDB and MongoDB
+/// checkpoints hold the last version given (the bound is the next one); a
+/// PostgreSQL checkpoint holds its end LSN, past every commit LSN before it.
+pub fn checkpoint_commit_bound(connector: &str, raw: &[u8]) -> Option<u64> {
+    let v = checkpoint_commit_version(connector, raw)?;
+    match connector {
+        "postgresql" | "postgres" => Some(v),
+        _ => Some(v.saturating_add(1)),
+    }
+}
+
+/// The highest [`checkpoint_commit_bound`] of the stored checkpoints of
+/// source `source_id` and its sinks: a promotion starts at or past it.
+pub async fn stored_commit_bound(
+    store: &dyn checkpoints::CheckpointStore,
+    source_id: &str,
+    connector: &str,
+) -> anyhow::Result<Option<u64>> {
+    let sinks = format!("{source_id}::sink::");
+    let mut highest = None;
+    for key in store.list_with_prefix(source_id).await? {
+        if key != source_id && !key.starts_with(&sinks) {
+            continue;
+        }
+        if let Some(raw) = store.get_raw(&key).await?
+            && let Some(v) = checkpoint_commit_bound(connector, &raw)
+        {
+            highest = highest.max(Some(v));
+        }
+    }
+    Ok(highest)
+}
+
 /// The highest commit version in the stored checkpoints of source
 /// `source_id` and its sinks (`None`: none holds one): what was delivered
 /// before. A new snapshot anchor, and a promotion, start after it.
@@ -785,6 +820,26 @@ mod commit_version_tests {
         );
         assert_eq!(super::checkpoint_commit_version("mysql", b"{}"), None);
         assert_eq!(super::checkpoint_commit_version("other", b"{}"), None);
+    }
+
+    /// The bound is exclusive: the next version for a clock engine, the end
+    /// LSN itself for PostgreSQL (past every commit LSN before it).
+    #[test]
+    fn the_bound_is_past_every_delivered_version() {
+        let my = serde_json::json!({"file": "b.1", "pos": 4, "gtid_set": null,
+            "commit_version": 77});
+        assert_eq!(
+            super::checkpoint_commit_bound("mysql", my.to_string().as_bytes()),
+            Some(78)
+        );
+        let pg = serde_json::json!({"lsn": "1/10", "tx_id": null});
+        assert_eq!(
+            super::checkpoint_commit_bound(
+                "postgresql",
+                pg.to_string().as_bytes()
+            ),
+            Some((1 << 32) | 0x10)
+        );
     }
 
     /// The highest version among the source's and its sinks' checkpoints;

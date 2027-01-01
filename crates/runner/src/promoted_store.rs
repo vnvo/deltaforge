@@ -257,37 +257,38 @@ impl PromotedCache {
 
     /// Read every promoted version from the store again.
     pub async fn refresh(&self) -> Result<()> {
-        let mut tables = Tables::new();
-        for (key, versions) in self.store.all().await? {
+        let all = self.store.all().await?;
+        self.refresh_from(all);
+        Ok(())
+    }
+
+    /// Merge `all` (every key's stored versions) into the cache, never
+    /// replacing it: a version inserted while the store was read (a
+    /// promotion of this process) stays. Versions are immutable and only
+    /// added, so the union by sequence is the stored state.
+    fn refresh_from(&self, all: Vec<(String, Vec<PromotedVersion>)>) {
+        let mut tables = self.tables.write();
+        for (key, versions) in all {
             // A key is `namespace.table:column`.
             let Some((table, column)) = key.split_once(':') else {
                 continue;
             };
-            let versions = versions
-                .into_iter()
-                .map(|v| {
-                    (
-                        v.from_version,
-                        std::sync::Arc::new(
-                            deltaforge_core::doc_schema::PromotedDoc {
-                                sequence: v.sequence,
-                                fingerprint: v.fingerprint,
-                                schema: v.schema,
-                            },
-                        ),
-                    )
-                })
-                .collect();
-            tables
-                .entry(table.to_string())
-                .or_default()
-                .push((column.to_string(), versions));
+            for v in versions {
+                merge_version(
+                    &mut tables,
+                    table,
+                    column,
+                    v.from_version,
+                    std::sync::Arc::new(
+                        deltaforge_core::doc_schema::PromotedDoc {
+                            sequence: v.sequence,
+                            fingerprint: v.fingerprint,
+                            schema: v.schema,
+                        },
+                    ),
+                );
+            }
         }
-        for columns in tables.values_mut() {
-            columns.sort_by(|a, b| a.0.cmp(&b.0));
-        }
-        *self.tables.write() = tables;
-        Ok(())
     }
 
     /// Add stored version `v` of `key` (just promoted by this process).
@@ -295,28 +296,17 @@ impl PromotedCache {
         let Some((table, column)) = key.split_once(':') else {
             return;
         };
-        let mut tables = self.tables.write();
-        let columns = tables.entry(table.to_string()).or_default();
-        let at = match columns.binary_search_by(|(c, _)| c.as_str().cmp(column))
-        {
-            Ok(i) => i,
-            Err(i) => {
-                columns.insert(i, (column.to_string(), Vec::new()));
-                i
-            }
-        };
-        let versions = &mut columns[at].1;
-        if versions.iter().any(|(_, d)| d.sequence == v.sequence) {
-            return;
-        }
-        versions.push((
+        merge_version(
+            &mut self.tables.write(),
+            table,
+            column,
             v.from_version,
             std::sync::Arc::new(deltaforge_core::doc_schema::PromotedDoc {
                 sequence: v.sequence,
                 fingerprint: v.fingerprint.clone(),
                 schema: v.schema.clone(),
             }),
-        ));
+        );
     }
 
     /// Refresh every [`REFRESH_EVERY`] until `cancel`.
@@ -338,6 +328,30 @@ impl PromotedCache {
                 })
                 .await;
         })
+    }
+}
+
+/// Add one version of `table`'s `column` unless its sequence is there,
+/// keeping columns in name order and versions in sequence order.
+fn merge_version(
+    tables: &mut Tables,
+    table: &str,
+    column: &str,
+    from: u64,
+    doc: std::sync::Arc<deltaforge_core::doc_schema::PromotedDoc>,
+) {
+    let columns = tables.entry(table.to_string()).or_default();
+    let at = match columns.binary_search_by(|(c, _)| c.as_str().cmp(column)) {
+        Ok(i) => i,
+        Err(i) => {
+            columns.insert(i, (column.to_string(), Vec::new()));
+            i
+        }
+    };
+    let versions = &mut columns[at].1;
+    match versions.binary_search_by(|(_, d)| d.sequence.cmp(&doc.sequence)) {
+        Ok(_) => {}
+        Err(i) => versions.insert(i, (from, doc)),
     }
 }
 
@@ -459,6 +473,30 @@ mod tests {
         assert_eq!(cols(25), vec![("a".into(), 1), ("b".into(), 1)]);
         assert_eq!(cols(30), vec![("a".into(), 2), ("b".into(), 1)]);
         assert!(cache.for_table("db.u", 30).is_empty());
+    }
+
+    /// A refresh that read the store before a promotion never drops the
+    /// version the promotion inserted.
+    #[tokio::test]
+    async fn a_stale_refresh_keeps_a_newer_version() {
+        use deltaforge_core::doc_schema::DocumentSchemas;
+        let s = store();
+        s.promote("db.t:a", schema("x"), 10, PromotedBy::Operator)
+            .await
+            .unwrap();
+        let cache = PromotedCache::new(s.clone());
+        // A refresh reads the store (version 1) ...
+        let stale = s.all().await.unwrap();
+        // ... a promotion stores and inserts version 2 ...
+        let v2 = s
+            .promote("db.t:a", schema("y"), 20, PromotedBy::Operator)
+            .await
+            .unwrap();
+        cache.insert("db.t:a", &v2);
+        // ... and the refresh writes what it read: version 2 stays.
+        cache.refresh_from(stale);
+        assert_eq!(cache.for_table("db.t", 20)[0].1.sequence, 2);
+        assert_eq!(cache.for_table("db.t", 15)[0].1.sequence, 1);
     }
 
     /// Writers racing on one key never share a sequence.

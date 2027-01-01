@@ -162,12 +162,61 @@ pub(super) fn convert_document<O: Out>(
         metrics::counter!(METRIC_UNFIT).increment(1);
         refuse(reason)
     };
+    // An integer past 64 bits parses to an approximate double: such a
+    // document keeps its exact text.
+    if has_oversized_integer(text) {
+        return Err(unfit("an integer beyond 64 bits"));
+    }
     let value: Value =
         serde_json::from_str(text).map_err(|_| unfit("not valid JSON"))?;
     if doc.schema.check(&value).is_err() {
         return Err(unfit("the document does not fit its promoted schema"));
     }
     convert_json(&value, &doc.schema, plan, cx, out)
+}
+
+/// Whether JSON `text` holds an integer literal (no fraction or exponent)
+/// outside the 64-bit signed and unsigned ranges.
+fn has_oversized_integer(text: &str) -> bool {
+    let b = text.as_bytes();
+    let (mut i, mut in_string) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_string {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < b.len()
+                && (b[i].is_ascii_digit()
+                    || matches!(b[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            if !token.contains(['.', 'e', 'E'])
+                && token.parse::<i64>().is_err()
+                && token.parse::<u64>().is_err()
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// A checked JSON value as `plan`, the typed form of `doc`: walked
@@ -330,6 +379,18 @@ mod tests {
         .expect("typed");
         apache_avro::Schema::parse_str(&typed).expect("unique record names");
         assert!(typed.contains("\"Doc_3\""), "{typed}");
+    }
+
+    /// Only an integer literal past 64 bits counts; strings, fractions and
+    /// exponents do not.
+    #[test]
+    fn oversized_integers_are_found_outside_strings_only() {
+        assert!(has_oversized_integer(r#"{"a": 18446744073709551616}"#));
+        assert!(has_oversized_integer(r#"[-9223372036854775809]"#));
+        assert!(!has_oversized_integer(r#"{"a": 18446744073709551615}"#));
+        assert!(!has_oversized_integer(r#"{"a": "18446744073709551616"}"#));
+        assert!(!has_oversized_integer(r#"{"a": 1e400, "b": 1.5}"#));
+        assert!(!has_oversized_integer(r#"{"a\"1": 2}"#));
     }
 
     /// Two columns whose names differ by a suffix never share a record

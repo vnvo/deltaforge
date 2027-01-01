@@ -225,6 +225,28 @@ async fn a_json_node_keeps_its_type() {
     }
 }
 
+/// An integer past 64 bits is never approximated, also in a `json` node:
+/// the document keeps its exact text.
+#[tokio::test]
+async fn an_integer_past_64_bits_keeps_its_text() {
+    for format in FORMATS {
+        let p = provider_with(
+            json!({"type": "object", "fields": {"a": {"type": "json", "required": true}}}),
+            Vec::new(),
+        );
+        let (bytes, _) = encode_all(
+            p,
+            format,
+            &[
+                r#"{"a":18446744073709551616}"#,
+                r#"{"a":18446744073709551617}"#,
+            ],
+        )
+        .await;
+        assert_ne!(bytes[0], bytes[1], "{format:?}");
+    }
+}
+
 /// A `number` never writes an integer a double cannot hold: 2^53 + 1 is
 /// its text, not 2^53.
 #[tokio::test]
