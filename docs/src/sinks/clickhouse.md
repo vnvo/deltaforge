@@ -109,8 +109,11 @@ down: the next transaction gets the previous version + 1 until the clock passes
 it. The last version is kept in the source checkpoint, so a restart gives every
 event the version it had before. A snapshot row gets the time of its snapshot's
 start, and the stream's versions continue after it. Changes of one transaction
-share a version; ClickHouse keeps the last one inserted. An event without a commit version (an
-event a processor made) goes to the DLQ with `version_source: source_position`.
+share a version; ClickHouse keeps the last one inserted. A source event journaled for replay before commit versions gets
+the lowest version its transaction can have had (the PostgreSQL commit LSN, the
+commit second, or the MongoDB cluster second), so a replay never overwrites a
+newer row with it. An event a processor made has no commit version and goes to
+the DLQ with `version_source: source_position`.
 
 
 ## Destination ownership and fencing

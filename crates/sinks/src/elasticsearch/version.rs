@@ -44,6 +44,7 @@ mod tests {
     #[test]
     fn uses_the_commit_version() {
         let mut e = ev(None, 1000);
+        e.source.connector = "other".into();
         assert!(
             derive_es_version(&e, EsVersionSource::SourcePosition).is_err()
         );

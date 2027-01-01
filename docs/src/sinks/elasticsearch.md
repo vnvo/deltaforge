@@ -59,15 +59,18 @@ down: the next transaction gets the previous version + 1 until the clock passes
 it. The last version is kept in the source checkpoint, so a restart gives every
 event the version it had before. A snapshot row gets the time of its snapshot's
 start, and the stream's versions continue after it. Changes of one transaction
-share a version and apply in delivery order. An event without a commit version (an
-event a processor made) goes to the DLQ with `version_source: source_position`.
+share a version and apply in delivery order. A source event journaled for replay before commit versions gets
+the lowest version its transaction can have had (the PostgreSQL commit LSN, the
+commit second, or the MongoDB cluster second), so a replay never overwrites a
+newer row with it. An event a processor made has no commit version and goes to
+the DLQ with `version_source: source_position`.
 
 
 ### Document `_id`
 
 `_id` is built from `id_fields` if set, otherwise from the source table's
 **primary key**, joined by `id_separator`. In a composite `_id`, each value
-escapes `\` and `id_separator` with `\`, so two different keys never give the
+escapes `\` and every character of `id_separator` with `\`, so two different keys never give the
 same `_id` (`("us_east", "1")` is `us\_east_1`; `("us", "east_1")` is
 `us_east\_1`). `id_separator` must not be empty or hold `\`. Rows from a table with no primary key
 and no `id_fields` are routed to the **DLQ** (a per-row serialization failure) —
