@@ -445,6 +445,12 @@ pub fn validate_elasticsearch_cfg(
          and fenced write alias); remove the setting",
         cfg.id
     );
+    anyhow::ensure!(
+        !cfg.id_separator.is_empty() && !cfg.id_separator.contains('\\'),
+        "elasticsearch sink {}: id_separator must be non-empty and must not \
+         contain a backslash (the escape character of composite ids)",
+        cfg.id
+    );
     Ok(())
 }
 

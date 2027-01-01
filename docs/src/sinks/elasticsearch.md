@@ -47,7 +47,10 @@ Each batch is sent as **one `_bulk` request**:
 ### Document `_id`
 
 `_id` is built from `id_fields` if set, otherwise from the source table's
-**primary key**, joined by `id_separator`. Rows from a table with no primary key
+**primary key**, joined by `id_separator`. In a composite `_id`, each value
+escapes `\` and `id_separator` with `\`, so two different keys never give the
+same `_id` (`("us_east", "1")` is `us\_east_1`; `("us", "east_1")` is
+`us_east\_1`). `id_separator` must not be empty or hold `\`. Rows from a table with no primary key
 and no `id_fields` are routed to the **DLQ** (a per-row serialization failure) —
 the sink never falls back to an auto-generated id, which would silently break
 upsert and delete.

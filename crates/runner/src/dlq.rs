@@ -384,25 +384,35 @@ impl DlqWriter {
 
     /// Spawn a background cleanup task that runs every 60 seconds.
     /// Returns a JoinHandle that can be aborted when the pipeline stops.
-    pub fn spawn_cleanup_task(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_cleanup_task(
+        self: &Arc<Self>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
         let dlq = Arc::clone(self);
+        // The task ends with its pipeline run: a restarted or patched
+        // pipeline starts its own with its own retention settings.
         tokio::spawn(async move {
-            // Best-effort startup cleanup (bounded to 5s).
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                dlq.cleanup_expired(),
-            )
-            .await;
+            cancel
+                .run_until_cancelled(async move {
+                    // Best-effort startup cleanup (bounded to 5s).
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        dlq.cleanup_expired(),
+                    )
+                    .await;
 
-            let mut interval =
-                tokio::time::interval(std::time::Duration::from_secs(60));
-            interval.set_missed_tick_behavior(
-                tokio::time::MissedTickBehavior::Delay,
-            );
-            loop {
-                interval.tick().await;
-                let _ = dlq.cleanup_expired().await;
-            }
+                    let mut interval = tokio::time::interval(
+                        std::time::Duration::from_secs(60),
+                    );
+                    interval.set_missed_tick_behavior(
+                        tokio::time::MissedTickBehavior::Delay,
+                    );
+                    loop {
+                        interval.tick().await;
+                        let _ = dlq.cleanup_expired().await;
+                    }
+                })
+                .await;
         })
     }
 
@@ -489,6 +499,24 @@ mod tests {
             0,
             64,
         )
+    }
+
+    /// The cleanup task stops when its pipeline run is cancelled, so an
+    /// old run never deletes entries under old retention settings.
+    #[tokio::test]
+    async fn the_cleanup_task_ends_with_its_pipeline_run() {
+        let dlq = Arc::new(make_dlq_writer(
+            Arc::new(MemoryStorageBackend::new()),
+            10,
+            OverflowPolicy::DropOldest,
+        ));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = dlq.spawn_cleanup_task(cancel.clone());
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task ends")
+            .unwrap();
     }
 
     fn make_dlq_writer(

@@ -209,6 +209,19 @@ async fn queue_ack_removes_up_to_id_inclusive() {
     });
 }
 
+/// `u64::MAX` (the DLQ purge) removes every entry; stored as SQL integer it
+/// must not wrap to -1 and delete nothing.
+#[tokio::test]
+async fn queue_ack_to_the_maximum_removes_everything() {
+    for_each_backend!(|b: ArcStorageBackend| async move {
+        for i in 0..2u8 {
+            b.queue_push("dlq", "p", &[i]).await.unwrap();
+        }
+        assert_eq!(b.queue_ack("dlq", "p", u64::MAX).await.unwrap(), 2);
+        assert_eq!(b.queue_len("dlq", "p").await.unwrap(), 0);
+    });
+}
+
 #[tokio::test]
 async fn queue_drop_oldest_removes_from_front() {
     for_each_backend!(|b: ArcStorageBackend| async move {

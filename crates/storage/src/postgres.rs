@@ -1870,7 +1870,7 @@ impl StorageBackend for PostgresStorageBackend {
         let n = c
             .execute(
                 "DELETE FROM df_queue WHERE ns=$1 AND key=$2 AND id<=$3",
-                &[&ns, &key, &(up_to_id as i64)],
+                &[&ns, &key, &i64::try_from(up_to_id).unwrap_or(i64::MAX)],
             )
             .await?;
         Ok(n as usize)

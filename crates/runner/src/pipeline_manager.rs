@@ -1933,7 +1933,7 @@ impl PipelineManager {
             ));
             builder = builder.dlq_writer(Arc::clone(&writer));
             // Spawn background cleanup for max_age expiry.
-            let _cleanup_handle = writer.spawn_cleanup_task();
+            let _cleanup_handle = writer.spawn_cleanup_task(cancel.clone());
             tracing::info!(
                 pipeline = %pipeline_name,
                 max_entries = journal_cfg.dlq.max_entries,
@@ -2000,7 +2000,9 @@ impl PipelineManager {
             // gated sinks from live delivery and commit policy) and the replay controller
             // (which flips the gate and reports the pin). The gate is installed from the
             // durable job below, before any live delivery, so a crash cannot strand a pause.
-            let gate = Arc::new(ReplaySinkGate::new());
+            let gate = Arc::new(ReplaySinkGate::with_exactly_once(
+                exactly_once_ids(&spec),
+            ));
             let pin = Arc::new(AtomicU64::new(u64::MAX));
             builder = builder.replay_gate(Arc::clone(&gate));
             builder = builder.quiesce_ack(quiesce_ack_tx.clone());
@@ -2720,6 +2722,22 @@ impl PipelineManager {
             )
         })
         .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?;
+
+        // A start past the journal head would skip the live events journaled
+        // between the head and `from_seq` while the targets are excluded from
+        // live delivery. The head only grows, so a start at or below it now
+        // covers every event journaled after the exclusion.
+        let head = ctx
+            .journal
+            .stream_meta()
+            .await
+            .map_err(PipelineAPIError::Failed)?
+            .head_seq;
+        if from_seq > head {
+            return Err(PipelineAPIError::BadRequest(format!(
+                "replay from_seq {from_seq} is past the journal head {head}"
+            )));
+        }
 
         let job_id = uuid::Uuid::now_v7().to_string();
         let now = now_ms();
@@ -7324,6 +7342,30 @@ spec:
             name,
             incarnation,
         }
+    }
+
+    /// A start past the journal head is refused before any job exists or
+    /// any sink is excluded from live delivery.
+    #[tokio::test]
+    async fn a_replay_past_the_journal_head_is_refused() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        let r = fx
+            .manager
+            .start_replay(
+                &fx.name,
+                vec!["kafka".into()],
+                vec![],
+                100,
+                None,
+                EncoderSchemaPolicy::Current,
+                false,
+                false,
+            )
+            .await;
+        assert!(matches!(r, Err(PipelineAPIError::BadRequest(_))), "{r:?}");
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        assert!(ctx.store().get().await.unwrap().is_none());
+        assert!(!fx.gate.any_excluded());
     }
 
     fn a_job(fx: &ReplayFixture) -> ReplayJob {

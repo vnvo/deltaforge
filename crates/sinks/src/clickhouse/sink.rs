@@ -30,7 +30,6 @@ use super::client::{ChTransport, ClickHouseClient, is_fence_rejection};
 use super::ownership::{ChDestination, mode_name};
 use super::project::{TableProjection, project_row};
 use super::types::map_column;
-use super::version::derive_version;
 use crate::ownership_guard::OwnershipGuard;
 
 /// The marker's encoding layout.
@@ -217,7 +216,7 @@ impl Sink for ClickHouseSink {
         }
         let mut body = Vec::with_capacity(events.len() * 64);
         let mut dlq: Vec<(usize, SinkError)> = Vec::new();
-        let mut first_version: Option<u64> = None;
+        let mut batch_key = BatchKey::new(&self.pipeline, &self.id);
         let mut rows: u64 = 0;
 
         // Preflight: every source table's projection (and its collision
@@ -266,9 +265,7 @@ impl Sink for ClickHouseSink {
             let proj = &projections[i].projection;
             match project_row(proj, ev, &claims[fences[i]].fence) {
                 Ok(bytes) => {
-                    first_version.get_or_insert_with(|| {
-                        derive_version(ev, self.version_source.clone())
-                    });
+                    batch_key.add(ev, &bytes);
                     body.extend_from_slice(&bytes);
                     rows += 1;
                 }
@@ -282,13 +279,7 @@ impl Sink for ClickHouseSink {
         }
 
         if rows > 0 {
-            let token = format!(
-                "{}:{}:{}:{}",
-                self.pipeline,
-                self.id,
-                first_version.unwrap_or(0),
-                rows
-            );
+            let token = batch_key.token();
             let start = std::time::Instant::now();
             if let Err(e) = self
                 .transport
@@ -393,6 +384,87 @@ pub fn validate_clickhouse_cfg(cfg: &ClickHouseSinkCfg) -> anyhow::Result<()> {
         cfg.id
     );
     Ok(())
+}
+
+/// The insert's deduplication token: a digest of the batch's rows, by
+/// event id (stable when the same batch is sent again), or by the row's
+/// bytes for an event without one. Two different batches never share it.
+struct BatchKey(sha2::Sha256);
+
+impl BatchKey {
+    fn new(pipeline: &str, sink: &str) -> Self {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        for part in [pipeline, sink] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part.as_bytes());
+        }
+        Self(h)
+    }
+
+    fn add(&mut self, ev: &Event, row: &[u8]) {
+        use sha2::Digest;
+        match &ev.event_id {
+            Some(id) => {
+                let id = id.to_string();
+                self.0.update([1]);
+                self.0.update((id.len() as u64).to_be_bytes());
+                self.0.update(id.as_bytes());
+            }
+            None => {
+                self.0.update([0]);
+                self.0.update((row.len() as u64).to_be_bytes());
+                self.0.update(row);
+            }
+        }
+    }
+
+    fn token(self) -> String {
+        use sha2::Digest;
+        self.0
+            .finalize()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod batch_key_tests {
+    use super::*;
+    use crate::elasticsearch::test_support::mk_event;
+    use deltaforge_core::Op;
+    use serde_json::json;
+
+    fn token(ids: &[u32]) -> String {
+        let mut k = BatchKey::new("p", "ch");
+        for id in ids {
+            let mut e = mk_event(
+                Op::Create,
+                json!({"id": id}),
+                json!(null),
+                "d",
+                None,
+                "t",
+                1,
+                None,
+            );
+            e.event_id = Some(deltaforge_core::EventId::mysql_row_server(
+                1, "f", 4, *id,
+            ));
+            k.add(&e, b"row");
+        }
+        k.token()
+    }
+
+    /// Different batches of the same size and first version get different
+    /// tokens; the same batch sent again gets the same one.
+    #[test]
+    fn distinct_batches_never_share_a_token() {
+        assert_ne!(token(&[1, 2]), token(&[1, 3]));
+        assert_eq!(token(&[1, 2]), token(&[1, 2]));
+    }
 }
 
 #[cfg(test)]

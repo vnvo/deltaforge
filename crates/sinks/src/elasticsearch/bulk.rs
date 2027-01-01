@@ -69,9 +69,9 @@ pub fn parse_bulk_response(body: &[u8]) -> Result<Vec<ItemOutcome>, SinkError> {
     let mut outcomes = Vec::with_capacity(items.len());
     for item in items {
         // Each item is a single-key object: {"index": {...}} or {"delete": {...}}.
-        let action = item
+        let (op, action) = item
             .as_object()
-            .and_then(|o| o.values().next())
+            .and_then(|o| o.iter().next())
             .ok_or_else(|| SinkError::Serialization {
                 details: "elasticsearch bulk item malformed".into(),
             })?;
@@ -88,9 +88,15 @@ pub fn parse_bulk_response(body: &[u8]) -> Result<Vec<ItemOutcome>, SinkError> {
             404 if error_type == Some("index_not_found_exception") => {
                 ItemOutcome::Fenced
             }
-            // Delete of a missing doc is fine (already absent).
-            404 => ItemOutcome::Ok,
-            409 => ItemOutcome::Superseded,
+            // Delete of a missing doc is fine (already absent). Any other
+            // 404 did not apply the action.
+            404 if op == "delete" && action.get("error").is_none() => {
+                ItemOutcome::Ok
+            }
+            // Only a version conflict means a newer version is stored.
+            409 if error_type == Some("version_conflict_engine_exception") => {
+                ItemOutcome::Superseded
+            }
             _ => {
                 let err = action.get("error");
                 let kind = err
@@ -129,6 +135,29 @@ mod tests {
             out,
             [ItemOutcome::Ok, ItemOutcome::Fenced, ItemOutcome::Fenced]
         );
+    }
+
+    /// A 404 on an index action and a 409 that is not a version conflict
+    /// did not apply: they are failures, never successes.
+    #[test]
+    fn only_known_outcomes_count_as_applied() {
+        let body = json!({"errors": true, "items": [
+            {"index": {"_id": "1", "status": 404,
+                "error": {"type": "shard_not_found_exception", "reason": "x"}}},
+            {"index": {"_id": "2", "status": 409,
+                "error": {"type": "circuit_breaking_exception", "reason": "y"}}},
+            {"index": {"_id": "3", "status": 409,
+                "error": {"type": "version_conflict_engine_exception", "reason": "z"}}},
+            {"delete": {"_id": "4", "status": 404, "result": "not_found"}},
+            {"delete": {"_id": "5", "status": 404,
+                "error": {"type": "shard_not_found_exception", "reason": "w"}}}
+        ]});
+        let out = parse_bulk_response(body.to_string().as_bytes()).unwrap();
+        assert!(matches!(out[0], ItemOutcome::Failed(_)));
+        assert!(matches!(out[1], ItemOutcome::Failed(_)));
+        assert_eq!(out[2], ItemOutcome::Superseded);
+        assert_eq!(out[3], ItemOutcome::Ok);
+        assert!(matches!(out[4], ItemOutcome::Failed(_)));
     }
 
     #[test]
