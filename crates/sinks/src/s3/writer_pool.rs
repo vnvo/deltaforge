@@ -82,12 +82,19 @@ pub struct WriterPoolConfig {
 pub type SchemaResolver =
     Arc<dyn Fn(&PartitionKey) -> Result<Arc<Schema>> + Send + Sync>;
 
+/// The promoted document schemas of the pipeline (typed JSON columns in
+/// Parquet): each event's versions become part of its partition key, so a
+/// file holds one set of versions and its schema has their typed columns.
+pub type DocumentResolver =
+    Arc<dyn deltaforge_core::doc_schema::DocumentSchemas>;
+
 /// Multi-partition writer pool. Single-owner: not `Sync`. Wrap in a `Mutex`
 /// or own from a single task if shared.
 pub struct WriterPool {
     store: Arc<dyn ObjectStore>,
     format: Arc<dyn FileFormat>,
     schema_resolver: SchemaResolver,
+    documents: Option<DocumentResolver>,
     cfg: WriterPoolConfig,
     writers: HashMap<PartitionKey, ActiveWriter>,
 }
@@ -103,9 +110,19 @@ impl WriterPool {
             store,
             format,
             schema_resolver,
+            documents: None,
             cfg,
             writers: HashMap::new(),
         }
+    }
+
+    /// Partition (and type) each event by its promoted document versions.
+    pub fn with_documents(
+        mut self,
+        documents: Option<DocumentResolver>,
+    ) -> Self {
+        self.documents = documents;
+        self
     }
 
     /// Convenience: build a pool with a single fixed schema for all partitions.
@@ -139,7 +156,9 @@ impl WriterPool {
         //    original index so per-row DLQ entries can reference it.
         let mut groups: Vec<(PartitionKey, Vec<(usize, &Event)>)> = Vec::new();
         for (idx, e) in events.iter().enumerate() {
-            let key = partition_for(e);
+            let mut key = partition_for(e);
+            key.documents =
+                super::router::Documents::of(e, self.documents.as_deref());
             match groups.iter_mut().find(|(k, _)| *k == key) {
                 Some((_, vec)) => vec.push((idx, e)),
                 None => groups.push((key, vec![(idx, e)])),
@@ -549,6 +568,153 @@ mod tests {
             Arc::new(ParquetFormat::new(Compression::Snappy));
         let schema = build_schema(cols);
         WriterPool::with_fixed_schema(store, format, schema, cfg)
+    }
+
+    /// Promoted versions of `shop.orders:attrs` (as `namespace.table`):
+    /// version 1 from commit 100, version 2 (another shape) from 200.
+    struct TwoVersions;
+
+    impl deltaforge_core::doc_schema::DocumentSchemas for TwoVersions {
+        fn for_table(
+            &self,
+            table: &str,
+            commit_version: u64,
+        ) -> Vec<(String, Arc<deltaforge_core::doc_schema::PromotedDoc>)>
+        {
+            let (seq, doc) = match commit_version {
+                v if table == "shop.orders" && v >= 200 => (
+                    2,
+                    json!({"type": "object", "fields": {"a": {"type": "string"}}}),
+                ),
+                v if table == "shop.orders" && v >= 100 => (
+                    1,
+                    json!({"type": "object", "fields": {"a": {"type": "integer"}}}),
+                ),
+                _ => return Vec::new(),
+            };
+            let schema: deltaforge_core::doc_schema::DocSchema =
+                serde_json::from_value(doc).unwrap();
+            vec![(
+                "attrs".into(),
+                Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+                    sequence: seq,
+                    fingerprint: schema.fingerprint(),
+                    schema,
+                }),
+            )]
+        }
+    }
+
+    /// A batch across a promotion writes one file per version, each with its
+    /// own typed column; an event without a commit version keeps the plain
+    /// schema; the same commit version always picks the same version.
+    #[tokio::test]
+    async fn a_batch_across_a_promotion_writes_a_file_per_version() -> Result<()>
+    {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let tmp = tempfile::tempdir()?;
+        let store = build_object_store(&ObjectStoreParams::local(
+            tmp.path().to_string_lossy().to_string(),
+        ))?;
+        let base = build_schema(&[col("id", "bigint"), col("attrs", "json")]);
+        let resolver: SchemaResolver = Arc::new(move |pk: &PartitionKey| {
+            Ok(Arc::new(
+                deltaforge_core::encoding::arrow_schema::with_typed_documents(
+                    &base,
+                    &pk.documents.0,
+                ),
+            ))
+        });
+        let mut pool = WriterPool::new(
+            store,
+            Arc::new(ParquetFormat::new(Compression::Snappy)),
+            resolver,
+            WriterPoolConfig::default(),
+        )
+        .with_documents(Some(Arc::new(TwoVersions)));
+        let ev = |commit: Option<u64>, attrs: &str| {
+            let mut e = make_event("orders", 10, 1);
+            e.source.position.commit_version = commit;
+            e.after = Some(
+                deltaforge_core::CanonicalRow::new(vec![
+                    (
+                        "id".into(),
+                        deltaforge_core::CanonicalValue::Db(
+                            deltaforge_core::canonical::DbValue::int(
+                                1,
+                                deltaforge_core::canonical::IntWidth::W64,
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                    (
+                        "attrs".into(),
+                        deltaforge_core::CanonicalValue::Db(
+                            deltaforge_core::canonical::DbValue::Json(
+                                deltaforge_core::canonical::JsonText::new(
+                                    attrs.into(),
+                                )
+                                .unwrap(),
+                            ),
+                        ),
+                    ),
+                ])
+                .unwrap(),
+            );
+            e
+        };
+        let outcome = pool
+            .append_batch(&[
+                ev(Some(150), r#"{"a": 1}"#),
+                ev(Some(250), r#"{"a": "x"}"#),
+                ev(Some(160), r#"{"a": 2}"#),
+                ev(None, r#"{"a": 3}"#),
+                ev(Some(199), r#"{"a": "late"}"#),
+            ])
+            .await?;
+        assert!(outcome.failed.is_empty());
+        assert_eq!(pool.open_writer_count(), 3);
+        let mut files = pool.close_all().await;
+        files.sort_by_key(|f| {
+            f.partition.documents.0.first().map(|(_, d)| d.sequence)
+        });
+        let read = |path: &str| {
+            let f = std::fs::File::open(tmp.path().join(path)).unwrap();
+            let r = ParquetRecordBatchReaderBuilder::try_new(f)
+                .unwrap()
+                .build()
+                .unwrap();
+            r.map(|b| b.unwrap()).collect::<Vec<_>>()
+        };
+        // No commit version: the plain schema.
+        let plain = read(&files[0].path);
+        assert!(
+            plain[0]
+                .schema()
+                .field_with_name("typed_after_attrs")
+                .is_err()
+        );
+        // Version 1: two events (150, 160) plus 199 as a misfit (null).
+        let v1 = read(&files[1].path);
+        let rows: usize = v1.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rows, 3);
+        let f = v1[0]
+            .schema()
+            .field_with_name("typed_after_attrs")
+            .unwrap()
+            .clone();
+        assert_eq!(f.metadata()["deltaforge.document_sequence"], "1");
+        let typed = v1[0].column_by_name("typed_after_attrs").unwrap();
+        assert_eq!(typed.null_count(), 1, "the string document misfits v1");
+        // Version 2.
+        let v2 = read(&files[2].path);
+        let f = v2[0]
+            .schema()
+            .field_with_name("typed_after_attrs")
+            .unwrap()
+            .clone();
+        assert_eq!(f.metadata()["deltaforge.document_sequence"], "2");
+        Ok(())
     }
 
     #[tokio::test]

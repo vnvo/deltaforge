@@ -10,10 +10,10 @@ use serde_json::{Value, json};
 
 use super::super::avro_plan::{Out, Plan};
 use super::{Cx, EncodingError};
-use crate::doc_schema::{DocKind, DocSchema, PromotedDoc, is_field_name};
-
-/// Misfits written as their text (design 5.3 policy `string`).
-const METRIC_UNFIT: &str = "deltaforge_sensing_documents_unfit_total";
+use crate::doc_schema::{
+    DocKind, DocSchema, METRIC_UNFIT, PromotedDoc, has_inexact_number,
+    is_field_name,
+};
 
 /// The envelope schema `schema_json` with each of `docs`' columns typed, or
 /// `None` when none of them is a `string` JSON column of the schema (or its
@@ -177,99 +177,6 @@ pub(super) fn convert_document<O: Out>(
         return Err(unfit("the document does not fit its promoted schema"));
     }
     convert_json(&value, &doc.schema, plan, cx, out)
-}
-
-/// Whether JSON `text` holds a number literal that its parsed value does
-/// not hold exactly: an integer literal (no fraction or exponent) outside
-/// the 64-bit signed and unsigned ranges, or any other literal whose double
-/// is not the same decimal value (`0.1` and `1e2` are exact; a twentieth
-/// significant digit, `1e400` and `1e-400` are not).
-fn has_inexact_number(text: &str) -> bool {
-    let b = text.as_bytes();
-    let (mut i, mut in_string) = (0, false);
-    while i < b.len() {
-        let c = b[i];
-        if in_string {
-            match c {
-                b'\\' => i += 1,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-        if c == b'-' || c.is_ascii_digit() {
-            let start = i;
-            i += 1;
-            while i < b.len()
-                && (b[i].is_ascii_digit()
-                    || matches!(b[i], b'.' | b'e' | b'E' | b'+' | b'-'))
-            {
-                i += 1;
-            }
-            let token = &text[start..i];
-            let exact = if token.contains(['.', 'e', 'E']) {
-                exact_decimal(token)
-            } else {
-                token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok()
-            };
-            if !exact {
-                return true;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Whether decimal literal `token` parses to a finite double of the same
-/// decimal value (the double's shortest form names the same number).
-fn exact_decimal(token: &str) -> bool {
-    match token.parse::<f64>() {
-        Ok(x) if x.is_finite() => {
-            decimal_value(token) == decimal_value(&format!("{x:e}"))
-        }
-        _ => false,
-    }
-}
-
-/// The value of a decimal literal as (negative, significant digits,
-/// exponent) with the digits stripped of leading and trailing zeros, so
-/// equal values give equal triples (every zero is `(false, "", 0)`).
-/// `None` for text that is not a decimal literal.
-fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
-    let (negative, rest) = match token.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, token),
-    };
-    let (mantissa, exp) = match rest.find(['e', 'E']) {
-        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
-        None => (rest, 0),
-    };
-    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if int.is_empty() && frac.is_empty() {
-        return None;
-    }
-    if !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let all = format!("{int}{frac}");
-    let lead = all.len() - all.trim_start_matches('0').len();
-    let digits = all.trim_matches('0');
-    if digits.is_empty() {
-        return Some((false, String::new(), 0));
-    }
-    // value = 0.<digits> x 10^point
-    let point = exp
-        .checked_add(int.len() as i64)?
-        .checked_sub(lead as i64)?;
-    Some((negative, digits.to_string(), point))
 }
 
 /// A checked JSON value as `plan`, the typed form of `doc`: walked

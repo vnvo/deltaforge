@@ -281,8 +281,10 @@ Protobuf encodings: a document that fits its promoted version as a nested record
 or message, a document that does not fit as its original text (counted by
 `deltaforge_sensing_documents_unfit_total`). See
 [Typed JSON columns](envelopes.md#typed-json-columns). The native JSON encoding is
-unchanged (the document is JSON already). Parquet (S3) and untyped document
-columns (MongoDB documents, processor extensions) keep their text for now.
+unchanged (the document is JSON already). In S3 Parquet files the text column is
+unchanged and typed columns are added beside it (see
+[S3 sink](sinks/s3.md#typed-json-columns)). Untyped document columns (MongoDB
+documents, processor extensions) keep their text for now.
 
 Sensing reads the content of JSON and JSONB columns (on sampled events), as well
 as untyped document columns and processor extensions.

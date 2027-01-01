@@ -542,6 +542,7 @@ async fn build_durable_s3_sinks(
     ckpt_store: &dyn CheckpointStore,
     pipeline: &str,
     arrow_resolver: Option<sinks::s3::SchemaResolver>,
+    documents: Option<sinks::s3::DocumentResolver>,
     secrets: &sinks::ResolvedSinkSecrets,
 ) -> Result<Vec<deltaforge_core::ArcDynSink>> {
     use deltaforge_config::{S3Durability, SinkCfg};
@@ -582,6 +583,7 @@ async fn build_durable_s3_sinks(
                 &source_id,
                 comparator,
                 arrow_resolver.clone(),
+                documents.clone(),
                 secrets.for_sink(&cfg.id),
             )
             .await
@@ -1592,14 +1594,14 @@ impl PipelineManager {
             .context("read the promoted document schemas")?;
         let avro_source_schemas =
             build_avro_provider(&spec, &schema_loader, &promoted_cache);
-        // Only encoders read it between promotions: a pipeline without an
-        // Avro or Protobuf sink does not poll the store.
-        let _promoted_refresh = avro_source_schemas
-            .is_some()
-            .then(|| promoted_cache.spawn_refresh(cancel.clone()));
-
         // Build Arrow schema resolver if any sink is an S3/Parquet sink
         let arrow_schema_resolver = build_arrow_resolver(&spec, &schema_loader);
+
+        // Only encoders read it between promotions: a pipeline without an
+        // Avro, Protobuf or Parquet sink does not poll the store.
+        let _promoted_refresh = (avro_source_schemas.is_some()
+            || arrow_schema_resolver.is_some())
+        .then(|| promoted_cache.spawn_refresh(cancel.clone()));
 
         // Build ClickHouse column resolver if any sink is a ClickHouse sink
         let clickhouse_resolver =
@@ -1640,6 +1642,7 @@ impl PipelineManager {
             &pipeline_name,
             avro_source_schemas,
             arrow_schema_resolver.clone(),
+            Some(Arc::clone(&promoted_cache) as sinks::s3::DocumentResolver),
             clickhouse_resolver,
             es_resolver.clone(),
             Some(ownership),
@@ -1657,6 +1660,7 @@ impl PipelineManager {
             self.ckpt_store.as_ref(),
             &pipeline_name,
             arrow_schema_resolver.clone(),
+            Some(Arc::clone(&promoted_cache) as sinks::s3::DocumentResolver),
             &sink_secrets,
         )
         .await?;
@@ -6188,6 +6192,7 @@ spec:
             None,
             None,
             None,
+            None,
             &sinks::ResolvedSinkSecrets::default(),
         );
         assert!(err.is_err(), "durable_v2 must not build via the public API");
@@ -6198,6 +6203,7 @@ spec:
             &spec,
             CancellationToken::new(),
             "p",
+            None,
             None,
             None,
             None,
@@ -6328,6 +6334,7 @@ spec:
             &FailCheckSource,
             store.as_ref(),
             "p",
+            None,
             None,
             &sinks::ResolvedSinkSecrets::default(),
         )

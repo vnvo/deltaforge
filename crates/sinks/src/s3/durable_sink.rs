@@ -71,6 +71,8 @@ pub struct DurableS3Args {
     pub compression: Compression,
     /// Resolves the Arrow schema for a table (Parquet only).
     pub schema_resolver: SchemaResolver,
+    /// Promoted document schemas (typed JSON columns; Parquet only).
+    pub documents: Option<super::DocumentResolver>,
     /// Source-aware watermark comparator (injected by the runner; carries no
     /// source dependency here).
     pub comparator: Arc<dyn CheckpointComparator>,
@@ -86,6 +88,7 @@ struct DurableInner {
     format: DurableFormat,
     compression: Compression,
     schema_resolver: SchemaResolver,
+    documents: Option<super::DocumentResolver>,
     writer: DurableWriter<dyn ConditionalStore>,
     /// The first TLS failure of the store: later errors are fatal.
     tls: super::tls::TlsWatch,
@@ -166,6 +169,7 @@ impl DurableS3Sink {
                 format: args.format,
                 compression: args.compression,
                 schema_resolver: args.schema_resolver,
+                documents: args.documents,
                 writer,
                 tls: args.tls,
             }),
@@ -180,6 +184,7 @@ impl DurableS3Sink {
         &self,
         table: &str,
         first: &Event,
+        documents: &super::router::Documents,
         events: &[&Event],
     ) -> SinkResult<TableObject> {
         let owned: Vec<Event> = events.iter().map(|e| (*e).clone()).collect();
@@ -220,7 +225,8 @@ impl DurableS3Sink {
                 })
             }
             DurableFormat::Parquet => {
-                let pk = partition_for(first);
+                let mut pk = partition_for(first);
+                pk.documents = documents.clone();
                 let schema = self.resolve_schema(&pk)?;
                 let bytes =
                     encode_parquet(&schema, &owned, self.inner.compression)
@@ -337,25 +343,36 @@ impl Sink for DurableS3Sink {
             // version. All of a
             // batch's objects publish under one manifest entry, so a batch of
             // several versions is still acknowledged (or not) as one.
+            // And by promoted document versions (Parquet): an object holds
+            // one set, so its schema has their typed columns.
             let mut groups: BTreeMap<
-                (String, deltaforge_core::TypeMapping),
+                (
+                    String,
+                    deltaforge_core::TypeMapping,
+                    super::router::Documents,
+                ),
                 Vec<&Event>,
             > = BTreeMap::new();
+            let documents = match self.inner.format {
+                DurableFormat::Parquet => self.inner.documents.as_deref(),
+                DurableFormat::Jsonl => None,
+            };
             for e in events {
                 groups
                     .entry((
                         deltaforge_core::SourceRelationIdentity::of(&e.source)
                             .canonical(),
                         e.type_mapping,
+                        super::router::Documents::of(e, documents),
                     ))
                     .or_default()
                     .push(e);
             }
 
             let mut objects = Vec::with_capacity(groups.len());
-            for ((table, _), group) in &groups {
+            for ((table, _, docs), group) in &groups {
                 let first = group[0];
-                objects.push(self.encode_table(table, first, group)?);
+                objects.push(self.encode_table(table, first, docs, group)?);
             }
 
             // Publish: objects durable, then manifest entry + HEAD CAS. Success is
@@ -508,6 +525,7 @@ pub async fn build_durable_s3_sink(
     source_id: &str,
     comparator: Arc<dyn CheckpointComparator>,
     schema_resolver: Option<SchemaResolver>,
+    documents: Option<super::DocumentResolver>,
     creds: &crate::ResolvedSinkCreds,
 ) -> anyhow::Result<DurableS3Sink> {
     use super::object_writer::{build_object_store, s3_object_store_params};
@@ -541,6 +559,7 @@ pub async fn build_durable_s3_sink(
         format,
         compression,
         schema_resolver,
+        documents,
         comparator,
     })
     .await
@@ -558,6 +577,17 @@ fn schema_fingerprint(schema: &Schema) -> String {
         h.update([0u8]);
         h.update(format!("{:?}", f.data_type()).as_bytes());
         h.update([0u8]);
+        // A typed document column: its document version too (two versions
+        // can share Arrow types, a `string` and a `json` field, and still
+        // encode differently). Absent on every other column, so their
+        // fingerprints stay as they were.
+        if let Some(fp) = f.metadata().get(
+            deltaforge_core::encoding::arrow_schema::DOCUMENT_FINGERPRINT_KEY,
+        ) {
+            h.update(b"doc:");
+            h.update(fp.as_bytes());
+            h.update([0u8]);
+        }
     }
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -650,6 +680,7 @@ mod tests {
             format: DurableFormat::Jsonl,
             compression: Compression::None,
             schema_resolver: dummy_resolver(),
+            documents: None,
             comparator: Arc::new(NumCmp),
         })
         .await
@@ -673,6 +704,7 @@ mod tests {
             format: DurableFormat::Jsonl,
             compression: Compression::None,
             schema_resolver: dummy_resolver(),
+            documents: None,
             comparator: Arc::new(NumCmp),
         })
         .await
@@ -833,6 +865,211 @@ mod tests {
         assert!(data.iter().any(|k| k.contains("/a.a.orders/")), "{data:?}");
         assert!(data.iter().any(|k| k.contains("/b.b.orders/")), "{data:?}");
         assert!(data.iter().any(|k| k.contains("/a.a.users/")), "{data:?}");
+    }
+
+    /// Two document versions with the same Arrow types still get different
+    /// schema fingerprints (no shared encoding domain); a schema without
+    /// typed columns keeps its fingerprint.
+    #[test]
+    fn document_versions_have_their_own_fingerprint() {
+        use deltaforge_core::encoding::arrow_schema::with_typed_documents;
+        let base = Schema::new(vec![
+            arrow_schema::Field::new(
+                "before_attrs",
+                arrow_schema::DataType::Utf8,
+                true,
+            ),
+            arrow_schema::Field::new(
+                "after_attrs",
+                arrow_schema::DataType::Utf8,
+                true,
+            ),
+        ]);
+        let doc = |kind: &str, seq| {
+            let schema: deltaforge_core::doc_schema::DocSchema = serde_json::from_value(
+                serde_json::json!({"type": "object", "fields": {"a": {"type": kind}}}),
+            )
+            .unwrap();
+            vec![(
+                "attrs".to_string(),
+                Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+                    sequence: seq,
+                    fingerprint: schema.fingerprint(),
+                    schema,
+                }),
+            )]
+        };
+        let s1 = with_typed_documents(&base, &doc("string", 1));
+        let s2 = with_typed_documents(&base, &doc("json", 2));
+        assert_eq!(s1.fields().len(), 4);
+        assert_eq!(
+            s1.field_with_name("typed_after_attrs").unwrap().data_type(),
+            s2.field_with_name("typed_after_attrs").unwrap().data_type()
+        );
+        assert_ne!(schema_fingerprint(&s1), schema_fingerprint(&s2));
+        let plain = Schema::new(base.fields().clone());
+        assert_eq!(schema_fingerprint(&base), schema_fingerprint(&plain));
+    }
+
+    /// Version 1 of `a.orders:attrs` from commit 100, version 2 from 200.
+    struct Versions;
+
+    impl deltaforge_core::doc_schema::DocumentSchemas for Versions {
+        fn for_table(
+            &self,
+            _table: &str,
+            v: u64,
+        ) -> Vec<(String, Arc<deltaforge_core::doc_schema::PromotedDoc>)>
+        {
+            let (seq, kind) = match v {
+                200.. => (2, "string"),
+                100.. => (1, "integer"),
+                _ => return Vec::new(),
+            };
+            let schema: deltaforge_core::doc_schema::DocSchema =
+                serde_json::from_value(serde_json::json!(
+                    {"type": "object", "fields": {"a": {"type": kind}}}
+                ))
+                .unwrap();
+            vec![(
+                "attrs".into(),
+                Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+                    sequence: seq,
+                    fingerprint: schema.fingerprint(),
+                    schema,
+                }),
+            )]
+        }
+    }
+
+    /// Durable Parquet: a batch across a promotion gives one object per
+    /// version of a table, each with its version's typed column; JSON Lines
+    /// keeps one object (no typed columns).
+    #[tokio::test]
+    async fn durable_parquet_objects_hold_one_document_version() {
+        use deltaforge_core::encoding::arrow_schema::{
+            Connector, build_envelope_arrow_schema, with_typed_documents,
+        };
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let col = |name: &str, t: &str| {
+            deltaforge_core::encoding::avro_types::ColumnDesc {
+                name: name.into(),
+                data_type: t.into(),
+                column_type: t.into(),
+                nullable: true,
+                precision: None,
+                scale: None,
+                unsigned: false,
+                is_array: false,
+                element_type: None,
+            }
+        };
+        let base = Arc::new(
+            build_envelope_arrow_schema(
+                Connector::Mysql,
+                &[col("id", "bigint"), col("attrs", "json")],
+                &Default::default(),
+            )
+            .unwrap(),
+        );
+        let ev = |commit: u64, text: &str| {
+            let mut e = row(Some("a"), "a", "orders", 1);
+            e.source.position.commit_version = Some(commit);
+            e.after = Some(
+                deltaforge_core::CanonicalRow::new(vec![
+                    (
+                        "id".into(),
+                        deltaforge_core::CanonicalValue::Db(
+                            deltaforge_core::canonical::DbValue::int(
+                                1,
+                                deltaforge_core::canonical::IntWidth::W64,
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                    (
+                        "attrs".into(),
+                        deltaforge_core::CanonicalValue::Db(
+                            deltaforge_core::canonical::DbValue::Json(
+                                deltaforge_core::canonical::JsonText::new(
+                                    text.into(),
+                                )
+                                .unwrap(),
+                            ),
+                        ),
+                    ),
+                ])
+                .unwrap(),
+            );
+            e
+        };
+        let batch = vec![
+            ev(150, r#"{"a": 1}"#),
+            ev(250, r#"{"a": "x"}"#),
+            ev(160, r#"{"a": 2}"#),
+        ];
+        for format in [DurableFormat::Parquet, DurableFormat::Jsonl] {
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let base = Arc::clone(&base);
+            let sink = DurableS3Sink::create(DurableS3Args {
+                tls: Default::default(),
+                id: "s".into(),
+                pipeline: "pipe".into(),
+                source_id: "src".into(),
+                required: true,
+                prefix: "root".into(),
+                store: Arc::clone(&store),
+                format,
+                compression: Compression::None,
+                schema_resolver: Arc::new(move |pk: &PartitionKey| {
+                    Ok(Arc::new(with_typed_documents(&base, &pk.documents.0)))
+                }),
+                documents: Some(Arc::new(Versions)),
+                comparator: Arc::new(NumCmp),
+            })
+            .await
+            .unwrap();
+            sink.send_batch_with_context(&batch, &ctx("100"))
+                .await
+                .unwrap();
+            let ks = keys(&store).await;
+            let ext = match format {
+                DurableFormat::Parquet => ".parquet",
+                DurableFormat::Jsonl => ".jsonl",
+            };
+            let data: Vec<&String> =
+                ks.iter().filter(|k| k.ends_with(ext)).collect();
+            if format == DurableFormat::Jsonl {
+                assert_eq!(data.len(), 1, "{ks:?}");
+                continue;
+            }
+            assert_eq!(data.len(), 2, "{ks:?}");
+            let mut seqs = Vec::new();
+            for k in data {
+                let bytes = store
+                    .get(&object_store::path::Path::from(k.as_str()))
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                let r =
+                    ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+                let f = r
+                    .schema()
+                    .field_with_name("typed_after_attrs")
+                    .unwrap()
+                    .clone();
+                let rows: usize =
+                    r.build().unwrap().map(|b| b.unwrap().num_rows()).sum();
+                seqs.push((
+                    f.metadata()["deltaforge.document_sequence"].clone(),
+                    rows,
+                ));
+            }
+            seqs.sort();
+            assert_eq!(seqs, vec![("1".to_string(), 2), ("2".to_string(), 1)]);
+        }
     }
 
     /// A table named with `/`, `%` and `=` (legal quoted identifiers)

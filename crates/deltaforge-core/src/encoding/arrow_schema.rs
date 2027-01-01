@@ -131,6 +131,114 @@ pub fn build_envelope_arrow_schema(
     Ok(Schema::new(fields))
 }
 
+/// The prefix of the typed document columns: `typed_before_<column>` and
+/// `typed_after_<column>`. No user column (`before_*`, `after_*`) or
+/// envelope column starts with it, so the names never collide.
+pub const TYPED_PREFIX: &str = "typed_";
+
+/// Field metadata of a typed document column: the document schema
+/// (canonical JSON), its promoted version's sequence and fingerprint.
+pub const DOCUMENT_SCHEMA_KEY: &str = "deltaforge.document_schema";
+/// See [`DOCUMENT_SCHEMA_KEY`].
+pub const DOCUMENT_SEQUENCE_KEY: &str = "deltaforge.document_sequence";
+/// See [`DOCUMENT_SCHEMA_KEY`].
+pub const DOCUMENT_FINGERPRINT_KEY: &str = "deltaforge.document_fingerprint";
+
+/// The name of the typed column of JSON column `column` in row image
+/// `image` (`before` or `after`).
+pub fn typed_column(image: &str, column: &str) -> String {
+    format!("{TYPED_PREFIX}{image}_{column}")
+}
+
+/// The Arrow type of a promoted document, or `None` when it is text anyway
+/// (a string, `json`, or an object whose field names are not field names),
+/// as in Avro. Every level is nullable (a field may be absent or null).
+pub fn document_arrow_type(
+    doc: &crate::doc_schema::DocSchema,
+) -> Option<DataType> {
+    match document_base(doc) {
+        DataType::Utf8 => None,
+        t => Some(t),
+    }
+}
+
+fn document_base(doc: &crate::doc_schema::DocSchema) -> DataType {
+    use crate::doc_schema::{DocKind, is_field_name};
+    match &doc.kind {
+        // A struct needs a field (Parquet): an empty object is text.
+        DocKind::Object { fields }
+            if !fields.is_empty()
+                && fields.keys().all(|f| is_field_name(f)) =>
+        {
+            DataType::Struct(
+                fields
+                    .iter()
+                    .map(|(f, fd)| {
+                        Field::new(f, document_base(&fd.schema), true)
+                    })
+                    .collect(),
+            )
+        }
+        DocKind::Array { items } => DataType::List(Arc::new(Field::new(
+            "item",
+            document_base(items),
+            true,
+        ))),
+        DocKind::Boolean => DataType::Boolean,
+        DocKind::Integer => DataType::Int64,
+        DocKind::Number => DataType::Float64,
+        DocKind::Object { .. } | DocKind::String | DocKind::Json => {
+            DataType::Utf8
+        }
+    }
+}
+
+/// `schema` with the typed columns of `docs` appended (name order, before
+/// then after): for each document whose column is a text column of the
+/// schema and that has a typed form. The text columns are unchanged: they
+/// keep every document's JSON text. `schema` itself when none applies.
+pub fn with_typed_documents(
+    schema: &Schema,
+    docs: &[(String, Arc<crate::doc_schema::PromotedDoc>)],
+) -> Schema {
+    let mut fields: Vec<Field> =
+        schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let before = fields.len();
+    for (column, doc) in docs {
+        let is_text = |image: &str| {
+            schema
+                .field_with_name(&format!("{image}_{column}"))
+                .is_ok_and(|f| f.data_type() == &DataType::Utf8)
+        };
+        let Some(dt) = document_arrow_type(&doc.schema) else {
+            continue;
+        };
+        if !(is_text("before") && is_text("after")) {
+            continue;
+        }
+        let meta: std::collections::HashMap<String, String> = [
+            (DOCUMENT_SCHEMA_KEY.to_string(), doc.schema.canonical()),
+            (DOCUMENT_SEQUENCE_KEY.to_string(), doc.sequence.to_string()),
+            (
+                DOCUMENT_FINGERPRINT_KEY.to_string(),
+                doc.fingerprint.clone(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        for image in ["before", "after"] {
+            fields.push(
+                Field::new(typed_column(image, column), dt.clone(), true)
+                    .with_metadata(meta.clone()),
+            );
+        }
+    }
+    if fields.len() == before {
+        return schema.clone();
+    }
+    Schema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 /// The suffix of the extension columns (`before_extensions`,
 /// `after_extensions`).
 pub const EXTENSIONS: &str = "extensions";
@@ -334,5 +442,107 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn promoted(v: serde_json::Value) -> Arc<crate::doc_schema::PromotedDoc> {
+        let schema: crate::doc_schema::DocSchema =
+            serde_json::from_value(v).unwrap();
+        Arc::new(crate::doc_schema::PromotedDoc {
+            sequence: 3,
+            fingerprint: schema.fingerprint(),
+            schema,
+        })
+    }
+
+    /// The typed form follows Avro's: text kinds (string, json, objects
+    /// whose names are not field names, empty objects) have none; every
+    /// level is nullable.
+    #[test]
+    fn document_types_map_to_arrow() {
+        use serde_json::json;
+        let t = |v| document_arrow_type(&promoted(v).schema);
+        assert_eq!(t(json!({"type": "string"})), None);
+        assert_eq!(t(json!({"type": "json"})), None);
+        assert_eq!(t(json!({"type": "object", "fields": {}})), None);
+        assert_eq!(
+            t(
+                json!({"type": "object", "fields": {"a-b": {"type": "integer"}}})
+            ),
+            None
+        );
+        assert_eq!(t(json!({"type": "integer"})), Some(DataType::Int64));
+        assert_eq!(t(json!({"type": "number"})), Some(DataType::Float64));
+        assert_eq!(t(json!({"type": "boolean"})), Some(DataType::Boolean));
+        let nested = t(json!({"type": "object", "fields": {
+            "a": {"type": "array", "items": {"type": "object", "fields": {"b": {"type": "json"}}}},
+            "c": {"type": "object", "fields": {"d e": {"type": "integer"}}}
+        }}))
+        .unwrap();
+        let DataType::Struct(fields) = nested else {
+            panic!()
+        };
+        assert_eq!(fields.len(), 2);
+        assert!(fields.iter().all(|f| f.is_nullable()));
+        assert_eq!(
+            fields[1].data_type(),
+            &DataType::Utf8,
+            "non-name object is text"
+        );
+    }
+
+    /// Typed columns are added for text columns only, in name order, with
+    /// the document's metadata; generated names never meet a user or
+    /// envelope column, whatever the column names.
+    #[test]
+    fn typed_columns_are_added_without_collisions() {
+        use serde_json::json;
+        let names = [
+            "a",
+            "a_b",
+            "b",
+            "typed_after_a",
+            "after_a",
+            "extensions_x",
+            "op",
+            "x",
+        ];
+        let mut cols: Vec<ColumnDesc> =
+            names.iter().map(|n| col(n, "json", "json", true)).collect();
+        cols.push(col("n", "bigint", "bigint", true));
+        let base = build_envelope_arrow_schema(
+            Connector::Mysql,
+            &cols,
+            &TypeConversionOpts::default(),
+        )
+        .unwrap();
+        let doc = promoted(
+            json!({"type": "object", "fields": {"k": {"type": "integer"}}}),
+        );
+        let mut docs: Vec<(String, Arc<crate::doc_schema::PromotedDoc>)> =
+            names
+                .iter()
+                .map(|n| (n.to_string(), Arc::clone(&doc)))
+                .collect();
+        docs.push(("n".into(), Arc::clone(&doc)));
+        docs.push(("missing".into(), Arc::clone(&doc)));
+        docs.push(("text".into(), promoted(json!({"type": "json"}))));
+        let typed = with_typed_documents(&base, &docs);
+        let all: Vec<&str> =
+            typed.fields().iter().map(|f| f.name().as_str()).collect();
+        let unique: std::collections::BTreeSet<&str> =
+            all.iter().copied().collect();
+        assert_eq!(unique.len(), all.len(), "{all:?}");
+        let added = &all[base.fields().len()..];
+        assert_eq!(added.len(), 2 * names.len(), "{added:?}");
+        assert!(
+            !added
+                .iter()
+                .any(|n| n.ends_with("_n") || n.contains("missing"))
+        );
+        let f = typed.field_with_name("typed_after_a_b").unwrap();
+        assert_eq!(f.metadata()[DOCUMENT_SEQUENCE_KEY], "3");
+        assert_eq!(f.metadata()[DOCUMENT_FINGERPRINT_KEY], doc.fingerprint);
+        // Nothing applies: the same schema.
+        assert_eq!(with_typed_documents(&base, &[]), base);
     }
 }

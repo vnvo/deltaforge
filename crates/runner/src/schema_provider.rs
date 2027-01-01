@@ -686,8 +686,21 @@ pub fn build_arrow_schema_resolver(
             partition.namespace.clone(),
             partition.table.clone(),
         );
+        // The file's promoted document versions add their typed columns
+        // to the table's schema.
+        let typed = |base: Arc<ArrowSchema>| {
+            if partition.documents.0.is_empty() {
+                return base;
+            }
+            Arc::new(
+                deltaforge_core::encoding::arrow_schema::with_typed_documents(
+                    &base,
+                    &partition.documents.0,
+                ),
+            )
+        };
         if let Some(cached) = cache.read().get(&relation_key) {
-            return Ok(cached.clone());
+            return Ok(typed(cached.clone()));
         }
 
         // The provider lookup is async; we block on the current runtime —
@@ -732,7 +745,7 @@ pub fn build_arrow_schema_resolver(
         };
 
         cache.write().insert(relation_key, schema.clone());
-        Ok(schema)
+        Ok(typed(schema))
     })
 }
 
@@ -917,6 +930,53 @@ mod tests {
         assert_eq!(t.column("t").unwrap().data_type, "longtext");
     }
 
+    /// The resolver adds the typed columns of the partition's promoted
+    /// versions (cached base schema or not), and none without them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_arrow_resolver_adds_typed_document_columns() {
+        let mut tables = HashMap::new();
+        tables.insert("shop.t".to_string(), mariadb_table());
+        let provider: ArcSchemaProvider = Arc::new(FakeProvider { tables });
+        let resolver = build_arrow_schema_resolver(
+            provider,
+            "mariadb",
+            deltaforge_core::encoding::avro_types::TypeConversionOpts::default(
+            ),
+        );
+        let schema: deltaforge_core::doc_schema::DocSchema =
+            serde_json::from_value(serde_json::json!(
+                {"type": "object", "fields": {"a": {"type": "integer"}}}
+            ))
+            .unwrap();
+        let doc = Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+            sequence: 1,
+            fingerprint: schema.fingerprint(),
+            schema,
+        });
+        let key = |docs: Vec<(
+            String,
+            Arc<deltaforge_core::doc_schema::PromotedDoc>,
+        )>| PartitionKey {
+            database: String::new(),
+            namespace: "shop".into(),
+            table: "t".into(),
+            year: 2026,
+            month: 12,
+            day: 22,
+            type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: sinks::s3::Documents(docs),
+        };
+        for _ in 0..2 {
+            let plain = resolver(&key(Vec::new())).unwrap();
+            assert!(plain.field_with_name("typed_after_j").is_err());
+            let typed =
+                resolver(&key(vec![("j".into(), Arc::clone(&doc))])).unwrap();
+            assert!(typed.field_with_name("typed_after_j").is_ok());
+            assert!(typed.field_with_name("typed_before_j").is_ok());
+            assert_eq!(typed.fields().len(), plain.fields().len() + 2);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn mariadb_types_map_to_text_with_the_mariadb_connector() {
         let mut tables = HashMap::new();
@@ -937,6 +997,7 @@ mod tests {
             month: 12,
             day: 22,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         let schema = resolver(&key).unwrap();
         for col in ["after_u", "after_a", "after_b", "after_j"] {
@@ -1038,6 +1099,7 @@ mod tests {
             month: 5,
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
@@ -1099,6 +1161,7 @@ mod tests {
             month: 5,
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
@@ -1186,6 +1249,7 @@ mod tests {
             month: 5,
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         // Unavailable: the writer fails (retried) instead of writing an
         // envelope-only file...
@@ -1465,6 +1529,7 @@ mod tests {
             month: 5,
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         let s1 = resolver(&key).unwrap();
         let s2 = resolver(&key).unwrap(); // would unwrap None from OneShotProvider without cache
@@ -1491,6 +1556,7 @@ mod tests {
             month: 5,
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
