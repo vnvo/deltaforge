@@ -1,6 +1,6 @@
-# Schema Sensing and Drift Detection
+# Schema Sensing
 
-This example demonstrates DeltaForge's automatic schema inference for JSON columns and drift detection capabilities.
+This example demonstrates DeltaForge's automatic schema inference for JSON columns.
 
 ## Overview
 
@@ -15,7 +15,7 @@ This example demonstrates DeltaForge's automatic schema inference for JSON colum
 
 You have a PostgreSQL database with JSON/JSONB columns and want to:
 - Automatically discover the structure of JSON payloads
-- Detect when JSON schemas change over time (drift)
+- Detect when JSON schemas change over time
 - Export inferred schemas as JSON Schema for downstream validation
 - Monitor schema evolution without manual tracking
 
@@ -283,30 +283,6 @@ Response:
 }
 ```
 
-### Check Drift Detection
-
-```bash
-curl http://localhost:8080/pipelines/products-with-sensing/drift
-```
-
-Response:
-```json
-{
-  "drift_detected": true,
-  "tables": {
-    "public.products": {
-      "metadata": {
-        "new_fields": ["promotion", "seasonal"],
-        "removed_fields": [],
-        "type_changes": [],
-        "drift_percentage": 0.15,
-        "first_seen": "2025-01-15T11:00:00Z"
-      }
-    }
-  }
-}
-```
-
 ### Get Sensing Statistics
 
 ```bash
@@ -363,7 +339,6 @@ schema_sensing:
 
 - **Automatic Schema Inference**: Discover JSON structure without manual definition
 - **Deep JSON Inspection**: Traverse nested objects and arrays
-- **Drift Detection**: Alert when schemas change unexpectedly
 - **JSON Schema Export**: Generate standard schemas for validation
 - **Sampling Strategy**: Balance accuracy vs. performance
 

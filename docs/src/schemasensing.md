@@ -28,7 +28,7 @@ Schema sensing is useful when:
 ```
 
 1. **Observation**: Events flow through the sensor during batch processing
-2. **Sampling**: Not every event is fully analyzed (configurable rate)
+2. **Sampling**: One decision per event, before any work. An event that is not sampled is not read (configurable rate)
 3. **Deep inspection**: Nested JSON structures are recursively analyzed
 4. **High-cardinality detection**: Dynamic map keys are classified and normalized
 5. **Fingerprinting**: Schema changes are detected via SHA-256 fingerprints
@@ -116,13 +116,14 @@ spec:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable schema sensing |
+| `max_keys` | int | `1000` | Most sensed document keys (`table:column`) per pipeline. Past it, the least recently used key is removed |
 | **deep_inspect** |
 | `enabled` | bool | `true` | Inspect nested JSON |
 | `max_depth` | int | `10` | Max nesting depth |
 | `max_sample_size` | int | `1000` | Max events for deep analysis |
 | **sampling** |
-| `warmup_events` | int | `1000` | Full analysis before sampling |
-| `sample_rate` | int | `10` | After warmup, analyze 1 in N |
+| `warmup_events` | int | `1000` | Events of the pipeline analyzed before sampling starts |
+| `sample_rate` | int | `10` | After warmup, analyze 1 event in N |
 | `structure_cache` | bool | `true` | Cache structure hashes |
 | `structure_cache_size` | int | `100` | Max cached per table |
 | **high_cardinality** |
@@ -158,8 +159,8 @@ For fields with varying types across events, all observed types are recorded.
 When schema structure changes, the sensor:
 
 1. **Detects change**: Fingerprint differs from previous version
-2. **Increments sequence**: Monotonic version number increases
-3. **Logs evolution**: Emits structured log with old/new fingerprints
+2. **Increments sequence**: The sequence counts the evolutions seen since this process started. It starts again after a restart or a takeover
+3. **Logs evolution**: Emits a `debug` log with old/new fingerprints
 4. **Updates cache**: New structure becomes current
 
 Evolution events are available via the REST API and can trigger alerts.
@@ -219,28 +220,20 @@ Response:
 }
 ```
 
-## Drift Detection
+## Memory Bound
 
-Schema sensing integrates with drift detection to compare:
+The sensor keeps state for each document key (`table:column`). `max_keys`
+sets the most keys that one pipeline keeps. When a new key comes and the
+sensor has `max_keys` keys, the sensor removes the key that it used least
+recently, with all of its state. If that key comes back, the sensor senses
+it again from the start.
 
-- **Expected schema**: From database metadata (schema registry)
-- **Observed schema**: From event payloads (schema sensing)
+The counter `deltaforge_sensing_keys_overflowed_total{pipeline}` counts
+the removed keys. If it increases continuously, increase `max_keys` or
+limit the sensed tables with `tables.include`.
 
-When mismatches occur, drift events are recorded:
-
-| Drift Type | Description |
-|------------|-------------|
-| `unexpected_null` | Non-nullable column has null values |
-| `type_mismatch` | Observed type differs from declared type |
-| `undeclared_column` | Field in data not in schema |
-| `missing_column` | Schema field never seen in data |
-| `json_structure_change` | JSON column structure changed |
-
-Access drift data via:
-
-```bash
-curl http://localhost:8080/pipelines/my-pipeline/drift
-```
+The sensor keeps its state in memory only. A restart or a takeover starts
+it again from empty.
 
 ## Performance Considerations
 

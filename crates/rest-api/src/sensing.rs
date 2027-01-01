@@ -1,6 +1,6 @@
-//! Schema sensing and drift detection API endpoints.
+//! Schema sensing API endpoints.
 //!
-//! Exposes inferred schemas from JSON payloads and drift detection results.
+//! Exposes the schemas inferred from document payloads.
 
 use async_trait::async_trait;
 use axum::{
@@ -37,19 +37,6 @@ pub trait SensingController: Send + Sync {
         pipeline: &str,
         table: &str,
     ) -> Result<serde_json::Value, PipelineAPIError>;
-
-    /// Get drift detection results for a pipeline.
-    async fn get_drift(
-        &self,
-        pipeline: &str,
-    ) -> Result<Vec<DriftInfo>, PipelineAPIError>;
-
-    /// Get drift for a specific table.
-    async fn get_table_drift(
-        &self,
-        pipeline: &str,
-        table: &str,
-    ) -> Result<DriftInfo, PipelineAPIError>;
 
     /// Get cache statistics for schema sensing.
     async fn get_cache_stats(
@@ -117,37 +104,6 @@ pub struct InferredField {
     pub nested_field_count: Option<usize>,
 }
 
-/// Drift detection information for a table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DriftInfo {
-    /// Table name
-    pub table: String,
-    /// Whether drift has been detected
-    pub has_drift: bool,
-    /// Drift details per column
-    pub columns: Vec<ColumnDrift>,
-    /// Total events analyzed
-    pub events_analyzed: u64,
-    /// Events with drift detected
-    pub events_with_drift: u64,
-}
-
-/// Drift information for a single column.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ColumnDrift {
-    /// Column name
-    pub column: String,
-    /// Expected type from DB schema
-    pub expected_type: String,
-    /// Observed types in events
-    pub observed_types: Vec<String>,
-    /// Number of mismatches
-    pub mismatch_count: u64,
-    /// Example mismatched values (truncated)
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub examples: Vec<String>,
-}
-
 /// Cache statistics for schema sensing performance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
@@ -198,9 +154,6 @@ pub fn router(state: SensingState) -> Router {
             "/pipelines/{pipeline}/sensing/schemas/{table}/json-schema",
             get(export_json_schema),
         )
-        // Drift detection
-        .route("/pipelines/{pipeline}/drift", get(get_drift))
-        .route("/pipelines/{pipeline}/drift/{table}", get(get_table_drift))
         // Cache stats
         .route("/pipelines/{pipeline}/sensing/stats", get(get_cache_stats))
         .with_state(state)
@@ -236,28 +189,6 @@ async fn export_json_schema(
 ) -> ApiResult<serde_json::Value> {
     st.controller
         .export_json_schema(&pipeline, &table)
-        .await
-        .map(Json)
-        .map_err(pipeline_error)
-}
-
-async fn get_drift(
-    State(st): State<SensingState>,
-    Path(pipeline): Path<String>,
-) -> ApiResult<Vec<DriftInfo>> {
-    st.controller
-        .get_drift(&pipeline)
-        .await
-        .map(Json)
-        .map_err(pipeline_error)
-}
-
-async fn get_table_drift(
-    State(st): State<SensingState>,
-    Path((pipeline, table)): Path<(String, String)>,
-) -> ApiResult<DriftInfo> {
-    st.controller
-        .get_table_drift(&pipeline, &table)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -354,39 +285,6 @@ mod tests {
             }))
         }
 
-        async fn get_drift(
-            &self,
-            _pipeline: &str,
-        ) -> Result<Vec<DriftInfo>, PipelineAPIError> {
-            Ok(vec![DriftInfo {
-                table: "orders".into(),
-                has_drift: true,
-                columns: vec![ColumnDrift {
-                    column: "amount".into(),
-                    expected_type: "decimal(10,2)".into(),
-                    observed_types: vec!["string".into()],
-                    mismatch_count: 42,
-                    examples: vec!["\"99.99\"".into()],
-                }],
-                events_analyzed: 1500,
-                events_with_drift: 42,
-            }])
-        }
-
-        async fn get_table_drift(
-            &self,
-            _pipeline: &str,
-            table: &str,
-        ) -> Result<DriftInfo, PipelineAPIError> {
-            Ok(DriftInfo {
-                table: table.into(),
-                has_drift: false,
-                columns: vec![],
-                events_analyzed: 1000,
-                events_with_drift: 0,
-            })
-        }
-
         async fn get_cache_stats(
             &self,
             _pipeline: &str,
@@ -473,27 +371,6 @@ mod tests {
         let schema: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["id"].is_object());
-    }
-
-    #[tokio::test]
-    async fn test_get_drift() {
-        let resp = make_app()
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri("/pipelines/test/drift")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(StatusCode::OK, resp.status());
-        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let drift: Vec<DriftInfo> = serde_json::from_slice(&body).unwrap();
-        assert_eq!(drift.len(), 1);
-        assert!(drift[0].has_drift);
-        assert_eq!(drift[0].columns[0].mismatch_count, 42);
     }
 
     #[tokio::test]

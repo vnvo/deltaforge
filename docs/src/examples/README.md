@@ -10,7 +10,7 @@ Complete pipeline configurations demonstrating common DeltaForge use cases. Each
 | [PostgreSQL to NATS](postgres_to_nats.md) | PostgreSQL | NATS | Logical replication, CloudEvents |
 | [Multi-Sink Fan-Out](multi_sink_fanout.md) | MySQL | Kafka + Redis + NATS | Multiple envelopes, selective checkpointing |
 | [Event Filtering](event_filtering.md) | MySQL | Kafka | JavaScript filtering, PII redaction |
-| [Schema Sensing](schema_sensing.md) | PostgreSQL | Kafka | JSON schema inference, drift detection |
+| [Schema Sensing](schema_sensing.md) | PostgreSQL | Kafka | JSON schema inference |
 | [Production Kafka](kafka_production.md) | PostgreSQL | Kafka | SASL/SSL auth, transactional delivery, tuning |
 | [Cache Invalidation](cache_invalidation.md) | MySQL | Redis | CDC stream for cache invalidation workers |
 | [Audit Trail](audit_trail.md) | PostgreSQL | Kafka | Compliance logging, PII redaction |

@@ -23,9 +23,6 @@ use deltaforge_core::{
 };
 use schema_sensing::{ObserveResult, SchemaSensor};
 
-use crate::drift_detector::{DriftDetector, DriftSummary};
-use crate::schema_provider::{ArcSchemaProvider, TableSchemaInfo};
-
 /// Persist/commit the token after the batch is successfully delivered to sinks.
 pub type CommitCpFn<Tok> =
     Box<dyn Fn(Tok) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static>;
@@ -912,7 +909,8 @@ fn is_sink_required(sink: &ArcDynSink) -> bool {
 /// Schema sensing state, wrapped for interior mutability.
 pub struct SchemaSensorState {
     sensor: Mutex<SchemaSensor>,
-    drift_detector: Mutex<DriftDetector>,
+    /// Events offered to sensing; the sampling decision is one per event.
+    events_seen: std::sync::atomic::AtomicU64,
     config: SchemaSensingConfig,
 }
 
@@ -935,14 +933,9 @@ impl SchemaSensorState {
             sensor: Mutex::new(
                 SchemaSensor::new(config.clone()).with_table_metrics(tables),
             ),
-            drift_detector: Mutex::new(DriftDetector::new()),
+            events_seen: std::sync::atomic::AtomicU64::new(0),
             config,
         }
-    }
-
-    /// Register a table schema for drift detection.
-    pub fn register_table_schema(&self, schema: TableSchemaInfo) {
-        self.drift_detector.lock().register_table(schema);
     }
 
     /// Observe a batch of events.
@@ -951,39 +944,34 @@ impl SchemaSensorState {
     /// columns and processor-added extensions. Declared relational columns
     /// (a JSON column included) already have an authoritative schema; their
     /// values are never sensed, and an event's `schema_version` (its source
-    /// schema reference) is never rewritten. When `db_schemas` is provided,
-    /// drift detection compares each declared column's canonical value with
-    /// its declared type.
+    /// schema reference) is never rewritten.
+    ///
+    /// The sampling decision is taken once per event, before any work: an
+    /// event that is not sampled is not read and takes no lock.
     ///
     /// Returns the number of document schema evolutions detected.
-    pub fn observe_and_enrich(
-        &self,
-        events: &mut [Event],
-        db_schemas: Option<&HashMap<String, TableSchemaInfo>>,
-    ) -> usize {
+    pub fn observe_and_enrich(&self, events: &mut [Event]) -> usize {
         if !self.config.enabled {
             return 0;
         }
 
         let mut evolutions = 0;
-        let mut sensor = self.sensor.lock();
-        let mut drift = self.drift_detector.lock();
+        let mut sensor = None;
 
         for event in events.iter() {
+            let n = self
+                .events_seen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if !self.config.should_sample(n) {
+                continue;
+            }
             let Some(after) = &event.after else { continue };
 
-            // Tables are keyed `namespace.table`, as their schemas are: the
-            // sensor and drift detector belong to this pipeline, whose source
-            // reads one database, so that names a table uniquely here (never
-            // a key across sources; see `SourceRelationIdentity`).
-            let table = &event.source.full_table_name();
-            if let Some(schemas) = db_schemas
-                && schemas.contains_key(table)
-            {
-                drift.observe(table, after);
-            }
-
-            let documents = after
+            // Keys are `namespace.table:column`: the sensor belongs to this
+            // pipeline, whose source reads one database, so that names a
+            // table uniquely here (never a key across sources; see
+            // `SourceRelationIdentity`).
+            let mut documents = after
                 .iter()
                 .filter_map(|(n, v)| match v {
                     deltaforge_core::CanonicalValue::Document(d) => {
@@ -991,14 +979,16 @@ impl SchemaSensorState {
                     }
                     _ => None,
                 })
-                .chain(after.extensions().iter().map(|(n, d)| (n.as_str(), d)));
+                .chain(after.extensions().iter().map(|(n, d)| (n.as_str(), d)))
+                .peekable();
+            if documents.peek().is_none() {
+                continue;
+            }
+            let table = &event.source.full_table_name();
+            let sensor = sensor.get_or_insert_with(|| self.sensor.lock());
             for (name, doc) in documents {
-                evolutions += self.observe_document(
-                    &mut sensor,
-                    table,
-                    name,
-                    doc.value(),
-                );
+                evolutions +=
+                    Self::observe_document(sensor, table, name, doc.value());
             }
         }
 
@@ -1008,7 +998,6 @@ impl SchemaSensorState {
     /// Observe one document (a document column or an extension) under
     /// `table:name`.
     fn observe_document(
-        &self,
         sensor: &mut SchemaSensor,
         table: &str,
         name: &str,
@@ -1024,7 +1013,7 @@ impl SchemaSensorState {
                 new_sequence,
                 ..
             }) => {
-                info!(
+                debug!(
                     table = %table,
                     column = %name,
                     fingerprint = %new_fingerprint,
@@ -1037,7 +1026,7 @@ impl SchemaSensorState {
                 fingerprint,
                 sequence,
             }) => {
-                info!(
+                debug!(
                     table = %table,
                     column = %name,
                     fingerprint = %fingerprint,
@@ -1062,21 +1051,6 @@ impl SchemaSensorState {
     /// Get the underlying sensor for API access.
     pub fn sensor(&self) -> &Mutex<SchemaSensor> {
         &self.sensor
-    }
-
-    /// Get drift detector for API access.
-    pub fn drift_detector(&self) -> &Mutex<DriftDetector> {
-        &self.drift_detector
-    }
-
-    /// Check if drift has been detected.
-    pub fn has_drift(&self) -> bool {
-        self.drift_detector.lock().has_drift()
-    }
-
-    /// Get all drift summaries.
-    pub fn drift_summaries(&self) -> Vec<DriftSummary> {
-        self.drift_detector.lock().all_summaries()
     }
 }
 
@@ -1161,10 +1135,6 @@ pub struct Coordinator<Tok> {
     process_batch: ProcessBatchFn<Tok>,
     /// Optional schema sensing
     schema_sensor: Option<Arc<SchemaSensorState>>,
-    /// Optional schema provider for guided sensing
-    schema_provider: Option<ArcSchemaProvider>,
-    /// Cached DB schemas for fast lookup during batch processing
-    db_schema_cache: Mutex<HashMap<String, TableSchemaInfo>>,
     /// Optional DLQ writer for routing per-event failures.
     dlq_writer: Option<Arc<crate::dlq::DlqWriter>>,
     /// Optional replay capture (enabled by `journal.replay`).
@@ -1287,7 +1257,6 @@ pub struct CoordinatorBuilder<Tok> {
     barrier_fns: HashMap<String, BarrierCpFn>,
     process_fn: Option<ProcessBatchFn<Tok>>,
     schema_sensor: Option<Arc<SchemaSensorState>>,
-    schema_provider: Option<ArcSchemaProvider>,
     dlq_writer: Option<Arc<crate::dlq::DlqWriter>>,
     replay_capture: Option<ReplayCapture>,
     replay_gate: Option<Arc<crate::replay_gate::ReplaySinkGate>>,
@@ -1312,7 +1281,6 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             barrier_fns: HashMap::new(),
             process_fn: None,
             schema_sensor: None,
-            schema_provider: None,
             dlq_writer: None,
             replay_capture: None,
             replay_gate: None,
@@ -1400,11 +1368,6 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
         self
     }
 
-    pub fn schema_provider(mut self, provider: ArcSchemaProvider) -> Self {
-        self.schema_provider = Some(provider);
-        self
-    }
-
     pub fn dlq_writer(mut self, writer: Arc<crate::dlq::DlqWriter>) -> Self {
         self.dlq_writer = Some(writer);
         self
@@ -1460,8 +1423,6 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             barrier_cp_per_sink: self.barrier_fns,
             process_batch: self.process_fn.expect("process_fn is required"),
             schema_sensor: self.schema_sensor,
-            schema_provider: self.schema_provider,
-            db_schema_cache: Mutex::new(HashMap::new()),
             dlq_writer: self.dlq_writer,
             replay_capture: self.replay_capture,
             replay_gate: self.replay_gate,
@@ -1713,45 +1674,6 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             },
             None => defaults,
         }
-    }
-
-    /// Fetch and cache schema for a table from the provider.
-    async fn get_or_fetch_schema(
-        &self,
-        table: &str,
-    ) -> Option<TableSchemaInfo> {
-        // Check cache first
-        {
-            let cache = self.db_schema_cache.lock();
-            if let Some(schema) = cache.get(table) {
-                return Some(schema.clone());
-            }
-        }
-
-        // Fetch from provider
-        let provider = self.schema_provider.as_ref()?;
-        let schema = match provider.get_table_schema(table).await {
-            Ok(Some(schema)) => schema,
-            Ok(None) => return None,
-            // Temporarily unavailable: skip sensing for now, cache nothing.
-            Err(e) => {
-                tracing::debug!(table, error = %e, "schema unavailable for sensing");
-                return None;
-            }
-        };
-
-        // Register with drift detector
-        if let Some(ref sensor) = self.schema_sensor {
-            sensor.register_table_schema(schema.clone());
-        }
-
-        // Cache it
-        {
-            let mut cache = self.db_schema_cache.lock();
-            cache.insert(table.to_string(), schema.clone());
-        }
-
-        Some(schema)
     }
 
     /// Build - process (mutable) - sense - freeze (Arc<[Event]>) - deliver - maybe commit.
@@ -2733,34 +2655,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         if let Some(ref sensor_state) = self.schema_sensor {
             let sense_start = Instant::now();
 
-            // Build schema map for guided sensing (if we have a provider)
-            let db_schemas = if self.schema_provider.is_some() {
-                // The batch's tables, by `namespace.table` (same-named
-                // tables of different schemas never share a schema).
-                let tables: std::collections::HashSet<String> =
-                    events.iter().map(|e| e.source.full_table_name()).collect();
-
-                // Fetch schemas for each table
-                let mut schema_map = HashMap::new();
-                for table in tables {
-                    if let Some(schema) = self.get_or_fetch_schema(&table).await
-                    {
-                        schema_map.insert(table, schema);
-                    }
-                }
-
-                if schema_map.is_empty() {
-                    None
-                } else {
-                    Some(schema_map)
-                }
-            } else {
-                None
-            };
-
-            // Run sensing (guided if we have schemas, full if not)
-            let evolutions = sensor_state
-                .observe_and_enrich(&mut events, db_schemas.as_ref());
+            let evolutions = sensor_state.observe_and_enrich(&mut events);
 
             histogram!(
                 "deltaforge_stage_latency_seconds",
@@ -2776,15 +2671,6 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                     "pipeline" => self.pipeline_name.to_string()
                 )
                 .increment(evolutions as u64);
-            }
-
-            // Check for drift and emit warning metric
-            if sensor_state.has_drift() {
-                counter!(
-                    "deltaforge_schema_drift_detected",
-                    "pipeline" => self.pipeline_name.to_string()
-                )
-                .increment(1);
             }
         }
 
@@ -11224,4 +11110,60 @@ fn trace_unix_us() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_micros())
+}
+
+#[cfg(test)]
+mod sensing_tests {
+    use super::*;
+    use deltaforge_core::canonical::Document;
+
+    fn doc_event(id: u32) -> Event {
+        let source = deltaforge_core::SourceInfo {
+            version: "test".into(),
+            connector: "mysql".into(),
+            name: "test".into(),
+            db: "db".into(),
+            schema: None,
+            table: "t".into(),
+            ts_ms: 0,
+            snapshot: None,
+            position: deltaforge_core::SourcePosition::default(),
+        };
+        let mut after = deltaforge_core::canonical::fixture::row(
+            serde_json::json!({ "id": id }),
+        );
+        after
+            .set_extension(
+                "meta",
+                Document::new(serde_json::json!({ "n": id })),
+            )
+            .unwrap();
+        Event::new_row(
+            deltaforge_core::EventId::mysql_row_server(1, "t", 1, id),
+            source,
+            deltaforge_core::Op::Create,
+            None,
+            Some(after),
+            deltaforge_core::TypeMapping::V2,
+            0,
+            10,
+        )
+    }
+
+    /// One sampling decision per event, before any work: past warmup, an
+    /// event that is not sampled never reaches the sensor.
+    #[test]
+    fn an_unsampled_event_does_no_sensing_work() {
+        let mut config = SchemaSensingConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.sampling.warmup_events = 2;
+        config.sampling.sample_rate = 1000;
+        let state = SchemaSensorState::new(config);
+        let mut events: Vec<Event> = (0..5).map(doc_event).collect();
+        state.observe_and_enrich(&mut events);
+        let key = format!("{}:meta", events[0].source.full_table_name());
+        assert_eq!(state.sensor().lock().event_count(&key), 2);
+    }
 }
