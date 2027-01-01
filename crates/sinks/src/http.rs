@@ -83,6 +83,10 @@ impl HttpSink {
             move |config| {
                 reqwest::Client::builder()
                     .use_preconfigured_tls(config)
+                    // A redirect is a failure: following a 301/302/303 turns
+                    // the request into a GET without its body, and its 2xx
+                    // would acknowledge a payload the target never got.
+                    .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(connect_timeout)
                     .timeout(send_timeout)
                     .pool_max_idle_per_host(10)
@@ -364,12 +368,28 @@ impl HttpSink {
         let msg = format!("{status}: {body}");
 
         match status.as_u16() {
+            300..=399 => Err(HttpRetryError::Permanent(format!(
+                "{msg} (a redirect is not followed: set `url` to the target)"
+            ))),
             401 | 403 => Err(HttpRetryError::Auth(msg)),
             408 | 429 => Err(HttpRetryError::Retryable(msg)),
             s if s >= 500 => Err(HttpRetryError::Retryable(msg)),
             _ => Err(HttpRetryError::Permanent(msg)),
         }
     }
+}
+
+/// The events' payloads grouped by resolved URL, in the order each URL first
+/// appears, each group in event order.
+fn group_by_url(serialized: &[(String, Vec<u8>)]) -> Vec<(String, Vec<&[u8]>)> {
+    let mut groups: Vec<(String, Vec<&[u8]>)> = Vec::new();
+    for (url, payload) in serialized {
+        match groups.iter_mut().find(|(u, _)| u == url) {
+            Some((_, g)) => g.push(payload.as_slice()),
+            None => groups.push((url.clone(), vec![payload.as_slice()])),
+        }
+    }
+    groups
 }
 
 /// The batch-mode body: the events' JSON payloads as one JSON array, each
@@ -524,60 +544,56 @@ impl Sink for HttpSink {
         }
 
         if self.batch_mode {
-            // Batch mode: combine all payloads into a JSON array.
-            let url = &serialized[0].0;
-            let array_body =
-                json_array(serialized.iter().map(|(_, p)| p.as_slice()));
-
+            // Batch mode: one JSON array per resolved URL (a URL template
+            // routes events to different URLs), in the order each URL first
+            // appears; each URL's events keep their order.
             let policy = RetryPolicy::new(
                 Duration::from_millis(200),
                 Duration::from_secs(15),
                 0.2,
                 Some(3),
             );
-
-            let url = url.clone();
-            let event_count = serialized.len();
-            let result = retry_async(
-                |attempt| {
-                    let url = url.clone();
-                    let body = array_body.clone();
-                    async move {
-                        debug!(
-                            attempt,
-                            count = event_count,
-                            "sending batch via HTTP"
-                        );
-                        self.do_send(&url, body).await
-                    }
-                },
-                |e| e.is_retryable(),
-                self.batch_timeout,
-                policy,
-                &self.cancel,
-                "http_batch",
-            )
-            .await;
-
-            match result {
-                Ok(_) => {
-                    let total_bytes: u64 =
-                        serialized.iter().map(|(_, p)| p.len() as u64).sum();
-                    counter!(
-                        "deltaforge_sink_bytes_total",
-                        "pipeline" => self.pipeline.clone(),
-                        "sink" => self.id.clone(),
-                    )
-                    .increment(total_bytes);
-                    debug!(
-                        count = events.len(),
-                        dlq_failures = dlq_failures.len(),
-                        "batch sent via HTTP"
-                    );
-                    Ok(BatchResult { dlq_failures })
+            for (url, payloads) in group_by_url(&serialized) {
+                let array_body = json_array(payloads.iter().copied());
+                let event_count = payloads.len();
+                let result = retry_async(
+                    |attempt| {
+                        let url = url.clone();
+                        let body = array_body.clone();
+                        async move {
+                            debug!(
+                                attempt,
+                                count = event_count,
+                                "sending batch via HTTP"
+                            );
+                            self.do_send(&url, body).await
+                        }
+                    },
+                    |e| e.is_retryable(),
+                    self.batch_timeout,
+                    policy.clone(),
+                    &self.cancel,
+                    "http_batch",
+                )
+                .await;
+                if let Err(outcome) = result {
+                    return Err(outcome_to_sink_error(outcome));
                 }
-                Err(outcome) => Err(outcome_to_sink_error(outcome)),
             }
+            let total_bytes: u64 =
+                serialized.iter().map(|(_, p)| p.len() as u64).sum();
+            counter!(
+                "deltaforge_sink_bytes_total",
+                "pipeline" => self.pipeline.clone(),
+                "sink" => self.id.clone(),
+            )
+            .increment(total_bytes);
+            debug!(
+                count = events.len(),
+                dlq_failures = dlq_failures.len(),
+                "batch sent via HTTP"
+            );
+            Ok(BatchResult { dlq_failures })
         } else {
             // Per-event mode: send each event individually.
             let policy = RetryPolicy::new(
@@ -740,6 +756,95 @@ mod tests {
             .await
             .unwrap();
         crate::test_registry::assert_protobuf(&seen, &bytes);
+    }
+
+    /// A server that records each request (path, body) and answers with
+    /// `status` (and `Location: /elsewhere` for a 3xx).
+    async fn recording_server(
+        status: u16,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    ) {
+        use axum::{Router, extract::Request, response::IntoResponse};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let s = s.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                s.lock()
+                    .unwrap()
+                    .push((path, String::from_utf8_lossy(&body).into_owned()));
+                let code = axum::http::StatusCode::from_u16(status).unwrap();
+                (code, [("location", "/elsewhere")]).into_response()
+            }
+        });
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    fn event_for(table: &str, id: i64) -> Event {
+        let mut e = crate::test_registry::row_event();
+        e.source.table = table.into();
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            serde_json::json!({"id": id}),
+        ));
+        e
+    }
+
+    /// Batch mode with a URL template: one request per resolved URL, each
+    /// with only its own events, in order.
+    #[tokio::test]
+    async fn batch_mode_sends_each_url_its_own_events() {
+        use deltaforge_core::Sink as _;
+        let (url, seen) = recording_server(200).await;
+        let sink = sink_of(serde_json::json!({
+            "id": "h", "url": format!("{url}/${{source.table}}"),
+            "batch_mode": true
+        }))
+        .unwrap();
+        let events = [event_for("a", 1), event_for("b", 2), event_for("a", 3)];
+        sink.send_batch(&events).await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let ids = |body: &str| -> Vec<i64> {
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            v.as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["after"]["id"].as_i64().unwrap())
+                .collect()
+        };
+        assert_eq!(seen[0].0, "/a");
+        assert_eq!(ids(&seen[0].1), [1, 3]);
+        assert_eq!(seen[1].0, "/b");
+        assert_eq!(ids(&seen[1].1), [2]);
+    }
+
+    /// A redirect is a failure (not followed): a 302 never acknowledges.
+    #[tokio::test]
+    async fn a_redirect_is_not_an_acknowledgement() {
+        use deltaforge_core::Sink as _;
+        let (url, seen) = recording_server(302).await;
+        for batch_mode in [false, true] {
+            let sink = sink_of(serde_json::json!({
+                "id": "h", "url": format!("{url}/in"), "batch_mode": batch_mode
+            }))
+            .unwrap();
+            let e = sink.send_batch(&[event_for("a", 1)]).await.unwrap_err();
+            assert!(e.to_string().contains("redirect"), "{e}");
+        }
+        assert!(
+            seen.lock().unwrap().iter().all(|(p, _)| p == "/in"),
+            "the redirect was followed"
+        );
     }
 
     fn sink_of(cfg: serde_json::Value) -> anyhow::Result<HttpSink> {
