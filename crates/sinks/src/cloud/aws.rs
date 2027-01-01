@@ -89,8 +89,17 @@ pub(crate) async fn sdk_config(
             tls::rustls_provider::CryptoMode::Ring,
         ))
         .build_https();
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).http_client(http);
+    // Each SDK call is bounded too (the delivery loop bounds the batch).
+    let timeout = std::time::Duration::from_secs(u64::from(
+        cfg.send_timeout_secs.unwrap_or(30),
+    ));
+    let mut loader = aws_config::defaults(BehaviorVersion::latest())
+        .http_client(http)
+        .timeout_config(
+            aws_config::timeout::TimeoutConfig::builder()
+                .operation_timeout(timeout)
+                .build(),
+        );
     if let Some(r) = cfg.region.as_deref().or(target_region) {
         loader = loader.region(Region::new(r.to_string()));
     }
