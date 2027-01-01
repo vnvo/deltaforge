@@ -1,7 +1,7 @@
 # REST API Reference
 
 DeltaForge exposes a REST API for health checks, pipeline management, schema
-inspection, and drift detection. All endpoints return JSON.
+inspection, and schema sensing. All endpoints return JSON.
 
 ## Base URL
 
@@ -640,7 +640,7 @@ Returns all schemas inferred via sensing for a pipeline.
 |-------|-------------|
 | `table` | Table name (or `table:column` for JSON column sensing) |
 | `fingerprint` | SHA-256 content hash of current schema |
-| `sequence` | Monotonic version number (increments on evolution) |
+| `sequence` | Counts the evolutions seen since this process started. It starts again after a restart or a takeover |
 | `event_count` | Total events observed |
 | `stabilized` | Whether schema has stopped sampling (structure stable) |
 | `first_seen` | First observation timestamp |
@@ -740,64 +740,6 @@ Returns cache performance statistics for schema sensing.
   "hit_rate": 0.9667
 }
 ```
-
----
-
-## Drift Detection
-
-Drift detection compares expected database schema against observed data patterns
-to detect mismatches, unexpected nulls, and type drift.
-
-### Get Drift Results
-
-```http
-GET /pipelines/{name}/drift
-```
-
-Returns drift detection results for all tables in a pipeline.
-
-**Response:** `200 OK`
-```json
-[
-  {
-    "table": "orders",
-    "has_drift": true,
-    "columns": [
-      {
-        "column": "amount",
-        "expected_type": "decimal(10,2)",
-        "observed_types": ["string"],
-        "mismatch_count": 42,
-        "examples": ["\"99.99\""]
-      }
-    ],
-    "events_analyzed": 1500,
-    "events_with_drift": 42
-  }
-]
-```
-
-### Get Table Drift
-
-```http
-GET /pipelines/{name}/drift/{table}
-```
-
-Returns drift detection results for a specific table.
-
-**Response:** `200 OK`
-```json
-{
-  "table": "orders",
-  "has_drift": false,
-  "columns": [],
-  "events_analyzed": 1000,
-  "events_with_drift": 0
-}
-```
-
-**Errors:**
-- `404 Not Found` - Table not found or no drift data available
 
 ---
 

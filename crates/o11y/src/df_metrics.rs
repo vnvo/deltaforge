@@ -346,9 +346,9 @@ pub fn describe_metrics() {
         "Current bytes in all rdkafka internal queues"
     );
     describe_counter!(
-        "deltaforge_schema_drift_detected",
+        "deltaforge_sensing_keys_overflowed_total",
         Unit::Count,
-        "Number of batches where schema drift was detected"
+        "Sensed document keys evicted because the sensor reached max_keys"
     );
     describe_counter!(
         "deltaforge_pipeline_evolutions_total",

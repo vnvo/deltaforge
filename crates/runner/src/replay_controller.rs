@@ -12,7 +12,7 @@
 //! [`CoordinatorReplayDelivery`] is the real delivery: it reconstructs each envelope's
 //! events, runs the pipeline's CURRENT processors, and sends to the job's target sinks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,7 +26,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::coordinator::{ProcessBatchFn, SchemaSensorState};
+use crate::coordinator::ProcessBatchFn;
 use crate::replay_gate::ReplaySinkGate;
 use crate::replay_job::{
     ReplayJob, ReplayJobStore, ReplayPhase, StoredReplayJob,
@@ -35,7 +35,6 @@ use crate::replay_journal::JournalLog;
 use crate::replay_worker::{
     ReplayDelivery, ReplayWorker, ResolvedEncoderSchema,
 };
-use crate::schema_provider::{ArcSchemaProvider, TableSchemaInfo};
 
 /// Controls pipeline ingestion during the handoff: `quiesce` stops the coordinator from
 /// capturing or delivering new commit units (so the journal tail is stable) and `resume`
@@ -107,11 +106,6 @@ fn job_targets(job: &ReplayJob) -> Vec<String> {
 pub struct CoordinatorReplayDelivery {
     process: ProcessBatchFn<CheckpointMeta>,
     sinks_by_id: HashMap<String, ArcDynSink>,
-    /// The pipeline's live schema sensor (shared instance) and provider, so replay runs the
-    /// SAME process -> sense -> deliver path as live delivery.
-    sensor: Option<Arc<SchemaSensorState>>,
-    provider: Option<ArcSchemaProvider>,
-    schema_cache: Mutex<HashMap<String, TableSchemaInfo>>,
     pipeline: String,
     /// Exactly-once sinks and the factory of a job's own producer for one
     /// (`allow_duplicates`); their live instance never receives a replay.
@@ -128,16 +122,11 @@ impl CoordinatorReplayDelivery {
     pub fn new(
         process: ProcessBatchFn<CheckpointMeta>,
         sinks_by_id: HashMap<String, ArcDynSink>,
-        sensor: Option<Arc<SchemaSensorState>>,
-        provider: Option<ArcSchemaProvider>,
         pipeline: impl Into<String>,
     ) -> Self {
         Self {
             process,
             sinks_by_id,
-            sensor,
-            provider,
-            schema_cache: Mutex::new(HashMap::new()),
             pipeline: pipeline.into(),
             exactly_once: None,
             replay_sinks: Mutex::new(HashMap::new()),
@@ -178,54 +167,11 @@ impl CoordinatorReplayDelivery {
         })
     }
 
-    /// Run events through the current processors and then the schema-sensing/enrichment
-    /// stage - the same path live delivery uses (process -> sense) - without touching any
-    /// checkpoint.
-    async fn process_and_sense(
-        &self,
-        events: Vec<Event>,
-    ) -> Result<Vec<Event>> {
-        let mut events = (self.process)(events).await?.events;
-        if let Some(sensor) = &self.sensor {
-            let db_schemas = if self.provider.is_some() {
-                let tables: HashSet<String> =
-                    events.iter().map(|e| e.source.full_table_name()).collect();
-                let mut map = HashMap::new();
-                for t in tables {
-                    if let Some(s) = self.fetch_schema(&t).await {
-                        map.insert(t, s);
-                    }
-                }
-                (!map.is_empty()).then_some(map)
-            } else {
-                None
-            };
-            sensor.observe_and_enrich(&mut events, db_schemas.as_ref());
-        }
-        Ok(events)
-    }
-
-    async fn fetch_schema(&self, table: &str) -> Option<TableSchemaInfo> {
-        if let Some(s) = self.schema_cache.lock().get(table) {
-            return Some(s.clone());
-        }
-        let schema = match self.provider.as_ref()?.get_table_schema(table).await
-        {
-            Ok(Some(schema)) => schema,
-            Ok(None) => return None,
-            // Temporarily unavailable: skip sensing for now, cache nothing.
-            Err(e) => {
-                tracing::debug!(table, error = %e, "schema unavailable for sensing");
-                return None;
-            }
-        };
-        if let Some(sensor) = &self.sensor {
-            sensor.register_table_schema(schema.clone());
-        }
-        self.schema_cache
-            .lock()
-            .insert(table.to_string(), schema.clone());
-        Some(schema)
+    /// Run events through the current processors, without touching any
+    /// checkpoint. Replay never feeds the live schema sensor: history is not
+    /// a new document shape.
+    async fn process(&self, events: Vec<Event>) -> Result<Vec<Event>> {
+        Ok((self.process)(events).await?.events)
     }
 }
 
@@ -262,10 +208,9 @@ impl ReplayDelivery for CoordinatorReplayDelivery {
         }
 
         // Run the CURRENT processors then the schema-sensing stage (same path as live).
-        let processed =
-            self.process_and_sense(events).await.with_context(|| {
-                format!("replay processing failed at seq {}", envelope.seq)
-            })?;
+        let processed = self.process(events).await.with_context(|| {
+            format!("replay processing failed at seq {}", envelope.seq)
+        })?;
         if processed.is_empty() {
             // Everything was filtered by the current processors: nothing to deliver.
             return Ok(());
@@ -1275,8 +1220,6 @@ mod tests {
                 "p".to_string(),
             ),
             sinks,
-            None,
-            None,
             "p",
         )
         .with_exactly_once(vec!["kafka".into()], factory);
@@ -1371,8 +1314,7 @@ mod tests {
             Arc::from(vec![]),
             "p".to_string(),
         );
-        let delivery =
-            CoordinatorReplayDelivery::new(process, sinks, None, None, "p");
+        let delivery = CoordinatorReplayDelivery::new(process, sinks, "p");
 
         let job = ReplayJob::new(
             "j",

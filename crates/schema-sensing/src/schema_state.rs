@@ -15,7 +15,8 @@ pub struct TableSchemaState {
     /// Current schema fingerprint
     pub fingerprint: String,
 
-    /// Monotonically increasing sequence number (increments on schema change)
+    /// Evolutions seen since this process started (increments on a schema
+    /// change). It starts again at 1 after a restart or a takeover.
     pub sequence: u64,
 
     /// Number of events observed
@@ -41,7 +42,8 @@ impl TableSchemaState {
             inferred,
             fingerprint,
             sequence: 1,
-            event_count: 1,
+            // The caller records the first observation.
+            event_count: 0,
             first_seen: now,
             last_seen: now,
             stabilized: false,
@@ -83,7 +85,8 @@ pub struct SensedSchemaVersion {
     /// SHA-256 fingerprint of the schema
     pub fingerprint: String,
 
-    /// Monotonic sequence number
+    /// Evolutions seen since this process started; starts again after a
+    /// restart or a takeover.
     pub sequence: u64,
 }
 

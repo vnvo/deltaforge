@@ -1916,17 +1916,6 @@ impl PipelineManager {
             builder = builder.schema_sensor(s);
         }
 
-        // Build the schema provider once and share it between live delivery (coordinator)
-        // and replay delivery, so replay runs the same guided sensing.
-        let replay_provider: Option<crate::schema_provider::ArcSchemaProvider> =
-            schema_loader.as_ref().map(|loader| {
-                Arc::new(SchemaLoaderAdapter::new(loader.clone()))
-                    as crate::schema_provider::ArcSchemaProvider
-            });
-        if let Some(provider) = &replay_provider {
-            builder = builder.schema_provider(provider.clone());
-        }
-
         // DLQ writer - opt-in via journal config.
         let dlq_writer = if spec
             .spec
@@ -2090,8 +2079,6 @@ impl PipelineManager {
                         schema_context.clone(),
                     ),
                     sinks_by_id,
-                    sensor_for_runtime.clone(),
-                    replay_provider.clone(),
                     pipeline_name.clone(),
                 )
                 .with_exactly_once(

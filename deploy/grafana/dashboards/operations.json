@@ -387,7 +387,7 @@
     {
       "id": 7,
       "type": "stat",
-      "title": "Schema drift (24h)",
+      "title": "Sensed keys evicted (24h)",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -404,8 +404,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(deltaforge_schema_drift_detected{instance=~\"$instance\", pipeline=~\"$pipeline\"}[24h])) or vector(0)",
-          "legendFormat": "Schema drift (24h)",
+          "expr": "sum(increase(deltaforge_sensing_keys_overflowed_total{instance=~\"$instance\", pipeline=~\"$pipeline\"}[24h])) or vector(0)",
+          "legendFormat": "Sensed keys evicted (24h)",
           "refId": "A"
         }
       ],

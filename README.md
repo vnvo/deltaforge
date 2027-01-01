@@ -139,7 +139,6 @@ Output: `{"schema":null,"payload":{...}}`
   - Deep inspection for nested JSON structures
   - High-cardinality key detection (session IDs, trace IDs, dynamic maps)
   - Configurable sampling with warmup and cache optimization
-  - Drift detection comparing DB schema vs observed data
   - JSON Schema export for downstream consumers
 
 - **Checkpoints**
@@ -330,7 +329,6 @@ configuration.
 - `GET /pipelines/{name}/sensing/schemas/{table}` - get inferred schema details.
 - `GET /pipelines/{name}/sensing/schemas/{table}/json-schema` - export as JSON Schema.
 - `GET /pipelines/{name}/sensing/schemas/{table}/classifications` - get dynamic map classifications.
-- `GET /pipelines/{name}/drift` - get drift detection results.
 - `GET /pipelines/{name}/sensing/stats` - get schema sensing cache statistics.
 
 

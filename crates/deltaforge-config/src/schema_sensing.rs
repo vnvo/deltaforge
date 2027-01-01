@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// When enabled, DeltaForge automatically infers and tracks schema
 /// from event payloads, including deep inspection of JSON columns.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SchemaSensingConfig {
     /// Master switch - disabled by default to avoid overhead
     #[serde(default)]
@@ -38,6 +38,27 @@ pub struct SchemaSensingConfig {
     /// High-cardinality field detection.
     #[serde(default)]
     pub high_cardinality: HighCardinalityConfig,
+
+    /// Most sensed document keys (`table:column`) kept per pipeline. Past
+    /// it, the least recently used key is evicted and sensed again from
+    /// scratch if it comes back.
+    #[serde(default = "default_max_keys")]
+    pub max_keys: usize,
+}
+
+impl Default for SchemaSensingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tables: TableFilter::default(),
+            deep_inspect: DeepInspectConfig::default(),
+            tracking: TrackingConfig::default(),
+            output: SensingOutputConfig::default(),
+            sampling: SamplingConfig::default(),
+            high_cardinality: HighCardinalityConfig::default(),
+            max_keys: default_max_keys(),
+        }
+    }
 }
 
 /// Filter which tables to apply schema sensing to.
@@ -206,6 +227,10 @@ impl Default for SamplingConfig {
 // Default value functions
 fn default_true() -> bool {
     true
+}
+
+fn default_max_keys() -> usize {
+    1000
 }
 
 fn default_max_depth() -> usize {

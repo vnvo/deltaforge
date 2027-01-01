@@ -6,7 +6,7 @@
 //! 3. Reference-based classifications - no HashMap clone
 //! 4. Skip normalization when not needed
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use deltaforge_core::table_metrics::{TableMetrics, with_table};
@@ -48,10 +48,6 @@ pub enum ObserveResult {
         sequence: u64,
     },
     CacheHit {
-        fingerprint: String,
-        sequence: u64,
-    },
-    Sampled {
         fingerprint: String,
         sequence: u64,
     },
@@ -151,6 +147,12 @@ pub struct SchemaSensor {
     schemas: HashMap<String, TableSchemaState>,
     structure_caches: HashMap<String, StructureCache>,
     hc_states: HashMap<String, TableHcState>,
+    /// Last use of each sensed key, and the keys by last use, for the
+    /// `max_keys` bound.
+    key_use: HashMap<String, u64>,
+    keys_by_use: BTreeMap<u64, String>,
+    use_tick: u64,
+    keys_overflowed: u64,
     /// The pipeline's per-table label policy (metrics carry `pipeline`, and
     /// table labels only when per-table detail is enabled).
     tables: Arc<TableMetrics>,
@@ -171,6 +173,10 @@ impl SchemaSensor {
             schemas: HashMap::new(),
             structure_caches: HashMap::new(),
             hc_states: HashMap::new(),
+            key_use: HashMap::new(),
+            keys_by_use: BTreeMap::new(),
+            use_tick: 0,
+            keys_overflowed: 0,
             tables: Arc::new(TableMetrics::disabled("")),
         }
     }
@@ -199,6 +205,9 @@ impl SchemaSensor {
         value: &serde_json::Value,
     ) -> SensorResult<ObserveResult> {
         let start = std::time::Instant::now();
+        if self.config.should_sense_table(table) {
+            self.touch_key(table);
+        }
         let result = self.observe_value_inner(table, value);
 
         if let Ok(ref res) = result {
@@ -206,6 +215,38 @@ impl SchemaSensor {
         }
 
         result
+    }
+
+    /// Mark `key` as just used. A new key past `max_keys` evicts the least
+    /// recently used key with all of its state.
+    fn touch_key(&mut self, key: &str) {
+        self.use_tick += 1;
+        let tick = self.use_tick;
+        if let Some(last) = self.key_use.get_mut(key) {
+            self.keys_by_use.remove(last);
+            *last = tick;
+        } else {
+            let limit = self.config.max_keys.max(1);
+            while self.key_use.len() >= limit {
+                let Some((_, old)) = self.keys_by_use.pop_first() else {
+                    break;
+                };
+                self.reset_table(&old);
+                self.keys_overflowed += 1;
+                counter!(
+                    "deltaforge_sensing_keys_overflowed_total",
+                    "pipeline" => self.tables.pipeline().to_string()
+                )
+                .increment(1);
+            }
+            self.key_use.insert(key.to_string(), tick);
+        }
+        self.keys_by_use.insert(tick, key.to_string());
+    }
+
+    /// Keys evicted by the `max_keys` bound since this sensor started.
+    pub fn keys_overflowed(&self) -> u64 {
+        self.keys_overflowed
     }
 
     /// Record metrics for an observation result
@@ -253,7 +294,7 @@ impl SchemaSensor {
                 )
                 .increment(1);
             }
-            ObserveResult::Unchanged { .. } | ObserveResult::Sampled { .. } => {
+            ObserveResult::Unchanged { .. } => {
                 // Not a cache hit but also not a miss - full sensing path
             }
             _ => {}
@@ -362,17 +403,6 @@ impl SchemaSensor {
                         sequence: state.sequence,
                     });
                 }
-            }
-        }
-
-        // Sampling check
-        if !self.config.should_sample(event_count) {
-            if let Some(state) = self.schemas.get_mut(table) {
-                state.record_observation();
-                return Ok(ObserveResult::Sampled {
-                    fingerprint: state.fingerprint.clone(),
-                    sequence: state.sequence,
-                });
             }
         }
 
@@ -647,12 +677,17 @@ impl SchemaSensor {
         self.schemas.remove(table);
         self.structure_caches.remove(table);
         self.hc_states.remove(table);
+        if let Some(tick) = self.key_use.remove(table) {
+            self.keys_by_use.remove(&tick);
+        }
     }
 
     pub fn reset_all(&mut self) {
         self.schemas.clear();
         self.structure_caches.clear();
         self.hc_states.clear();
+        self.key_use.clear();
+        self.keys_by_use.clear();
     }
 
     pub fn config(&self) -> &SchemaSensingConfig {
@@ -833,6 +868,52 @@ mod tests {
         let mut sensor = SchemaSensor::new(config);
         let result = sensor.observe("test", b"{}").unwrap();
         assert!(matches!(result, ObserveResult::Disabled));
+    }
+
+    fn bounded(max_keys: usize) -> SchemaSensor {
+        SchemaSensor::new(SchemaSensingConfig {
+            enabled: true,
+            max_keys,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn sensed_keys_are_bounded_with_lru_eviction() {
+        let mut sensor = bounded(1000);
+        for i in 0..1500 {
+            sensor
+                .observe_value(&format!("t:c{i}"), &json!({"id": i}))
+                .unwrap();
+        }
+        assert_eq!(sensor.tables().len(), 1000);
+        assert_eq!(sensor.keys_overflowed(), 500);
+        assert!(sensor.get_snapshot("t:c499").is_none());
+        assert!(sensor.get_snapshot("t:c500").is_some());
+        assert!(sensor.cache_stats("t:c0").is_none());
+    }
+
+    #[test]
+    fn a_used_key_is_not_the_one_evicted() {
+        let mut sensor = bounded(2);
+        sensor.observe_value("t:a", &json!({"id": 1})).unwrap();
+        sensor.observe_value("t:b", &json!({"id": 1})).unwrap();
+        sensor.observe_value("t:a", &json!({"id": 2})).unwrap();
+        sensor.observe_value("t:c", &json!({"id": 1})).unwrap();
+        assert!(sensor.get_snapshot("t:a").is_some());
+        assert!(sensor.get_snapshot("t:b").is_none());
+    }
+
+    #[test]
+    fn an_evicted_key_is_sensed_again_from_scratch() {
+        let mut sensor = bounded(1);
+        for _ in 0..3 {
+            sensor.observe_value("t:a", &json!({"id": 1})).unwrap();
+        }
+        sensor.observe_value("t:b", &json!({"id": 1})).unwrap();
+        let again = sensor.observe_value("t:a", &json!({"id": 1})).unwrap();
+        assert!(matches!(again, ObserveResult::NewSchema { .. }));
+        assert_eq!(sensor.event_count("t:a"), 1);
     }
 
     #[test]
