@@ -67,7 +67,11 @@ fn record_batch(schema: &Arc<Schema>, events: &[Event]) -> Result<RecordBatch> {
         let name = field.name();
         let dt = field.data_type();
 
-        let array = if name == "before_extensions" {
+        let array = if let Some(rest) = name
+            .strip_prefix(deltaforge_core::encoding::arrow_schema::TYPED_PREFIX)
+        {
+            build_typed_column(events, field, rest)?
+        } else if name == "before_extensions" {
             build_extensions_column(events, false)
         } else if name == "after_extensions" {
             build_extensions_column(events, true)
@@ -85,6 +89,159 @@ fn record_batch(schema: &Arc<Schema>, events: &[Event]) -> Result<RecordBatch> {
     }
 
     RecordBatch::try_new(schema.clone(), columns).context("build RecordBatch")
+}
+
+// =============================================================================
+// Typed document columns
+// =============================================================================
+
+/// The typed column `typed_<image>_<column>` of a JSON column: each row's
+/// document in its promoted form (the field's `deltaforge.document_schema`
+/// metadata), null when the row has no document or it does not fit (counted;
+/// the text column keeps it).
+fn build_typed_column(
+    events: &[Event],
+    field: &Field,
+    rest: &str,
+) -> Result<ArrayRef> {
+    use deltaforge_core::canonical::{CanonicalValue, DbValue};
+    use deltaforge_core::doc_schema::{DocSchema, typed_value};
+    use deltaforge_core::encoding::arrow_schema::DOCUMENT_SCHEMA_KEY;
+    let (after, column) =
+        match (rest.strip_prefix("before_"), rest.strip_prefix("after_")) {
+            (Some(c), _) => (false, c),
+            (None, Some(c)) => (true, c),
+            _ => bail!("typed column {} names no row image", field.name()),
+        };
+    let doc: DocSchema = field
+        .metadata()
+        .get(DOCUMENT_SCHEMA_KEY)
+        .ok_or_else(|| {
+            anyhow!("typed column {} has no document schema", field.name())
+        })
+        .and_then(|t| {
+            serde_json::from_str(t).with_context(|| {
+                format!("typed column {}: document schema", field.name())
+            })
+        })?;
+    let values: Vec<Option<serde_json::Value>> = events
+        .iter()
+        .map(|e| {
+            let row = if after { &e.after } else { &e.before };
+            match row.as_ref().and_then(|r| r.get(column)) {
+                Some(CanonicalValue::Db(DbValue::Json(j))) => {
+                    typed_value(j.as_str(), &doc)
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let refs: Vec<Option<&serde_json::Value>> = values
+        .iter()
+        .map(|v| v.as_ref().filter(|v| !v.is_null()))
+        .collect();
+    json_array(field.data_type(), &refs)
+        .with_context(|| format!("typed column {}", field.name()))
+}
+
+/// JSON values (already in their typed form) as an Arrow array of `dt`.
+fn json_array(
+    dt: &DataType,
+    values: &[Option<&serde_json::Value>],
+) -> Result<ArrayRef> {
+    use arrow_array::{
+        BooleanArray, Float64Array, Int64Array, ListArray, StringArray,
+        StructArray,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    let wrong = |want: &str| anyhow!("a document value is not {want}");
+    let present = |v: &Option<&serde_json::Value>| v.is_some();
+    Ok(match dt {
+        DataType::Utf8 => Arc::new(
+            values
+                .iter()
+                .map(|v| {
+                    v.map(|x| x.as_str().ok_or_else(|| wrong("a string")))
+                        .transpose()
+                })
+                .collect::<Result<StringArray>>()?,
+        ),
+        DataType::Int64 => Arc::new(
+            values
+                .iter()
+                .map(|v| {
+                    v.map(|x| x.as_i64().ok_or_else(|| wrong("an integer")))
+                        .transpose()
+                })
+                .collect::<Result<Int64Array>>()?,
+        ),
+        DataType::Float64 => Arc::new(
+            values
+                .iter()
+                .map(|v| {
+                    v.map(|x| x.as_f64().ok_or_else(|| wrong("a number")))
+                        .transpose()
+                })
+                .collect::<Result<Float64Array>>()?,
+        ),
+        DataType::Boolean => Arc::new(
+            values
+                .iter()
+                .map(|v| {
+                    v.map(|x| x.as_bool().ok_or_else(|| wrong("a boolean")))
+                        .transpose()
+                })
+                .collect::<Result<BooleanArray>>()?,
+        ),
+        DataType::List(item) => {
+            let mut offsets = Vec::with_capacity(values.len() + 1);
+            offsets.push(0i32);
+            let mut items: Vec<Option<&serde_json::Value>> = Vec::new();
+            for v in values {
+                if let Some(x) = v {
+                    let a = x.as_array().ok_or_else(|| wrong("an array"))?;
+                    items.extend(
+                        a.iter().map(|i| Some(i).filter(|i| !i.is_null())),
+                    );
+                }
+                offsets
+                    .push(i32::try_from(items.len()).context("list too long")?);
+            }
+            let child = json_array(item.data_type(), &items)?;
+            Arc::new(ListArray::try_new(
+                Arc::clone(item),
+                OffsetBuffer::new(offsets.into()),
+                child,
+                Some(NullBuffer::from_iter(values.iter().map(present))),
+            )?)
+        }
+        DataType::Struct(fields) => {
+            for v in values.iter().flatten() {
+                if !v.is_object() {
+                    return Err(wrong("an object"));
+                }
+            }
+            let children = fields
+                .iter()
+                .map(|f| {
+                    let col: Vec<Option<&serde_json::Value>> = values
+                        .iter()
+                        .map(|v| {
+                            v.and_then(|o| o.get(f.name()))
+                                .filter(|x| !x.is_null())
+                        })
+                        .collect();
+                    json_array(f.data_type(), &col)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(StructArray::try_new(
+                fields.clone(),
+                children,
+                Some(NullBuffer::from_iter(values.iter().map(present))),
+            )?)
+        }
+        other => bail!("a typed document column of type {other}"),
+    })
 }
 
 // =============================================================================
@@ -1463,5 +1620,172 @@ mod tests {
         ))];
         let msg = err_of(&schema, &events);
         assert!(msg.contains("out of range"), "got: {msg}");
+    }
+
+    /// A JSON column `attrs` with a promoted document, as the runner
+    /// builds the schema.
+    fn typed_schema(doc: Value) -> Arc<Schema> {
+        let base = mysql_schema(&[
+            col("id", "bigint", "bigint"),
+            col("attrs", "json", "json"),
+        ]);
+        let schema: deltaforge_core::doc_schema::DocSchema =
+            serde_json::from_value(doc).unwrap();
+        let promoted = Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+            sequence: 1,
+            fingerprint: schema.fingerprint(),
+            schema,
+        });
+        Arc::new(
+            deltaforge_core::encoding::arrow_schema::with_typed_documents(
+                &base,
+                &[("attrs".to_string(), promoted)],
+            ),
+        )
+    }
+
+    fn json_row(text: &str) -> Option<CanonicalRow> {
+        Some(
+            CanonicalRow::new(vec![
+                ("id".into(), db(DbValue::int(1, IntWidth::W64).unwrap())),
+                (
+                    "attrs".into(),
+                    db(DbValue::Json(JsonText::new(text.into()).unwrap())),
+                ),
+            ])
+            .unwrap(),
+        )
+    }
+
+    fn doc_schema() -> Value {
+        json!({"type": "object", "fields": {
+            "size": {"type": "integer", "required": true},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "meta": {"type": "json"},
+            "ratio": {"type": "number"}
+        }})
+    }
+
+    /// A fitting document fills the typed column; a misfit (wrong type, an
+    /// integer past 64 bits, a number past double precision, an unknown
+    /// field, invalid JSON) leaves it null; the text column always keeps the
+    /// source's text; a `json` node keeps its type (`"1"` and `1` differ).
+    #[test]
+    fn typed_columns_hold_fitting_documents_and_text_keeps_all() {
+        use arrow_array::{ListArray, StructArray};
+        let schema = typed_schema(doc_schema());
+        let texts = [
+            r#"{"size": 3, "tags": ["a", "b"], "meta": {"x": 1}, "ratio": 0.5}"#,
+            r#"{"size": "x"}"#,
+            r#"{"size": 9223372036854775807, "meta": "1"}"#,
+            r#"{"size": 9223372036854775807, "meta": 1}"#,
+            r#"{"size": 9223372036854775808}"#,
+            r#"{"size": 1, "ratio": 9007199254740993}"#,
+            r#"{"size": 1, "other": true}"#,
+            r#"{"size": 1, "meta": 0.12345678901234567891}"#,
+            r#"{"size": 1}"#,
+        ];
+        let events: Vec<Event> =
+            texts.iter().map(|t| create(json_row(t))).collect();
+        let batch = events_to_record_batch(&schema, &events).unwrap();
+        let text = column::<StringArray>(&batch, "after_attrs");
+        for (i, t) in texts.iter().enumerate() {
+            assert_eq!(text.value(i), *t, "text kept");
+        }
+        let typed = column::<StructArray>(&batch, "typed_after_attrs");
+        let fits: Vec<bool> =
+            (0..texts.len()).map(|i| typed.is_valid(i)).collect();
+        assert_eq!(
+            fits,
+            vec![true, false, true, true, false, false, false, false, true]
+        );
+        let size = typed
+            .column_by_name("size")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(size.value(0), 3);
+        assert_eq!(size.value(2), i64::MAX);
+        let meta = typed
+            .column_by_name("meta")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(meta.value(0), r#"{"x":1}"#);
+        assert_eq!(meta.value(2), r#""1""#);
+        assert_eq!(meta.value(3), "1");
+        assert!(meta.is_null(8), "an absent optional field is null");
+        let tags = typed
+            .column_by_name("tags")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        let first = tags.value(0);
+        let first = first.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!((first.value(0), first.value(1)), ("a", "b"));
+        assert!(tags.is_null(8));
+        let ratio = typed
+            .column_by_name("ratio")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(ratio.value(0), 0.5);
+        // The before image of an insert has no document.
+        assert!(column::<StructArray>(&batch, "typed_before_attrs").is_null(0));
+        // The schema carries the document schema for readers.
+        let f = schema.field_with_name("typed_after_attrs").unwrap();
+        assert_eq!(f.metadata()["deltaforge.document_sequence"], "1");
+    }
+
+    /// Different documents never give the same typed value, and the same
+    /// document always the same, at the boundaries (i64 max and min, a
+    /// string and a number of the same digits, nested nulls).
+    #[test]
+    fn typed_values_are_one_to_one() {
+        let schema = typed_schema(json!({"type": "object", "fields": {
+            "n": {"type": "integer", "nullable": true},
+            "j": {"type": "json", "nullable": true},
+            "xs": {"type": "array", "items": {"type": "number", "nullable": true}}
+        }}));
+        let texts = [
+            r#"{"n": 9223372036854775807}"#,
+            r#"{"n": -9223372036854775808}"#,
+            r#"{"n": null}"#,
+            r#"{}"#,
+            r#"{"j": "7"}"#,
+            r#"{"j": 7}"#,
+            r#"{"j": null}"#,
+            r#"{"xs": [null, 1.5]}"#,
+            r#"{"xs": [1.5, null]}"#,
+            r#"{"xs": []}"#,
+        ];
+        let render = |t: &str| {
+            let batch = events_to_record_batch(&schema, &[create(json_row(t))])
+                .unwrap();
+            batch.column_by_name("typed_after_attrs").unwrap().to_data()
+        };
+        let rendered: Vec<_> = texts.iter().map(|t| render(t)).collect();
+        // Absent and null are one value in the typed column (the text
+        // column tells them apart).
+        let same_allowed = [r#"{"n": null}"#, "{}", r#"{"j": null}"#];
+        for (i, a) in rendered.iter().enumerate() {
+            assert_eq!(*a, render(texts[i]), "stable: {}", texts[i]);
+            for (j, b) in rendered.iter().enumerate().skip(i + 1) {
+                if same_allowed.contains(&texts[i])
+                    && same_allowed.contains(&texts[j])
+                {
+                    continue;
+                }
+                assert_ne!(
+                    a, b,
+                    "{} and {} give the same value",
+                    texts[i], texts[j]
+                );
+            }
+        }
     }
 }

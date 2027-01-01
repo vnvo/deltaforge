@@ -337,6 +337,7 @@ async fn e2e_parquet_with_ddl_schema_s3_server() -> Result<()> {
         CancellationToken::new(),
         "pipeline-e2e",
         Some(schema_resolver_for_test()),
+        None,
         &sinks::ResolvedSinkCreds::default(),
     )?;
 
@@ -449,6 +450,7 @@ async fn e2e_jsonl_gzip_with_ddl_schema_s3_server() -> Result<()> {
         CancellationToken::new(),
         "pipeline-e2e",
         Some(schema_resolver_for_test()),
+        None,
         &sinks::ResolvedSinkCreds::default(),
     )?;
 
@@ -501,6 +503,7 @@ async fn e2e_multi_day_partitions_produce_separate_files() -> Result<()> {
         CancellationToken::new(),
         "pipeline-e2e",
         Some(schema_resolver_for_test()),
+        None,
         &sinks::ResolvedSinkCreds::default(),
     )?;
 
@@ -551,6 +554,7 @@ async fn e2e_rows_are_refused_without_a_resolver() -> Result<()> {
         &cfg,
         CancellationToken::new(),
         "pipe",
+        None,
         None,
         &sinks::ResolvedSinkCreds::default(),
     )?;

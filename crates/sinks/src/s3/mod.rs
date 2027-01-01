@@ -47,11 +47,11 @@ pub use jsonl_writer::JsonLinesFormat;
 pub use object_writer::{ObjectStoreParams, build_object_store};
 pub use parquet_writer::{ParquetFormat, ParquetSinkWriter, SimpleRow};
 pub use rolling::{RollReason, RollingConfig};
-pub use router::{PartitionKey, partition_for};
+pub use router::{Documents, PartitionKey, partition_for};
 pub use sink::{S3Sink, S3SinkArgs, build_s3_sink};
 pub use tls::TlsWatch;
-pub use writer_pool::SchemaResolver;
 pub use writer_pool::{CommittedFile, WriterPool, WriterPoolConfig};
+pub use writer_pool::{DocumentResolver, SchemaResolver};
 
 /// The durable_v2 sink `cfg`'s state of `pipeline` in its bucket: the
 /// HEAD's content, or `None` when there is none. A read only: a local store

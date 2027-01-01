@@ -225,6 +225,7 @@ async fn ministack_canary_parquet_roundtrip() -> Result<()> {
         CancellationToken::new(),
         "canary",
         Some(resolver),
+        None,
         &sinks::ResolvedSinkCreds::default(),
     )?;
 
