@@ -75,8 +75,12 @@ impl ReplaySinkGate {
         let mut g = self.excluded.write();
         let mut h = self.held.write();
         for id in sink_ids {
-            g.remove(id.as_ref());
-            h.insert(id.as_ref().to_string());
+            // Only a sink the job held out of live delivery missed events: a
+            // sink already live (a finished job) or never paused (a dry run)
+            // is not held.
+            if g.remove(id.as_ref()) {
+                h.insert(id.as_ref().to_string());
+            }
         }
     }
 
@@ -96,6 +100,19 @@ impl ReplaySinkGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_excluded_sink_is_held() {
+        let gate = ReplaySinkGate::new();
+        gate.exclude(["kafka".to_string()]);
+        gate.include_held(["kafka", "s3"]);
+        assert!(gate.is_held("kafka"), "paused by the job: held");
+        assert!(
+            !gate.is_held("s3"),
+            "never paused (dry run, finished job): not held"
+        );
+        assert!(!gate.any_excluded());
+    }
 
     #[test]
     fn exclude_include_roundtrip() {
