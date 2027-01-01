@@ -246,6 +246,29 @@ fn begin_split(
     (whole, piece)
 }
 
+/// The transactions whose end (`tx_end`) is among `events`, before
+/// processors run: see [`restore_tx_ends`].
+pub(crate) fn ending_transactions(events: &[Event]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|e| e.tx_end)
+        .filter_map(|e| e.transaction.as_ref().map(|t| t.id.clone()))
+        .collect()
+}
+
+/// After processors: each of `ending` that lost its end (a processor
+/// dropped its last row) ends at its last remaining event.
+pub(crate) fn restore_tx_ends(events: &mut [Event], ending: &[String]) {
+    for tx_id in ending {
+        let marked = events.iter().any(|e| {
+            e.tx_end && e.transaction.as_ref().is_some_and(|t| &t.id == tx_id)
+        });
+        if !marked {
+            mark_tx_end(events, tx_id);
+        }
+    }
+}
+
 /// Mark the last event of transaction `tx_id` in `events` as its end
 /// (`tx_end`). A transaction delivered in pieces keeps its last row in the
 /// last piece, still buffered at its commit.
@@ -1387,6 +1410,12 @@ pub struct ReplayCapture {
     /// retry would fail the append with a CaptureIdentityConflict. Bind it from the unit's
     /// own schema state, never a mutable global sequence sampled during capture.
     pub registry_seq_fn: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    /// The journal seq of the last commit unit live ingestion captured (0
+    /// before the first since the start). After a restart the source reads
+    /// units the journal already holds again (the append keeps their seq,
+    /// below the head): a replay start clamps its cursor to this, so a unit
+    /// read again but not yet delivered is still in the replayed range.
+    pub live_seq: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Fail-closed replay-capture errors for invalid raw events. A commit unit that cannot
@@ -1939,7 +1968,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .into());
             }
         }
-        cap.journal.append(&payload).await.map_err(|e| {
+        let appended = cap.journal.append(&payload).await.map_err(|e| {
             counter!(
                 "deltaforge_replay_capture_failures_total",
                 "pipeline" => self.pipeline_name.to_string(),
@@ -1949,6 +1978,8 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 "replay journal capture failed (fail closed; checkpoint not advanced)",
             )
         })?;
+        cap.live_seq
+            .store(appended.seq, std::sync::atomic::Ordering::SeqCst);
         counter!(
             "deltaforge_replay_captured_total",
             "pipeline" => self.pipeline_name.to_string(),
@@ -2890,26 +2921,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         let proc_trace = trace.child("processors", || wall(proc_start));
         // The transactions that end in this batch: a processor that drops
         // a transaction's last row must not take its end with it.
-        let ending: Vec<String> = b
-            .raw
-            .iter()
-            .filter(|e| e.tx_end)
-            .filter_map(|e| e.transaction.as_ref().map(|t| t.id.clone()))
-            .collect();
+        let ending = ending_transactions(&b.raw);
         let processed =
             match (self.process_batch)(std::mem::take(&mut b.raw)).await {
                 Ok(mut p) => {
-                    for tx_id in &ending {
-                        let marked = p.events.iter().any(|e| {
-                            e.tx_end
-                                && e.transaction
-                                    .as_ref()
-                                    .is_some_and(|t| &t.id == tx_id)
-                        });
-                        if !marked {
-                            mark_tx_end(&mut p.events, tx_id);
-                        }
-                    }
+                    restore_tx_ends(&mut p.events, &ending);
                     p
                 }
                 Err(e) => {
@@ -4248,6 +4264,7 @@ mod tests {
             },
             max_envelope_bytes,
             registry_seq_fn: Arc::new(|| None),
+            live_seq: Default::default(),
         };
         Coordinator::builder("cap-test")
             .sinks(sinks)
@@ -4316,6 +4333,7 @@ mod tests {
             },
             max_envelope_bytes: 0,
             registry_seq_fn: Arc::new(|| None),
+            live_seq: Default::default(),
         };
         Coordinator::builder("cap-test")
             .sinks(sinks)

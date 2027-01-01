@@ -1059,6 +1059,9 @@ pub(crate) struct ReplayContext {
     commit_policy: Option<deltaforge_config::CommitPolicy>,
     delivery: Arc<dyn ReplayDelivery>,
     pin: Arc<AtomicU64>,
+    /// The journal seq of the last unit live ingestion captured (see
+    /// `ReplayCapture::live_seq`).
+    live_seq: Arc<AtomicU64>,
     batch_limit: usize,
     /// Serializes the whole start (reserve/commit/rollback) and cancel operations for this
     /// runtime, so concurrent starts cannot interleave their shared reservation-pin
@@ -2071,10 +2074,12 @@ impl PipelineManager {
                 progress_sink_ids(&spec),
             ));
             let pin = Arc::new(AtomicU64::new(u64::MAX));
+            let live_seq = Arc::new(AtomicU64::new(0));
             builder = builder.replay_gate(Arc::clone(&gate));
             builder = builder.quiesce_ack(quiesce_ack_tx.clone());
             builder =
                 builder.replay_capture(crate::coordinator::ReplayCapture {
+                    live_seq: Arc::clone(&live_seq),
                     journal: Arc::clone(&journal),
                     identity,
                     max_envelope_bytes: replay_cfg.max_envelope_bytes,
@@ -2184,6 +2189,7 @@ impl PipelineManager {
                 commit_policy: spec.spec.commit_policy.clone(),
                 delivery,
                 pin,
+                live_seq,
                 batch_limit,
                 lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
@@ -2858,7 +2864,7 @@ impl PipelineManager {
 
         let job_id = uuid::Uuid::now_v7().to_string();
         let now = now_ms();
-        let job = ReplayJob::new(
+        let mut job = ReplayJob::new(
             job_id.clone(),
             name,
             &ctx.incarnation,
@@ -2923,6 +2929,42 @@ impl PipelineManager {
                     "pipeline '{name}': {why}; replay not started"
                 )));
             }
+            // Drained: a sink that failed a batch in the drain is stranded
+            // now, and stays so (nothing is delivered until the resume).
+            if let Some(id) = job
+                .selected_sinks
+                .iter()
+                .chain(&job.staged_sinks)
+                .find(|id| ctx.gate.is_stranded(id))
+            {
+                ingestion.resume().await;
+                return Err(PipelineAPIError::Conflict(format!(
+                    "sink {id} of pipeline '{name}' failed a batch and is out \
+                     of live delivery until the pipeline restarts"
+                )));
+            }
+        }
+        // Start no later than the last unit live ingestion delivered: after
+        // a restart the source reads units the journal already holds again
+        // (they keep their seq), and one not yet delivered live must still
+        // be in the replayed range. Quiesced, every unit up to it reached
+        // the targets live. At most more duplicates, never a gap.
+        let live = ctx.live_seq.load(Ordering::SeqCst);
+        if quiesced && live < job.cursor {
+            job = ReplayJob::new(
+                job.job_id.clone(),
+                name,
+                &ctx.incarnation,
+                job.selected_sinks.clone(),
+                job.staged_sinks.clone(),
+                live,
+                job.through_seq,
+                job.encoder_schema_policy.clone(),
+                job.dry_run,
+                now,
+            )
+            .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?
+            .with_allow_duplicates(allow_duplicates);
         }
 
         // Pre-install a RESERVATION pin (the lowest seq the job needs) before the durable
@@ -7482,6 +7524,7 @@ spec:
         manager: PipelineManager,
         gate: Arc<ReplaySinkGate>,
         pin: Arc<AtomicU64>,
+        live_seq: Arc<AtomicU64>,
         pause_tx: watch::Sender<PauseState>,
         _quiesced_tx: watch::Sender<bool>,
         name: String,
@@ -7496,6 +7539,7 @@ spec:
         let incarnation = "inc-1".to_string();
         let gate = Arc::new(ReplaySinkGate::new());
         let pin = Arc::new(AtomicU64::new(u64::MAX));
+        let live_seq = Arc::new(AtomicU64::new(0));
         let (pause_tx, _pause_rx) = watch::channel(PauseState::default());
         // Keep the quiesced sender alive so a spawned controller blocks at handoff quiesce
         // rather than failing closed.
@@ -7521,6 +7565,7 @@ spec:
             commit_policy: None,
             delivery: Arc::new(NoopDelivery),
             pin: pin.clone(),
+            live_seq: live_seq.clone(),
             batch_limit: 10,
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -7554,6 +7599,7 @@ spec:
             manager,
             gate,
             pin,
+            live_seq,
             pause_tx,
             _quiesced_tx: quiesced_tx,
             name,
@@ -7633,6 +7679,109 @@ spec:
             c.cancel();
             t.abort();
         }
+    }
+
+    /// One replay envelope for checkpoint `cp` of the fixture pipeline.
+    fn envelope(cp: u8) -> deltaforge_core::replay::ReplayEnvelopePayload {
+        use deltaforge_core::replay::*;
+        ReplayEnvelopePayload {
+            version: REPLAY_ENVELOPE_VERSION,
+            pipeline_identity: PipelineIdentity {
+                pipeline: "p".into(),
+                incarnation: "inc-1".into(),
+                source_lineage: None,
+            },
+            boundary: SourceBoundaryRecord::from_boundary(
+                &deltaforge_core::SourceBoundary::checkpoint_only(
+                    deltaforge_core::CheckpointMeta::from_vec(vec![cp]),
+                ),
+            ),
+            events: vec![ReplayEventRecord {
+                offset: 0,
+                event_id: format!("e-{cp}"),
+                tx_id: None,
+                event: serde_json::json!({ "cp": cp }),
+            }],
+            schema_binding: SchemaBinding {
+                source_tables: vec!["db.t".into()],
+                registry_seq_at_capture: None,
+            },
+        }
+    }
+
+    /// After a restart, live ingestion reads units the journal holds again:
+    /// a start at the head begins no later than the last unit live
+    /// ingestion delivered (here seq 1), so seq 2, read again but not yet
+    /// delivered, is replayed.
+    #[tokio::test]
+    async fn a_replay_start_begins_no_later_than_live_ingestion() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        ctx.journal.append(&envelope(1)).await.unwrap();
+        ctx.journal.append(&envelope(2)).await.unwrap();
+        for (live, want) in [(1u64, 1u64), (2, 2)] {
+            fx.live_seq.store(live, Ordering::SeqCst);
+            ack_next_quiesce(&fx);
+            fx.manager
+                .start_replay(
+                    &fx.name,
+                    vec!["kafka".into()],
+                    vec![],
+                    2,
+                    None,
+                    EncoderSchemaPolicy::Current,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            let job = ctx.store().get().await.unwrap().unwrap().job;
+            assert_eq!(job.from_seq, want, "live at {live}");
+            if let Some((c, t)) = fx
+                .manager
+                .pipelines
+                .write()
+                .get_mut(&fx.name)
+                .unwrap()
+                .replay_controller
+                .take()
+            {
+                c.cancel();
+                t.abort();
+            }
+            let _ = fx.manager.cancel_replay(&fx.name).await;
+            fx.gate.include(["kafka"]);
+        }
+    }
+
+    /// A sink that fails a batch while the start drains (stranded after the
+    /// first check) is refused after the quiesce: no job, ingestion resumed.
+    #[tokio::test]
+    async fn a_sink_stranded_during_the_drain_is_refused() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        let mut pause = fx.pause_tx.subscribe();
+        let start = fx.manager.start_replay(
+            &fx.name,
+            vec!["kafka".into()],
+            vec![],
+            0,
+            None,
+            EncoderSchemaPolicy::Current,
+            false,
+            false,
+        );
+        let drain = async {
+            while !pause.borrow_and_update().replay {
+                pause.changed().await.unwrap();
+            }
+            fx.gate.strand("kafka");
+            fx._quiesced_tx.send(true).unwrap();
+        };
+        let (r, ()) = tokio::join!(start, drain);
+        assert!(matches!(r, Err(PipelineAPIError::Conflict(_))), "{r:?}");
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        assert!(ctx.store().get().await.unwrap().is_none());
+        assert!(!fx.pause_tx.borrow().replay, "resumed");
     }
 
     /// A sink stranded out of live delivery (after a failed batch or a
