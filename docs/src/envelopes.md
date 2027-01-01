@@ -274,6 +274,20 @@ When the source table schema changes (column added/removed/altered), DeltaForge 
 | SR unavailable, no cache | Fail the batch — cannot encode without a schema ID |
 | SR rejects new schema (compatibility) | Try encoding with cached schema; if encoding fails → DLQ |
 
+#### Typed JSON columns
+
+A JSON or JSONB column is a `string` (its JSON text). Once its document schema is
+[promoted](schemasensing.md#promoted-schemas), the column is the union
+`["null", Doc_<column>, "string"]` from the promotion on: a document that fits its
+promoted version is the `Doc_<column>` record (nested records, arrays, `long`,
+`double`, `boolean`, `string`); a document that does not fit is the `string`
+branch with its original text, counted by
+`deltaforge_sensing_documents_unfit_total`. Nested records are named
+`Doc_<column>`, `Doc_<column>_1`, ... The record name stays the same across
+versions, so the registry's compatibility rules apply field by field (an added
+optional field registers; a retyped field is refused by the registry). Events
+committed before the promotion keep the `string` column, also when replayed.
+
 #### When to use
 
 - Kafka Connect sinks expecting Avro (JDBC Sink, S3 Sink, Elasticsearch Sink)
@@ -364,6 +378,7 @@ A DDL event is its own record (message `DdlEvent`) under the topic's DDL subject
 - Protobuf sinks need complete row images, as Avro sinks do (MySQL `binlog_row_image = FULL`; see [Data Types](types.md#typed-sinks)).
 - The HTTP sink's `batch_mode` needs `encoding: json`.
 - The registry's compatibility rules decide if a new version is accepted. The schemas that DeltaForge writes keep the default `BACKWARD` compatibility: adding, dropping or widening a column registers.
+- A JSON column with a promoted document schema (see [Typed JSON columns](#typed-json-columns)) is a `oneof` of its `Doc_<column>` message and its text; the text member keeps the column's field number.
 
 #### When to use
 

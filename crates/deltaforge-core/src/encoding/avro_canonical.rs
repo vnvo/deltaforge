@@ -131,6 +131,10 @@ pub(super) fn convert_value<O: Out>(
             "an untyped document in a schema-typed column",
         )),
         (Plan::Union(u), _) => convert_union(v, u, cx, out),
+        // A JSON column with a promoted document: its typed branch.
+        (Plan::Record(_), CanonicalValue::Db(DbValue::Json(j))) => {
+            super::doc_rows::convert_document(j.as_str(), plan, cx, out)
+        }
         // Bytes encode as binary, exactly; never as another type.
         (Plan::Bytes, CanonicalValue::Bytes(b)) => {
             out.bytes(b);

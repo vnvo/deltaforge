@@ -186,6 +186,38 @@ fn check(
     }
 }
 
+/// A promoted version of a document key, as encoders use it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromotedDoc {
+    /// 1 for the key's first version, then one more per version.
+    pub sequence: u32,
+    pub fingerprint: String,
+    pub schema: DocSchema,
+}
+
+/// The promoted document schemas of a pipeline, for typed output.
+pub trait DocumentSchemas: Send + Sync {
+    /// The promoted versions the columns of `table` (`namespace.table`) use
+    /// for an event at `commit_version`: by column name, in name order.
+    /// Empty when none applies (output stays as before).
+    fn for_table(
+        &self,
+        table: &str,
+        commit_version: u64,
+    ) -> Vec<(String, std::sync::Arc<PromotedDoc>)>;
+}
+
+/// Whether `name` is a valid Avro and Protobuf field name
+/// (`[A-Za-z_][A-Za-z0-9_]*`): an object with another field name is kept as
+/// JSON text in typed output.
+pub fn is_field_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

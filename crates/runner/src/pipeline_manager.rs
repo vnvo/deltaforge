@@ -339,6 +339,7 @@ use deltaforge_core::encoding::avro_types::TypeConversionOpts;
 fn build_avro_provider(
     spec: &PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
+    documents: &Arc<crate::promoted_store::PromotedCache>,
 ) -> Option<Arc<dyn SourceSchemaProvider>> {
     use deltaforge_config::SinkCfg;
 
@@ -406,6 +407,7 @@ fn build_avro_provider(
 
     Some(Arc::new(
         AvroSchemaProviderImpl::new(schema_provider, connector, opts)
+            .with_documents(Arc::clone(documents))
             .with_cache_bytes(Some(cache_bytes.unwrap_or_else(
             deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
         ))),
@@ -1548,7 +1550,26 @@ impl PipelineManager {
         );
 
         // Build Avro schema provider if any sink uses Avro encoding
-        let avro_source_schemas = build_avro_provider(&spec, &schema_loader);
+        // The pipeline's promoted document schemas, read before the first
+        // event and every 30 s after (typed JSON columns).
+        let promoted_cache =
+            Arc::new(crate::promoted_store::PromotedCache::new(
+                crate::promoted_store::PromotedStore::new(
+                    self.backend.clone(),
+                    pipeline_name.clone(),
+                ),
+            ));
+        promoted_cache
+            .refresh()
+            .await
+            .context("read the promoted document schemas")?;
+        let avro_source_schemas =
+            build_avro_provider(&spec, &schema_loader, &promoted_cache);
+        // Only encoders read it between promotions: a pipeline without an
+        // Avro or Protobuf sink does not poll the store.
+        let _promoted_refresh = avro_source_schemas
+            .is_some()
+            .then(|| promoted_cache.spawn_refresh(cancel.clone()));
 
         // Build Arrow schema resolver if any sink is an S3/Parquet sink
         let arrow_schema_resolver = build_arrow_resolver(&spec, &schema_loader);
@@ -1846,12 +1867,11 @@ impl PipelineManager {
                         &pipeline_name,
                     ),
                 )
-                .with_promoted_store(
-                    crate::promoted_store::PromotedStore::new(
-                        self.backend.clone(),
-                        pipeline_name.clone(),
-                    ),
-                ),
+                .with_promoted_store(crate::promoted_store::PromotedStore::new(
+                    self.backend.clone(),
+                    pipeline_name.clone(),
+                ))
+                .with_promoted_cache(Arc::clone(&promoted_cache)),
             )
         });
 

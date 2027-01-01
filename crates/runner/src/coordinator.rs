@@ -917,6 +917,13 @@ pub struct SchemaSensorState {
     last_commit_version: std::sync::atomic::AtomicU64,
     /// Where promoted versions are kept (absent: promotion unavailable).
     promoted: Option<crate::promoted_store::PromotedStore>,
+    /// The encoders' copy of them, refreshed at each promotion.
+    promoted_cache: Option<Arc<crate::promoted_store::PromotedCache>>,
+    /// Orders a promotion's start with the events sensed: an event sensed
+    /// after the promotion took its start has a commit version at or past
+    /// it, and the encoders' copy already holds the version when it is
+    /// encoded.
+    position: Mutex<()>,
     /// The automatic policy's last check, and the candidates it promoted.
     auto: Mutex<AutoPromotion>,
     /// How often the automatic policy looks for stable candidates.
@@ -957,6 +964,8 @@ impl SchemaSensorState {
             config,
             last_commit_version: std::sync::atomic::AtomicU64::new(0),
             promoted: None,
+            promoted_cache: None,
+            position: Mutex::new(()),
             auto: Mutex::new(AutoPromotion::default()),
             auto_every: AUTO_PROMOTION_EVERY,
         }
@@ -968,6 +977,16 @@ impl SchemaSensorState {
         store: crate::promoted_store::PromotedStore,
     ) -> Self {
         self.promoted = Some(store);
+        self
+    }
+
+    /// The encoders' copy of the promoted versions, refreshed at each
+    /// promotion.
+    pub fn with_promoted_cache(
+        mut self,
+        cache: Arc<crate::promoted_store::PromotedCache>,
+    ) -> Self {
+        self.promoted_cache = Some(cache);
         self
     }
 
@@ -1023,9 +1042,22 @@ impl SchemaSensorState {
         let Some(schema) = schema.or_else(|| self.candidate(key)) else {
             return Ok(None);
         };
-        let v = store
-            .promote(key, schema, self.next_commit_version(), by)
-            .await?;
+        // The start and the encoders' copy, together: no event is sensed
+        // in between (see `position`).
+        let from = {
+            let _position = self.position.lock();
+            let from = self.next_commit_version();
+            if let Some(cache) = &self.promoted_cache {
+                cache.insert(key, from, &schema);
+            }
+            from
+        };
+        let stored = store.promote(key, schema, from, by).await;
+        if let Some(cache) = &self.promoted_cache {
+            // The stored versions, also when the write failed.
+            cache.refresh().await?;
+        }
+        let v = stored?;
         self.auto
             .lock()
             .promoted
@@ -1119,6 +1151,7 @@ impl SchemaSensorState {
             .filter_map(|e| e.source.position.commit_version)
             .max()
         {
+            let _position = self.position.lock();
             self.last_commit_version
                 .fetch_max(v, std::sync::atomic::Ordering::Relaxed);
         }
@@ -11346,14 +11379,41 @@ mod sensing_tests {
         config.promotion.mode = mode;
         config.promotion.stable_events = 3;
         config.promotion.stable_secs = 0;
-        let mut s = SchemaSensorState::new(config).with_promoted_store(
-            crate::promoted_store::PromotedStore::new(
-                Arc::new(storage::MemoryStorageBackend::new()),
-                "p",
-            ),
+        let store = crate::promoted_store::PromotedStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "p",
         );
+        let mut s = SchemaSensorState::new(config)
+            .with_promoted_store(store.clone())
+            .with_promoted_cache(Arc::new(
+                crate::promoted_store::PromotedCache::new(store),
+            ));
         s.auto_every = Duration::ZERO;
         s
+    }
+
+    /// A promotion reaches the encoders' copy from its start on, and
+    /// events sensed before it keep the plain output.
+    #[tokio::test]
+    async fn a_promotion_reaches_the_encoders_from_its_start() {
+        use deltaforge_core::doc_schema::DocumentSchemas;
+        let s = promoting(deltaforge_config::PromotionMode::Operator);
+        let table = doc_event(0).source.full_table_name();
+        s.observe_and_enrich(&mut [versioned(1, 41)]);
+        let v = s
+            .promote(
+                &format!("{table}:meta"),
+                None,
+                crate::promoted_store::PromotedBy::Operator,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let cache = s.promoted_cache.as_ref().unwrap();
+        assert!(cache.for_table(&table, 41).is_empty(), "sensed before");
+        let cols = cache.for_table(&table, v.from_version);
+        assert_eq!(cols.len(), 1);
+        assert_eq!((cols[0].0.as_str(), cols[0].1.sequence), ("meta", 1));
     }
 
     fn versioned(id: u32, version: u64) -> Event {
