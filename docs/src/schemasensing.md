@@ -116,6 +116,7 @@ spec:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable schema sensing |
+| `promotion.mode` | string | `operator` | `operator` or `auto` (see [Promoted Schemas](#promoted-schemas)) |
 | `max_keys` | int | `1000` | Most sensed document keys (`table:column`) per pipeline. Past it, the least recently used key is removed |
 | **deep_inspect** |
 | `enabled` | bool | `true` | Inspect nested JSON |
@@ -219,6 +220,65 @@ Response:
   }
 }
 ```
+
+## Promoted Schemas
+
+A candidate schema is what the sensor has seen so far: every document shape of
+a key merged (a field seen in some documents only is optional). It changes as
+documents change, and it never changes output. A **promoted** schema is a
+version of a candidate that is stored in the state store, with a sequence per
+document key (1, 2, 3, ...) that stays after a restart or a takeover. Later
+releases write typed output from promoted versions; a promoted version never
+changes once stored.
+
+### The promoted subset
+
+A promoted schema uses a closed subset that maps to Avro, Protobuf and Arrow:
+
+| `type` | Meaning |
+|--------|---------|
+| `object` | Named `fields`; each field `required` (present in every document) or optional |
+| `array` | `items` of one type |
+| `string`, `boolean` | |
+| `integer` | A 64-bit signed integer |
+| `number` | A double |
+| `json` | The value kept as JSON text |
+
+Each type can be `nullable`. What the subset cannot say (a field with two
+types other than null, a map with dynamic keys, a value deeper than
+`deep_inspect.max_depth`) is `json`: said explicitly, nothing lost. Example:
+
+```json
+{"type": "object", "fields": {
+  "id": {"type": "integer", "required": true},
+  "tags": {"type": "array", "items": {"type": "string"}},
+  "note": {"type": "string", "nullable": true}
+}}
+```
+
+### Promotion
+
+- **By an operator** (the default): `POST /pipelines/{name}/sensing/schemas/{table}/{column}/promote`,
+  optionally with an edited schema. See the [API reference](apireference.md#promote-a-document-schema).
+- **Automatically**, with `promotion.mode: auto`: a candidate that did not change
+  for `stable_events` sensed events and `stable_secs` seconds is promoted.
+
+```yaml
+schema_sensing:
+  enabled: true
+  promotion:
+    mode: auto            # operator (default) or auto
+    stable_events: 10000
+    stable_secs: 3600
+```
+
+Each version records `from_version`: the first event commit version it applies
+to (the last one the pipeline sensed + 1). An event uses the last version whose
+`from_version` is at or below its own commit version, so a replay uses the same
+version as the first delivery. After a restart or a takeover, a promotion waits
+until the pipeline has sensed an event (`409` before). Deleting the pipeline
+removes its promoted schemas. The counter
+`deltaforge_sensing_promotions_total{pipeline,by}` counts promotions.
 
 ## Memory Bound
 

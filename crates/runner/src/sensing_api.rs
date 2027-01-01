@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use rest_api::{
     CacheStats, InferredField, InferredSchemaDetail, InferredSchemaInfo,
-    PipelineAPIError, SensingController, TableCacheStats,
+    PipelineAPIError, PromotedSchemaInfo, SensingController, TableCacheStats,
 };
 use schema_sensing::InferredSchemaType;
 use serde_json::Value;
@@ -125,6 +125,93 @@ impl SensingController for SensingApi {
             total_cache_misses: total_misses,
             hit_rate,
         })
+    }
+
+    async fn list_promoted(
+        &self,
+        pipeline: &str,
+    ) -> Result<Vec<PromotedSchemaInfo>, PipelineAPIError> {
+        let sensor_state = self.0.get_sensor(pipeline)?;
+        let store = promoted_store(&sensor_state)?;
+        let latest = store.latest().await.map_err(PipelineAPIError::Failed)?;
+        Ok(latest.into_iter().map(|(k, v)| info(&k, v)).collect())
+    }
+
+    async fn promoted_versions(
+        &self,
+        pipeline: &str,
+        key: &str,
+    ) -> Result<Vec<PromotedSchemaInfo>, PipelineAPIError> {
+        let sensor_state = self.0.get_sensor(pipeline)?;
+        let store = promoted_store(&sensor_state)?;
+        let versions = store
+            .versions(key)
+            .await
+            .map_err(PipelineAPIError::Failed)?;
+        Ok(versions.into_iter().map(|v| info(key, v)).collect())
+    }
+
+    async fn promote(
+        &self,
+        pipeline: &str,
+        key: &str,
+        schema: Option<Value>,
+    ) -> Result<PromotedSchemaInfo, PipelineAPIError> {
+        let sensor_state = self.0.get_sensor(pipeline)?;
+        promoted_store(&sensor_state)?;
+        if !sensor_state.has_position() {
+            return Err(PipelineAPIError::Conflict(
+                "no event was sensed since this pipeline started: a promotion \
+                 needs the current position; try again once events flow"
+                    .into(),
+            ));
+        }
+        let schema = schema
+            .map(serde_json::from_value::<schema_sensing::DocSchema>)
+            .transpose()
+            .map_err(|e| {
+                PipelineAPIError::BadRequest(format!(
+                    "not a promotable schema: {e}"
+                ))
+            })?;
+        let promoted = sensor_state
+            .promote(key, schema, crate::promoted_store::PromotedBy::Operator)
+            .await
+            .map_err(PipelineAPIError::Failed)?
+            .ok_or_else(|| {
+                PipelineAPIError::NotFound(format!(
+                    "candidate schema of {key} (no document was sensed \
+                     under it; give a schema to promote one)"
+                ))
+            })?;
+        tracing::info!(target: "audit", pipeline, key, sequence = promoted.sequence, "document schema promoted");
+        Ok(info(key, promoted))
+    }
+}
+
+fn promoted_store(
+    sensor_state: &crate::coordinator::SchemaSensorState,
+) -> Result<&crate::promoted_store::PromotedStore, PipelineAPIError> {
+    sensor_state.promoted_store().ok_or_else(|| {
+        PipelineAPIError::NotFound("promoted schemas (no state store)".into())
+    })
+}
+
+fn info(
+    key: &str,
+    v: crate::promoted_store::PromotedVersion,
+) -> PromotedSchemaInfo {
+    PromotedSchemaInfo {
+        key: key.to_string(),
+        sequence: v.sequence,
+        fingerprint: v.fingerprint,
+        schema: serde_json::to_value(&v.schema).unwrap_or(Value::Null),
+        from_version: v.from_version,
+        promoted_at_ms: v.promoted_at_ms,
+        by: match v.by {
+            crate::promoted_store::PromotedBy::Operator => "operator".into(),
+            crate::promoted_store::PromotedBy::Auto => "auto".into(),
+        },
     }
 }
 

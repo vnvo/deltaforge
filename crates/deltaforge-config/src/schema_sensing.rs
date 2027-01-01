@@ -44,6 +44,55 @@ pub struct SchemaSensingConfig {
     /// scratch if it comes back.
     #[serde(default = "default_max_keys")]
     pub max_keys: usize,
+
+    /// How a candidate document schema becomes a promoted version.
+    #[serde(default)]
+    pub promotion: PromotionConfig,
+}
+
+/// Promotion of candidate document schemas (operator only by default).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromotionConfig {
+    #[serde(default)]
+    pub mode: PromotionMode,
+    /// `auto`: sensed events without a change before a candidate is
+    /// promoted.
+    #[serde(default = "default_stable_events")]
+    pub stable_events: u64,
+    /// `auto`: seconds without a change before a candidate is promoted.
+    #[serde(default = "default_stable_secs")]
+    pub stable_secs: u64,
+}
+
+impl Default for PromotionConfig {
+    fn default() -> Self {
+        Self {
+            mode: PromotionMode::default(),
+            stable_events: default_stable_events(),
+            stable_secs: default_stable_secs(),
+        }
+    }
+}
+
+/// Who promotes a candidate.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PromotionMode {
+    /// Only an operator, through the API.
+    #[default]
+    Operator,
+    /// Also the pipeline, once a candidate is stable (and an operator).
+    Auto,
+}
+
+fn default_stable_events() -> u64 {
+    10_000
+}
+
+fn default_stable_secs() -> u64 {
+    3_600
 }
 
 impl Default for SchemaSensingConfig {
@@ -57,6 +106,7 @@ impl Default for SchemaSensingConfig {
             sampling: SamplingConfig::default(),
             high_cardinality: HighCardinalityConfig::default(),
             max_keys: default_max_keys(),
+            promotion: PromotionConfig::default(),
         }
     }
 }

@@ -32,8 +32,9 @@ pub use flatten_cfg::*;
 
 mod schema_sensing;
 pub use schema_sensing::{
-    ColumnFilter, DeepInspectConfig, SamplingConfig, SchemaSensingConfig,
-    SensingOutputConfig, TableFilter, TrackingConfig,
+    ColumnFilter, DeepInspectConfig, PromotionConfig, PromotionMode,
+    SamplingConfig, SchemaSensingConfig, SensingOutputConfig, TableFilter,
+    TrackingConfig,
 };
 
 mod outbox_capture;

@@ -741,6 +741,54 @@ Returns cache performance statistics for schema sensing.
 }
 ```
 
+### Promote a Document Schema
+
+```http
+POST /pipelines/{name}/sensing/schemas/{table}/{column}/promote
+```
+
+Promotes the candidate schema of the document key `{table}:{column}` (for
+example `shop.orders` and `payload`) to its next promoted version. The body is
+optional: `{"schema": {...}}` promotes that schema (the
+[promoted subset](schemasensing.md#promoted-schemas)) instead of the candidate.
+
+**Response:** `200 OK`
+```json
+{
+  "key": "shop.orders:payload",
+  "sequence": 2,
+  "fingerprint": "5d41...",
+  "schema": {"type": "object", "fields": {"id": {"type": "integer", "required": true}}},
+  "from_version": 1767225600123457,
+  "promoted_at_ms": 1767225601000,
+  "by": "operator"
+}
+```
+
+The same schema as the latest version is not stored again: the latest version is
+returned.
+
+**Errors:**
+- `400 Bad Request` - the body or its schema is invalid
+- `404 Not Found` - no candidate for the key (and no schema given), or sensing is off
+- `409 Conflict` - no event was sensed since the pipeline started (try again once events flow)
+
+### List Promoted Schemas
+
+```http
+GET /pipelines/{name}/sensing/promoted
+```
+
+Returns every document key with its latest promoted version (the objects above).
+
+### Get the Versions of a Document Key
+
+```http
+GET /pipelines/{name}/sensing/schemas/{table}/{column}/versions
+```
+
+Returns every promoted version of the key, oldest first.
+
 ---
 
 ## Dead Letter Queue

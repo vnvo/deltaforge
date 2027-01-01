@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::{Path, State},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,61 @@ pub trait SensingController: Send + Sync {
         &self,
         pipeline: &str,
     ) -> Result<CacheStats, PipelineAPIError>;
+
+    /// Every document key with its latest promoted version.
+    async fn list_promoted(
+        &self,
+        _pipeline: &str,
+    ) -> Result<Vec<PromotedSchemaInfo>, PipelineAPIError> {
+        Err(PipelineAPIError::NotFound("promoted schemas".into()))
+    }
+
+    /// Every promoted version of document key `key` (`table:column`).
+    async fn promoted_versions(
+        &self,
+        _pipeline: &str,
+        key: &str,
+    ) -> Result<Vec<PromotedSchemaInfo>, PipelineAPIError> {
+        Err(PipelineAPIError::NotFound(format!(
+            "promoted schemas of {key}"
+        )))
+    }
+
+    /// Promote `schema` (else the current candidate) for `key`.
+    async fn promote(
+        &self,
+        _pipeline: &str,
+        key: &str,
+        _schema: Option<serde_json::Value>,
+    ) -> Result<PromotedSchemaInfo, PipelineAPIError> {
+        Err(PipelineAPIError::NotFound(format!(
+            "candidate schema of {key}"
+        )))
+    }
+}
+
+/// One promoted version of a document key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromotedSchemaInfo {
+    /// The document key, `namespace.table:column`.
+    pub key: String,
+    /// 1 for the key's first version, then one more per version.
+    pub sequence: u32,
+    pub fingerprint: String,
+    /// The schema (the promoted subset).
+    pub schema: serde_json::Value,
+    /// The first event commit version the version applies to.
+    pub from_version: u64,
+    pub promoted_at_ms: i64,
+    /// `operator` or `auto`.
+    pub by: String,
+}
+
+/// The body of a promotion: an edited schema, or none for the candidate.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PromoteRequest {
+    #[serde(default)]
+    pub schema: Option<serde_json::Value>,
 }
 
 /// Summary of an inferred schema.
@@ -156,6 +211,16 @@ pub fn router(state: SensingState) -> Router {
         )
         // Cache stats
         .route("/pipelines/{pipeline}/sensing/stats", get(get_cache_stats))
+        // Promoted schemas
+        .route("/pipelines/{pipeline}/sensing/promoted", get(list_promoted))
+        .route(
+            "/pipelines/{pipeline}/sensing/schemas/{table}/{column}/versions",
+            get(promoted_versions),
+        )
+        .route(
+            "/pipelines/{pipeline}/sensing/schemas/{table}/{column}/promote",
+            post(promote),
+        )
         .with_state(state)
 }
 
@@ -189,6 +254,52 @@ async fn export_json_schema(
 ) -> ApiResult<serde_json::Value> {
     st.controller
         .export_json_schema(&pipeline, &table)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn list_promoted(
+    State(st): State<SensingState>,
+    Path(pipeline): Path<String>,
+) -> ApiResult<Vec<PromotedSchemaInfo>> {
+    st.controller
+        .list_promoted(&pipeline)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn promoted_versions(
+    State(st): State<SensingState>,
+    Path((pipeline, table, column)): Path<(String, String, String)>,
+) -> ApiResult<Vec<PromotedSchemaInfo>> {
+    st.controller
+        .promoted_versions(&pipeline, &format!("{table}:{column}"))
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+async fn promote(
+    State(st): State<SensingState>,
+    Path((pipeline, table, column)): Path<(String, String, String)>,
+    body: axum::body::Bytes,
+) -> ApiResult<PromotedSchemaInfo> {
+    // No body (or an empty one): the candidate.
+    let schema = if body.iter().all(u8::is_ascii_whitespace) {
+        None
+    } else {
+        serde_json::from_slice::<PromoteRequest>(&body)
+            .map_err(|e| {
+                pipeline_error(PipelineAPIError::BadRequest(format!(
+                    "promotion body: {e}"
+                )))
+            })?
+            .schema
+    };
+    st.controller
+        .promote(&pipeline, &format!("{table}:{column}"), schema)
         .await
         .map(Json)
         .map_err(pipeline_error)
@@ -302,6 +413,107 @@ mod tests {
                 hit_rate: 0.9667,
             })
         }
+
+        async fn promoted_versions(
+            &self,
+            _pipeline: &str,
+            key: &str,
+        ) -> Result<Vec<PromotedSchemaInfo>, PipelineAPIError> {
+            Ok(vec![promoted(key, None)])
+        }
+
+        async fn promote(
+            &self,
+            _pipeline: &str,
+            key: &str,
+            schema: Option<serde_json::Value>,
+        ) -> Result<PromotedSchemaInfo, PipelineAPIError> {
+            if key == "db.none:doc" {
+                return Err(PipelineAPIError::NotFound(key.into()));
+            }
+            Ok(promoted(key, schema))
+        }
+    }
+
+    fn promoted(
+        key: &str,
+        schema: Option<serde_json::Value>,
+    ) -> PromotedSchemaInfo {
+        PromotedSchemaInfo {
+            key: key.into(),
+            sequence: 1,
+            fingerprint: "f".into(),
+            schema: schema.unwrap_or(serde_json::json!({"type": "json"})),
+            from_version: 7,
+            promoted_at_ms: 1,
+            by: "operator".into(),
+        }
+    }
+
+    /// The promotion routes name the key `table:column`, take an optional
+    /// edited schema, and answer 404 without a candidate.
+    #[tokio::test]
+    async fn promotion_routes_reach_the_controller() {
+        let call = |method: Method,
+                    uri: &str,
+                    body: Option<serde_json::Value>| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(match body {
+                    Some(b) => Body::from(b.to_string()),
+                    None => Body::empty(),
+                })
+                .unwrap();
+            async move {
+                let resp = make_app().oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes =
+                    to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+                )
+            }
+        };
+        let (s, b) = call(
+            Method::POST,
+            "/pipelines/p/sensing/schemas/db.t/doc/promote",
+            Some(serde_json::json!({"schema": {"type": "string"}})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let b = b.unwrap();
+        assert_eq!(b["key"], "db.t:doc");
+        assert_eq!(b["schema"]["type"], "string");
+        let (s, b) = call(
+            Method::POST,
+            "/pipelines/p/sensing/schemas/db.t/doc/promote",
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, b.unwrap()["schema"]["type"].clone()),
+            (StatusCode::OK, "json".into())
+        );
+        let (s, _) = call(
+            Method::POST,
+            "/pipelines/p/sensing/schemas/db.none/doc/promote",
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, b) = call(
+            Method::GET,
+            "/pipelines/p/sensing/schemas/db.t/doc/versions",
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, b.unwrap()[0]["sequence"].clone()),
+            (StatusCode::OK, 1.into())
+        );
     }
 
     fn make_app() -> Router {

@@ -25,10 +25,10 @@ pub fn compute_adaptive_hash(
 
 /// Original non-adaptive hash for backward compatibility.
 pub fn compute_structure_hash(value: &serde_json::Value) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    let mut hasher = DefaultHasher::new();
-    hash_top_level_structure(value, &mut hasher);
-    hasher.finish()
+    // The whole structure (nested keys and value types): a document that
+    // differs below the top level, or in a type, is sensed again, so the
+    // candidate schema sees it.
+    compute_adaptive_hash(value, &HashMap::new())
 }
 
 fn hash_value_adaptive<H: Hasher>(
@@ -110,37 +110,25 @@ fn hash_value_adaptive<H: Hasher>(
                     }
                 }
             } else {
-                // No classification - use original behavior (hash all keys)
+                // No classification: every key with its value's structure.
                 obj.len().hash(hasher);
                 let mut keys: Vec<&str> =
                     obj.keys().map(|s| s.as_str()).collect();
                 keys.sort_unstable();
                 for key in keys {
                     key.hash(hasher);
+                    let child_path = if path.is_empty() {
+                        key.to_string()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    hash_value_adaptive(
+                        &obj[key],
+                        &child_path,
+                        hasher,
+                        classifications,
+                    );
                 }
-            }
-        }
-    }
-}
-
-/// Hash only top-level structure - original non-adaptive version.
-fn hash_top_level_structure<H: Hasher>(
-    value: &serde_json::Value,
-    hasher: &mut H,
-) {
-    match value {
-        serde_json::Value::Null => 0u8.hash(hasher),
-        serde_json::Value::Bool(_) => 1u8.hash(hasher),
-        serde_json::Value::Number(_) => 2u8.hash(hasher),
-        serde_json::Value::String(_) => 3u8.hash(hasher),
-        serde_json::Value::Array(_) => 4u8.hash(hasher),
-        serde_json::Value::Object(obj) => {
-            5u8.hash(hasher);
-            obj.len().hash(hasher);
-            let mut keys: Vec<_> = obj.keys().collect();
-            keys.sort_unstable();
-            for key in keys {
-                key.hash(hasher);
             }
         }
     }

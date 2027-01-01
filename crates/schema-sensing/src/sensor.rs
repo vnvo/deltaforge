@@ -336,8 +336,9 @@ impl SchemaSensor {
             self.schemas.get(table).map(|s| s.event_count).unwrap_or(0);
 
         // Early exit: schema stabilized
-        if let Some(state) = self.schemas.get(table) {
+        if let Some(state) = self.schemas.get_mut(table) {
             if state.stabilized {
+                state.events_since_change += 1;
                 return Ok(ObserveResult::Stabilized {
                     fingerprint: state.fingerprint.clone(),
                     sequence: state.sequence,
@@ -528,6 +529,16 @@ impl SchemaSensor {
             serde_json::from_slice(&json_bytes)?
         };
 
+        // The candidate is every shape seen so far, merged: a field seen
+        // in some documents only is optional, a second type makes a union.
+        let inferred = match self.schemas.get(table) {
+            Some(state) => {
+                let mut merged = state.inferred.schema.clone();
+                merge_schema(&mut merged, inferred.schema);
+                InferredSchema { schema: merged }
+            }
+            None => inferred,
+        };
         let fingerprint =
             crate::fingerprint::compute_fingerprint(&inferred.schema);
 
@@ -547,6 +558,7 @@ impl SchemaSensor {
             state.inferred = inferred;
             state.fingerprint = fingerprint.clone();
             state.sequence += 1;
+            state.mark_changed();
             state.record_observation();
             let new_sequence = state.sequence;
 
@@ -627,6 +639,20 @@ impl SchemaSensor {
 
     pub fn all_snapshots(&self) -> Vec<SchemaSnapshot> {
         self.schemas.values().map(SchemaSnapshot::from).collect()
+    }
+
+    /// The candidate of `key` when it has not changed for `events` events
+    /// and `secs` seconds (the automatic promotion policy).
+    pub fn stable_candidates(
+        &self,
+        events: u64,
+        secs: u64,
+    ) -> Vec<(&str, &schema_analysis::Schema)> {
+        self.schemas
+            .iter()
+            .filter(|(_, s)| s.stable_for(events, secs))
+            .map(|(k, s)| (k.as_str(), s.schema()))
+            .collect()
     }
 
     pub fn get_schema(&self, table: &str) -> Option<&schema_analysis::Schema> {
@@ -851,6 +877,66 @@ fn normalize_value(
         }
         _ => value.clone(),
     }
+}
+
+/// Merge `other` into `into`: a struct field seen in one of them only may
+/// be missing; everything else as the inference library coalesces it.
+fn merge_schema(
+    into: &mut schema_analysis::Schema,
+    other: schema_analysis::Schema,
+) {
+    use schema_analysis::{Coalesce, Schema};
+    match (into, other) {
+        (
+            Schema::Struct { fields, context },
+            Schema::Struct {
+                fields: o,
+                context: oc,
+            },
+        ) => {
+            context.coalesce(oc);
+            for (name, f) in fields.iter_mut() {
+                if !o.contains_key(name) {
+                    f.status.may_be_missing = true;
+                }
+            }
+            for (name, mut of) in o {
+                match fields.get_mut(&name) {
+                    Some(f) => merge_field(f, of),
+                    None => {
+                        of.status.may_be_missing = true;
+                        fields.insert(name, of);
+                    }
+                }
+            }
+        }
+        (
+            Schema::Sequence { field, context },
+            Schema::Sequence {
+                field: of,
+                context: oc,
+            },
+        ) => {
+            context.coalesce(oc);
+            merge_field(field, *of);
+        }
+        (into, other) => into.coalesce(other),
+    }
+}
+
+fn merge_field(
+    into: &mut schema_analysis::Field,
+    other: schema_analysis::Field,
+) {
+    use schema_analysis::Coalesce;
+    into.status.coalesce(other.status);
+    into.schema = match (into.schema.take(), other.schema) {
+        (Some(mut s), Some(o)) => {
+            merge_schema(&mut s, o);
+            Some(s)
+        }
+        (s, o) => s.or(o),
+    };
 }
 
 #[cfg(test)]

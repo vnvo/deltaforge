@@ -41,6 +41,7 @@ mod field_classifier;
 mod fingerprint;
 mod high_cardinality;
 mod json_schema;
+pub mod promoted;
 mod schema_state;
 mod sensor;
 
@@ -52,6 +53,7 @@ pub use high_cardinality::{
     HighCardinalityConfig, PathClassification, PathFieldStats, StableField,
 };
 pub use json_schema::{JsonSchema, JsonSchemaType, to_json_schema};
+pub use promoted::{DocField, DocKind, DocSchema, Misfit};
 pub use schema_state::{SchemaSnapshot, SensedSchemaVersion, TableSchemaState};
 pub use sensor::{CacheStatsEntry, ObserveResult, SchemaSensor};
 

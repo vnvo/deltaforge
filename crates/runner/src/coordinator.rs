@@ -912,7 +912,27 @@ pub struct SchemaSensorState {
     /// Events offered to sensing; the sampling decision is one per event.
     events_seen: std::sync::atomic::AtomicU64,
     config: SchemaSensingConfig,
+    /// The highest commit version of the events offered: a version
+    /// promoted now applies from the next one on.
+    last_commit_version: std::sync::atomic::AtomicU64,
+    /// Where promoted versions are kept (absent: promotion unavailable).
+    promoted: Option<crate::promoted_store::PromotedStore>,
+    /// The automatic policy's last check, and the candidates it promoted.
+    auto: Mutex<AutoPromotion>,
+    /// How often the automatic policy looks for stable candidates.
+    auto_every: Duration,
 }
+
+/// The automatic promotion policy's state.
+#[derive(Default)]
+struct AutoPromotion {
+    checked: Option<Instant>,
+    /// Key and the fingerprint of the schema last promoted for it.
+    promoted: HashMap<String, String>,
+}
+
+/// How often the automatic policy looks for stable candidates.
+const AUTO_PROMOTION_EVERY: Duration = Duration::from_secs(10);
 
 impl SchemaSensorState {
     pub fn new(config: SchemaSensingConfig) -> Self {
@@ -935,7 +955,142 @@ impl SchemaSensorState {
             ),
             events_seen: std::sync::atomic::AtomicU64::new(0),
             config,
+            last_commit_version: std::sync::atomic::AtomicU64::new(0),
+            promoted: None,
+            auto: Mutex::new(AutoPromotion::default()),
+            auto_every: AUTO_PROMOTION_EVERY,
         }
+    }
+
+    /// Promoted versions are kept in `store`.
+    pub fn with_promoted_store(
+        mut self,
+        store: crate::promoted_store::PromotedStore,
+    ) -> Self {
+        self.promoted = Some(store);
+        self
+    }
+
+    /// The store of promoted versions, if any.
+    pub fn promoted_store(
+        &self,
+    ) -> Option<&crate::promoted_store::PromotedStore> {
+        self.promoted.as_ref()
+    }
+
+    /// Whether this process has sensed an event with a commit version: a
+    /// version promoted before has no position to start from (after a
+    /// restart or a takeover it could start before events already
+    /// delivered, and change the version they use).
+    pub fn has_position(&self) -> bool {
+        self.last_commit_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+    }
+
+    /// The first commit version a version promoted now applies to.
+    pub fn next_commit_version(&self) -> u64 {
+        self.last_commit_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1)
+    }
+
+    /// The candidate of `key` as a subset schema.
+    pub fn candidate(&self, key: &str) -> Option<schema_sensing::DocSchema> {
+        let sensor = self.sensor.lock();
+        sensor.get_schema(key).map(|s| {
+            schema_sensing::DocSchema::from_inferred(s, self.config.max_depth())
+        })
+    }
+
+    /// Promote `schema` (else the candidate) for `key`; `None` without a
+    /// store or a candidate.
+    pub async fn promote(
+        &self,
+        key: &str,
+        schema: Option<schema_sensing::DocSchema>,
+        by: crate::promoted_store::PromotedBy,
+    ) -> anyhow::Result<Option<crate::promoted_store::PromotedVersion>> {
+        let Some(store) = &self.promoted else {
+            return Ok(None);
+        };
+        if !self.has_position() {
+            return Err(anyhow::anyhow!(
+                "no event was sensed since this pipeline started: a promotion \
+                 needs the current position; try again once events flow"
+            ));
+        }
+        let Some(schema) = schema.or_else(|| self.candidate(key)) else {
+            return Ok(None);
+        };
+        let v = store
+            .promote(key, schema, self.next_commit_version(), by)
+            .await?;
+        self.auto
+            .lock()
+            .promoted
+            .insert(key.to_string(), v.fingerprint.clone());
+        counter!(
+            "deltaforge_sensing_promotions_total",
+            "pipeline" => store_pipeline(store),
+            "by" => match by {
+                crate::promoted_store::PromotedBy::Operator => "operator",
+                crate::promoted_store::PromotedBy::Auto => "auto",
+            },
+        )
+        .increment(1);
+        Ok(Some(v))
+    }
+
+    /// The automatic policy (`promotion.mode: auto`): promote every
+    /// candidate that did not change for `stable_events` events and
+    /// `stable_secs` seconds, at most every [`AUTO_PROMOTION_EVERY`].
+    pub async fn auto_promote(&self) -> anyhow::Result<usize> {
+        use deltaforge_config::PromotionMode;
+        let p = &self.config.promotion;
+        if p.mode != PromotionMode::Auto || self.promoted.is_none() {
+            return Ok(0);
+        }
+        {
+            let mut auto = self.auto.lock();
+            if auto.checked.is_some_and(|t| t.elapsed() < self.auto_every) {
+                return Ok(0);
+            }
+            auto.checked = Some(Instant::now());
+        }
+        let due: Vec<(String, schema_sensing::DocSchema)> = {
+            let sensor = self.sensor.lock();
+            let auto = self.auto.lock();
+            sensor
+                .stable_candidates(p.stable_events, p.stable_secs)
+                .into_iter()
+                .map(|(k, s)| {
+                    (
+                        k.to_string(),
+                        schema_sensing::DocSchema::from_inferred(
+                            s,
+                            self.config.max_depth(),
+                        ),
+                    )
+                })
+                .filter(|(k, s)| auto.promoted.get(k) != Some(&s.fingerprint()))
+                .collect()
+        };
+        let mut n = 0;
+        for (key, schema) in due {
+            if self
+                .promote(
+                    &key,
+                    Some(schema),
+                    crate::promoted_store::PromotedBy::Auto,
+                )
+                .await?
+                .is_some()
+            {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// Observe a batch of events.
@@ -957,6 +1112,15 @@ impl SchemaSensorState {
 
         let mut evolutions = 0;
         let mut sensor = None;
+
+        if let Some(v) = events
+            .iter()
+            .filter_map(|e| e.source.position.commit_version)
+            .max()
+        {
+            self.last_commit_version
+                .fetch_max(v, std::sync::atomic::Ordering::Relaxed);
+        }
 
         for event in events.iter() {
             let n = self
@@ -1052,6 +1216,10 @@ impl SchemaSensorState {
     pub fn sensor(&self) -> &Mutex<SchemaSensor> {
         &self.sensor
     }
+}
+
+fn store_pipeline(store: &crate::promoted_store::PromotedStore) -> String {
+    store.pipeline().to_string()
 }
 
 /// Replay-capture wiring, present only when `journal.replay` is enabled. Capture is
@@ -2656,6 +2824,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             let sense_start = Instant::now();
 
             let evolutions = sensor_state.observe_and_enrich(&mut events);
+            // The automatic promotion policy, if on. A store failure is
+            // logged: promotion never stops delivery.
+            if let Err(e) = sensor_state.auto_promote().await {
+                warn!(pipeline = %self.pipeline_name, error = %e, "automatic schema promotion failed");
+            }
 
             histogram!(
                 "deltaforge_stage_latency_seconds",
@@ -11148,6 +11321,104 @@ mod sensing_tests {
             0,
             10,
         )
+    }
+
+    fn promoting(mode: deltaforge_config::PromotionMode) -> SchemaSensorState {
+        let mut config = SchemaSensingConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.promotion.mode = mode;
+        config.promotion.stable_events = 3;
+        config.promotion.stable_secs = 0;
+        let mut s = SchemaSensorState::new(config).with_promoted_store(
+            crate::promoted_store::PromotedStore::new(
+                Arc::new(storage::MemoryStorageBackend::new()),
+                "p",
+            ),
+        );
+        s.auto_every = Duration::ZERO;
+        s
+    }
+
+    fn versioned(id: u32, version: u64) -> Event {
+        let mut e = doc_event(id);
+        e.source.position.commit_version = Some(version);
+        e
+    }
+
+    /// `auto` promotes a candidate once it did not change for
+    /// `stable_events` events, once; `operator` never promotes by itself.
+    #[tokio::test]
+    async fn the_auto_policy_promotes_a_stable_candidate_once() {
+        let s = promoting(deltaforge_config::PromotionMode::Auto);
+        let key = format!("{}:meta", doc_event(0).source.full_table_name());
+        s.observe_and_enrich(&mut [versioned(1, 10)]);
+        assert_eq!(s.auto_promote().await.unwrap(), 0, "not stable yet");
+        s.observe_and_enrich(&mut [
+            versioned(2, 11),
+            versioned(3, 12),
+            versioned(4, 13),
+        ]);
+        assert_eq!(s.auto_promote().await.unwrap(), 1);
+        assert_eq!(s.auto_promote().await.unwrap(), 0, "already promoted");
+        let v = s.promoted_store().unwrap().versions(&key).await.unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(
+            (v[0].sequence, v[0].from_version, v[0].by),
+            (1, 14, crate::promoted_store::PromotedBy::Auto)
+        );
+        let operator = promoting(deltaforge_config::PromotionMode::Operator);
+        let mut events: Vec<Event> =
+            (1..6).map(|i| versioned(i, u64::from(i))).collect();
+        operator.observe_and_enrich(&mut events);
+        assert_eq!(operator.auto_promote().await.unwrap(), 0);
+    }
+
+    /// An operator promotes the candidate (or a given schema) from the next
+    /// commit version on; without a candidate there is nothing to promote.
+    #[tokio::test]
+    async fn an_operator_promotes_the_candidate_or_a_given_schema() {
+        use crate::promoted_store::PromotedBy::Operator;
+        let s = promoting(deltaforge_config::PromotionMode::Operator);
+        let key = format!("{}:meta", doc_event(0).source.full_table_name());
+        let given: schema_sensing::DocSchema =
+            serde_json::from_value(serde_json::json!({"type": "json"}))
+                .unwrap();
+        // No position yet (a restart): refused, nothing stored.
+        assert!(
+            s.promote(&key, Some(given.clone()), Operator)
+                .await
+                .is_err()
+        );
+        assert!(
+            s.promoted_store()
+                .unwrap()
+                .versions(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        s.observe_and_enrich(&mut [versioned(1, 41)]);
+        assert!(
+            s.promote("db.t:other", None, Operator)
+                .await
+                .unwrap()
+                .is_none(),
+            "no candidate"
+        );
+        let v = s.promote(&key, None, Operator).await.unwrap().unwrap();
+        assert_eq!((v.sequence, v.from_version), (1, 42));
+        assert!(matches!(
+            v.schema.kind,
+            schema_sensing::DocKind::Object { .. }
+        ));
+        let v = s
+            .promote(&key, Some(given), Operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.sequence, 2);
     }
 
     /// One sampling decision per event, before any work: past warmup, an
