@@ -23,7 +23,6 @@ use deltaforge_core::{
 };
 use schema_sensing::{ObserveResult, SchemaSensor};
 
-
 /// Persist/commit the token after the batch is successfully delivered to sinks.
 pub type CommitCpFn<Tok> =
     Box<dyn Fn(Tok) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static>;

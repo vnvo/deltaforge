@@ -882,7 +882,9 @@ mod tests {
     fn sensed_keys_are_bounded_with_lru_eviction() {
         let mut sensor = bounded(1000);
         for i in 0..1500 {
-            sensor.observe_value(&format!("t:c{i}"), &json!({"id": i})).unwrap();
+            sensor
+                .observe_value(&format!("t:c{i}"), &json!({"id": i}))
+                .unwrap();
         }
         assert_eq!(sensor.tables().len(), 1000);
         assert_eq!(sensor.keys_overflowed(), 500);

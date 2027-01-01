@@ -208,10 +208,9 @@ impl ReplayDelivery for CoordinatorReplayDelivery {
         }
 
         // Run the CURRENT processors then the schema-sensing stage (same path as live).
-        let processed =
-            self.process(events).await.with_context(|| {
-                format!("replay processing failed at seq {}", envelope.seq)
-            })?;
+        let processed = self.process(events).await.with_context(|| {
+            format!("replay processing failed at seq {}", envelope.seq)
+        })?;
         if processed.is_empty() {
             // Everything was filtered by the current processors: nothing to deliver.
             return Ok(());
@@ -1315,8 +1314,7 @@ mod tests {
             Arc::from(vec![]),
             "p".to_string(),
         );
-        let delivery =
-            CoordinatorReplayDelivery::new(process, sinks, "p");
+        let delivery = CoordinatorReplayDelivery::new(process, sinks, "p");
 
         let job = ReplayJob::new(
             "j",

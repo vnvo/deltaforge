@@ -21,8 +21,8 @@ pub use schemas::{
     SchemaState, SchemaVersionInfo, TableReloadStatus,
 };
 pub use sensing::{
-    CacheStats, InferredField, InferredSchemaDetail,
-    InferredSchemaInfo, SensingController, SensingState, TableCacheStats,
+    CacheStats, InferredField, InferredSchemaDetail, InferredSchemaInfo,
+    SensingController, SensingState, TableCacheStats,
 };
 
 /// Build core router with health and pipeline management routes.
