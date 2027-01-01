@@ -219,6 +219,12 @@ request stay the same (about 970-980 narrow, 660 wide).
 
 `client_conf` overrides both.
 
+## Azure Event Hubs
+
+The Kafka sink writes to Azure Event Hubs through its Kafka endpoint: see
+[Azure Event Hubs](event-hubs.md) for the settings (`SASL_SSL` on port 9093,
+`compression.type: none`) and the limits.
+
 ## Recommended client_conf settings
 
 | Setting | Recommended | Description |
