@@ -40,19 +40,31 @@ fn hash_value_adaptive<H: Hasher>(
     match value {
         serde_json::Value::Null => 0u8.hash(hasher),
         serde_json::Value::Bool(_) => 1u8.hash(hasher),
-        serde_json::Value::Number(_) => 2u8.hash(hasher),
+        // Each number kind the schema tells apart: a 64-bit signed
+        // integer, a larger integer, a float.
+        serde_json::Value::Number(n) if n.is_i64() => 2u8.hash(hasher),
+        serde_json::Value::Number(n) if n.is_u64() => 7u8.hash(hasher),
+        serde_json::Value::Number(_) => 6u8.hash(hasher),
         serde_json::Value::String(_) => 3u8.hash(hasher),
         serde_json::Value::Array(arr) => {
             4u8.hash(hasher);
-            // Hash first element's structure (if any)
-            if let Some(first) = arr.first() {
-                let elem_path = if path.is_empty() {
-                    "[]".to_string()
-                } else {
-                    format!("{}[]", path)
-                };
-                hash_value_adaptive(first, &elem_path, hasher, classifications);
-            }
+            // Every element's structure, once each (in any order and any
+            // number): an element unlike the first is a new structure.
+            let elem_path = if path.is_empty() {
+                "[]".to_string()
+            } else {
+                format!("{}[]", path)
+            };
+            let shapes: std::collections::BTreeSet<u64> = arr
+                .iter()
+                .map(|e| {
+                    use std::collections::hash_map::DefaultHasher;
+                    let mut h = DefaultHasher::new();
+                    hash_value_adaptive(e, &elem_path, &mut h, classifications);
+                    h.finish()
+                })
+                .collect();
+            shapes.hash(hasher);
         }
         serde_json::Value::Object(obj) => {
             5u8.hash(hasher);
@@ -80,34 +92,38 @@ fn hash_value_adaptive<H: Hasher>(
                     }
                 }
 
-                // Hash dynamic portion as marker + ONE value's structure
+                // The dynamic portion: a marker and every dynamic value's
+                // structure, once each (key names ignored).
                 if class.has_dynamic_fields {
                     "<MAP>".hash(hasher);
-
-                    // Find first dynamic key (not in stable_fields) and hash its value structure
-                    for (key, val) in obj.iter() {
-                        // Use binary_search on pre-sorted stable_fields - no allocation
-                        let is_stable = class
-                            .stable_fields
-                            .binary_search_by(|f| {
-                                f.name.as_str().cmp(key.as_str())
-                            })
-                            .is_ok();
-                        if !is_stable {
-                            let placeholder_path = if path.is_empty() {
-                                "<*>".to_string()
-                            } else {
-                                format!("{}.<*>", path)
-                            };
+                    let placeholder_path = if path.is_empty() {
+                        "<*>".to_string()
+                    } else {
+                        format!("{}.<*>", path)
+                    };
+                    let shapes: std::collections::BTreeSet<u64> = obj
+                        .iter()
+                        .filter(|(key, _)| {
+                            class
+                                .stable_fields
+                                .binary_search_by(|f| {
+                                    f.name.as_str().cmp(key.as_str())
+                                })
+                                .is_err()
+                        })
+                        .map(|(_, val)| {
+                            use std::collections::hash_map::DefaultHasher;
+                            let mut h = DefaultHasher::new();
                             hash_value_adaptive(
                                 val,
                                 &placeholder_path,
-                                hasher,
+                                &mut h,
                                 classifications,
                             );
-                            break;
-                        }
-                    }
+                            h.finish()
+                        })
+                        .collect();
+                    shapes.hash(hasher);
                 }
             } else {
                 // No classification: every key with its value's structure.
@@ -139,6 +155,24 @@ mod tests {
     use super::*;
     use crate::high_cardinality::StableField;
     use serde_json::json;
+
+    /// A change from integer to float, or in an array element after the
+    /// first, is a new structure.
+    #[test]
+    fn number_kinds_and_every_array_element_count() {
+        let h = compute_structure_hash;
+        assert_ne!(h(&json!({"p": 1})), h(&json!({"p": 1.5})));
+        assert_ne!(h(&json!({"p": 1})), h(&json!({"p": u64::MAX})));
+        assert_ne!(
+            h(&json!({"a": [{"x": 1}, {"x": 2}]})),
+            h(&json!({"a": [{"x": 1}, {"x": "s"}]}))
+        );
+        assert_eq!(
+            h(&json!({"a": [{"x": 1}, {"x": 2}]})),
+            h(&json!({"a": [{"x": 3}]})),
+            "the same element structure, any number of times"
+        );
+    }
 
     #[test]
     fn test_no_classification_same_as_original() {

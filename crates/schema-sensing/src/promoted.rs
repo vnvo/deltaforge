@@ -24,7 +24,21 @@ fn convert(schema: &Schema, depth: usize, max_depth: usize) -> DocSchema {
             nullable: true,
         },
         Schema::Boolean(_) => DocSchema::of(DocKind::Boolean),
-        Schema::Integer(_) => DocSchema::of(DocKind::Integer),
+        // `integer` is 64-bit signed: a value seen beyond it (an unsigned
+        // 64-bit one) keeps the field as JSON text, so the schema accepts
+        // its own input.
+        Schema::Integer(ctx) => {
+            let fits = |v: Option<i128>| {
+                v.is_none_or(|v| {
+                    (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&v)
+                })
+            };
+            if fits(ctx.min_max.min) && fits(ctx.min_max.max) {
+                DocSchema::of(DocKind::Integer)
+            } else {
+                DocSchema::of(DocKind::Json)
+            }
+        }
         Schema::Float(_) => DocSchema::of(DocKind::Number),
         Schema::String(_) | Schema::Bytes(_) => DocSchema::of(DocKind::String),
         Schema::Sequence { field, .. } => {
@@ -139,6 +153,21 @@ mod tests {
         assert_eq!(fields["note"].schema.kind, DocKind::String);
         assert!(fields["note"].schema.nullable);
         assert!(!fields["extra"].required);
+    }
+
+    /// An integer beyond 64-bit signed (an unsigned 64-bit value) is kept as
+    /// JSON text: the schema accepts the documents it came from.
+    #[test]
+    fn a_schema_accepts_integers_beyond_64_bit_signed() {
+        let docs = [json!({"n": 1}), json!({"n": u64::MAX})];
+        let s = infer(&docs);
+        for d in &docs {
+            assert!(s.check(d).is_ok(), "{s:?} rejects {d}");
+        }
+        let DocKind::Object { fields } = &s.kind else {
+            panic!()
+        };
+        assert_eq!(fields["n"].schema.kind, DocKind::Json);
     }
 
     /// Mixed types other than null, and a depth past the limit, are kept as

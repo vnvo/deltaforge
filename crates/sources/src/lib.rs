@@ -702,3 +702,119 @@ mod resolver_assembly_tests {
         );
     }
 }
+
+/// The commit version a stream checkpoint of source `connector` stands at:
+/// every event delivered before it has a commit version at or below this
+/// (see `SourcePosition::commit_version`). `None` for a checkpoint that is
+/// not a stream position (a snapshot's), or one written before commit
+/// versions (MySQL, MariaDB).
+pub fn checkpoint_commit_version(connector: &str, raw: &[u8]) -> Option<u64> {
+    match connector {
+        "mysql" => {
+            serde_json::from_slice::<mysql::MySqlCheckpoint>(raw)
+                .ok()?
+                .commit_version
+        }
+        "mariadb" => {
+            mariadb::checkpoint::MariadbCheckpoint::parse(raw)
+                .ok()?
+                .commit_version
+        }
+        "postgresql" | "postgres" => postgres::postgres_publication::parse_lsn(
+            &serde_json::from_slice::<postgres::PostgresCheckpoint>(raw)
+                .ok()?
+                .lsn,
+        ),
+        "mongodb" => {
+            let t = serde_json::from_slice::<
+                mongodb::checkpoint::MongoCheckpoint,
+            >(raw)
+            .ok()?
+            .cluster_time;
+            Some((u64::from(t.0) << 32) | u64::from(t.1))
+        }
+        _ => None,
+    }
+}
+
+/// The highest commit version in the stored checkpoints of source
+/// `source_id` and its sinks (`None`: none holds one): what was delivered
+/// before. A new snapshot anchor, and a promotion, start after it.
+pub async fn stored_commit_version(
+    store: &dyn checkpoints::CheckpointStore,
+    source_id: &str,
+    connector: &str,
+) -> anyhow::Result<Option<u64>> {
+    let sinks = format!("{source_id}::sink::");
+    let mut highest = None;
+    for key in store.list_with_prefix(source_id).await? {
+        if key != source_id && !key.starts_with(&sinks) {
+            continue;
+        }
+        if let Some(raw) = store.get_raw(&key).await?
+            && let Some(v) = checkpoint_commit_version(connector, &raw)
+        {
+            highest = highest.max(Some(v));
+        }
+    }
+    Ok(highest)
+}
+
+#[cfg(test)]
+mod commit_version_tests {
+    /// Each engine's stream checkpoint gives the commit version it stands
+    /// at; anything else gives none.
+    #[test]
+    fn a_stream_checkpoint_gives_its_commit_version() {
+        let my = serde_json::json!({"file": "b.1", "pos": 4, "gtid_set": null,
+            "commit_version": 77});
+        assert_eq!(
+            super::checkpoint_commit_version(
+                "mysql",
+                my.to_string().as_bytes()
+            ),
+            Some(77)
+        );
+        let pg = serde_json::json!({"lsn": "1/10", "tx_id": null});
+        assert_eq!(
+            super::checkpoint_commit_version(
+                "postgresql",
+                pg.to_string().as_bytes()
+            ),
+            Some((1 << 32) | 0x10)
+        );
+        assert_eq!(super::checkpoint_commit_version("mysql", b"{}"), None);
+        assert_eq!(super::checkpoint_commit_version("other", b"{}"), None);
+    }
+
+    /// The highest version among the source's and its sinks' checkpoints;
+    /// another source's is not read.
+    #[tokio::test]
+    async fn the_stored_version_is_the_highest_of_the_source_and_its_sinks() {
+        use checkpoints::CheckpointStore;
+        let store = checkpoints::MemCheckpointStore::new().unwrap();
+        let cp = |v: u64| {
+            serde_json::json!({"file": "b.1", "pos": 4, "gtid_set": null,
+                "commit_version": v})
+            .to_string()
+        };
+        store.put_raw("s", cp(50).as_bytes()).await.unwrap();
+        store
+            .put_raw("s::sink::fast", cp(90).as_bytes())
+            .await
+            .unwrap();
+        store.put_raw("s2", cp(900).as_bytes()).await.unwrap();
+        assert_eq!(
+            super::stored_commit_version(&store, "s", "mysql")
+                .await
+                .unwrap(),
+            Some(90)
+        );
+        assert_eq!(
+            super::stored_commit_version(&store, "none", "mysql")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+}

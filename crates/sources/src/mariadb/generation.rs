@@ -598,7 +598,17 @@ impl MariadbSource {
         };
         // The rows' commit version: the current time.
         let start = MariadbCheckpoint::new(lineage.to_string(), start)
-            .with_commit_version(Some(crate::mysql::anchor_version(None)));
+            .with_commit_version(Some(crate::mysql::anchor_version(
+                // After every version already written (a clock that went
+                // back must not give the rows a lower one).
+                crate::stored_commit_version(
+                    inputs.checkpoints.as_ref(),
+                    &inputs.source_id,
+                    "mariadb",
+                )
+                .await
+                .map_err(SourceError::Other)?,
+            )));
 
         // 5. Seal the plan, record the anchor and this run as the owner.
         let (version, control) = queue
@@ -882,7 +892,17 @@ impl MariadbSource {
             .plan_generation(&mut conn, version, &control, drift)
             .await?;
         let anchor = MariadbCheckpoint::new(lineage.to_string(), start)
-            .with_commit_version(Some(crate::mysql::anchor_version(None)));
+            .with_commit_version(Some(crate::mysql::anchor_version(
+                // After every version already written (a clock that went
+                // back must not give the rows a lower one).
+                crate::stored_commit_version(
+                    inputs.checkpoints.as_ref(),
+                    &inputs.source_id,
+                    "mariadb",
+                )
+                .await
+                .map_err(SourceError::Other)?,
+            )));
         let (_, control) = queue
             .seal_and_run_as(
                 version,

@@ -335,14 +335,31 @@ impl SchemaSensor {
         let event_count =
             self.schemas.get(table).map(|s| s.event_count).unwrap_or(0);
 
-        // Early exit: schema stabilized
+        // Early exit: schema stabilized. Only a structure already merged
+        // into the candidate skips inspection (and counts as stable); any
+        // other is inspected again.
         if let Some(state) = self.schemas.get_mut(table) {
             if state.stabilized {
-                state.events_since_change += 1;
-                return Ok(ObserveResult::Stabilized {
-                    fingerprint: state.fingerprint.clone(),
-                    sequence: state.sequence,
-                });
+                let hash = match self.hc_states.get(table) {
+                    Some(hc) if hc.has_any_dynamic => compute_adaptive_hash(
+                        value,
+                        hc.classifier.classifications(),
+                    ),
+                    _ => compute_structure_hash(value),
+                };
+                let known = self.config.sampling.structure_cache
+                    && self
+                        .structure_caches
+                        .get(table)
+                        .is_some_and(|c| c.seen.contains(&hash));
+                if known {
+                    state.events_since_change += 1;
+                    return Ok(ObserveResult::Stabilized {
+                        fingerprint: state.fingerprint.clone(),
+                        sequence: state.sequence,
+                    });
+                }
+                state.stabilized = false;
             }
         }
 
@@ -582,10 +599,18 @@ impl SchemaSensor {
         }
 
         let is_new = !self.schemas.contains_key(table);
-        let state =
-            self.schemas.entry(table.to_string()).or_insert_with(|| {
-                TableSchemaState::new(table.to_string(), inferred)
-            });
+        let state = match self.schemas.entry(table.to_string()) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let state = e.into_mut();
+                // The same structure, merged: its value ranges (an integer
+                // past 64-bit signed) are kept for the promoted schema.
+                state.inferred = inferred;
+                state
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(TableSchemaState::new(table.to_string(), inferred))
+            }
+        };
 
         state.record_observation();
 
@@ -1000,6 +1025,36 @@ mod tests {
         let again = sensor.observe_value("t:a", &json!({"id": 1})).unwrap();
         assert!(matches!(again, ObserveResult::NewSchema { .. }));
         assert_eq!(sensor.event_count("t:a"), 1);
+    }
+
+    /// A stabilized key still inspects a new structure: it is merged into
+    /// the candidate, and only known structures count as stable.
+    #[test]
+    fn a_stabilized_key_still_sees_a_new_structure() {
+        let mut sensor = SchemaSensor::new(SchemaSensingConfig {
+            enabled: true,
+            deep_inspect: deltaforge_config::DeepInspectConfig {
+                max_sample_size: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for i in 0..10 {
+            sensor.observe_value("t:c", &json!({"id": i})).unwrap();
+        }
+        assert!(sensor.is_stabilized("t:c"));
+        let stable_before = sensor.schemas["t:c"].events_since_change;
+        let r = sensor.observe_value("t:c", &json!({"id": "x"})).unwrap();
+        assert!(
+            matches!(r, ObserveResult::Evolved { .. }),
+            "a new structure is inspected: {r:?}"
+        );
+        assert!(sensor.schemas["t:c"].events_since_change < stable_before);
+        // Known structures count again.
+        for _ in 0..3 {
+            sensor.observe_value("t:c", &json!({"id": 1})).unwrap();
+        }
+        assert!(sensor.schemas["t:c"].events_since_change >= 3);
     }
 
     #[test]
