@@ -198,6 +198,160 @@ fn check(
     }
 }
 
+/// Documents that do not fit their promoted version, written as their
+/// text (design 5.3 policy `string`).
+pub const METRIC_UNFIT: &str = "deltaforge_sensing_documents_unfit_total";
+
+/// JSON `text` as `doc`'s typed value for columnar output (Arrow): `None`
+/// when it does not fit (counted in [`METRIC_UNFIT`]): not valid JSON, a
+/// number the parsed value does not hold exactly, or a misfit. A fitting
+/// document keeps only its schema's fields; a `json` node, an object whose
+/// field names are not field names and a string are strings (a `json` node
+/// is its JSON text, so `"1"` and `1` differ).
+pub fn typed_value(text: &str, doc: &DocSchema) -> Option<serde_json::Value> {
+    let unfit = || {
+        metrics::counter!(METRIC_UNFIT).increment(1);
+        None
+    };
+    if has_inexact_number(text) {
+        return unfit();
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return unfit();
+    };
+    if doc.check(&value).is_err() {
+        return unfit();
+    }
+    Some(typed_form(&value, doc))
+}
+
+/// `v` (checked against `doc`) in its typed form.
+fn typed_form(v: &serde_json::Value, doc: &DocSchema) -> serde_json::Value {
+    use serde_json::Value;
+    match (&doc.kind, v) {
+        (_, Value::Null) => Value::Null,
+        (DocKind::Object { fields }, Value::Object(map))
+            if !fields.is_empty()
+                && fields.keys().all(|f| is_field_name(f)) =>
+        {
+            Value::Object(
+                fields
+                    .iter()
+                    .map(|(f, fd)| {
+                        let inner = map.get(f).unwrap_or(&Value::Null);
+                        (f.clone(), typed_form(inner, &fd.schema))
+                    })
+                    .collect(),
+            )
+        }
+        (DocKind::Array { items }, Value::Array(values)) => {
+            Value::Array(values.iter().map(|x| typed_form(x, items)).collect())
+        }
+        (
+            DocKind::Boolean
+            | DocKind::Integer
+            | DocKind::Number
+            | DocKind::String,
+            _,
+        ) => v.clone(),
+        // A `json` node, or an object kept as JSON text.
+        _ => Value::String(v.to_string()),
+    }
+}
+
+/// Whether JSON `text` holds a number literal that its parsed value does
+/// not hold exactly: an integer literal (no fraction or exponent) outside
+/// the 64-bit signed and unsigned ranges, or any other literal whose double
+/// is not the same decimal value (`0.1` and `1e2` are exact; a twentieth
+/// significant digit, `1e400` and `1e-400` are not).
+pub fn has_inexact_number(text: &str) -> bool {
+    let b = text.as_bytes();
+    let (mut i, mut in_string) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_string {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < b.len()
+                && (b[i].is_ascii_digit()
+                    || matches!(b[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            let exact = if token.contains(['.', 'e', 'E']) {
+                exact_decimal(token)
+            } else {
+                token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok()
+            };
+            if !exact {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether decimal literal `token` parses to a finite double of the same
+/// decimal value (the double's shortest form names the same number).
+fn exact_decimal(token: &str) -> bool {
+    match token.parse::<f64>() {
+        Ok(x) if x.is_finite() => {
+            decimal_value(token) == decimal_value(&format!("{x:e}"))
+        }
+        _ => false,
+    }
+}
+
+/// The value of a decimal literal as (negative, significant digits,
+/// exponent) with the digits stripped of leading and trailing zeros, so
+/// equal values give equal triples (every zero is `(false, "", 0)`).
+/// `None` for text that is not a decimal literal.
+fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
+    let (negative, rest) = match token.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, token),
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let all = format!("{int}{frac}");
+    let lead = all.len() - all.trim_start_matches('0').len();
+    let digits = all.trim_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    // value = 0.<digits> x 10^point
+    let point = exp
+        .checked_add(int.len() as i64)?
+        .checked_sub(lead as i64)?;
+    Some((negative, digits.to_string(), point))
+}
+
 /// A promoted version of a document key, as encoders use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotedDoc {
@@ -300,5 +454,44 @@ mod tests {
         .unwrap();
         assert_eq!(a.fingerprint(), b.fingerprint());
         assert_eq!(a.fingerprint().len(), 64);
+    }
+
+    /// `typed_value`: a fitting document keeps only its schema's fields
+    /// with `json` nodes as text; a misfit, invalid JSON or an inexact
+    /// number is `None`.
+    #[test]
+    fn typed_values_fit_or_are_refused() {
+        let doc: DocSchema =
+            serde_json::from_value(json!({"type": "object", "fields": {
+                "n": {"type": "integer"}, "j": {"type": "json"},
+                "o": {"type": "object", "fields": {"x y": {"type": "integer"}}},
+                "e": {"type": "object", "fields": {}}
+            }}))
+            .unwrap();
+        assert_eq!(
+            typed_value(
+                r#"{"n": 1, "j": {"a": [1, "2"]}, "o": {"x y": 2}, "e": {}}"#,
+                &doc
+            ),
+            Some(
+                json!({"n": 1, "j": r#"{"a":[1,"2"]}"#, "o": r#"{"x y":2}"#, "e": "{}"})
+            )
+        );
+        assert_eq!(
+            typed_value(r#"{"j": "1"}"#, &doc).unwrap()["j"],
+            json!(r#""1""#)
+        );
+        assert_eq!(typed_value(r#"{"j": 1}"#, &doc).unwrap()["j"], json!("1"));
+        assert_eq!(typed_value(r#"{"n": null}"#, &doc), None, "not nullable");
+        for bad in [
+            r#"{"n": "1"}"#,
+            r#"{"z": 1}"#,
+            "{",
+            r#"{"n": 18446744073709551616}"#,
+            r#"{"j": 1e400}"#,
+            "[]",
+        ] {
+            assert_eq!(typed_value(bad, &doc), None, "{bad}");
+        }
     }
 }

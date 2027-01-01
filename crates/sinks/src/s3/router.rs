@@ -34,6 +34,10 @@ pub struct PartitionKey {
     /// The mapping version of the file's events: a file never mixes
     /// versions (part of the writer identity, not of the path).
     pub type_mapping: deltaforge_core::TypeMapping,
+    /// The promoted document versions of the file's events (typed JSON
+    /// columns): a file never mixes versions (part of the writer identity,
+    /// not of the path). Empty without promotions.
+    pub documents: Documents,
     pub year: i32,
     pub month: u8,
     pub day: u8,
@@ -54,6 +58,66 @@ impl PartitionKey {
             d = self.day,
         );
         s
+    }
+}
+
+/// The promoted document versions of an event's JSON columns, by column
+/// name in name order. Compared by column, sequence and fingerprint.
+#[derive(Debug, Clone, Default)]
+pub struct Documents(
+    pub  Vec<(
+        String,
+        std::sync::Arc<deltaforge_core::doc_schema::PromotedDoc>,
+    )>,
+);
+
+impl Documents {
+    fn identity(&self) -> impl Iterator<Item = (&str, u32, &str)> {
+        self.0
+            .iter()
+            .map(|(c, d)| (c.as_str(), d.sequence, d.fingerprint.as_str()))
+    }
+
+    /// The versions `event` uses: none without a commit version (an event
+    /// made by a processor) or without `schemas`.
+    pub fn of(
+        event: &Event,
+        schemas: Option<&dyn deltaforge_core::doc_schema::DocumentSchemas>,
+    ) -> Self {
+        match (schemas, event.source.position.commit_version) {
+            (Some(s), Some(v)) => {
+                Self(s.for_table(&event.source.full_table_name(), v))
+            }
+            _ => Self::default(),
+        }
+    }
+}
+
+impl PartialEq for Documents {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity().eq(other.identity())
+    }
+}
+
+impl Eq for Documents {}
+
+impl std::hash::Hash for Documents {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for id in self.identity() {
+            id.hash(state);
+        }
+    }
+}
+
+impl PartialOrd for Documents {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Documents {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.identity().cmp(other.identity())
     }
 }
 
@@ -111,6 +175,7 @@ pub fn partition_for(event: &Event) -> PartitionKey {
         namespace: event.source.namespace().to_string(),
         table: event.source.table.clone(),
         type_mapping: event.type_mapping,
+        documents: Documents::default(),
         year: dt.year(),
         month: dt.month() as u8,
         day: dt.day() as u8,
@@ -131,6 +196,7 @@ mod tests {
             namespace: longest.clone(),
             table: longest.clone(),
             type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Documents::default(),
             year: 2026,
             month: 1,
             day: 5,
@@ -209,6 +275,7 @@ mod tests {
                 namespace: "shop".into(),
                 table: "orders".into(),
                 type_mapping: TypeMapping::V2,
+                documents: crate::s3::router::Documents::default(),
                 year: 2026,
                 month: 5,
                 day: 19
@@ -223,6 +290,7 @@ mod tests {
             namespace: "shop".into(),
             table: "orders".into(),
             type_mapping: TypeMapping::V2,
+            documents: crate::s3::router::Documents::default(),
             year: 2026,
             month: 1,
             day: 5,

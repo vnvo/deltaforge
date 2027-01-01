@@ -75,6 +75,8 @@ pub struct S3SinkArgs {
     pub store: Arc<dyn object_store::ObjectStore>,
     pub format: Arc<dyn FileFormat>,
     pub schema_resolver: SchemaResolver,
+    /// Promoted document schemas (typed JSON columns; Parquet only).
+    pub documents: Option<super::DocumentResolver>,
     pub pool_cfg: WriterPoolConfig,
     pub cancel: CancellationToken,
     /// The store's TLS watch (`ObjectStoreParams::tls_watch`).
@@ -93,13 +95,15 @@ impl S3Sink {
             store,
             format,
             schema_resolver,
+            documents,
             pool_cfg,
             cancel,
             idle_sweep_interval,
             tls,
         } = args;
         let complete_rows = format.requires_complete_rows();
-        let pool = WriterPool::new(store, format, schema_resolver, pool_cfg);
+        let pool = WriterPool::new(store, format, schema_resolver, pool_cfg)
+            .with_documents(documents);
         let pool = Arc::new(Mutex::new(pool));
         info!(
             sink = %id,
@@ -427,6 +431,7 @@ pub fn build_s3_sink(
     cancel: CancellationToken,
     pipeline: &str,
     schema_resolver: Option<SchemaResolver>,
+    documents: Option<super::DocumentResolver>,
     creds: &crate::ResolvedSinkCreds,
 ) -> anyhow::Result<S3Sink> {
     use deltaforge_config::{S3Compression as C, S3FileFormat as F};
@@ -511,6 +516,8 @@ pub fn build_s3_sink(
         store,
         format,
         schema_resolver: resolver,
+        // Typed document columns exist in Parquet only.
+        documents: documents.filter(|_| cfg.format == F::Parquet),
         pool_cfg,
         cancel,
         idle_sweep_interval: IDLE_SWEEP_INTERVAL,
@@ -664,6 +671,7 @@ mod tests {
             store,
             format,
             schema_resolver,
+            documents: None,
             pool_cfg: WriterPoolConfig {
                 prefix: "out".into(),
                 rolling,
@@ -1008,6 +1016,7 @@ mod tests {
             store,
             format,
             schema_resolver,
+            documents: None,
             pool_cfg: WriterPoolConfig::default(),
             cancel: CancellationToken::new(),
             idle_sweep_interval: std::time::Duration::from_secs(3600),
@@ -1095,6 +1104,7 @@ mod tests {
                 CancellationToken::new(),
                 "test-pipeline",
                 None,
+                None,
                 &crate::ResolvedSinkCreds::default(),
             )
             .expect("legacy S3 sink builds");
@@ -1119,6 +1129,7 @@ mod tests {
                 namespace: namespace.into(),
                 table: "orders".into(),
                 type_mapping: deltaforge_core::TypeMapping::V2,
+                documents: crate::s3::router::Documents::default(),
                 year: 2026,
                 month: 10,
                 day: 7,

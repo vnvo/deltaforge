@@ -40,6 +40,7 @@ object_store = { version = "0.13", features = ["aws"] }
 parquet = { version = "58", features = ["async", "object_store"] }
 arrow-array = "58"
 arrow-schema = "58"
+arrow-buffer = "58"
 ulid = "1"
 flate2 = "1"
 async-compression = { version = "0.4", features = ["tokio", "gzip", "zstd"] }

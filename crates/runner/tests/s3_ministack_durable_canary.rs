@@ -88,6 +88,7 @@ async fn production_sink(cfg: &S3SinkCfg) -> Result<DurableS3Sink> {
         SOURCE_ID,
         Arc::new(SourceCheckpointComparator),
         None,
+        None,
         &sinks::ResolvedSinkCreds::default(),
     )
     .await
@@ -384,6 +385,7 @@ async fn a_lost_head_response_is_settled_as_committed_not_republished()
         schema_resolver: Arc::new(|_| {
             anyhow::bail!("JSON Lines has no schema")
         }),
+        documents: None,
         comparator: Arc::new(SourceCheckpointComparator),
     })
     .await?;
