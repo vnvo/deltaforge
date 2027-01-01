@@ -1422,37 +1422,51 @@ pub type CheckpointOrderFn = crate::pipeline_manager::CheckpointCmpFn;
 /// sink checkpoint and where capture stopped. A unit the journal still
 /// holds keeps its seq (the append finds it), at or below the head, so a
 /// replay started meanwhile could skip one not yet delivered again. Until
-/// live ingestion reaches the boundary of the newest unit retained at the
-/// start, a replay start is refused (it is retried).
+/// live ingestion reaches the furthest boundary of the units retained at
+/// the start (by the source's order, never the journal's: after retention
+/// and a second restart a later entry can hold an earlier position), a
+/// replay start is refused (it is retried).
 pub struct ReplayRecovery {
-    /// The checkpoint of the newest unit the journal retained at the
-    /// start (`None`: none retained, nothing can be found again).
-    target: Option<Vec<u8>>,
+    /// The furthest checkpoints of the units the journal retained at the
+    /// start: one, or several the source cannot order (empty: none
+    /// retained, nothing can be found again).
+    targets: Vec<Vec<u8>>,
     caught_up: std::sync::atomic::AtomicBool,
     compare: CheckpointOrderFn,
 }
 
 impl ReplayRecovery {
-    /// `caught_up` when every stored checkpoint is at or past `target` (the
-    /// source reads nothing the journal holds again).
+    /// `caught_up` when every stored checkpoint is at or past every one of
+    /// `targets` (the source reads nothing the journal holds again).
     pub fn new(
-        target: Option<Vec<u8>>,
+        targets: Vec<Vec<u8>>,
         caught_up: bool,
         compare: CheckpointOrderFn,
     ) -> Self {
         Self {
             caught_up: std::sync::atomic::AtomicBool::new(
-                caught_up || target.is_none(),
+                caught_up || targets.is_empty(),
             ),
-            target,
+            targets,
             compare,
         }
+    }
+
+    /// Whether `checkpoint` is at or past every target.
+    pub fn passes(&self, checkpoint: &[u8]) -> bool {
+        self.targets.iter().all(|t| {
+            matches!(
+                (self.compare)(checkpoint, t),
+                deltaforge_core::CheckpointOrder::After
+                    | deltaforge_core::CheckpointOrder::Equal
+            )
+        })
     }
 
     /// Nothing to catch up (tests, a fresh journal).
     pub fn caught_up_now() -> Self {
         Self::new(
-            None,
+            Vec::new(),
             true,
             Arc::new(|_, _| deltaforge_core::CheckpointOrder::Equal),
         )
@@ -1468,13 +1482,7 @@ impl ReplayRecovery {
         if self.caught_up() {
             return;
         }
-        if let Some(t) = &self.target
-            && matches!(
-                (self.compare)(checkpoint, t),
-                deltaforge_core::CheckpointOrder::After
-                    | deltaforge_core::CheckpointOrder::Equal
-            )
-        {
+        if self.passes(checkpoint) {
             self.caught_up
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -5305,20 +5313,45 @@ mod tests {
                 deltaforge_core::CheckpointOrder::After
             }
         });
-        let r = ReplayRecovery::new(Some(vec![5]), false, Arc::clone(&cmp));
+        let r = ReplayRecovery::new(vec![vec![5]], false, Arc::clone(&cmp));
         r.observe(&[3]);
         assert!(!r.caught_up());
         r.observe(&[5]);
         assert!(r.caught_up());
         r.observe(&[1]);
         assert!(r.caught_up(), "never undone");
+        // Several targets the source cannot order: every one must be passed.
+        let pair: CheckpointOrderFn = Arc::new(|a, b| match (a, b) {
+            ([x, _], [y, _]) if x == y => {
+                deltaforge_core::CheckpointOrder::Equal
+            }
+            ([0, a], [0, b]) | ([1, a], [1, b]) => match a.cmp(b) {
+                std::cmp::Ordering::Less => {
+                    deltaforge_core::CheckpointOrder::Before
+                }
+                std::cmp::Ordering::Equal => {
+                    deltaforge_core::CheckpointOrder::Equal
+                }
+                std::cmp::Ordering::Greater => {
+                    deltaforge_core::CheckpointOrder::After
+                }
+            },
+            ([2, _], _) => deltaforge_core::CheckpointOrder::After,
+            _ => deltaforge_core::CheckpointOrder::Incomparable,
+        });
+        let r = ReplayRecovery::new(vec![vec![0, 5], vec![1, 5]], false, pair);
+        r.observe(&[0, 9]);
+        assert!(!r.caught_up(), "past one target only");
+        r.observe(&[2, 0]);
+        assert!(r.caught_up());
         let incomparable: CheckpointOrderFn =
             Arc::new(|_, _| deltaforge_core::CheckpointOrder::Incomparable);
-        let r = ReplayRecovery::new(Some(vec![5]), false, incomparable);
+        let r = ReplayRecovery::new(vec![vec![5]], false, incomparable);
         r.observe(&[9]);
         assert!(!r.caught_up(), "incomparable stays waiting");
         assert!(
-            ReplayRecovery::new(None, false, cmp).caught_up(),
+            ReplayRecovery::new(Vec::new(), false, Arc::clone(&cmp))
+                .caught_up(),
             "nothing retained"
         );
     }

@@ -3290,10 +3290,12 @@ fn exactly_once_ids(spec: &PipelineSpec) -> Vec<String> {
         .collect()
 }
 
-/// The replay recovery state at a start: the checkpoint of the newest
-/// retained journal unit, and whether every stored checkpoint of the source
-/// and its sinks is already at or past it (the source then reads none of
-/// the journal's units again).
+/// The replay recovery state at a start: the furthest checkpoints of the
+/// retained journal units by the source's order (never by journal order:
+/// after retention and a second restart a later entry can hold an earlier
+/// position), and whether every stored checkpoint of the source and its
+/// sinks is already past all of them (the source then reads none of the
+/// journal's units again).
 async fn replay_recovery(
     journal: &dyn crate::replay_journal::JournalLog,
     store: &dyn CheckpointStore,
@@ -3301,20 +3303,38 @@ async fn replay_recovery(
     compare: crate::coordinator::CheckpointOrderFn,
 ) -> Result<crate::coordinator::ReplayRecovery> {
     let meta = journal.stream_meta().await?;
-    let newest = match meta.oldest_seq {
-        None => None,
-        Some(_) => journal
-            .read_since(meta.head_seq.saturating_sub(1), 1)
-            .await?
-            .into_iter()
-            .next(),
+    let at_or_past = |a: &[u8], b: &[u8]| {
+        matches!(
+            compare(a, b),
+            CheckpointOrder::After | CheckpointOrder::Equal
+        )
     };
-    let Some(newest) = newest else {
+    // The maximal retained checkpoints: each new one replaces those it
+    // passes, and is dropped when one kept passes it.
+    let mut targets: Vec<Vec<u8>> = Vec::new();
+    let mut cursor = meta.min_valid_from_seq;
+    if meta.oldest_seq.is_some() {
+        loop {
+            let page = journal.read_since(cursor, 256).await?;
+            let Some(last) = page.last() else { break };
+            cursor = last.seq;
+            for env in &page {
+                let cp = hex_bytes(&env.payload.boundary.checkpoint_hex)?;
+                if targets.iter().any(|t| at_or_past(t, &cp)) {
+                    continue;
+                }
+                targets.retain(|t| !at_or_past(&cp, t));
+                targets.push(cp);
+            }
+        }
+    }
+    if targets.is_empty() {
         return Ok(crate::coordinator::ReplayRecovery::new(
-            None, true, compare,
+            Vec::new(),
+            true,
+            compare,
         ));
-    };
-    let target = hex_bytes(&newest.payload.boundary.checkpoint_hex)?;
+    }
     let sinks = format!("{source_id}::sink::");
     let mut stored = 0usize;
     let mut all_past = true;
@@ -3324,16 +3344,13 @@ async fn replay_recovery(
         }
         if let Some(raw) = store.get_raw(&key).await? {
             stored += 1;
-            if !matches!(
-                compare(&raw, &target),
-                CheckpointOrder::After | CheckpointOrder::Equal
-            ) {
+            if !targets.iter().all(|t| at_or_past(&raw, t)) {
                 all_past = false;
             }
         }
     }
     Ok(crate::coordinator::ReplayRecovery::new(
-        Some(target),
+        targets,
         stored > 0 && all_past,
         compare,
     ))
@@ -7828,6 +7845,15 @@ spec:
         // Another source's checkpoint is not read.
         store.put_raw("src2::sink::kafka", &[0]).await.unwrap();
         assert!(rec(&journal, &store).await.unwrap().caught_up());
+        // A later entry at an earlier position (retention and a second
+        // restart): the furthest position (5) decides, not the newest (2).
+        journal.append(&envelope(5)).await.unwrap();
+        journal.append(&envelope(2)).await.unwrap();
+        store.put_raw("src", &[4]).await.unwrap();
+        store.put_raw("src::sink::kafka", &[4]).await.unwrap();
+        let r = rec(&journal, &store).await.unwrap();
+        assert!(!r.caught_up(), "sinks at 4 are behind the entry at 5");
+        assert!(!r.passes(&[4]) && r.passes(&[5]));
     }
 
     /// While live ingestion has not passed the units read again after a
@@ -7844,7 +7870,7 @@ spec:
             .as_mut()
             .unwrap()
             .recovery = Arc::new(crate::coordinator::ReplayRecovery::new(
-            Some(vec![5]),
+            vec![vec![5]],
             false,
             byte_order(),
         ));
