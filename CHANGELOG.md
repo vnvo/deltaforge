@@ -7,13 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **Replay: a failed or cancelled job no longer loses live events for its sinks.** The target sinks rejoin live delivery with their checkpoint held until the pipeline restarts; the restart delivers the live events the job journaled. A restart during the handoff delivers the journal through its head, not only through the frozen tail.
-- **Row-less boundaries are saved as checkpoints** (aligned batching): the PostgreSQL idle checkpoint, a snapshot completion and empty or fully filtered transactions now move the saved position, so the replication slot no longer retains WAL while the captured tables are idle.
-- **HTTP sink:** batch mode with a URL template sends one array per resolved URL (before, every event went to the first event's URL); redirects are not followed (a redirected POST became a GET without its body and was acknowledged).
-- **SQS/SNS:** a FIFO queue or topic named through a template or a routing override gets its message group and deduplication id. **Cloud sinks:** `send_timeout_secs` is a hard limit, also for a call that does not answer (and the AWS SDK gets an operation timeout).
-
 ### Added
 
 - **Azure Event Hubs through the Kafka sink** - a docs page (`docs/src/sinks/event-hubs.md`) gives the settings for the Event Hubs Kafka endpoint (`SASL_SSL` on port 9093, `$ConnectionString`, `compression.type: none`, Microsoft's timeouts) and the limits; release tests run the Kafka sink against the Event Hubs emulator (order per key, the default key, the same event ids on a resend). Exactly-once is not tested on Event Hubs.
@@ -89,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Replay: a failed or cancelled job no longer loses live events for its sinks.** The target sinks rejoin live delivery with their checkpoint held until the pipeline restarts; the restart delivers the live events the job journaled. A restart during the handoff delivers the journal through its head, not only through the frozen tail.
+- **Row-less boundaries are saved as checkpoints** (aligned batching): the PostgreSQL idle checkpoint, a snapshot completion and empty or fully filtered transactions now move the saved position, so the replication slot no longer retains WAL while the captured tables are idle.
+- **HTTP sink:** batch mode with a URL template sends one array per resolved URL (before, every event went to the first event's URL); redirects are not followed (a redirected POST became a GET without its body and was acknowledged).
+- **SQS/SNS:** a FIFO queue or topic named through a template or a routing override gets its message group and deduplication id. **Cloud sinks:** `send_timeout_secs` is a hard limit, also for a call that does not answer (and the AWS SDK gets an operation timeout).
 - **A coordinator failure left no error text in the log** - when the coordinator stopped on an error that no sink classified (for example a replay envelope over `max_envelope_bytes`, an oversized transaction or a transaction protocol error), the log had only `pipeline coordinator exited` at `info`, and the incident had only a cause code. Each coordinator failure now logs one `error` line, `pipeline coordinator failed`, with its cause code and its full error text. A replay envelope over the cap now has its own cause code, `oversized_replay_envelope` (before, `coordinator_other`), and the [Event Replay](docs/src/replay.md#envelope-size-limit) page documents the limit.
 - **HTTP sink: batch mode lost Avro records and changed large numbers** - with `batch_mode: true`, the sink parsed each record as JSON to build the array: an Avro record is not JSON, so it was left out and the batch was acknowledged without it, and a number beyond 64 bits was sent as a rounded floating-point number. The array now holds each record's JSON as it is, and `batch_mode` with `encoding: avro` or `protobuf` stops startup. The sink now sends the `Content-Type` of its encoding (`application/avro`, `application/x-protobuf`, `application/json`; before, always `application/json`) unless `headers` sets one, and an Avro HTTP sink needs complete row images (`binlog_row_image = FULL`), as the other Avro sinks do: before, columns MySQL did not log could be sent as null.
 - **MariaDB refused with a server error instead of `Incompatible`** - the first query of a MySQL run read `@@server_uuid`, which MariaDB does not have, so a MariaDB server stopped the source with a generic server error, and the preflight reported `gtid_mode` as unknown. The server version is now read first: the source and the preflight refuse MariaDB (and a MySQL older than 8.0.19) with the documented `Incompatible` error naming the version.
