@@ -54,6 +54,10 @@ impl Sink for FilteredSink {
         self.inner.requires_complete_rows()
     }
 
+    fn writes_progress(&self) -> bool {
+        self.inner.writes_progress()
+    }
+
     async fn send(&self, event: &Event) -> SinkResult<()> {
         if self.filter.allows(event) {
             self.inner.send(event).await

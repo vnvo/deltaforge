@@ -26,6 +26,12 @@ pub struct ReplaySinkGate {
     /// After a failed or cancelled job they stay out of live delivery until
     /// the pipeline restarts.
     exactly_once: HashSet<String>,
+    /// Sinks out of live delivery until the pipeline restarts, which no
+    /// replay job may select: an exactly-once (progress-writing) sink after
+    /// a failed or cancelled job, or one the coordinator parked after a
+    /// failed batch. The changes they missed are not all in one replay
+    /// range, and a replay would move their progress past them.
+    stranded: RwLock<HashSet<String>>,
 }
 
 impl ReplaySinkGate {
@@ -93,12 +99,27 @@ impl ReplaySinkGate {
             // sink already live (a finished job) or never paused (a dry run)
             // is not held.
             if self.exactly_once.contains(id.as_ref()) {
+                if g.contains(id.as_ref()) {
+                    self.stranded.write().insert(id.as_ref().to_string());
+                }
                 continue;
             }
             if g.remove(id.as_ref()) {
                 h.insert(id.as_ref().to_string());
             }
         }
+    }
+
+    /// Mark `sink_id` out of live delivery until the pipeline restarts (the
+    /// coordinator parked it after a failed batch).
+    pub fn strand(&self, sink_id: &str) {
+        self.stranded.write().insert(sink_id.to_string());
+    }
+
+    /// Whether `sink_id` is out of live delivery until the pipeline
+    /// restarts, so no replay job may select it.
+    pub fn is_stranded(&self, sink_id: &str) -> bool {
+        self.stranded.read().contains(sink_id)
     }
 
     /// Whether `sink_id`'s checkpoint is held until the pipeline restarts.
@@ -126,6 +147,12 @@ mod tests {
         assert!(gate.is_excluded("eos"));
         assert!(!gate.is_excluded("kafka"));
         assert!(gate.is_held("kafka"));
+        assert!(gate.is_stranded("eos"), "no later job may select it");
+        assert!(!gate.is_stranded("kafka"));
+        // An exactly-once sink the job never excluded is not stranded.
+        let gate = ReplaySinkGate::with_exactly_once(vec!["eos".into()]);
+        gate.include_held(["eos"]);
+        assert!(!gate.is_stranded("eos"));
     }
 
     #[test]

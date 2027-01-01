@@ -1335,6 +1335,15 @@ pub trait Sink: Send + Sync {
     /// unchanged PostgreSQL TOAST value). A pipeline with such a sink needs
     /// complete rows from its source (REPLICA IDENTITY FULL on PostgreSQL
     /// tables whose columns can be TOASTed).
+    /// Whether this sink's position is a progress record it writes in the
+    /// target with every batch (exactly-once Kafka, the database sinks): a
+    /// later batch moves it past any batch before, so a failed batch cannot
+    /// be left behind by holding the stored checkpoint. Such a sink gets no
+    /// further batch or barrier after a failure until the pipeline restarts.
+    fn writes_progress(&self) -> bool {
+        false
+    }
+
     fn requires_complete_rows(&self) -> bool {
         false
     }

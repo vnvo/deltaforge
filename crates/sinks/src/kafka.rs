@@ -1715,6 +1715,11 @@ impl KafkaSink {
 
 #[async_trait]
 impl Sink for KafkaSink {
+    /// An exactly-once sink commits its progress record with each batch.
+    fn writes_progress(&self) -> bool {
+        self.eos.is_some()
+    }
+
     /// Avro carries no value for a column the source did not send.
     fn requires_complete_rows(&self) -> bool {
         matches!(self.encoding, EncodingType::Avro | EncodingType::Protobuf)

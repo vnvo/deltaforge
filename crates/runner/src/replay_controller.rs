@@ -171,7 +171,12 @@ impl CoordinatorReplayDelivery {
     /// checkpoint. Replay never feeds the live schema sensor: history is not
     /// a new document shape.
     async fn process(&self, events: Vec<Event>) -> Result<Vec<Event>> {
-        Ok((self.process)(events).await?.events)
+        // As live delivery: a processor that drops a transaction's last row
+        // does not take its end with it.
+        let ending = crate::coordinator::ending_transactions(&events);
+        let mut out = (self.process)(events).await?.events;
+        crate::coordinator::restore_tx_ends(&mut out, &ending);
+        Ok(out)
     }
 }
 
@@ -1246,6 +1251,76 @@ mod tests {
             assert_eq!(target.id(), "kafka-replay-j");
         }
         assert_eq!(built.load(Ordering::SeqCst), 1);
+    }
+
+    struct DropLast;
+    #[async_trait]
+    impl deltaforge_core::Processor for DropLast {
+        fn id(&self) -> &str {
+            "drop-last"
+        }
+        async fn process(
+            &self,
+            mut events: Vec<deltaforge_core::Event>,
+            _ctx: &deltaforge_core::BatchContext,
+        ) -> anyhow::Result<Vec<deltaforge_core::Event>> {
+            events.pop();
+            Ok(events)
+        }
+        fn identity_digest(&self) -> &str {
+            "drop-last-v1"
+        }
+    }
+
+    /// Replay repairs `tx_end` as live delivery does: a processor that drops
+    /// a transaction's last row leaves the end on its last remaining row.
+    #[tokio::test]
+    async fn replay_keeps_tx_end_after_a_dropped_last_row() {
+        let process = crate::coordinator::build_batch_processor(
+            Arc::from(vec![
+                Arc::new(DropLast) as deltaforge_core::ArcDynProcessor
+            ]),
+            "p".to_string(),
+        );
+        let delivery =
+            CoordinatorReplayDelivery::new(process, HashMap::new(), "p");
+        let events: Vec<deltaforge_core::Event> = (0..3)
+            .map(|i| {
+                let mut e = deltaforge_core::Event::new_row(
+                    deltaforge_core::EventId::mysql_row_server(1, "t", 1, i),
+                    deltaforge_core::SourceInfo {
+                        version: "t".into(),
+                        connector: "mysql".into(),
+                        name: "t".into(),
+                        db: "db".into(),
+                        schema: None,
+                        table: "t".into(),
+                        ts_ms: 0,
+                        snapshot: None,
+                        position: Default::default(),
+                    },
+                    deltaforge_core::Op::Create,
+                    None,
+                    Some(deltaforge_core::canonical::fixture::row(
+                        serde_json::json!({ "id": i }),
+                    )),
+                    deltaforge_core::TypeMapping::V2,
+                    0,
+                    10,
+                );
+                e.transaction = Some(deltaforge_core::Transaction {
+                    id: "t1".into(),
+                    total_order: None,
+                    data_collection_order: None,
+                    split: false,
+                });
+                e.tx_end = i == 2;
+                e
+            })
+            .collect();
+        let out = delivery.process(events).await.unwrap();
+        let ends: Vec<bool> = out.iter().map(|e| e.tx_end).collect();
+        assert_eq!(ends, vec![false, true]);
     }
 
     #[tokio::test]
