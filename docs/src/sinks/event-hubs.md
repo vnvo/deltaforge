@@ -88,5 +88,6 @@ client_conf:
   start, but only after about 8 minutes of retries (`init_transactions`).
 
 DeltaForge's release tests run the Kafka sink against the emulator
-(`sinks/event_hubs_kafka_tests`): order per key, the default key, and the
-same event ids on a resend.
+(`sinks/event_hubs_kafka_tests`): order per key, the default key, the same
+event ids on a resend, the default `lz4` stopping the sink, and a record
+over `message.max.bytes` failing on its own.

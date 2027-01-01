@@ -361,7 +361,7 @@ async fn a_resent_batch_carries_the_same_event_ids() {
 /// with a fatal error (it is not retried forever).
 #[tokio::test]
 #[ignore = "requires docker"]
-async fn the_default_lz4_stops_with_an_incident() {
+async fn the_default_lz4_stops_the_sink() {
     emulator().await;
     let s = sink_with(
         "codec",

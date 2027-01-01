@@ -1103,6 +1103,140 @@ async fn a_record_over_the_topic_limit_is_a_per_event_failure() -> Result<()> {
     Ok(())
 }
 
+/// A sink like `make_sink` with extra `client_conf`.
+fn make_sink_conf(
+    id: &str,
+    brokers: &str,
+    topic: &str,
+    conf: &[(&str, &str)],
+) -> Result<KafkaSink> {
+    let mut client_conf = HashMap::from([(
+        "security.protocol".to_string(),
+        "plaintext".to_string(),
+    )]);
+    for (k, v) in conf {
+        client_conf.insert(k.to_string(), v.to_string());
+    }
+    let cfg = KafkaSinkCfg {
+        encode_workers: None,
+        json_wide_integers: Default::default(),
+        id: id.into(),
+        brokers: brokers.into(),
+        topic: topic.into(),
+        key: None,
+        envelope: EnvelopeCfg::Native,
+        encoding: EncodingCfg::Json,
+        required: Some(true),
+        exactly_once: None,
+        progress_topic: None,
+        transaction_timeout_ms: None,
+        send_timeout_secs: Some(30),
+        client_conf,
+        secret_refs: Default::default(),
+        filter: None,
+    };
+    Ok(KafkaSink::new(
+        &cfg,
+        CancellationToken::new(),
+        "",
+        None,
+        &sinks::ResolvedSinkCreds::default(),
+    )?)
+}
+
+/// A topic limited to `max_bytes` per record batch.
+async fn limited_topic(
+    brokers: &str,
+    topic: &str,
+    max_bytes: &str,
+) -> Result<()> {
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()?;
+    admin
+        .create_topics(
+            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", max_bytes)],
+            &AdminOptions::new()
+                .operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await?;
+    sleep(Duration::from_millis(500)).await;
+    Ok(())
+}
+
+/// One key's records span two record batches; the broker refuses the first
+/// (over the topic limit) and accepts the second. The last delivery of each
+/// record is still in input order (at-least-once: repeats are allowed).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn one_key_keeps_its_order_when_a_record_batch_is_refused() -> Result<()>
+{
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("batch_refused_order");
+    limited_topic(&brokers, &topic, "2000").await?;
+    // Record batches of up to 3,000 bytes: the first is over the topic's
+    // limit, the last (the rest) is under it; no record is too large alone.
+    let sink = make_sink_conf(
+        "test-batch-order",
+        &brokers,
+        &topic,
+        &[
+            ("batch.size", "3000"),
+            ("linger.ms", "50"),
+            ("compression.type", "none"),
+        ],
+    )?;
+    let events: Vec<Event> = (1..=19).map(|i| random_event(i, 200)).collect();
+    let r = sink.send_batch(&events).await?;
+    assert!(r.dlq_failures.is_empty(), "{:?}", r.dlq_failures);
+    let consumer =
+        create_consumer(&brokers, &topic, "test-batch-order-consumer")?;
+    // Every record, repeats included: read for 20 s.
+    let messages =
+        consume_until(&consumer, Duration::from_secs(20), |_| false).await;
+    let ids: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            let v: serde_json::Value = serde_json::from_slice(m).unwrap();
+            v["event_id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    // The last occurrence of each record, in log order.
+    let mut last: Vec<String> = Vec::new();
+    for id in ids.iter().rev() {
+        if !last.contains(id) {
+            last.push(id.clone());
+        }
+    }
+    last.reverse();
+    let want: Vec<String> = events
+        .iter()
+        .map(|e| e.event_id.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(last, want, "log: {ids:?}");
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
+/// `send` of one record over the topic's limit: a per-event failure.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn send_of_a_record_over_the_topic_limit_is_a_per_event_failure()
+-> Result<()> {
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("send_topic_limit");
+    limited_topic(&brokers, &topic, "2000").await?;
+    let sink =
+        make_sink("test-send-limit", &brokers, &topic, EnvelopeCfg::Native)?;
+    let e = sink.send(&random_event(1, 20_000)).await.unwrap_err();
+    assert!(e.is_dlq_eligible(), "{e:?}");
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
 // =============================================================================
 // Concurrent Access Tests
 // =============================================================================
