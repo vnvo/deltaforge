@@ -50,7 +50,7 @@ sinks:
 | `url` | string | — | Target URL (supports `${path}` templates) |
 | `method` | string | `POST` | HTTP method (`POST` or `PUT`) |
 | `headers` | map | `{}` | Static headers (values support `${ENV_VAR}` expansion) |
-| `batch_mode` | bool | `false` | Send JSON array instead of per-event requests (needs `encoding: json`) |
+| `batch_mode` | bool | `false` | Send JSON array instead of per-event requests (needs `encoding: json`); with a URL template, one array per resolved URL |
 | `required` | bool | `true` | Gates checkpoints |
 | `send_timeout_secs` | int | `10` | Per-request timeout |
 | `batch_timeout_secs` | int | `30` | Batch timeout |
@@ -101,6 +101,8 @@ url: "https://api.example.com/webhook"
 ```
 
 ## Batch mode
+
+The sink does not follow redirects: a 3xx response is a failure (it is not retried), because a redirected POST becomes a GET without its body. Set `url` to the final target.
 
 By default, the sink sends one HTTP request per event. Enable `batch_mode: true` to send a JSON array of events in a single request:
 

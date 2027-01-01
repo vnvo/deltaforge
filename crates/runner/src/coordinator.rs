@@ -3221,7 +3221,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                          the pipeline restarts"
                     );
                 }
-                if held.contains(sink_id.as_str()) {
+                // Also a sink back from a failed or cancelled replay job:
+                // it missed the job's journaled live events, so its
+                // checkpoint stays until the pipeline restarts.
+                let replay_held = self
+                    .replay_gate
+                    .as_ref()
+                    .is_some_and(|g| g.is_held(sink_id));
+                if held.contains(sink_id.as_str()) || replay_held {
                     *succeeded = false;
                 }
             }

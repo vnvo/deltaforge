@@ -147,6 +147,13 @@ already received.
 
 ## Guarantees
 
+- **A failed or cancelled job.** The target sinks rejoin live delivery, but the live events
+  the job journaled did not reach them, so their checkpoint is held until the pipeline
+  restarts. The restart resumes the source from the lowest sink checkpoint and delivers those
+  events again (repeats in the other sinks; at-least-once). Restart the pipeline after a
+  failed or cancelled job.
+- **A restart during the handoff.** The handoff delivers the journal through its head at that
+  time, including live events read after the restart.
 - **At-least-once.** An interruption after a sink acknowledges an envelope but before the
   cursor is persisted causes that envelope to be re-delivered on restart. Dedup-capable sinks
   absorb the duplicate; append-only sinks receive it twice by design.

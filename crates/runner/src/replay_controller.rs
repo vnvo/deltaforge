@@ -524,11 +524,16 @@ impl ReplayController {
         };
 
         // Deliver everything through the frozen tail H (idempotent: a re-run past the cursor
-        // is a no-op).
+        // is a no-op). After a restart mid-handoff, the journal can hold live events past H
+        // (the source read them before this quiesce, with the targets still excluded): they
+        // are delivered too, through the journal's head now.
         let mut stored = self.store.get().await?.ok_or_else(|| {
             anyhow::anyhow!("replay job vanished during handoff delivery")
         })?;
-        self.worker.deliver_through(&mut stored, h).await?;
+        let head = self.journal.stream_meta().await?.head_seq;
+        self.worker
+            .deliver_through(&mut stored, h.max(head))
+            .await?;
         self.set_phase(ReplayPhase::DeliveredThrough { handoff_seq: h })
             .await?;
 
@@ -576,7 +581,10 @@ impl ReplayController {
             );
             return;
         }
-        // Failure is durable: safe to restore live delivery.
+        // Failure is durable: safe to restore live delivery. The targets did
+        // not get the live events journaled during the job, so their
+        // checkpoint is held until the pipeline restarts (the restart sends
+        // the gap again; at-least-once).
         let targets = self
             .store
             .get()
@@ -585,7 +593,7 @@ impl ReplayController {
             .flatten()
             .map(|s| job_targets(&s.job))
             .unwrap_or_default();
-        self.gate.include(targets);
+        self.gate.include_held(targets);
         self.pin.store(u64::MAX, Ordering::SeqCst);
         self.ingestion.resume().await;
     }
@@ -992,6 +1000,27 @@ mod tests {
         assert!(ingestion.resumed.load(Ordering::SeqCst) >= 1);
     }
 
+    /// Crash recovery: entries journaled past H before the new quiesce (the source read
+    /// them after the restart, with the targets excluded) are delivered too.
+    #[tokio::test]
+    async fn restart_in_handoff_delivers_entries_past_h() {
+        let (be, jl, seqs) = journal_with(5).await;
+        let store = ReplayJobStore::new(be.clone(), "p", "inc-1");
+        let h = seqs[2];
+        let s = store.create(&job(false)).await.unwrap();
+        let s = advance(&store, s, ReplayPhase::CatchingUp).await;
+        advance(&store, s, ReplayPhase::HandoffQuiesced { handoff_seq: h })
+            .await;
+        let gate = Arc::new(ReplaySinkGate::new());
+        let ingestion = Arc::new(MockIngestion::default());
+        let delivery = Arc::new(RecordingDelivery::default());
+        controller_for(&be, jl, gate, ingestion, delivery.clone())
+            .run()
+            .await
+            .unwrap();
+        assert_eq!(*delivery.delivered.lock().unwrap(), seqs);
+    }
+
     /// Crash recovery: a job resumed in DeliveredThrough(H) with the cursor already at H
     /// re-delivers nothing (idempotent), restores live, and completes.
     #[tokio::test]
@@ -1113,6 +1142,10 @@ mod tests {
         assert_eq!(after.job.phase, ReplayPhase::Failed);
         assert!(after.job.error.is_some());
         assert!(!gate.any_excluded(), "live restored after durable Failed");
+        assert!(
+            gate.is_held("kafka"),
+            "the target's checkpoint is held until restart (it missed the journal)"
+        );
         assert_eq!(
             pin.load(Ordering::SeqCst),
             u64::MAX,

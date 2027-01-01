@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Replay: a failed or cancelled job no longer loses live events for its sinks.** The target sinks rejoin live delivery with their checkpoint held until the pipeline restarts; the restart delivers the live events the job journaled. A restart during the handoff delivers the journal through its head, not only through the frozen tail.
+- **Row-less boundaries are saved as checkpoints** (aligned batching): the PostgreSQL idle checkpoint, a snapshot completion and empty or fully filtered transactions now move the saved position, so the replication slot no longer retains WAL while the captured tables are idle.
+- **HTTP sink:** batch mode with a URL template sends one array per resolved URL (before, every event went to the first event's URL); redirects are not followed (a redirected POST became a GET without its body and was acknowledged).
+- **SQS/SNS:** a FIFO queue or topic named through a template or a routing override gets its message group and deduplication id. **Cloud sinks:** `send_timeout_secs` is a hard limit, also for a call that does not answer (and the AWS SDK gets an operation timeout).
+
 ### Added
 
 - **Azure Event Hubs through the Kafka sink** - a docs page (`docs/src/sinks/event-hubs.md`) gives the settings for the Event Hubs Kafka endpoint (`SASL_SSL` on port 9093, `$ConnectionString`, `compression.type: none`, Microsoft's timeouts) and the limits; release tests run the Kafka sink against the Event Hubs emulator (order per key, the default key, the same event ids on a resend). Exactly-once is not tested on Event Hubs.

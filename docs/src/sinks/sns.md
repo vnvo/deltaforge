@@ -9,7 +9,7 @@ topic accepted every message of it.
 - **At least once.** After a restart or a failed call, messages can arrive
   again. Every message carries the attribute `df-event-id`, the event's
   idempotency key: consumers drop repeats by it.
-- **FIFO topic** (the ARN ends in `.fifo`): order per message group, and
+- **FIFO topic** (the resolved ARN ends in `.fifo`, also through a template or a routing override): order per message group, and
   the topic drops a message whose deduplication id it received in the last
   5 minutes. The sink sets `MessageGroupId` (the `message_group` template,
   else the key) and
@@ -49,7 +49,7 @@ sinks:
 | `encoding` | string or object | `json` | `json`, `avro` or `protobuf` (with a schema registry) |
 | `max_in_flight` | integer | 8 | Calls at the same time (never two for one group or key) |
 | `max_message_bytes` | integer | 262144 | The largest message, body and attributes |
-| `send_timeout_secs` | integer | 30 | How long a batch may take, resends included |
+| `send_timeout_secs` | integer | 30 | How long a batch may take, resends included: a hard limit, also for a call that does not answer |
 | `required` | bool | `true` | Whether the checkpoint waits for this sink |
 | `filter` | object | none | Events this sink takes |
 

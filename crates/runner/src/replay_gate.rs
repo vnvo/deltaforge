@@ -16,6 +16,11 @@ use parking_lot::RwLock;
 #[derive(Debug, Default)]
 pub struct ReplaySinkGate {
     excluded: RwLock<HashSet<String>>,
+    /// Sinks that rejoined live delivery after a failed or cancelled job
+    /// without the live events the job journaled: their checkpoint is held
+    /// until the pipeline restarts, and the restart delivers the gap again
+    /// (the source resumes from the lowest sink checkpoint).
+    held: RwLock<HashSet<String>>,
 }
 
 impl ReplaySinkGate {
@@ -57,6 +62,27 @@ impl ReplaySinkGate {
         for id in sink_ids {
             g.remove(id.as_ref());
         }
+    }
+
+    /// Return `sink_ids` to live delivery with their checkpoint held (a
+    /// failed or cancelled job: the journaled live events did not reach
+    /// them).
+    pub fn include_held<I, S>(&self, sink_ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut g = self.excluded.write();
+        let mut h = self.held.write();
+        for id in sink_ids {
+            g.remove(id.as_ref());
+            h.insert(id.as_ref().to_string());
+        }
+    }
+
+    /// Whether `sink_id`'s checkpoint is held until the pipeline restarts.
+    pub fn is_held(&self, sink_id: &str) -> bool {
+        self.held.read().contains(sink_id)
     }
 
     /// A snapshot of the excluded ids (for diagnostics/tests).
