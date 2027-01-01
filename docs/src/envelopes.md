@@ -278,12 +278,17 @@ When the source table schema changes (column added/removed/altered), DeltaForge 
 
 A JSON or JSONB column is a `string` (its JSON text). Once its document schema is
 [promoted](schemasensing.md#promoted-schemas), the column is the union
-`["null", Doc_<column>, "string"]` from the promotion on: a document that fits its
+`["null", <typed>, "string"]` from the promotion on: a document that fits its
 promoted version is the `Doc_<column>` record (nested records, arrays, `long`,
 `double`, `boolean`, `string`); a document that does not fit is the `string`
 branch with its original text, counted by
-`deltaforge_sensing_documents_unfit_total`. Nested records are named
-`Doc_<column>`, `Doc_<column>_1`, ... The record name stays the same across
+`deltaforge_sensing_documents_unfit_total`. A column's records are named `Doc`,
+`Doc_1`, ... in the namespace `<row image namespace>.<column>`. A `json` node is
+its JSON text (a string keeps its quotes, so `"1"` and `1` differ). A `number` is a
+double: an integer beyond 2^53 does not fit it and the document is written as
+text. An optional field that may also be `null` is null in both cases (absent, or
+`null` in the document): promote it as `required` or not `nullable` to keep the
+difference. The record name stays the same across
 versions, so the registry's compatibility rules apply field by field (an added
 optional field registers; a retyped field is refused by the registry). Events
 committed before the promotion keep the `string` column, also when replayed.
@@ -378,7 +383,7 @@ A DDL event is its own record (message `DdlEvent`) under the topic's DDL subject
 - Protobuf sinks need complete row images, as Avro sinks do (MySQL `binlog_row_image = FULL`; see [Data Types](types.md#typed-sinks)).
 - The HTTP sink's `batch_mode` needs `encoding: json`.
 - The registry's compatibility rules decide if a new version is accepted. The schemas that DeltaForge writes keep the default `BACKWARD` compatibility: adding, dropping or widening a column registers.
-- A JSON column with a promoted document schema (see [Typed JSON columns](#typed-json-columns)) is a `oneof` of its `Doc_<column>` message and its text; the text member keeps the column's field number.
+- A JSON column with a promoted document schema (see [Typed JSON columns](#typed-json-columns)) is a `oneof` of its typed message and its text; the text member keeps the column's field number.
 
 #### When to use
 

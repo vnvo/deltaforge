@@ -919,16 +919,28 @@ pub struct SchemaSensorState {
     promoted: Option<crate::promoted_store::PromotedStore>,
     /// The encoders' copy of them, refreshed at each promotion.
     promoted_cache: Option<Arc<crate::promoted_store::PromotedCache>>,
-    /// Orders a promotion's start with the events sensed: an event sensed
-    /// after the promotion took its start has a commit version at or past
-    /// it, and the encoders' copy already holds the version when it is
-    /// encoded.
-    position: Mutex<()>,
+    /// The bound past every commit version the sinks acknowledged (their
+    /// stored checkpoints): a promotion starts at or past it.
+    delivered: Option<DeliveredVersion>,
+    /// Closed when the pipeline is deleted: a promotion holds it shared for
+    /// its whole write, and the delete waits for them before it removes
+    /// the promoted schemas.
+    promotions: tokio::sync::RwLock<bool>,
+    /// Held shared while a batch is sensed, exclusively while a promotion
+    /// takes its start and makes the stored version visible to encoders.
+    sensing: tokio::sync::RwLock<()>,
     /// The automatic policy's last check, and the candidates it promoted.
     auto: Mutex<AutoPromotion>,
     /// How often the automatic policy looks for stable candidates.
     auto_every: Duration,
 }
+
+/// Reads the bound past every commit version the sinks acknowledged.
+pub type DeliveredVersion = Arc<
+    dyn Fn() -> futures::future::BoxFuture<'static, anyhow::Result<Option<u64>>>
+        + Send
+        + Sync,
+>;
 
 /// The automatic promotion policy's state.
 #[derive(Default)]
@@ -965,7 +977,9 @@ impl SchemaSensorState {
             last_commit_version: std::sync::atomic::AtomicU64::new(0),
             promoted: None,
             promoted_cache: None,
-            position: Mutex::new(()),
+            delivered: None,
+            promotions: tokio::sync::RwLock::new(false),
+            sensing: tokio::sync::RwLock::new(()),
             auto: Mutex::new(AutoPromotion::default()),
             auto_every: AUTO_PROMOTION_EVERY,
         }
@@ -987,6 +1001,26 @@ impl SchemaSensorState {
         cache: Arc<crate::promoted_store::PromotedCache>,
     ) -> Self {
         self.promoted_cache = Some(cache);
+        self
+    }
+
+    /// Held shared around sensing a batch (see `sensing`).
+    pub fn sensing_gate(&self) -> &tokio::sync::RwLock<()> {
+        &self.sensing
+    }
+
+    /// Refuse every promotion from now on, once those in flight ended (the
+    /// pipeline is being deleted).
+    pub async fn close_promotions(&self) {
+        *self.promotions.write().await = true;
+    }
+
+    /// How to read the highest commit version the sinks acknowledged.
+    pub fn with_delivered_version(
+        mut self,
+        delivered: DeliveredVersion,
+    ) -> Self {
+        self.delivered = Some(delivered);
         self
     }
 
@@ -1025,6 +1059,21 @@ impl SchemaSensorState {
     /// Promote `schema` (else the candidate) for `key`; `None` without a
     /// store or a candidate.
     pub async fn promote(
+        self: &Arc<Self>,
+        key: &str,
+        schema: Option<schema_sensing::DocSchema>,
+        by: crate::promoted_store::PromotedBy,
+    ) -> anyhow::Result<Option<crate::promoted_store::PromotedVersion>> {
+        // Its own task: a cancelled request never leaves a promotion half
+        // done (stored and not visible to encoders, or the reverse).
+        let this = Arc::clone(self);
+        let key = key.to_string();
+        tokio::spawn(async move { this.promote_now(&key, schema, by).await })
+            .await
+            .map_err(|e| anyhow::anyhow!("promotion task: {e}"))?
+    }
+
+    async fn promote_now(
         &self,
         key: &str,
         schema: Option<schema_sensing::DocSchema>,
@@ -1033,6 +1082,10 @@ impl SchemaSensorState {
         let Some(store) = &self.promoted else {
             return Ok(None);
         };
+        let open = self.promotions.read().await;
+        if *open {
+            return Err(anyhow::anyhow!("the pipeline is being deleted"));
+        }
         if !self.has_position() {
             return Err(anyhow::anyhow!(
                 "no event was sensed since this pipeline started: a promotion \
@@ -1042,22 +1095,25 @@ impl SchemaSensorState {
         let Some(schema) = schema.or_else(|| self.candidate(key)) else {
             return Ok(None);
         };
-        // The start and the encoders' copy, together: no event is sensed
-        // in between (see `position`).
-        let from = {
-            let _position = self.position.lock();
-            let from = self.next_commit_version();
-            if let Some(cache) = &self.promoted_cache {
-                cache.insert(key, from, &schema);
-            }
-            from
+        // Never at or before what the sinks acknowledged (a restart from a
+        // slower sink's checkpoint sends those events again).
+        let delivered = match &self.delivered {
+            Some(read) => read().await?,
+            None => None,
         };
-        let stored = store.promote(key, schema, from, by).await;
+        // No event is sensed from the start until the stored version is in
+        // the encoders' copy: an event sensed after it has a commit version
+        // at or past the start and is encoded with the version, and one
+        // sensed before is not. Nothing unstored is ever visible.
+        let _sensing = self.sensing.write().await;
+        // Past every event sensed here and every event the sinks
+        // acknowledged before (after a restart from a slower sink's
+        // checkpoint, those are sent again and keep their version).
+        let from = self.next_commit_version().max(delivered.unwrap_or(0));
+        let v = store.promote(key, schema, from, by).await?;
         if let Some(cache) = &self.promoted_cache {
-            // The stored versions, also when the write failed.
-            cache.refresh().await?;
+            cache.insert(key, &v);
         }
-        let v = stored?;
         self.auto
             .lock()
             .promoted
@@ -1077,7 +1133,7 @@ impl SchemaSensorState {
     /// The automatic policy (`promotion.mode: auto`): promote every
     /// candidate that did not change for `stable_events` events and
     /// `stable_secs` seconds, at most every [`AUTO_PROMOTION_EVERY`].
-    pub async fn auto_promote(&self) -> anyhow::Result<usize> {
+    pub async fn auto_promote(self: &Arc<Self>) -> anyhow::Result<usize> {
         use deltaforge_config::PromotionMode;
         let p = &self.config.promotion;
         if p.mode != PromotionMode::Auto || self.promoted.is_none() {
@@ -1110,16 +1166,17 @@ impl SchemaSensorState {
         };
         let mut n = 0;
         for (key, schema) in due {
-            if self
+            match self
                 .promote(
                     &key,
                     Some(schema),
                     crate::promoted_store::PromotedBy::Auto,
                 )
-                .await?
-                .is_some()
+                .await
             {
-                n += 1;
+                Ok(Some(_)) => n += 1,
+                Ok(None) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(n)
@@ -1151,7 +1208,6 @@ impl SchemaSensorState {
             .filter_map(|e| e.source.position.commit_version)
             .max()
         {
-            let _position = self.position.lock();
             self.last_commit_version
                 .fetch_max(v, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2871,7 +2927,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         if let Some(ref sensor_state) = self.schema_sensor {
             let sense_start = Instant::now();
 
-            let evolutions = sensor_state.observe_and_enrich(&mut events);
+            let evolutions = {
+                // A promotion in progress finishes first (see `sensing`).
+                let _gate = sensor_state.sensing_gate().read().await;
+                sensor_state.observe_and_enrich(&mut events)
+            };
             // The automatic promotion policy, if on. A store failure is
             // logged: promotion never stops delivery.
             if let Err(e) = sensor_state.auto_promote().await {
@@ -11371,7 +11431,16 @@ mod sensing_tests {
         )
     }
 
-    fn promoting(mode: deltaforge_config::PromotionMode) -> SchemaSensorState {
+    fn promoting(
+        mode: deltaforge_config::PromotionMode,
+    ) -> Arc<SchemaSensorState> {
+        promoting_with(mode, None)
+    }
+
+    fn promoting_with(
+        mode: deltaforge_config::PromotionMode,
+        delivered: Option<DeliveredVersion>,
+    ) -> Arc<SchemaSensorState> {
         let mut config = SchemaSensingConfig {
             enabled: true,
             ..Default::default()
@@ -11389,7 +11458,56 @@ mod sensing_tests {
                 crate::promoted_store::PromotedCache::new(store),
             ));
         s.auto_every = Duration::ZERO;
-        s
+        if let Some(d) = delivered {
+            s = s.with_delivered_version(d);
+        }
+        Arc::new(s)
+    }
+
+    /// After a restart from a slower sink's checkpoint, a promotion starts
+    /// at the sinks' bound: the events sent again keep their version. A
+    /// caught-up pipeline starts after what it sensed.
+    #[tokio::test]
+    async fn a_promotion_starts_past_what_the_sinks_acknowledged() {
+        use crate::promoted_store::PromotedBy::Operator;
+        let s = promoting_with(
+            deltaforge_config::PromotionMode::Operator,
+            Some(Arc::new(|| Box::pin(async { Ok(Some(500)) }))),
+        );
+        let key = format!("{}:meta", doc_event(0).source.full_table_name());
+        s.observe_and_enrich(&mut [versioned(1, 300)]);
+        let v = s.promote(&key, None, Operator).await.unwrap().unwrap();
+        assert_eq!(v.from_version, 500);
+        s.observe_and_enrich(&mut [versioned(2, 800)]);
+        let given: schema_sensing::DocSchema =
+            serde_json::from_value(serde_json::json!({"type": "json"}))
+                .unwrap();
+        let v = s
+            .promote(&key, Some(given), Operator)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.from_version, 801);
+    }
+
+    /// Once promotions are closed (the pipeline is deleted), none is
+    /// stored.
+    #[tokio::test]
+    async fn a_closed_pipeline_stores_no_promotion() {
+        use crate::promoted_store::PromotedBy::Operator;
+        let s = promoting(deltaforge_config::PromotionMode::Operator);
+        let key = format!("{}:meta", doc_event(0).source.full_table_name());
+        s.observe_and_enrich(&mut [versioned(1, 10)]);
+        s.close_promotions().await;
+        assert!(s.promote(&key, None, Operator).await.is_err());
+        assert!(
+            s.promoted_store()
+                .unwrap()
+                .versions(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// A promotion reaches the encoders' copy from its start on, and

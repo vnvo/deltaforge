@@ -35,12 +35,19 @@ pub(super) fn with_documents(
         .iter_mut()
         .filter(|f| matches!(f["name"].as_str(), Some("before" | "after")))
     {
+        let image_name = image["name"].as_str().unwrap_or("").to_string();
         // `["null", <Value record>]`
         let Some(record) = image["type"].as_array_mut().and_then(|u| {
             u.iter_mut().find(|t| t["type"].as_str() == Some("record"))
         }) else {
             continue;
         };
+        // A column's records take their own namespace under the row
+        // image's: no two columns (or row images) share a record name.
+        let image_ns = record["namespace"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or(image_name);
         let Some(columns) = record["fields"].as_array_mut() else {
             continue;
         };
@@ -55,7 +62,11 @@ pub(super) fn with_documents(
             if !(column["type"] == json!("string") || nullable_string) {
                 continue;
             }
-            let Some(typed) = typed(&doc.schema, &format!("Doc_{name}")) else {
+            if !is_field_name(&name) {
+                continue;
+            }
+            let ns = format!("{image_ns}.{name}");
+            let Some(typed) = typed(&doc.schema, &ns) else {
                 continue;
             };
             column["type"] = json!(["null", typed, "string"]);
@@ -74,34 +85,32 @@ pub(super) fn with_documents(
 /// The typed (non-string) Avro form of a document, or `None` when it is a
 /// string anyway (a string, `json`, or an object whose field names are not
 /// Avro names).
-fn typed(doc: &DocSchema, name: &str) -> Option<Value> {
-    if !is_field_name(name) {
-        return None;
-    }
+fn typed(doc: &DocSchema, ns: &str) -> Option<Value> {
     let mut next = 0;
-    match base(doc, name, &mut next) {
+    match base(doc, ns, &mut next) {
         Value::String(s) if s == "string" => None,
         t => Some(t),
     }
 }
 
-/// The Avro type of `doc` without its nullability. Its records are named
-/// `name`, then `name_1`, `name_2`, ... in field order: a name never
-/// depends on field names, so two records never share one.
-fn base(doc: &DocSchema, name: &str, next: &mut u32) -> Value {
+/// The Avro type of `doc` without its nullability. Its records are
+/// `Doc`, `Doc_1`, `Doc_2`, ... in field order, in namespace `ns` (the
+/// column's): a name never depends on field names, so two records never
+/// share one.
+fn base(doc: &DocSchema, ns: &str, next: &mut u32) -> Value {
     match &doc.kind {
         DocKind::Object { fields }
             if fields.keys().all(|f| is_field_name(f)) =>
         {
             let own = match *next {
-                0 => name.to_string(),
-                n => format!("{name}_{n}"),
+                0 => "Doc".to_string(),
+                n => format!("Doc_{n}"),
             };
             *next += 1;
             let fields: Vec<Value> = fields
                 .iter()
                 .map(|(f, fd)| {
-                    let t = base(&fd.schema, name, next);
+                    let t = base(&fd.schema, ns, next);
                     if fd.required && !fd.schema.nullable {
                         json!({"name": f, "type": t})
                     } else {
@@ -109,10 +118,10 @@ fn base(doc: &DocSchema, name: &str, next: &mut u32) -> Value {
                     }
                 })
                 .collect();
-            json!({"type": "record", "name": own, "fields": fields})
+            json!({"type": "record", "name": own, "namespace": ns, "fields": fields})
         }
         DocKind::Array { items } => {
-            let t = base(items, name, next);
+            let t = base(items, ns, next);
             let t = if items.nullable {
                 json!(["null", t])
             } else {
@@ -153,17 +162,69 @@ pub(super) fn convert_document<O: Out>(
         metrics::counter!(METRIC_UNFIT).increment(1);
         refuse(reason)
     };
+    // An integer past 64 bits parses to an approximate double: such a
+    // document keeps its exact text.
+    if has_oversized_integer(text) {
+        return Err(unfit("an integer beyond 64 bits"));
+    }
     let value: Value =
         serde_json::from_str(text).map_err(|_| unfit("not valid JSON"))?;
     if doc.schema.check(&value).is_err() {
         return Err(unfit("the document does not fit its promoted schema"));
     }
-    convert_json(&value, plan, cx, out)
+    convert_json(&value, &doc.schema, plan, cx, out)
 }
 
-/// A checked JSON value as `plan` (the typed form of its document).
+/// Whether JSON `text` holds an integer literal (no fraction or exponent)
+/// outside the 64-bit signed and unsigned ranges.
+fn has_oversized_integer(text: &str) -> bool {
+    let b = text.as_bytes();
+    let (mut i, mut in_string) = (0, false);
+    while i < b.len() {
+        let c = b[i];
+        if in_string {
+            match c {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < b.len()
+                && (b[i].is_ascii_digit()
+                    || matches!(b[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            let token = &text[start..i];
+            if !token.contains(['.', 'e', 'E'])
+                && token.parse::<i64>().is_err()
+                && token.parse::<u64>().is_err()
+            {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A checked JSON value as `plan`, the typed form of `doc`: walked
+/// together, so a `json` node is always its JSON text (a string keeps its
+/// quotes: `"1"` and `1` differ).
 fn convert_json<O: Out>(
     v: &Value,
+    doc: &DocSchema,
     plan: &Plan,
     cx: &Cx<'_>,
     out: &mut O,
@@ -176,50 +237,59 @@ fn convert_json<O: Out>(
             reason: "the document value does not fit its typed field",
         })
     };
-    match (plan, v) {
-        (Plan::Ref(inner), _) => convert_json(v, inner, cx, out)?,
-        (Plan::Union(variants), Value::Null) => {
-            let i = variants
-                .iter()
-                .position(|p| matches!(p, Plan::Null))
-                .ok_or_else(mismatch)?;
+    match plan {
+        Plan::Ref(inner) => return convert_json(v, doc, inner, cx, out),
+        // An optional or nullable field: null, or its type.
+        Plan::Union(variants) => {
+            let null = variants.iter().position(|p| matches!(p, Plan::Null));
+            let (i, p) = match v {
+                Value::Null => (null.ok_or_else(mismatch)?, &Plan::Null),
+                _ => variants
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| !matches!(p, Plan::Null))
+                    .ok_or_else(mismatch)?,
+            };
             out.union_branch(i as u32);
-            out.null();
+            if matches!(p, Plan::Null) {
+                out.null();
+                return Ok(());
+            }
+            return convert_json(v, doc, p, cx, out);
         }
-        (Plan::Union(variants), _) => {
-            let (i, p) = variants
-                .iter()
-                .enumerate()
-                .find(|(_, p)| !matches!(p, Plan::Null))
-                .ok_or_else(mismatch)?;
-            out.union_branch(i as u32);
-            convert_json(v, p, cx, out)?;
-        }
-        (Plan::Boolean, Value::Bool(b)) => out.boolean(*b),
-        (Plan::Long, Value::Number(n)) => {
+        _ => {}
+    }
+    match (&doc.kind, plan, v) {
+        (DocKind::Boolean, Plan::Boolean, Value::Bool(b)) => out.boolean(*b),
+        (DocKind::Integer, Plan::Long, Value::Number(n)) => {
             out.long(n.as_i64().ok_or_else(mismatch)?)
         }
-        (Plan::Double, Value::Number(n)) => {
+        (DocKind::Number, Plan::Double, Value::Number(n)) => {
             out.double(n.as_f64().ok_or_else(mismatch)?)
         }
-        (Plan::String, Value::String(s)) => out.string(s),
-        // A `json` node (checked): its value as JSON text.
-        (Plan::String, other) => out.string(&other.to_string()),
-        (Plan::Array(item), Value::Array(items)) => {
+        (DocKind::String, Plan::String, Value::String(s)) => out.string(s),
+        // JSON text: a `json` node, or an object whose field names are not
+        // Avro names.
+        (DocKind::Json | DocKind::Object { .. }, Plan::String, v) => {
+            out.string(&v.to_string())
+        }
+        (DocKind::Array { items }, Plan::Array(item), Value::Array(values)) => {
             let icx = cx.item();
-            out.array_begin(items.len());
-            for i in items {
-                convert_json(i, item, &icx, out)?;
+            out.array_begin(values.len());
+            for value in values {
+                convert_json(value, items, item, &icx, out)?;
             }
             out.array_end();
         }
-        (Plan::Record(r), Value::Object(map)) => {
+        (DocKind::Object { fields }, Plan::Record(r), Value::Object(map)) => {
             out.record_begin(r.fields.len());
             for f in r.fields.iter() {
+                let fd = fields.get(f.name.as_ref()).ok_or_else(mismatch)?;
                 let fcx = cx.field(&f.name, None);
                 out.field(&f.name);
                 convert_json(
                     map.get(f.name.as_ref()).unwrap_or(&Value::Null),
+                    &fd.schema,
                     &f.plan,
                     &fcx,
                     out,
@@ -280,7 +350,8 @@ mod tests {
             assert_eq!(cols[0]["type"], "long");
             let t = &cols[1]["type"];
             assert_eq!(t[0], "null");
-            assert_eq!(t[1]["name"], "Doc_attrs");
+            assert_eq!(t[1]["name"], "Doc");
+            assert!(t[1]["namespace"].as_str().unwrap().ends_with(".attrs"));
             assert_eq!(t[2], "string");
             let f = &t[1]["fields"];
             assert_eq!(f[0]["name"], "note");
@@ -307,7 +378,42 @@ mod tests {
         .unwrap()
         .expect("typed");
         apache_avro::Schema::parse_str(&typed).expect("unique record names");
-        assert!(typed.contains("Doc_attrs_3"), "{typed}");
+        assert!(typed.contains("\"Doc_3\""), "{typed}");
+    }
+
+    /// Only an integer literal past 64 bits counts; strings, fractions and
+    /// exponents do not.
+    #[test]
+    fn oversized_integers_are_found_outside_strings_only() {
+        assert!(has_oversized_integer(r#"{"a": 18446744073709551616}"#));
+        assert!(has_oversized_integer(r#"[-9223372036854775809]"#));
+        assert!(!has_oversized_integer(r#"{"a": 18446744073709551615}"#));
+        assert!(!has_oversized_integer(r#"{"a": "18446744073709551616"}"#));
+        assert!(!has_oversized_integer(r#"{"a": 1e400, "b": 1.5}"#));
+        assert!(!has_oversized_integer(r#"{"a\"1": 2}"#));
+    }
+
+    /// Two columns whose names differ by a suffix never share a record
+    /// name: each column's records have their own namespace.
+    #[test]
+    fn two_columns_never_share_a_record_name() {
+        let nested = || {
+            doc(json!({"type": "object", "fields": {
+                "o": {"type": "object", "fields": {"x": {"type": "integer"}}}}}))
+        };
+        let plain = json!({"type": "record", "name": "Envelope", "fields": [
+            {"name": "after", "type": ["null", {"type": "record", "name": "AfterValue",
+                "namespace": "n.after", "fields": [
+                    {"name": "attrs", "type": ["null", "string"]},
+                    {"name": "attrs_1", "type": ["null", "string"]}]}]}]})
+        .to_string();
+        let typed = with_documents(
+            &plain,
+            &[("attrs".into(), nested()), ("attrs_1".into(), nested())],
+        )
+        .unwrap()
+        .unwrap();
+        apache_avro::Schema::parse_str(&typed).expect("unique names");
     }
 
     /// No typed form (a string, `json`, field names that are not Avro

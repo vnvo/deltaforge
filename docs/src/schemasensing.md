@@ -261,7 +261,9 @@ types other than null, a map with dynamic keys, a value deeper than
 - **By an operator** (the default): `POST /pipelines/{name}/sensing/schemas/{table}/{column}/promote`,
   optionally with an edited schema. See the [API reference](apireference.md#promote-a-document-schema).
 - **Automatically**, with `promotion.mode: auto`: a candidate that did not change
-  for `stable_events` sensed events and `stable_secs` seconds is promoted.
+  for `stable_events` sensed events and `stable_secs` seconds is promoted. Only
+  events whose structure the candidate already holds count; a stabilized key
+  still inspects every new structure.
 
 ```yaml
 schema_sensing:
@@ -288,8 +290,11 @@ as untyped document columns and processor extensions.
 Each version records `from_version`: the first event commit version it applies
 to (the last one the pipeline sensed + 1). An event uses the last version whose
 `from_version` is at or below its own commit version, so a replay uses the same
-version as the first delivery. After a restart or a takeover, a promotion waits
-until the pipeline has sensed an event (`409` before). Deleting the pipeline
+version as the first delivery. A version starts past every commit version the
+sinks acknowledged (their stored checkpoints) and every one sensed: after a restart
+or a takeover from a slower sink's checkpoint, the events sent again keep their
+version. After a restart, a promotion waits until the pipeline has sensed an event
+(`409` before). Deleting the pipeline
 removes its promoted schemas. The counter
 `deltaforge_sensing_promotions_total{pipeline,by}` counts promotions.
 

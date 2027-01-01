@@ -336,6 +336,33 @@ use deltaforge_core::encoding::avro_types::TypeConversionOpts;
 /// Build an Avro source schema provider if any sink uses Avro encoding.
 ///
 /// Returns `None` if no sinks use Avro - zero overhead in that case.
+/// The source connector name events carry (`source.connector`).
+fn source_connector(spec: &PipelineSpec) -> &'static str {
+    match &spec.spec.source {
+        SourceCfg::Mysql(_) => "mysql",
+        SourceCfg::Mariadb(_) => "mariadb",
+        SourceCfg::Postgres(_) => "postgresql",
+        SourceCfg::Mongodb(_) => "mongodb",
+    }
+}
+
+/// Reads the bound past every commit version delivered before the stored
+/// checkpoints of source `source_id` and its sinks.
+fn delivered_version(
+    store: Arc<dyn CheckpointStore>,
+    source_id: String,
+    connector: &'static str,
+) -> crate::coordinator::DeliveredVersion {
+    Arc::new(move || {
+        let store = Arc::clone(&store);
+        let source_id = source_id.clone();
+        Box::pin(async move {
+            sources::stored_commit_bound(store.as_ref(), &source_id, connector)
+                .await
+        })
+    })
+}
+
 fn build_avro_provider(
     spec: &PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
@@ -1871,7 +1898,12 @@ impl PipelineManager {
                     self.backend.clone(),
                     pipeline_name.clone(),
                 ))
-                .with_promoted_cache(Arc::clone(&promoted_cache)),
+                .with_promoted_cache(Arc::clone(&promoted_cache))
+                .with_delivered_version(delivered_version(
+                    self.ckpt_store.clone(),
+                    spec.spec.source.source_id().to_string(),
+                    source_connector(&spec),
+                )),
             )
         });
 
@@ -3655,7 +3687,16 @@ impl PipelineController for PipelineManager {
         // after cleanup and claim release both succeed.
         self.terminate_pipeline_tasks(name).await;
 
-        // A recreated pipeline starts with no promoted document schemas.
+        // A recreated pipeline starts with no promoted document schemas: no
+        // promotion is stored after this (those in flight end first).
+        let sensor = self
+            .pipelines
+            .read()
+            .get(name)
+            .and_then(|rt| rt.sensor_state.clone());
+        if let Some(sensor) = sensor {
+            sensor.close_promotions().await;
+        }
         crate::promoted_store::PromotedStore::new(self.backend.clone(), name)
             .delete_all()
             .await

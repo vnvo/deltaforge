@@ -1198,7 +1198,17 @@ impl MySqlSource {
         }
         // The rows' commit version: after the floor's (a generation that
         // holds its sinks' floor), else the current time.
-        position.commit_version = Some(anchor_version(position.commit_version));
+        // After every version already written (a clock that went back must
+        // not give the rows a lower one), and after a held floor's.
+        let written = crate::stored_commit_version(
+            inputs.checkpoints.as_ref(),
+            &inputs.source_id,
+            "mysql",
+        )
+        .await
+        .map_err(SourceError::Other)?;
+        position.commit_version =
+            Some(anchor_version(position.commit_version.max(written)));
         crate::snapshot_probe::record_phase(
             crate::snapshot_probe::Phase::PreflightAnchor,
             t0.elapsed(),
@@ -1684,7 +1694,15 @@ impl MySqlSource {
                 .await?;
         }
         // Chunk rows and the stream's versions continue after the anchor's.
-        anchor.commit_version = Some(anchor_version(anchor.commit_version));
+        let written = crate::stored_commit_version(
+            inputs.checkpoints.as_ref(),
+            &inputs.source_id,
+            "mysql",
+        )
+        .await
+        .map_err(SourceError::Other)?;
+        anchor.commit_version =
+            Some(anchor_version(anchor.commit_version.max(written)));
         let hold = checkpoint_set(&anchor)?;
         let (_, control) = queue
             .seal_and_run_as(

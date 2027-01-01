@@ -116,6 +116,16 @@ impl DocSchema {
     }
 }
 
+/// Whether `n` is written as a double without changing its value.
+fn exact_double(n: &serde_json::Number) -> bool {
+    const LIMIT: u64 = 1 << 53;
+    match (n.as_i64(), n.as_u64()) {
+        (Some(i), _) => i.unsigned_abs() <= LIMIT,
+        (None, Some(u)) => u <= LIMIT,
+        (None, None) => true,
+    }
+}
+
 fn kind_of(v: &serde_json::Value) -> &'static str {
     match v {
         serde_json::Value::Null => "null",
@@ -145,7 +155,9 @@ fn check(
         (DocKind::String, Value::String(_))
         | (DocKind::Boolean, Value::Bool(_)) => Ok(()),
         (DocKind::Integer, Value::Number(n)) if n.is_i64() => Ok(()),
-        (DocKind::Number, Value::Number(_)) => Ok(()),
+        // A double holds integers exactly up to 2^53: a larger one would
+        // be written as another number.
+        (DocKind::Number, Value::Number(n)) if exact_double(n) => Ok(()),
         (DocKind::Array { items }, Value::Array(values)) => {
             let at = path.len();
             path.push_str("[]");
@@ -260,6 +272,18 @@ mod tests {
             s.check(&json!({"id": 1.5})).unwrap_err().expected,
             "integer"
         );
+    }
+
+    /// A `number` holds integers exactly up to 2^53 only: a larger one does
+    /// not fit (it would be written as another number).
+    #[test]
+    fn a_number_refuses_integers_a_double_cannot_hold() {
+        let s: DocSchema =
+            serde_json::from_value(json!({"type": "number"})).unwrap();
+        assert!(s.check(&json!(9007199254740992_u64)).is_ok());
+        assert!(s.check(&json!(9007199254740993_u64)).is_err());
+        assert!(s.check(&json!(-9007199254740993_i64)).is_err());
+        assert!(s.check(&json!(1.5)).is_ok());
     }
 
     /// The fingerprint depends on the schema, not on field order in the
