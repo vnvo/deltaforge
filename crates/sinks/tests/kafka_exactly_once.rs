@@ -657,3 +657,86 @@ async fn a_short_transaction_timeout_starts_and_commits() {
         .unwrap();
     assert_eq!(committed_records(&topic).await, 1);
 }
+
+/// Exactly-once: a record larger than the topic's limit aborts the batch's
+/// transaction (nothing visible to `read_committed`) and stops the sink.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_record_over_the_topic_limit_aborts_and_stops() {
+    kafka().await;
+    let (topic, progress) = (unique("limit"), unique("progress"));
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .unwrap();
+    admin
+        .create_topics(
+            [&NewTopic::new(&topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", "2000")],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap();
+    // Its own pipeline name: the transactional id must not fence the
+    // other tests of this suite.
+    let (sink, _) = started(&cfg(&topic, &progress), &unique("limit-p")).await;
+    let err = sink
+        .send_batch_with_context(
+            &[
+                make_test_event(1),
+                random_event(2, 20_000),
+                make_test_event(3),
+            ],
+            &ctx("1:1"),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SinkError::Fatal { .. }), "{err:?}");
+    assert!(err.to_string().contains("message_too_large"), "{err}");
+    assert_eq!(committed_records(&topic).await, 0);
+}
+
+/// An event of about `n` bytes of random text (it does not compress, so a
+/// topic limit applies to its real size).
+fn random_event(id: i64, n: usize) -> deltaforge_core::Event {
+    let mut e = make_test_event(id);
+    let blob: String = (0..n / 32 + 1)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    e.after = Some(deltaforge_core::canonical::fixture::row(
+        serde_json::json!({"id": id, "blob": blob}),
+    ));
+    e
+}
+
+/// Exactly-once: a record over the topic's limit early in a large batch (its
+/// delivery report arrives while later records are still enqueued) still
+/// stops the sink, not endless backpressure.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_too_large_record_early_in_a_large_batch_stops() {
+    kafka().await;
+    let (topic, progress) = (unique("early"), unique("progress"));
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers())
+        .create()
+        .unwrap();
+    admin
+        .create_topics(
+            [&NewTopic::new(&topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", "2000")],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap();
+    let (sink, _) = started(&cfg(&topic, &progress), &unique("early-p")).await;
+    let mut events = vec![make_test_event(1), random_event(2, 20_000)];
+    events.extend((3..30_000).map(make_test_event));
+    let err = sink
+        .send_batch_with_context(&events, &ctx("1:1"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SinkError::Fatal { .. }), "{err:?}");
+    assert!(err.to_string().contains("message_too_large"), "{err}");
+    assert_eq!(committed_records(&topic).await, 0);
+}

@@ -44,7 +44,6 @@ use deltaforge_core::encoding::EncodingType;
 use deltaforge_core::encoding::avro::{AvroEncoder, SourceSchemaProvider};
 use deltaforge_core::envelope::Envelope;
 use deltaforge_core::{BatchResult, Event, Sink, SinkError, SinkResult};
-use futures::future::try_join_all;
 use metrics::{counter, gauge};
 use rdkafka::config::ClientConfig;
 use rdkafka::error::KafkaError;
@@ -74,6 +73,75 @@ enum Enqueue {
     /// delivery would.
     Kafka(KafkaError),
 }
+
+/// Why sending refused records one at a time did not end.
+enum SendAlone {
+    /// A transient fault: the batch is retried.
+    Retry(KafkaRetryError),
+    /// The sink stops.
+    Stop(SinkError),
+}
+
+/// What a produce error means for the record and the pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProduceClass {
+    /// The record is larger than a limit (the producer's or the topic's):
+    /// that record fails, a retry cannot help.
+    TooLarge,
+    /// The broker refuses the request for a reason a retry cannot fix
+    /// (format or codec, invalid record, not authorized): the pipeline stops.
+    Permanent,
+    /// Anything else (timeouts, leader changes, a broker down): retried.
+    Transient,
+}
+
+/// The class of a produce error (enqueue or delivery report).
+pub(crate) fn produce_class(e: &KafkaError) -> ProduceClass {
+    use RDKafkaErrorCode as C;
+    let code = match e {
+        KafkaError::MessageProduction(c) => Some(*c),
+        other => other.rdkafka_error_code(),
+    };
+    match code {
+        Some(C::MessageSizeTooLarge | C::MessageBatchTooLarge) => {
+            ProduceClass::TooLarge
+        }
+        Some(
+            C::UnsupportedForMessageFormat
+            | C::UnsupportedCompressionType
+            | C::InvalidRecord
+            | C::InvalidRequiredAcks
+            | C::TopicAuthorizationFailed
+            | C::ClusterAuthorizationFailed
+            | C::TransactionalIdAuthorizationFailed
+            | C::InvalidTopic
+            | C::PolicyViolation,
+        ) => ProduceClass::Permanent,
+        _ => ProduceClass::Transient,
+    }
+}
+
+/// The bytes librdkafka counts for `message.max.bytes`: its record overhead,
+/// payload, key and headers.
+pub(crate) fn record_size(
+    payload: &[u8],
+    key: &str,
+    headers: Option<&OwnedHeaders>,
+) -> usize {
+    use rdkafka::message::Headers as _;
+    // librdkafka's per-record overhead (`RD_KAFKAP_MESSAGE_V2_MAX_OVERHEAD`)
+    // and, per header, a length varint for its name and its value.
+    36 + payload.len()
+        + key.len()
+        + headers.map_or(0, |h| {
+            h.iter()
+                .map(|x| 2 + x.key.len() + x.value.map_or(0, <[u8]>::len))
+                .sum()
+        })
+}
+
+/// librdkafka's default `message.max.bytes`.
+const DEFAULT_MESSAGE_MAX_BYTES: usize = 1_000_000;
 
 /// Default timeout for individual send operations.
 const DEFAULT_SEND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1175,7 +1243,11 @@ impl KafkaSink {
             Err(err) => return Some(Err(err)),
         };
         let headers = self.build_headers(e);
-        Some(Ok((payload, topic, key, headers)))
+        let prepared = (payload, topic, key, headers);
+        if let Err(err) = self.check_size(&prepared) {
+            return Some(Err(err));
+        }
+        Some(Ok(prepared))
     }
 
     /// The records of an Avro batch prepared on `encode_workers` threads
@@ -1310,6 +1382,146 @@ impl KafkaSink {
             .map_err(|err| crate::row_key::key_error(&self.id, err))
     }
 
+    /// The producer's `message.max.bytes` (the default, or `client_conf`).
+    fn max_message_bytes(&self) -> usize {
+        self.producer_cfg
+            .get("message.max.bytes")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_MESSAGE_MAX_BYTES)
+    }
+
+    /// A record over `message.max.bytes` fails on its own, before it is
+    /// enqueued (so it never enters a batch's transaction).
+    fn check_size(&self, p: &Prepared<'_>) -> SinkResult<()> {
+        let size = record_size(&p.0, &p.2, p.3.as_ref());
+        let limit = self.max_message_bytes();
+        if size > limit {
+            return Err(self.too_large_error(&format!(
+                "a record of {size} bytes (payload, key and headers), the most is \
+                 {limit} (message.max.bytes)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A record too large: a DLQ-eligible `sink_conversion_failed`
+    /// incident, class `message_too_large`.
+    fn too_large_error(&self, details: &str) -> SinkError {
+        use deltaforge_core::incident::{
+            CauseCode, Component, EvidenceKey as K, ReasonCode, Retryability,
+            SafetyState,
+        };
+        let draft = deltaforge_core::IncidentDraft::new(
+            ReasonCode::SinkConversionFailed,
+            Component::Sink {
+                id: self.id.clone(),
+            },
+            Retryability::OperatorAction,
+            SafetyState::HaltedSafe,
+            CauseCode::SinkSerialization,
+        )
+        .discriminate("class", "message_too_large")
+        .with_evidence(|ev| {
+            ev.text(K::SinkId, &self.id)
+                .text(K::ReasonClass, "message_too_large");
+        });
+        SinkError::incident(
+            draft,
+            SinkError::Serialization {
+                details: format!("kafka sink {}: {details}", self.id).into(),
+            },
+        )
+    }
+
+    /// Send the records `indexes` of `events` (in order) one at a time, each
+    /// its own request, after the broker refused their batch as too large.
+    /// A record refused again alone is too large itself: a per-event failure.
+    async fn send_alone(
+        &self,
+        events: &[Event],
+        indexes: &[usize],
+    ) -> Result<Vec<(usize, SinkError)>, SendAlone> {
+        let mut failed = Vec::new();
+        for &i in indexes {
+            let e = &events[i];
+            let prepared = async {
+                let topic = self.resolve_topic(e)?;
+                let payload = self.encode_event(e, &topic).await?;
+                let key = self.key_of(e)?;
+                Ok::<_, SinkError>((payload, topic, key, self.build_headers(e)))
+            }
+            .await;
+            let (payload, topic, key, headers) = match prepared {
+                Ok(p) => p,
+                Err(err) if err.is_dlq_eligible() => {
+                    failed.push((i, err));
+                    continue;
+                }
+                Err(err) => return Err(SendAlone::Stop(err)),
+            };
+            let mut record =
+                FutureRecord::to(&topic).payload(&payload).key(&key);
+            if let Some(h) = headers {
+                record = record.headers(h);
+            }
+            match self
+                .producer()
+                .send(record, Timeout::After(self.send_timeout))
+                .await
+            {
+                Ok(_) => {}
+                Err((err, _)) => match produce_class(&err) {
+                    ProduceClass::TooLarge => failed.push((
+                        i,
+                        self.too_large_error(&format!(
+                            "the broker refused the record alone: {err}"
+                        )),
+                    )),
+                    ProduceClass::Permanent => {
+                        return Err(SendAlone::Stop(self.refused_error(&err)));
+                    }
+                    ProduceClass::Transient => {
+                        return Err(SendAlone::Retry(KafkaRetryError::from(
+                            err,
+                        )));
+                    }
+                },
+            }
+        }
+        Ok(failed)
+    }
+
+    /// The fatal error of a produce error that stops the sink: a permanent
+    /// refusal, or a record too large inside a transaction (an exactly-once
+    /// batch cannot drop one record).
+    fn stop_error(&self, e: &KafkaError) -> SinkError {
+        if produce_class(e) == ProduceClass::Permanent {
+            return self.refused_error(e);
+        }
+        SinkError::Fatal {
+            details: format!(
+                "kafka sink {}: message_too_large: a record is larger than the \
+                 topic's limit, and an exactly-once batch cannot drop one record \
+                 (raise the topic's max.message.bytes, or lower message.max.bytes \
+                 so the record fails before it is sent): {e}",
+                self.id
+            )
+            .into(),
+        }
+    }
+
+    /// A permanent broker refusal: fatal (the pipeline stops).
+    fn refused_error(&self, e: &KafkaError) -> SinkError {
+        SinkError::Fatal {
+            details: format!(
+                "kafka sink {}: broker_refused: the broker refused the records and a \
+                 retry cannot help: {e}",
+                self.id
+            )
+            .into(),
+        }
+    }
+
     /// Start a batch: forget cached primary keys, then fail the batch (with
     /// nothing enqueued) when a table of it is not known to the lookup yet.
     fn check_default_keys(&self, events: &[Event]) -> SinkResult<()> {
@@ -1334,8 +1546,9 @@ impl KafkaSink {
     async fn enqueue(
         &self,
         (payload, topic, key, headers): Prepared<'_>,
+        index: usize,
         began: &mut bool,
-        deliveries: &mut Vec<DeliveryFuture>,
+        deliveries: &mut Vec<(Option<usize>, DeliveryFuture)>,
         total_bytes: &mut u64,
     ) -> Result<(), Enqueue> {
         if self.transactional && !*began {
@@ -1367,7 +1580,7 @@ impl KafkaSink {
         loop {
             match self.producer().send_result(record) {
                 Ok(delivery) => {
-                    deliveries.push(delivery);
+                    deliveries.push((Some(index), delivery));
                     return Ok(());
                 }
                 Err((
@@ -1639,6 +1852,14 @@ impl Sink for KafkaSink {
         );
 
         let headers = self.build_headers(event);
+        let size = record_size(&payload, &key, headers.as_ref());
+        if size > self.max_message_bytes() {
+            return Err(self.too_large_error(&format!(
+                "a record of {size} bytes (payload, key and headers), the most is {} \
+                 (message.max.bytes)",
+                self.max_message_bytes()
+            )));
+        }
 
         let result = self.guarded(async { Ok(retry_async(
             |attempt| {
@@ -1677,6 +1898,11 @@ impl Sink for KafkaSink {
             Ok(_) => {
                 debug!(topic = %topic, "event sent to kafka");
                 Ok(())
+            }
+            Err(RetryOutcome::Failed(KafkaRetryError::MessageTooLarge)) => {
+                Err(self.too_large_error(
+                    "the broker refused the record as too large",
+                ))
             }
             Err(outcome) => {
                 Err(self.or_security(outcome_to_sink_error(outcome)))
@@ -2147,7 +2373,7 @@ impl KafkaSink {
         // first, because a schema registry failure fails the whole batch, and
         // then nothing of it may have been enqueued.
         let interleave = self.avro_encoder.is_none();
-        let mut prepared_all: Vec<Prepared<'_>> = Vec::new();
+        let mut prepared_all: Vec<(usize, Prepared<'_>)> = Vec::new();
         let mut deliveries = Vec::with_capacity(events.len());
         let mut dlq_failures: Vec<(usize, SinkError)> = Vec::new();
         let mut total_bytes = 0u64;
@@ -2186,7 +2412,9 @@ impl KafkaSink {
                         let payload = self.encode_event(e, &topic).await?;
                         let key = self.key_of(e)?;
                         let headers = self.build_headers(e);
-                        Ok::<_, SinkError>((payload, topic, key, headers))
+                        let prepared = (payload, topic, key, headers);
+                        self.check_size(&prepared)?;
+                        Ok::<_, SinkError>(prepared)
                     }
                     .await
                 }
@@ -2196,6 +2424,7 @@ impl KafkaSink {
                     if let Err(e) = self
                         .enqueue(
                             prepared,
+                            i,
                             &mut *began,
                             &mut deliveries,
                             &mut total_bytes,
@@ -2204,6 +2433,19 @@ impl KafkaSink {
                     {
                         match e {
                             Enqueue::Begin(err) => return Err(err),
+                            // A record librdkafka refuses as too large fails
+                            // on its own (outside a transaction).
+                            Enqueue::Kafka(err)
+                                if produce_class(&err)
+                                    == ProduceClass::TooLarge =>
+                            {
+                                dlq_failures.push((
+                                    i,
+                                    self.too_large_error(&format!(
+                                        "the producer refused a record: {err}"
+                                    )),
+                                ));
+                            }
                             Enqueue::Kafka(err) => {
                                 enqueue_error = Some(err);
                                 break;
@@ -2211,7 +2453,7 @@ impl KafkaSink {
                         }
                     }
                 }
-                Ok(prepared) => prepared_all.push(prepared),
+                Ok(prepared) => prepared_all.push((i, prepared)),
                 Err(e) if e.is_dlq_eligible() => {
                     counter!(
                         "deltaforge_sink_routing_errors_total",
@@ -2240,11 +2482,12 @@ impl KafkaSink {
                 }
             }
         }
-        for prepared in prepared_all {
+        for (i, prepared) in prepared_all {
             tokio::task::consume_budget().await;
             if let Err(e) = self
                 .enqueue(
                     prepared,
+                    i,
                     &mut *began,
                     &mut deliveries,
                     &mut total_bytes,
@@ -2253,6 +2496,16 @@ impl KafkaSink {
             {
                 match e {
                     Enqueue::Begin(err) => return Err(err),
+                    Enqueue::Kafka(err)
+                        if produce_class(&err) == ProduceClass::TooLarge =>
+                    {
+                        dlq_failures.push((
+                            i,
+                            self.too_large_error(&format!(
+                                "the producer refused a record: {err}"
+                            )),
+                        ));
+                    }
                     Enqueue::Kafka(err) => {
                         enqueue_error = Some(err);
                         break;
@@ -2268,7 +2521,7 @@ impl KafkaSink {
             && enqueue_error.is_none()
         {
             match self.enqueue_progress(write) {
-                Ok(d) => deliveries.push(d),
+                Ok(d) => deliveries.push((None, d)),
                 Err(e) => enqueue_error = Some(e),
             }
         }
@@ -2278,20 +2531,92 @@ impl KafkaSink {
             return Ok((BatchResult { dlq_failures }, false));
         }
 
-        // Await every delivery report (an enqueue that failed fails the
-        // batch as its delivery would have).
-        let result = match enqueue_error {
-            Some(e) => Err(KafkaRetryError::from(e)),
-            None => try_join_all(deliveries.into_iter().map(|d| async move {
-                match d.await {
-                    Ok(Ok(_)) => Ok(()),
-                    Ok(Err((e, _))) => Err(KafkaRetryError::from(e)),
-                    Err(_) => panic!("producer unexpectedly dropped"),
+        // Await every delivery report, each with its event's position (an
+        // enqueue that failed fails the batch as its delivery would have).
+        // A record too large for the topic fails on its own outside a
+        // transaction; a permanent refusal, or a record too large inside a
+        // transaction, stops the sink; anything else is retried.
+        let mut stop: Option<SinkError> = None;
+        // The deliveries already enqueued are awaited also after an enqueue
+        // error: a refusal among them (which also makes later enqueues fail
+        // with a state error inside a transaction) decides the batch.
+        let reports = futures::future::join_all(
+            deliveries
+                .into_iter()
+                .map(|(i, d)| async move { (i, d.await) }),
+        )
+        .await;
+        let mut transient = None;
+        // Outside a transaction: records the broker refused as too large.
+        let mut too_large: Vec<usize> = Vec::new();
+        for (i, r) in reports {
+            let e = match r {
+                Ok(Ok(_)) => continue,
+                Ok(Err((e, _))) => e,
+                Err(_) => panic!("producer unexpectedly dropped"),
+            };
+            match (produce_class(&e), i) {
+                (ProduceClass::TooLarge, Some(i)) if !self.transactional => {
+                    too_large.push(i);
                 }
-            }))
-            .await
-            .map(|_| ()),
-        };
+                (ProduceClass::Transient, _) => {
+                    transient.get_or_insert(KafkaRetryError::from(e));
+                }
+                _ => {
+                    stop.get_or_insert_with(|| self.stop_error(&e));
+                }
+            }
+        }
+        if let Some(e) = enqueue_error {
+            match produce_class(&e) {
+                ProduceClass::Transient => {
+                    transient.get_or_insert(KafkaRetryError::from(e));
+                }
+                _ => {
+                    stop.get_or_insert_with(|| self.stop_error(&e));
+                }
+            }
+        }
+        if transient.is_none() && stop.is_none() && !too_large.is_empty() {
+            // The broker refuses a whole record batch, and librdkafka may
+            // deliver the partition's later batches before this point. So
+            // every record from the first refused one to the end of the batch
+            // is sent again, one at a time in order (repeats are allowed,
+            // at-least-once): each key's last record is written last. A record
+            // refused alone is too large itself: a per-event failure.
+            let first = too_large.iter().copied().min().unwrap_or(0);
+            let failed: std::collections::HashSet<usize> =
+                dlq_failures.iter().map(|(i, _)| *i).collect();
+            let again: Vec<usize> = (first..events.len())
+                .filter(|i| !failed.contains(i))
+                .collect();
+            warn!(
+                refused = too_large.len(),
+                resent = again.len(),
+                "the broker refused a record batch as too large (the topic's \
+                 max.message.bytes is below the producer's message.max.bytes); \
+                 records are sent again one at a time"
+            );
+            counter!(
+                "deltaforge_sink_kafka_records_resent_alone_total",
+                "pipeline" => self.pipeline.clone(),
+                "sink" => self.id.clone(),
+            )
+            .increment(again.len() as u64);
+            match self.send_alone(events, &again).await {
+                Ok(f) => dlq_failures.extend(f),
+                Err(SendAlone::Retry(e)) => transient = Some(e),
+                Err(SendAlone::Stop(e)) => stop = Some(e),
+            }
+        }
+        let result: Result<(), KafkaRetryError> = transient.map_or(Ok(()), Err);
+        if let Some(err) = stop {
+            if *began {
+                self.abort_after_failure();
+            }
+            return Err(err);
+        }
+        dlq_failures.sort_by_key(|(i, _)| *i);
 
         match result {
             Ok(_) => {
@@ -2508,12 +2833,17 @@ enum KafkaRetryError {
     Auth(String),
     /// Message too large.
     MessageTooLarge,
+    /// A permanent broker refusal ([`ProduceClass::Permanent`]).
+    Permanent(String),
     /// Other Kafka error.
     Other(String),
 }
 
 impl From<KafkaError> for KafkaRetryError {
     fn from(e: KafkaError) -> Self {
+        if produce_class(&e) == ProduceClass::Permanent {
+            return Self::Permanent(e.to_string());
+        }
         match &e {
             KafkaError::MessageProduction(code) => match code {
                 rdkafka::types::RDKafkaErrorCode::QueueFull => Self::QueueFull,
@@ -2556,6 +2886,7 @@ impl std::fmt::Display for KafkaRetryError {
             }
             Self::Auth(msg) => write!(f, "authentication error: {}", msg),
             Self::MessageTooLarge => write!(f, "message too large"),
+            Self::Permanent(msg) => write!(f, "broker_refused: {msg}"),
             Self::Other(msg) => write!(f, "{}", msg),
         }
     }
@@ -2575,6 +2906,7 @@ impl KafkaRetryError {
             Self::Auth(_) => false,
             // Message too large is NOT retryable (won't change on retry)
             Self::MessageTooLarge => false,
+            Self::Permanent(_) => false,
             // Other errors: check message content
             Self::Other(msg) => {
                 !is_auth_error(msg) && !msg.contains("too large")
@@ -2655,6 +2987,13 @@ fn outcome_to_sink_error(outcome: RetryOutcome<KafkaRetryError>) -> SinkError {
             KafkaRetryError::MessageTooLarge => {
                 SinkError::Other(anyhow::anyhow!("message too large for Kafka"))
             }
+            KafkaRetryError::Permanent(msg) => SinkError::Fatal {
+                details: format!(
+                    "broker_refused: the broker refused the record and a retry cannot \
+                     help: {msg}"
+                )
+                .into(),
+            },
             _ => SinkError::Connect {
                 details: e.to_string().into(),
             },
@@ -2799,6 +3138,104 @@ impl KafkaSink {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod produce_error_tests {
+    use super::*;
+    use rdkafka::types::RDKafkaErrorCode as C;
+    use serde_json::json;
+
+    #[test]
+    fn produce_errors_are_classed() {
+        let p = |c: C| produce_class(&KafkaError::MessageProduction(c));
+        for c in [C::MessageSizeTooLarge, C::MessageBatchTooLarge] {
+            assert_eq!(p(c), ProduceClass::TooLarge, "{c:?}");
+        }
+        for c in [
+            C::UnsupportedForMessageFormat,
+            C::InvalidRecord,
+            C::InvalidRequiredAcks,
+            C::TopicAuthorizationFailed,
+            C::ClusterAuthorizationFailed,
+            C::TransactionalIdAuthorizationFailed,
+            C::InvalidTopic,
+            C::PolicyViolation,
+        ] {
+            assert_eq!(p(c), ProduceClass::Permanent, "{c:?}");
+        }
+        for c in [
+            C::QueueFull,
+            // CORRUPT_MESSAGE: retriable (a CRC error in transit).
+            C::InvalidMessage,
+            C::MessageTimedOut,
+            C::RequestTimedOut,
+            C::NotLeaderForPartition,
+            C::LeaderNotAvailable,
+            C::NetworkException,
+            C::NotEnoughReplicas,
+            C::UnknownTopicOrPartition,
+            C::AllBrokersDown,
+        ] {
+            assert_eq!(p(c), ProduceClass::Transient, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn the_size_check_counts_key_and_headers() {
+        let h = OwnedHeaders::new().insert(Header {
+            key: "abc",
+            value: Some(&b"12345"[..]),
+        });
+        // librdkafka's per-record overhead (36) and two length varints per
+        // header, as `rd_kafka_msg_max_wire_size` counts them.
+        assert_eq!(
+            record_size(&[0u8; 100], "kk", Some(&h)),
+            36 + 100 + 2 + (3 + 5 + 2)
+        );
+        assert_eq!(record_size(&[0u8; 100], "kk", None), 36 + 102);
+    }
+
+    fn big_event(n: usize) -> Event {
+        let mut e = crate::test_registry::row_event();
+        e.after = Some(deltaforge_core::canonical::fixture::row(
+            json!({"id": 9, "name": "x".repeat(n)}),
+        ));
+        e
+    }
+
+    #[tokio::test]
+    async fn a_record_over_message_max_bytes_is_a_per_event_failure_before_enqueue()
+     {
+        let cfg: KafkaSinkCfg = serde_json::from_value(json!({
+            "id": "k",
+            "brokers": "127.0.0.1:1",
+            "topic": "orders",
+            "send_timeout_secs": 2,
+            "client_conf": {
+                "message.max.bytes": "2000",
+                "message.timeout.ms": "1500",
+            },
+        }))
+        .unwrap();
+        let s = KafkaSink::new(
+            &cfg,
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap();
+        assert_eq!(s.max_message_bytes(), 2000);
+        // Only the large record: it must fail on its own, before delivery
+        // (no broker here, so a record that reached the queue would end as
+        // a timeout of the batch instead).
+        let r = s.send_batch(&[big_event(5000)]).await.unwrap();
+        assert_eq!(r.dlq_failures.len(), 1);
+        assert!(r.dlq_failures[0].1.is_dlq_eligible());
+        let dbg = format!("{:?}", r.dlq_failures[0].1);
+        assert!(dbg.contains("message_too_large"), "{dbg}");
     }
 }
 

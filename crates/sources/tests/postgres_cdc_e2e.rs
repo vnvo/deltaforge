@@ -6589,8 +6589,13 @@ mod event_schema_identity {
             .await;
         assert!(ended.is_ok(), "{ended:?}");
         assert_eq!(ids(&ev), [100, 1, 101, 2]);
-        // `orders` alone, then `w1` and `w2` together.
-        assert_eq!(sources::catalog_probe::windows(), (2, 3));
+        // `orders` alone, then `w1` and `w2` together when both transactions
+        // arrive within one window's time bound (`WINDOW_MS`); under load the
+        // `w2` transaction can arrive later and get a window of its own.
+        // Either way each table is admitted once and the order holds.
+        let (windows, tables) = sources::catalog_probe::windows();
+        assert_eq!(tables, 3, "each table admitted once");
+        assert!((2..=3).contains(&windows), "{windows} windows");
         es.done().await;
         Ok(())
     }

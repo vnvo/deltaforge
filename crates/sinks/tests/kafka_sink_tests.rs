@@ -1064,6 +1064,179 @@ async fn kafka_sink_large_events() -> Result<()> {
     Ok(())
 }
 
+/// A record larger than the topic's limit (but under the producer's
+/// `message.max.bytes`) fails on its own; the others are delivered.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_record_over_the_topic_limit_is_a_per_event_failure() -> Result<()> {
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("topic_limit");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()?;
+    admin
+        .create_topics(
+            &[NewTopic::new(&topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", "2000")],
+            &AdminOptions::new()
+                .operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await?;
+    sleep(Duration::from_millis(500)).await;
+    let sink =
+        make_sink("test-topic-limit", &brokers, &topic, EnvelopeCfg::Native)?;
+    let events = vec![
+        make_test_event(1),
+        random_event(2, 20_000),
+        make_test_event(3),
+    ];
+    let r = sink.send_batch(&events).await?;
+    let idx: Vec<usize> = r.dlq_failures.iter().map(|(i, _)| *i).collect();
+    assert_eq!(idx, [1], "{:?}", r.dlq_failures);
+    assert!(r.dlq_failures[0].1.is_dlq_eligible());
+    let consumer =
+        create_consumer(&brokers, &topic, "test-topic-limit-consumer")?;
+    let messages = consume_n(&consumer, 2, 15).await;
+    assert_eq!(messages.len(), 2);
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
+/// A sink like `make_sink` with extra `client_conf`.
+fn make_sink_conf(
+    id: &str,
+    brokers: &str,
+    topic: &str,
+    conf: &[(&str, &str)],
+) -> Result<KafkaSink> {
+    let mut client_conf = HashMap::from([(
+        "security.protocol".to_string(),
+        "plaintext".to_string(),
+    )]);
+    for (k, v) in conf {
+        client_conf.insert(k.to_string(), v.to_string());
+    }
+    let cfg = KafkaSinkCfg {
+        encode_workers: None,
+        json_wide_integers: Default::default(),
+        id: id.into(),
+        brokers: brokers.into(),
+        topic: topic.into(),
+        key: None,
+        envelope: EnvelopeCfg::Native,
+        encoding: EncodingCfg::Json,
+        required: Some(true),
+        exactly_once: None,
+        progress_topic: None,
+        transaction_timeout_ms: None,
+        send_timeout_secs: Some(30),
+        client_conf,
+        secret_refs: Default::default(),
+        filter: None,
+    };
+    KafkaSink::new(
+        &cfg,
+        CancellationToken::new(),
+        "",
+        None,
+        &sinks::ResolvedSinkCreds::default(),
+    )
+}
+
+/// A topic limited to `max_bytes` per record batch.
+async fn limited_topic(
+    brokers: &str,
+    topic: &str,
+    max_bytes: &str,
+) -> Result<()> {
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", brokers)
+        .create()?;
+    admin
+        .create_topics(
+            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", max_bytes)],
+            &AdminOptions::new()
+                .operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await?;
+    sleep(Duration::from_millis(500)).await;
+    Ok(())
+}
+
+/// One key's records span two record batches; the broker refuses the first
+/// (over the topic limit) and accepts the second. The last delivery of each
+/// record is still in input order (at-least-once: repeats are allowed).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn one_key_keeps_its_order_when_a_record_batch_is_refused() -> Result<()>
+{
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("batch_refused_order");
+    limited_topic(&brokers, &topic, "2000").await?;
+    // Record batches of up to 3,000 bytes: the first is over the topic's
+    // limit, the last (the rest) is under it; no record is too large alone.
+    let sink = make_sink_conf(
+        "test-batch-order",
+        &brokers,
+        &topic,
+        &[
+            ("batch.size", "3000"),
+            ("linger.ms", "50"),
+            ("compression.type", "none"),
+        ],
+    )?;
+    let events: Vec<Event> = (1..=19).map(|i| random_event(i, 200)).collect();
+    let r = sink.send_batch(&events).await?;
+    assert!(r.dlq_failures.is_empty(), "{:?}", r.dlq_failures);
+    let consumer =
+        create_consumer(&brokers, &topic, "test-batch-order-consumer")?;
+    // Every record, repeats included: read for 20 s.
+    let messages =
+        consume_until(&consumer, Duration::from_secs(20), |_| false).await;
+    let ids: Vec<String> = messages
+        .iter()
+        .map(|m| {
+            let v: serde_json::Value = serde_json::from_slice(m).unwrap();
+            v["event_id"].as_str().unwrap().to_string()
+        })
+        .collect();
+    // The last occurrence of each record, in log order.
+    let mut last: Vec<String> = Vec::new();
+    for id in ids.iter().rev() {
+        if !last.contains(id) {
+            last.push(id.clone());
+        }
+    }
+    last.reverse();
+    let want: Vec<String> = events
+        .iter()
+        .map(|e| e.event_id.as_ref().unwrap().to_string())
+        .collect();
+    assert_eq!(last, want, "log: {ids:?}");
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
+/// `send` of one record over the topic's limit: a per-event failure.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn send_of_a_record_over_the_topic_limit_is_a_per_event_failure()
+-> Result<()> {
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("send_topic_limit");
+    limited_topic(&brokers, &topic, "2000").await?;
+    let sink =
+        make_sink("test-send-limit", &brokers, &topic, EnvelopeCfg::Native)?;
+    let e = sink.send(&random_event(1, 20_000)).await.unwrap_err();
+    assert!(e.is_dlq_eligible(), "{e:?}");
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
 // =============================================================================
 // Concurrent Access Tests
 // =============================================================================
@@ -2088,4 +2261,17 @@ async fn kafka_sink_exactly_once_multiple_batches() -> Result<()> {
     info!("✓ 5 transactional batches delivered in order (100 events)");
     delete_topic(&brokers, &topic).await?;
     Ok(())
+}
+
+/// An event of about `n` bytes of random text (it does not compress, so a
+/// topic limit applies to its real size).
+fn random_event(id: i64, n: usize) -> deltaforge_core::Event {
+    let mut e = make_test_event(id);
+    let blob: String = (0..n / 32 + 1)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    e.after = Some(deltaforge_core::canonical::fixture::row(
+        serde_json::json!({"id": id, "blob": blob}),
+    ));
+    e
 }
