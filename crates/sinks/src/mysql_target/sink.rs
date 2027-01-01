@@ -272,6 +272,7 @@ impl MySqlSink {
     async fn ensure_table(
         &self,
         conn: &mut Conn,
+        flavor: Flavor,
         def: &TableDef,
         event: &Event,
         need_anywhere: bool,
@@ -289,7 +290,7 @@ impl MySqlSink {
                     self.id, def.target
                 )));
             }
-            for sql in ddl::create_table_sql(def, &db, &self.marker) {
+            for sql in ddl::create_table_sql(def, &db, &self.marker, flavor) {
                 conn.query_drop(sql).await.map_err(|e| {
                     db_error(&self.id, "create the target table", e)
                 })?;
@@ -325,6 +326,38 @@ impl MySqlSink {
                 .map_err(|e| db_error(&self.id, "read the target table", e))?
                 .is_some()
             };
+        // A text key under a collation that is not exact (case or accent
+        // insensitive, padded) merges distinct source keys: refused (after
+        // the ownership check, which comes first).
+        if !matches!(
+            ddl::compare(def, &existing, &self.marker, has_rows),
+            Err(Mismatch::NotOwned { .. })
+        ) {
+            let collations: Vec<(String, String)> = conn
+                .exec(ddl::KEY_COLLATIONS_SQL, (&db, &name))
+                .await
+                .map_err(|e| {
+                    db_error(&self.id, "read the target catalog", e)
+                })?;
+            if let Some((col, c)) =
+                collations.iter().find(|(_, c)| !ddl::is_exact_collation(c))
+            {
+                return Err(self.conflict_incident(
+                    def,
+                    event,
+                    "key_collation",
+                    format!(
+                        "mysql sink {}: key column {col} of target table {} has \
+                         collation {c}, which merges keys that differ in case, \
+                         accents or trailing spaces; use {} (or another binary \
+                         collation without padding)",
+                        self.id,
+                        def.target,
+                        ddl::exact_collation_of(flavor)
+                    ),
+                ));
+            }
+        }
         match ddl::compare(def, &existing, &self.marker, has_rows) {
             Ok(()) => {
                 if existing.comment.is_none() {
@@ -610,9 +643,11 @@ impl MySqlSink {
     /// Creates (before the transaction) the key table of each table of
     /// resync job `job` that the segment writes, and returns the
     /// statements that record the keys of the written rows.
+    #[allow(clippy::too_many_arguments)]
     async fn resync_keys(
         &self,
         conn: &mut Conn,
+        flavor: Flavor,
         job: &deltaforge_core::BatchJob,
         defs: &[Arc<TableDef>],
         steps: &[apply::Step<'_>],
@@ -664,6 +699,7 @@ impl MySqlSink {
                     def,
                     &keys,
                     &self.marker,
+                    flavor,
                 ))
                 .await
                 .map_err(|e| {
@@ -839,6 +875,31 @@ impl MySqlSink {
                     )?;
                 if rows.is_empty() {
                     absent.insert(t);
+                    continue;
+                }
+                // A table the sink does not own is never emptied.
+                let comment: Option<String> = conn
+                    .exec_first(ddl::COMMENT_SQL, (db, name))
+                    .await
+                    .map_err(|e| {
+                        db_error(&self.id, "read the target catalog", e)
+                    })?;
+                let comment = comment.filter(|c| !c.is_empty());
+                if comment.as_deref() != Some(self.marker.as_str()) {
+                    return Err(self.conflict_incident(
+                        def,
+                        &events[first_event[t]],
+                        if comment.is_none() {
+                            "unrecorded_destination"
+                        } else {
+                            "owned_by_other"
+                        },
+                        format!(
+                            "mysql sink {}: target table {} is not owned by \
+                             this sink; a truncate is refused",
+                            self.id, def.target
+                        ),
+                    ));
                 }
                 continue;
             }
@@ -847,6 +908,7 @@ impl MySqlSink {
                 let need_anywhere = anywhere.contains(&def.target);
                 self.ensure_table(
                     conn,
+                    flavor,
                     def,
                     &events[first_event[t]],
                     need_anywhere,
@@ -861,7 +923,15 @@ impl MySqlSink {
                 state.last_source = Some(e.source.clone());
             }
             resync.keys = self
-                .resync_keys(conn, job, &defs, &steps, &first_event, events)
+                .resync_keys(
+                    conn,
+                    flavor,
+                    job,
+                    &defs,
+                    &steps,
+                    &first_event,
+                    events,
+                )
                 .await?;
             if last && job.done {
                 for table in job.tables.iter() {

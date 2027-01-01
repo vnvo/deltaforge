@@ -2,7 +2,7 @@
 //! transaction: DDL commits by itself), the catalog, and the comparison of
 //! an existing table with the source version.
 
-use super::sql::quote_ident;
+use super::sql::{Flavor, quote_ident};
 use crate::postgres::apply::TableDef;
 use crate::postgres::ddl::{Existing, Mismatch};
 
@@ -11,12 +11,37 @@ pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// The collation of the tables the sink creates: binary and without
+/// padding, so text keys compare as the source's values do (`A` and `a`,
+/// `a` and `a `, are different keys).
+pub(crate) fn exact_collation_of(flavor: Flavor) -> &'static str {
+    match flavor {
+        Flavor::Mysql => "utf8mb4_0900_bin",
+        Flavor::Mariadb => "utf8mb4_nopad_bin",
+    }
+}
+
+/// Whether collation `c` compares text exactly (binary, no padding): any
+/// other merges source keys that differ in case, accents or trailing
+/// spaces.
+pub(crate) fn is_exact_collation(c: &str) -> bool {
+    let c = c.to_ascii_lowercase();
+    c == "binary" || c.ends_with("_0900_bin") || c.ends_with("_nopad_bin")
+}
+
+/// The key columns with a collation (text keys) of one table, and their
+/// collations.
+pub(crate) const KEY_COLLATIONS_SQL: &str = "SELECT COLUMN_NAME, COLLATION_NAME \
+     FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+     AND COLUMN_KEY = 'PRI' AND COLLATION_NAME IS NOT NULL";
+
 /// The statements that create `def` (its database first), with the marker
-/// as the table comment.
+/// as the table comment and the exact collation of `flavor`.
 pub(crate) fn create_table_sql(
     def: &TableDef,
     database: &str,
     marker: &str,
+    flavor: Flavor,
 ) -> Vec<String> {
     let cols: Vec<String> = def
         .columns
@@ -32,9 +57,10 @@ pub(crate) fn create_table_sql(
     vec![
         format!("CREATE DATABASE IF NOT EXISTS {}", quote_ident(database)),
         format!(
-            "CREATE TABLE {} ({}{key}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT={}",
+            "CREATE TABLE {} ({}{key}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={} COMMENT={}",
             def.target,
             cols.join(", "),
+            exact_collation_of(flavor),
             quote_literal(marker)
         ),
     ]
@@ -61,6 +87,7 @@ pub(crate) fn create_key_table_sql(
     def: &TableDef,
     keys: &str,
     marker: &str,
+    flavor: Flavor,
 ) -> String {
     let cols: Vec<String> = def
         .key
@@ -78,9 +105,10 @@ pub(crate) fn create_key_table_sql(
     let key: Vec<String> = def.key.iter().map(|k| quote_ident(k)).collect();
     format!(
         "CREATE TABLE IF NOT EXISTS {keys} ({}, PRIMARY KEY ({})) \
-         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT={}",
+         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE={} COMMENT={}",
         cols.join(", "),
         key.join(", "),
+        exact_collation_of(flavor),
         quote_literal(&format!("{marker} resync"))
     )
 }
@@ -460,13 +488,44 @@ mod tests {
             defaults: Default::default(),
             fixed_key_types: false,
         };
-        let sql = create_table_sql(&def, "shop", "deltaforge:p/s");
+        let sql =
+            create_table_sql(&def, "shop", "deltaforge:p/s", Flavor::Mysql);
         assert_eq!(sql[0], "CREATE DATABASE IF NOT EXISTS `shop`");
         assert_eq!(
             sql[1],
             "CREATE TABLE `shop`.`t` (`id` BIGINT, PRIMARY KEY (`id`)) ENGINE=InnoDB \
-             DEFAULT CHARSET=utf8mb4 COMMENT='deltaforge:p/s'"
+             DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin COMMENT='deltaforge:p/s'"
         );
+        let maria = create_table_sql(&def, "shop", "m", Flavor::Mariadb);
+        assert!(
+            maria[1].contains("COLLATE=utf8mb4_nopad_bin"),
+            "{}",
+            maria[1]
+        );
+    }
+
+    /// Only binary collations without padding compare keys exactly.
+    #[test]
+    fn only_binary_no_pad_collations_are_exact() {
+        for c in [
+            "utf8mb4_0900_bin",
+            "utf8mb4_nopad_bin",
+            "binary",
+            "UTF8MB4_0900_BIN",
+        ] {
+            assert!(is_exact_collation(c), "{c}");
+        }
+        for c in [
+            "utf8mb4_0900_ai_ci",
+            "utf8mb4_bin",
+            "utf8mb4_general_ci",
+            "utf8mb4_0900_as_cs",
+            "utf8mb4_uca1400_nopad_as_cs",
+            "latin1_bin",
+            "utf8mb4_unicode_ci",
+        ] {
+            assert!(!is_exact_collation(c), "{c}");
+        }
     }
 
     #[test]

@@ -77,6 +77,11 @@ and no `id_fields` are routed to the **DLQ** (a per-row serialization failure) â
 the sink never falls back to an auto-generated id, which would silently break
 upsert and delete.
 
+An update whose `_id` changes (a primary key update) moves the document: the
+old `_id` is deleted at the update's version, then the new one is written. The
+old `_id` comes from the update's before image; a before image without the
+`_id` fields sends the event to the DLQ (the old document cannot be found).
+
 ### Index naming
 
 `index` is a template: `{db}`, `{schema}` (Postgres schema, falls back to the
