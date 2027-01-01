@@ -1839,10 +1839,20 @@ impl PipelineManager {
         // Schema sensing
         let sensing_cfg = spec.spec.schema_sensing.clone();
         let sensor = sensing_cfg.enabled.then(|| {
-            Arc::new(SchemaSensorState::with_table_metrics(
-                sensing_cfg,
-                deltaforge_core::table_metrics::for_pipeline(&pipeline_name),
-            ))
+            Arc::new(
+                SchemaSensorState::with_table_metrics(
+                    sensing_cfg,
+                    deltaforge_core::table_metrics::for_pipeline(
+                        &pipeline_name,
+                    ),
+                )
+                .with_promoted_store(
+                    crate::promoted_store::PromotedStore::new(
+                        self.backend.clone(),
+                        pipeline_name.clone(),
+                    ),
+                ),
+            )
         });
 
         let mut builder = Coordinator::builder(pipeline_name.clone())
@@ -3624,6 +3634,16 @@ impl PipelineController for PipelineManager {
         // stopped writing. Runtime stays registered (retryable); it is removed only
         // after cleanup and claim release both succeed.
         self.terminate_pipeline_tasks(name).await;
+
+        // A recreated pipeline starts with no promoted document schemas.
+        crate::promoted_store::PromotedStore::new(self.backend.clone(), name)
+            .delete_all()
+            .await
+            .map_err(|e| {
+                PipelineAPIError::Failed(
+                    e.context("failed to remove the promoted document schemas"),
+                )
+            })?;
 
         // Mark the runtime non-runnable now that destructive cleanup is about to
         // begin (the replay incarnation is already cleared). If cleanup below

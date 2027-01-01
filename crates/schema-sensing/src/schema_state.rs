@@ -30,6 +30,13 @@ pub struct TableSchemaState {
 
     /// Whether schema has stabilized (stopped sampling)
     pub stabilized: bool,
+
+    /// When the fingerprint last changed (or was first seen).
+    pub changed_at: DateTime<Utc>,
+
+    /// Events offered under this key since the fingerprint last changed
+    /// (also once stabilized).
+    pub events_since_change: u64,
 }
 
 impl TableSchemaState {
@@ -47,7 +54,22 @@ impl TableSchemaState {
             first_seen: now,
             last_seen: now,
             stabilized: false,
+            changed_at: now,
+            events_since_change: 0,
         }
+    }
+
+    /// The fingerprint changed now.
+    pub fn mark_changed(&mut self) {
+        self.changed_at = Utc::now();
+        self.events_since_change = 0;
+    }
+
+    /// Whether the fingerprint has not changed for `events` events and
+    /// `secs` seconds.
+    pub fn stable_for(&self, events: u64, secs: u64) -> bool {
+        self.events_since_change >= events
+            && (Utc::now() - self.changed_at).num_seconds() >= secs as i64
     }
 
     pub fn schema(&self) -> &Schema {
@@ -64,6 +86,7 @@ impl TableSchemaState {
 
     pub fn record_observation(&mut self) {
         self.event_count += 1;
+        self.events_since_change += 1;
         self.last_seen = Utc::now();
     }
 

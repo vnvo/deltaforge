@@ -10,6 +10,7 @@ pub mod pipeline_manager;
 pub mod pipeline_metrics;
 pub mod pipeline_store;
 pub mod preflight;
+pub mod promoted_store;
 pub mod recover_cli;
 pub mod recovery;
 pub mod recovery_adopt_timeline;

@@ -783,6 +783,9 @@ schema_sensing:
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable schema sensing |
 | `max_keys` | int | `1000` | Most sensed document keys per pipeline; the least recently used is removed past it |
+| `promotion.mode` | string | `operator` | Who promotes a candidate schema: `operator` (API only) or `auto` (also the pipeline, once stable) |
+| `promotion.stable_events` | int | `10000` | `auto`: sensed events without a change before promotion |
+| `promotion.stable_secs` | int | `3600` | `auto`: seconds without a change before promotion |
 | `deep_inspect.enabled` | bool | `true` | Inspect nested JSON |
 | `deep_inspect.max_depth` | int | `10` | Max nesting depth |
 | `deep_inspect.max_sample_size` | int | `1000` | Max events for deep analysis |
