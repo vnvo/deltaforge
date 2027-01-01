@@ -917,6 +917,13 @@ pub struct SchemaSensorState {
     last_commit_version: std::sync::atomic::AtomicU64,
     /// Where promoted versions are kept (absent: promotion unavailable).
     promoted: Option<crate::promoted_store::PromotedStore>,
+    /// The encoders' copy of them, refreshed at each promotion.
+    promoted_cache: Option<Arc<crate::promoted_store::PromotedCache>>,
+    /// Orders a promotion's start with the events sensed: an event sensed
+    /// after the promotion took its start has a commit version at or past
+    /// it, and the encoders' copy already holds the version when it is
+    /// encoded.
+    position: Mutex<()>,
     /// The automatic policy's last check, and the candidates it promoted.
     auto: Mutex<AutoPromotion>,
     /// How often the automatic policy looks for stable candidates.
@@ -957,6 +964,8 @@ impl SchemaSensorState {
             config,
             last_commit_version: std::sync::atomic::AtomicU64::new(0),
             promoted: None,
+            promoted_cache: None,
+            position: Mutex::new(()),
             auto: Mutex::new(AutoPromotion::default()),
             auto_every: AUTO_PROMOTION_EVERY,
         }
@@ -968,6 +977,16 @@ impl SchemaSensorState {
         store: crate::promoted_store::PromotedStore,
     ) -> Self {
         self.promoted = Some(store);
+        self
+    }
+
+    /// The encoders' copy of the promoted versions, refreshed at each
+    /// promotion.
+    pub fn with_promoted_cache(
+        mut self,
+        cache: Arc<crate::promoted_store::PromotedCache>,
+    ) -> Self {
+        self.promoted_cache = Some(cache);
         self
     }
 
@@ -999,7 +1018,7 @@ impl SchemaSensorState {
     pub fn candidate(&self, key: &str) -> Option<schema_sensing::DocSchema> {
         let sensor = self.sensor.lock();
         sensor.get_schema(key).map(|s| {
-            schema_sensing::DocSchema::from_inferred(s, self.config.max_depth())
+            schema_sensing::promoted::from_inferred(s, self.config.max_depth())
         })
     }
 
@@ -1023,9 +1042,22 @@ impl SchemaSensorState {
         let Some(schema) = schema.or_else(|| self.candidate(key)) else {
             return Ok(None);
         };
-        let v = store
-            .promote(key, schema, self.next_commit_version(), by)
-            .await?;
+        // The start and the encoders' copy, together: no event is sensed
+        // in between (see `position`).
+        let from = {
+            let _position = self.position.lock();
+            let from = self.next_commit_version();
+            if let Some(cache) = &self.promoted_cache {
+                cache.insert(key, from, &schema);
+            }
+            from
+        };
+        let stored = store.promote(key, schema, from, by).await;
+        if let Some(cache) = &self.promoted_cache {
+            // The stored versions, also when the write failed.
+            cache.refresh().await?;
+        }
+        let v = stored?;
         self.auto
             .lock()
             .promoted
@@ -1067,7 +1099,7 @@ impl SchemaSensorState {
                 .map(|(k, s)| {
                     (
                         k.to_string(),
-                        schema_sensing::DocSchema::from_inferred(
+                        schema_sensing::promoted::from_inferred(
                             s,
                             self.config.max_depth(),
                         ),
@@ -1096,10 +1128,11 @@ impl SchemaSensorState {
     /// Observe a batch of events.
     ///
     /// Schema sensing inspects document structures only: untyped document
-    /// columns and processor-added extensions. Declared relational columns
-    /// (a JSON column included) already have an authoritative schema; their
-    /// values are never sensed, and an event's `schema_version` (its source
-    /// schema reference) is never rewritten.
+    /// columns, processor-added extensions, and the content of declared
+    /// JSON columns (their type is declared, their content is not). Other
+    /// declared columns already have an authoritative schema and are never
+    /// sensed, and an event's `schema_version` (its source schema
+    /// reference) is never rewritten.
     ///
     /// The sampling decision is taken once per event, before any work: an
     /// event that is not sampled is not read and takes no lock.
@@ -1118,6 +1151,7 @@ impl SchemaSensorState {
             .filter_map(|e| e.source.position.commit_version)
             .max()
         {
+            let _position = self.position.lock();
             self.last_commit_version
                 .fetch_max(v, std::sync::atomic::Ordering::Relaxed);
         }
@@ -1135,15 +1169,30 @@ impl SchemaSensorState {
             // pipeline, whose source reads one database, so that names a
             // table uniquely here (never a key across sources; see
             // `SourceRelationIdentity`).
+            // Documents: untyped document columns, processor extensions,
+            // and the content of declared JSON columns (its text parsed
+            // here, on sampled events only; the column's type is declared,
+            // its content is not).
+            use std::borrow::Cow;
             let mut documents = after
                 .iter()
                 .filter_map(|(n, v)| match v {
                     deltaforge_core::CanonicalValue::Document(d) => {
-                        Some((n, d))
+                        Some((n, Cow::Borrowed(d.value())))
                     }
+                    deltaforge_core::CanonicalValue::Db(
+                        deltaforge_core::canonical::DbValue::Json(j),
+                    ) => serde_json::from_str(j.as_str())
+                        .ok()
+                        .map(|v| (n, Cow::Owned(v))),
                     _ => None,
                 })
-                .chain(after.extensions().iter().map(|(n, d)| (n.as_str(), d)))
+                .chain(
+                    after
+                        .extensions()
+                        .iter()
+                        .map(|(n, d)| (n.as_str(), Cow::Borrowed(d.value()))),
+                )
                 .peekable();
             if documents.peek().is_none() {
                 continue;
@@ -1151,8 +1200,7 @@ impl SchemaSensorState {
             let table = &event.source.full_table_name();
             let sensor = sensor.get_or_insert_with(|| self.sensor.lock());
             for (name, doc) in documents {
-                evolutions +=
-                    Self::observe_document(sensor, table, name, doc.value());
+                evolutions += Self::observe_document(sensor, table, name, &doc);
             }
         }
 
@@ -11331,14 +11379,41 @@ mod sensing_tests {
         config.promotion.mode = mode;
         config.promotion.stable_events = 3;
         config.promotion.stable_secs = 0;
-        let mut s = SchemaSensorState::new(config).with_promoted_store(
-            crate::promoted_store::PromotedStore::new(
-                Arc::new(storage::MemoryStorageBackend::new()),
-                "p",
-            ),
+        let store = crate::promoted_store::PromotedStore::new(
+            Arc::new(storage::MemoryStorageBackend::new()),
+            "p",
         );
+        let mut s = SchemaSensorState::new(config)
+            .with_promoted_store(store.clone())
+            .with_promoted_cache(Arc::new(
+                crate::promoted_store::PromotedCache::new(store),
+            ));
         s.auto_every = Duration::ZERO;
         s
+    }
+
+    /// A promotion reaches the encoders' copy from its start on, and
+    /// events sensed before it keep the plain output.
+    #[tokio::test]
+    async fn a_promotion_reaches_the_encoders_from_its_start() {
+        use deltaforge_core::doc_schema::DocumentSchemas;
+        let s = promoting(deltaforge_config::PromotionMode::Operator);
+        let table = doc_event(0).source.full_table_name();
+        s.observe_and_enrich(&mut [versioned(1, 41)]);
+        let v = s
+            .promote(
+                &format!("{table}:meta"),
+                None,
+                crate::promoted_store::PromotedBy::Operator,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let cache = s.promoted_cache.as_ref().unwrap();
+        assert!(cache.for_table(&table, 41).is_empty(), "sensed before");
+        let cols = cache.for_table(&table, v.from_version);
+        assert_eq!(cols.len(), 1);
+        assert_eq!((cols[0].0.as_str(), cols[0].1.sequence), ("meta", 1));
     }
 
     fn versioned(id: u32, version: u64) -> Event {
@@ -11419,6 +11494,35 @@ mod sensing_tests {
             .unwrap()
             .unwrap();
         assert_eq!(v.sequence, 2);
+    }
+
+    /// The content of a declared JSON column is sensed (the target of typed
+    /// JSON); invalid JSON text is skipped.
+    #[test]
+    fn a_json_column_content_is_sensed() {
+        use deltaforge_core::canonical::{CanonicalRow, DbValue, JsonText};
+        let state = SchemaSensorState::new(SchemaSensingConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut e = doc_event(1);
+        e.after = Some(
+            CanonicalRow::new(vec![(
+                "attrs".to_string(),
+                deltaforge_core::CanonicalValue::Db(DbValue::Json(
+                    JsonText::new(r#"{"size": 3, "tags": ["a"]}"#.into())
+                        .unwrap(),
+                )),
+            )])
+            .unwrap(),
+        );
+        state.observe_and_enrich(&mut [e]);
+        let key = format!("{}:attrs", doc_event(0).source.full_table_name());
+        let schema = state.candidate(&key).expect("sensed");
+        assert!(matches!(
+            schema.kind,
+            schema_sensing::DocKind::Object { .. }
+        ));
     }
 
     /// One sampling decision per event, before any work: past warmup, an

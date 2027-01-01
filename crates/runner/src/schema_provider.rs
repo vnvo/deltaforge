@@ -399,6 +399,8 @@ pub struct AvroSchemaProviderImpl {
     /// Cache: (database, namespace, table, fingerprint) → (sequence,
     /// schema_json), bounded by bytes (see [`Self::with_cache_bytes`]).
     cache: SchemaCache<CachedAvroSchema>,
+    /// The pipeline's promoted document schemas (typed JSON columns).
+    documents: Option<Arc<crate::promoted_store::PromotedCache>>,
 }
 
 /// The cache key of a table schema version: every part length-prefixed.
@@ -425,11 +427,21 @@ impl AvroSchemaProviderImpl {
             mapping_id: format!("v{AVRO_MAPPING_VERSION}:{opts:?}"),
             opts,
             cache: SchemaCache::new(Budget::new(None)),
+            documents: None,
         }
     }
 
     /// Bound the cache of built schemas to a share of `sinks_limit`, the
     /// Avro sinks' schema cache bound (unbounded when `None`).
+    /// Typed JSON columns from the pipeline's promoted document schemas.
+    pub fn with_documents(
+        mut self,
+        documents: Arc<crate::promoted_store::PromotedCache>,
+    ) -> Self {
+        self.documents = Some(documents);
+        self
+    }
+
     pub fn with_cache_bytes(mut self, sinks_limit: Option<u64>) -> Self {
         self.cache = SchemaCache::new(Budget::new(
             sinks_limit.map(|l| l / PROVIDER_CACHE_SHARE),
@@ -581,6 +593,14 @@ impl SourceSchemaProvider for AvroSchemaProviderImpl {
 
     fn mapping_id(&self) -> &str {
         &self.mapping_id
+    }
+
+    fn document_schemas(
+        &self,
+    ) -> Option<&dyn deltaforge_core::doc_schema::DocumentSchemas> {
+        self.documents
+            .as_deref()
+            .map(|d| d as &dyn deltaforge_core::doc_schema::DocumentSchemas)
     }
 }
 

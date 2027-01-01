@@ -77,10 +77,22 @@ fn column(
 /// A schema registry that registers every schema and records the subject
 /// of each registration.
 pub fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
+    let (url, subjects, _) = registry_with_schemas();
+    (url, subjects)
+}
+
+/// What a mock registry records: each registration's subject, or schema.
+pub type Recorded = Arc<Mutex<Vec<String>>>;
+
+/// [`registry`], also recording each registered schema text.
+#[allow(dead_code)]
+pub fn registry_with_schemas() -> (String, Recorded, Recorded) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let subjects = Arc::new(Mutex::new(Vec::new()));
     let seen = subjects.clone();
+    let schemas = Arc::new(Mutex::new(Vec::new()));
+    let bodies = schemas.clone();
     std::thread::spawn(move || {
         let mut next = 1;
         for stream in listener.incoming() {
@@ -117,6 +129,16 @@ pub fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
                     .and_then(|p| p.strip_suffix("/versions"))
                 {
                     seen.lock().unwrap().push(subject.to_string());
+                    let text =
+                        String::from_utf8_lossy(&buf[..read]).to_string();
+                    if let Some(h) = text.find("\r\n\r\n")
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(
+                            &text[h + 4..],
+                        )
+                        && let Some(s) = v["schema"].as_str()
+                    {
+                        bodies.lock().unwrap().push(s.to_string());
+                    }
                 }
                 next += 1;
                 ("200 OK", format!(r#"{{"id":{}}}"#, next - 1))
@@ -135,7 +157,7 @@ pub fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
             );
         }
     });
-    (url, subjects)
+    (url, subjects, schemas)
 }
 
 pub fn event(table: &str, ddl_schema: bool) -> Event {

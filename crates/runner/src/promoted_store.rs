@@ -173,6 +173,16 @@ impl PromotedStore {
 
     /// Every key of the pipeline with its latest version.
     pub async fn latest(&self) -> Result<Vec<(String, PromotedVersion)>> {
+        Ok(self
+            .all()
+            .await?
+            .into_iter()
+            .filter_map(|(k, mut v)| v.pop().map(|last| (k, last)))
+            .collect())
+    }
+
+    /// Every key of the pipeline with all its versions, oldest first.
+    pub async fn all(&self) -> Result<Vec<(String, Vec<PromotedVersion>)>> {
         let prefix = format!("{}/", self.pipeline);
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
@@ -189,10 +199,8 @@ impl PromotedStore {
             for r in page.records {
                 let versions: Versions = serde_json::from_slice(&r.value)
                     .with_context(|| format!("promoted schemas {}", r.key))?;
-                if let Some(last) = versions.versions.last() {
-                    let key = r.key[prefix.len()..].to_string();
-                    out.push((key, last.clone()));
-                }
+                let key = r.key[prefix.len()..].to_string();
+                out.push((key, versions.versions));
             }
             match page.next_cursor {
                 Some(c) => cursor = Some(c),
@@ -210,6 +218,162 @@ impl PromotedStore {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// The promoted versions in memory, by table and column, for encoders
+/// (see `deltaforge_core::doc_schema::DocumentSchemas`). Refreshed from the
+/// store at a promotion and every [`REFRESH_EVERY`].
+pub struct PromotedCache {
+    store: PromotedStore,
+    /// Table (`namespace.table`) -> column -> versions (from version,
+    /// document), oldest first.
+    tables: parking_lot::RwLock<Tables>,
+}
+
+type Tables = std::collections::HashMap<
+    String,
+    Vec<(
+        String,
+        Vec<(
+            u64,
+            std::sync::Arc<deltaforge_core::doc_schema::PromotedDoc>,
+        )>,
+    )>,
+>;
+
+/// How often the cache reads the store again (a promotion on another
+/// server reaches this one within it).
+pub const REFRESH_EVERY: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+impl PromotedCache {
+    pub fn new(store: PromotedStore) -> Self {
+        Self {
+            store,
+            tables: Default::default(),
+        }
+    }
+
+    /// Read every promoted version from the store again.
+    pub async fn refresh(&self) -> Result<()> {
+        let mut tables = Tables::new();
+        for (key, versions) in self.store.all().await? {
+            // A key is `namespace.table:column`.
+            let Some((table, column)) = key.split_once(':') else {
+                continue;
+            };
+            let versions = versions
+                .into_iter()
+                .map(|v| {
+                    (
+                        v.from_version,
+                        std::sync::Arc::new(
+                            deltaforge_core::doc_schema::PromotedDoc {
+                                sequence: v.sequence,
+                                fingerprint: v.fingerprint,
+                                schema: v.schema,
+                            },
+                        ),
+                    )
+                })
+                .collect();
+            tables
+                .entry(table.to_string())
+                .or_default()
+                .push((column.to_string(), versions));
+        }
+        for columns in tables.values_mut() {
+            columns.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        *self.tables.write() = tables;
+        Ok(())
+    }
+
+    /// Add `schema` for `key` from `from_version` on, before it is stored
+    /// (the promotion stores it next; a refresh afterwards reconciles).
+    /// Nothing changes when it is the key's latest schema already.
+    pub fn insert(&self, key: &str, from_version: u64, schema: &DocSchema) {
+        let Some((table, column)) = key.split_once(':') else {
+            return;
+        };
+        let fingerprint = schema.fingerprint();
+        let mut tables = self.tables.write();
+        let columns = tables.entry(table.to_string()).or_default();
+        let at = match columns.binary_search_by(|(c, _)| c.as_str().cmp(column))
+        {
+            Ok(i) => i,
+            Err(i) => {
+                columns.insert(i, (column.to_string(), Vec::new()));
+                i
+            }
+        };
+        let versions = &mut columns[at].1;
+        if versions
+            .last()
+            .is_some_and(|(_, d)| d.fingerprint == fingerprint)
+        {
+            return;
+        }
+        let from = versions
+            .last()
+            .map_or(from_version, |(f, _)| from_version.max(*f));
+        let sequence = versions.last().map_or(1, |(_, d)| d.sequence + 1);
+        versions.push((
+            from,
+            std::sync::Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+                sequence,
+                fingerprint,
+                schema: schema.clone(),
+            }),
+        ));
+    }
+
+    /// Refresh every [`REFRESH_EVERY`] until `cancel`.
+    pub fn spawn_refresh(
+        self: &std::sync::Arc<Self>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let cache = std::sync::Arc::clone(self);
+        tokio::spawn(async move {
+            cancel
+                .run_until_cancelled(async move {
+                    let mut tick = tokio::time::interval(REFRESH_EVERY);
+                    loop {
+                        tick.tick().await;
+                        if let Err(e) = cache.refresh().await {
+                            tracing::warn!(error = %e, "promoted schemas: refresh failed");
+                        }
+                    }
+                })
+                .await;
+        })
+    }
+}
+
+impl deltaforge_core::doc_schema::DocumentSchemas for PromotedCache {
+    fn for_table(
+        &self,
+        table: &str,
+        commit_version: u64,
+    ) -> Vec<(
+        String,
+        std::sync::Arc<deltaforge_core::doc_schema::PromotedDoc>,
+    )> {
+        let tables = self.tables.read();
+        let Some(columns) = tables.get(table) else {
+            return Vec::new();
+        };
+        columns
+            .iter()
+            .filter_map(|(column, versions)| {
+                versions
+                    .iter()
+                    .rev()
+                    .find(|(from, _)| *from <= commit_version)
+                    .map(|(_, d)| (column.clone(), std::sync::Arc::clone(d)))
+            })
+            .collect()
     }
 }
 
@@ -274,6 +438,37 @@ mod tests {
         assert_eq!(seq(s.version_for("k", 100).await.unwrap()), Some(1));
         assert_eq!(seq(s.version_for("k", 199).await.unwrap()), Some(1));
         assert_eq!(seq(s.version_for("k", 500).await.unwrap()), Some(2));
+    }
+
+    /// The cache gives each column of a table the version of the commit
+    /// version, in column order, and nothing before the first version.
+    #[tokio::test]
+    async fn the_cache_resolves_versions_by_table_and_commit_version() {
+        use deltaforge_core::doc_schema::DocumentSchemas;
+        let s = store();
+        s.promote("db.t:b", schema("x"), 10, PromotedBy::Operator)
+            .await
+            .unwrap();
+        s.promote("db.t:a", schema("y"), 20, PromotedBy::Operator)
+            .await
+            .unwrap();
+        s.promote("db.t:a", schema("z"), 30, PromotedBy::Operator)
+            .await
+            .unwrap();
+        let cache = PromotedCache::new(s);
+        assert!(cache.for_table("db.t", 100).is_empty(), "not read yet");
+        cache.refresh().await.unwrap();
+        let cols = |v: u64| -> Vec<(String, u32)> {
+            cache
+                .for_table("db.t", v)
+                .into_iter()
+                .map(|(c, d)| (c, d.sequence))
+                .collect()
+        };
+        assert_eq!(cols(5), vec![]);
+        assert_eq!(cols(25), vec![("a".into(), 1), ("b".into(), 1)]);
+        assert_eq!(cols(30), vec![("a".into(), 2), ("b".into(), 1)]);
+        assert!(cache.for_table("db.u", 30).is_empty());
     }
 
     /// Writers racing on one key never share a sequence.

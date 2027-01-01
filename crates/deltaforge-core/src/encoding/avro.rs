@@ -40,6 +40,11 @@ use crate::envelope::EnvelopeData;
 
 #[path = "avro_canonical.rs"]
 mod canonical_rows;
+#[path = "avro_doc.rs"]
+mod doc_rows;
+
+/// The promoted document schemas an event's columns use, by column name.
+type Docs = Vec<(String, Arc<crate::doc_schema::PromotedDoc>)>;
 
 // =============================================================================
 // Source schema provider trait
@@ -93,6 +98,15 @@ pub trait SourceSchemaProvider: Send + Sync {
     /// options): the same source schema maps to a different Avro schema
     /// under another mapping.
     fn mapping_id(&self) -> &str;
+
+    /// The pipeline's promoted document schemas: a JSON column with a
+    /// promoted version is written typed (see [`doc_rows`]). `None`: every
+    /// JSON column stays a string.
+    fn document_schemas(
+        &self,
+    ) -> Option<&dyn crate::doc_schema::DocumentSchemas> {
+        None
+    }
 }
 
 /// Outcome of a DDL-derived Avro schema lookup.
@@ -684,6 +698,28 @@ fn resolved_key(
         Some(n) => write!(out, "s{n};"),
         None => write!(out, "n;"),
     };
+}
+
+/// The promoted document schemas `event` uses (none without a commit
+/// version or a provider that serves them), each appended to `key`: a typed
+/// schema is cached apart from the plain one.
+fn docs_of(
+    key: &mut String,
+    provider: &dyn SourceSchemaProvider,
+    event: &crate::Event,
+) -> Docs {
+    let (Some(schemas), Some(v)) = (
+        provider.document_schemas(),
+        event.source.position.commit_version,
+    ) else {
+        return Vec::new();
+    };
+    let docs = schemas.for_table(&event.source.full_table_name(), v);
+    for (col, d) in &docs {
+        use std::fmt::Write;
+        let _ = write!(key, "|doc:{}:{col}#{}", col.len(), d.fingerprint);
+    }
+    docs
 }
 
 /// A schema registered for a subject, prepared for encoding.
@@ -1355,15 +1391,23 @@ impl AvroEncoder {
                 fingerprint,
                 provider.mapping_id(),
             );
+            let docs = docs_of(&mut key, provider.as_ref(), event);
             let cached = self.schemas.get(key.as_str());
             if let Some(prepared) = cached {
-                return encode_with(&prepared, &json_value, &rows);
+                return encode_in(&prepared, &json_value, &rows, None, &docs);
             }
             if let Some(prepared) = self
-                .resolve_ddl(topic, event, provider.as_ref(), fingerprint, &key)
+                .resolve_ddl(
+                    topic,
+                    event,
+                    provider.as_ref(),
+                    fingerprint,
+                    &key,
+                    &docs,
+                )
                 .await?
             {
-                return encode_with(&prepared, &json_value, &rows);
+                return encode_in(&prepared, &json_value, &rows, None, &docs);
             }
         }
 
@@ -1400,6 +1444,7 @@ impl AvroEncoder {
         provider: &dyn SourceSchemaProvider,
         fingerprint: &str,
         key: &str,
+        docs: &Docs,
     ) -> Result<Option<Registered>, EncodingError> {
         let (connector, database, namespace, table) = (
             event.source.connector.as_str(),
@@ -1423,6 +1468,15 @@ impl AvroEncoder {
                 counter!("deltaforge_avro_encode_total", "path" => "ddl")
                     .increment(1);
                 let mapping = event.type_mapping;
+                // Typed JSON columns: the schema with their documents.
+                let (schema_json, schema) =
+                    match doc_rows::with_documents(&schema_json, docs)? {
+                        Some(typed) => {
+                            let parsed = Arc::new(parse_schema(&typed)?);
+                            (typed, parsed)
+                        }
+                        None => (schema_json, schema),
+                    };
                 let (schema_json, hash) =
                     with_mapping_attr(&schema_json, mapping)?;
                 let record = schema.name().map_or_else(
@@ -1483,7 +1537,7 @@ impl AvroEncoder {
         let Some(provider) = self.source_schemas.as_deref() else {
             return;
         };
-        let mut groups: Vec<Vec<(D, &crate::Event, String)>> = Vec::new();
+        let mut groups: Vec<Vec<(D, &crate::Event, String, Docs)>> = Vec::new();
         let mut group_of: HashMap<String, usize> = HashMap::new();
         let mut seen = std::collections::HashSet::new();
         for (dest, event) in items {
@@ -1501,6 +1555,7 @@ impl AvroEncoder {
                 fingerprint,
                 provider.mapping_id(),
             );
+            let docs = docs_of(&mut key, provider, event);
             if self.schemas.get(&key).is_some() || !seen.insert(key.clone()) {
                 continue;
             }
@@ -1519,13 +1574,13 @@ impl AvroEncoder {
                 groups.push(Vec::new());
                 groups.len() - 1
             });
-            groups[i].push((dest, event, key));
+            groups[i].push((dest, event, key, docs));
         }
         futures::stream::iter(groups)
             .for_each_concurrent(
                 Some(registry_requests() as usize),
                 |group| async move {
-                    for (dest, event, key) in group {
+                    for (dest, event, key, docs) in group {
                         let fingerprint =
                             event.schema_version.as_deref().expect("checked");
                         let _ = self
@@ -1535,6 +1590,7 @@ impl AvroEncoder {
                                 provider,
                                 fingerprint,
                                 &key,
+                                &docs,
                             )
                             .await;
                     }
@@ -1860,6 +1916,7 @@ impl CachedEncoder<'_> {
             fingerprint,
             provider.mapping_id(),
         );
+        let docs = docs_of(&mut self.key, provider.as_ref(), event);
         let prepared = match &self.last {
             Some((key, prepared)) if *key == self.key => Arc::clone(prepared),
             _ => {
@@ -1869,7 +1926,7 @@ impl CachedEncoder<'_> {
             }
         };
         Some(AvroEncoder::envelope_value(event, envelope).and_then(|v| {
-            encode_in(&prepared, &v, &row_paths(event), Some(self.slot))
+            encode_in(&prepared, &v, &row_paths(event), Some(self.slot), &docs)
         }))
     }
 }
@@ -1881,7 +1938,7 @@ fn encode_with(
     json_value: &serde_json::Value,
     rows: &[(&str, &CanonicalRow)],
 ) -> Result<Bytes, EncodingError> {
-    encode_in(prepared, json_value, rows, None)
+    encode_in(prepared, json_value, rows, None, &[])
 }
 
 /// [`encode_with`] with writer `slot` (any free writer when `None`).
@@ -1901,6 +1958,7 @@ fn encode_in(
     json_value: &serde_json::Value,
     rows: &[(&str, &CanonicalRow)],
     slot: Option<usize>,
+    docs: &[(String, Arc<crate::doc_schema::PromotedDoc>)],
 ) -> Result<Bytes, EncodingError> {
     let mismatch = |e| {
         counter!(
@@ -1910,7 +1968,7 @@ fn encode_in(
         .increment(1);
         e
     };
-    let cx = Cx::root(rows);
+    let cx = Cx::root(rows).with_docs(docs);
     if let Some(wire) = &prepared.proto {
         // The wire-format header: magic, schema ID, and the message indexes
         // `[0]` (the envelope is the file's first message) as one zero byte.
@@ -2106,6 +2164,8 @@ struct Cx<'a> {
     /// The event's canonical row images by envelope path (`after`,
     /// `payload.after`, ...): converted from their values, never from JSON.
     rows: &'a [(&'a str, &'a CanonicalRow)],
+    /// The promoted document schemas of the event's typed JSON columns.
+    docs: &'a [(String, Arc<crate::doc_schema::PromotedDoc>)],
 }
 
 /// One step of a field path.
@@ -2123,7 +2183,27 @@ impl<'a> Cx<'a> {
             step: Step::Root,
             source: None,
             rows,
+            docs: &[],
         }
+    }
+
+    /// This root with the event's typed JSON columns' documents.
+    fn with_docs(
+        self,
+        docs: &'a [(String, Arc<crate::doc_schema::PromotedDoc>)],
+    ) -> Self {
+        Cx { docs, ..self }
+    }
+
+    /// The promoted document of the column this context is at.
+    fn doc(&self) -> Option<&crate::doc_schema::PromotedDoc> {
+        let Step::Field(name) = self.step else {
+            return None;
+        };
+        self.docs
+            .iter()
+            .find(|(c, _)| c == name)
+            .map(|(_, d)| d.as_ref())
     }
 
     /// The field path (`after.id`, `tags[]`).
@@ -2178,6 +2258,7 @@ impl<'a> Cx<'a> {
     fn field<'b>(&'b self, name: &'b str, source: Option<&'b str>) -> Cx<'b> {
         Cx {
             rows: self.rows,
+            docs: self.docs,
             parent: Some(self),
             step: Step::Field(name),
             source,
@@ -2187,6 +2268,7 @@ impl<'a> Cx<'a> {
     fn item(&self) -> Cx<'_> {
         Cx {
             rows: self.rows,
+            docs: self.docs,
             parent: Some(self),
             step: Step::Item,
             source: self.source,
