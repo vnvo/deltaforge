@@ -50,6 +50,10 @@ impl Sink for FilteredSink {
         self.inner.required()
     }
 
+    fn requires_complete_rows(&self) -> bool {
+        self.inner.requires_complete_rows()
+    }
+
     async fn send(&self, event: &Event) -> SinkResult<()> {
         if self.filter.allows(event) {
             self.inner.send(event).await
@@ -67,17 +71,12 @@ impl Sink for FilteredSink {
             return self.inner.send_batch(events).await;
         }
 
-        // Collect passing events without cloning the full batch when possible
-        let filtered: Vec<&Event> =
-            events.iter().filter(|e| self.filter.allows(e)).collect();
-
-        if filtered.is_empty() {
+        let (owned, index) = self.survivors(events);
+        if owned.is_empty() {
             return Ok(deltaforge_core::BatchResult::ok());
         }
-
-        // Need owned Vec<Event> for send_batch signature - clone only filtered subset
-        let owned: Vec<Event> = filtered.into_iter().cloned().collect();
-        self.inner.send_batch(&owned).await
+        let result = self.inner.send_batch(&owned).await?;
+        Ok(remap(result, &index))
     }
 
     /// Filter events but ALWAYS forward the authoritative context to the inner
@@ -94,15 +93,36 @@ impl Sink for FilteredSink {
         if events.iter().all(|e| self.filter.allows(e)) {
             return self.inner.send_batch_with_context(events, ctx).await;
         }
-        let owned: Vec<Event> = events
-            .iter()
-            .filter(|e| self.filter.allows(e))
-            .cloned()
-            .collect();
+        let (owned, index) = self.survivors(events);
         // Forward even if `owned` is empty: the boundary/watermark in `ctx` must
         // still be acknowledged by the inner (durable) sink.
-        self.inner.send_batch_with_context(&owned, ctx).await
+        let result = self.inner.send_batch_with_context(&owned, ctx).await?;
+        Ok(remap(result, &index))
     }
+}
+
+impl FilteredSink {
+    /// The events the filter allows, and each one's index in `events`.
+    fn survivors(&self, events: &[Event]) -> (Vec<Event>, Vec<usize>) {
+        events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.filter.allows(e))
+            .map(|(i, e)| (e.clone(), i))
+            .unzip()
+    }
+}
+
+/// The inner sink reports per-event failures by index in the batch it got;
+/// the coordinator needs them by index in the original batch.
+fn remap(
+    mut result: deltaforge_core::BatchResult,
+    index: &[usize],
+) -> deltaforge_core::BatchResult {
+    for (i, _) in &mut result.dlq_failures {
+        *i = index[*i];
+    }
+    result
 }
 
 #[cfg(test)]
@@ -422,5 +442,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec.calls.lock().unwrap().as_slice(), &[(2, true)]);
+    }
+
+    /// Fails the first event it gets, and needs complete rows.
+    struct FailFirst;
+
+    #[async_trait]
+    impl Sink for FailFirst {
+        fn id(&self) -> &str {
+            "fail-first"
+        }
+        fn requires_complete_rows(&self) -> bool {
+            true
+        }
+        async fn send(&self, _: &Event) -> SinkResult<()> {
+            Ok(())
+        }
+        async fn send_batch(
+            &self,
+            _: &[Event],
+        ) -> SinkResult<deltaforge_core::BatchResult> {
+            Ok(deltaforge_core::BatchResult {
+                dlq_failures: vec![(
+                    0,
+                    deltaforge_core::SinkError::Serialization {
+                        details: "bad".into(),
+                    },
+                )],
+            })
+        }
+    }
+
+    /// The inner sink's failure indexes are in the filtered batch; the
+    /// coordinator dead-letters by index in the original batch.
+    #[tokio::test]
+    async fn a_failure_names_the_event_in_the_original_batch() {
+        let filter = SinkFilter {
+            exclude_synthetic: true,
+            ..Default::default()
+        };
+        let sink = FilteredSink::wrap(Arc::new(FailFirst), filter);
+        let events = vec![synthetic_event("p"), source_event()];
+        let r = sink.send_batch(&events).await.unwrap();
+        assert_eq!(r.dlq_failures[0].0, 1);
+        let r = sink
+            .send_batch_with_context(&events, &ctx_with_wm())
+            .await
+            .unwrap();
+        assert_eq!(r.dlq_failures[0].0, 1);
+    }
+
+    #[test]
+    fn the_complete_row_need_is_the_wrapped_sinks() {
+        let filter = SinkFilter {
+            exclude_synthetic: true,
+            ..Default::default()
+        };
+        assert!(
+            FilteredSink::wrap(Arc::new(FailFirst), filter)
+                .requires_complete_rows()
+        );
     }
 }

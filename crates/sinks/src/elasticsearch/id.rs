@@ -3,6 +3,10 @@
 //! `_id` comes from the configured `id_fields`, else the source primary key,
 //! joined by the separator. A table with neither is a hard error — never fall
 //! back to ES auto-id, which would silently break upsert and delete.
+//!
+//! In a composite id each value escapes `\` and the separator with `\`, so
+//! two different keys never give the same id (`("a_b", "c")` is `a\_b_c`,
+//! `("a", "b_c")` is `a_b\_c`). A single-field id is the value as it is.
 
 use deltaforge_core::{Event, SinkError};
 
@@ -60,7 +64,14 @@ pub fn derive_id(
             other => other.to_string(),
         });
     }
-    Ok(parts.join(sep))
+    if parts.len() == 1 {
+        return Ok(parts.pop().expect("one part"));
+    }
+    let escaped: Vec<String> = parts
+        .iter()
+        .map(|p| p.replace('\\', "\\\\").replace(sep, &format!("\\{sep}")))
+        .collect();
+    Ok(escaped.join(sep))
 }
 
 #[cfg(test)]
@@ -85,6 +96,20 @@ mod tests {
         let e = ev(json!({"tenant": "acme", "id": 7}));
         let pk = vec!["tenant".to_string(), "id".to_string()];
         assert_eq!(derive_id(&e, &[], &pk, "_").unwrap(), "acme_7");
+    }
+
+    /// Values that hold the separator never give another key's id.
+    #[test]
+    fn composite_ids_of_different_keys_differ() {
+        let pk = vec!["a".to_string(), "b".to_string()];
+        let one =
+            derive_id(&ev(json!({"a": "us_east", "b": "1"})), &[], &pk, "_");
+        let two =
+            derive_id(&ev(json!({"a": "us", "b": "east_1"})), &[], &pk, "_");
+        assert_eq!(one.unwrap(), "us\\_east_1");
+        assert_eq!(two.unwrap(), "us_east\\_1");
+        let bs = derive_id(&ev(json!({"a": "x\\", "b": "_y"})), &[], &pk, "_");
+        assert_eq!(bs.unwrap(), "x\\\\_\\_y");
     }
 
     #[test]

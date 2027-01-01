@@ -87,7 +87,7 @@ Errors:
 
 | Status | Code | When |
 |--------|------|------|
-| 400 | `BAD_REQUEST` | malformed request: unknown/unsupported encoder policy, invalid range (`through_seq < from_seq`), a selected sink that is not part of the pipeline, an empty target set, a staged sink (not supported), a replay that would leave the commit quorum unsatisfiable, or an exactly-once Kafka sink selected without `allow_duplicates: true` |
+| 400 | `BAD_REQUEST` | malformed request: unknown/unsupported encoder policy, invalid range (`through_seq < from_seq`, or a `from_seq` past the journal head), a selected sink that is not part of the pipeline, an empty target set, a staged sink (not supported), a replay that would leave the commit quorum unsatisfiable, or an exactly-once Kafka sink selected without `allow_duplicates: true` |
 | 409 | `CONFLICT` | a replay job is already active for this pipeline, or the pipeline changed (stop/restart/reconfigure) during the start |
 | 500 | `INTERNAL_ERROR` | storage or internal failure |
 
@@ -151,7 +151,9 @@ already received.
   the job journaled did not reach them, so their checkpoint is held until the pipeline
   restarts. The restart resumes the source from the lowest sink checkpoint and delivers those
   events again (repeats in the other sinks; at-least-once). Restart the pipeline after a
-  failed or cancelled job.
+  failed or cancelled job. An exactly-once Kafka sink cannot hold its position (each
+  transaction moves its progress record), so it stays out of live delivery until the
+  restart.
 - **A restart during the handoff.** The handoff delivers the journal through its head at that
   time, including live events read after the restart.
 - **At-least-once.** An interruption after a sink acknowledges an envelope but before the

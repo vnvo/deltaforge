@@ -811,7 +811,7 @@ See the [DLQ page](dlq.md) for full documentation.
 GET /pipelines/{name}/journal/dlq?limit=50&sink_id=kafka-primary&error_kind=serialization
 ```
 
-Returns DLQ entries (oldest first). All query params are optional.
+Returns DLQ entries (oldest first). All query params are optional. `sink_id` and `error_kind` search the whole queue; `limit` applies to the matching entries.
 
 ### DLQ Count
 

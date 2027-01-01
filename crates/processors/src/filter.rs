@@ -347,12 +347,46 @@ fn eval_changed(event: &Event, path: &str) -> bool {
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(an), Value::Number(bn)) => {
-            match (as_integer(an), as_integer(bn)) {
-                (Some(x), Some(y)) => x == y,
-                _ => an.as_f64() == bn.as_f64(),
-            }
+            cmp_numbers(an, bn) == Some(std::cmp::Ordering::Equal)
         }
         _ => a == b,
+    }
+}
+
+/// Exact numeric order: integers exactly, an integer against a float by
+/// the float's exact value (never by rounding the integer to f64, which
+/// loses precision above 2^53).
+fn cmp_numbers(
+    a: &serde_json::Number,
+    b: &serde_json::Number,
+) -> Option<std::cmp::Ordering> {
+    match (as_integer(a), as_integer(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        (Some(x), None) => cmp_int_float(x, b.as_f64()?),
+        (None, Some(y)) => cmp_int_float(y, a.as_f64()?).map(|o| o.reverse()),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+/// `i` against the exact value of `f` (`None` for NaN).
+fn cmp_int_float(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    // Every i128 lies in [-2^127, 2^127).
+    const BOUND: f64 = 170141183460469231731687303715884105728.0;
+    if f >= BOUND {
+        return Some(Ordering::Less);
+    }
+    if f < -BOUND {
+        return Some(Ordering::Greater);
+    }
+    let whole = f.trunc();
+    // Exact: `whole` is an integer of magnitude below 2^127.
+    match i.cmp(&(whole as i128)) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&(f - whole)),
+        o => Some(o),
     }
 }
 
@@ -370,13 +404,40 @@ fn cmp_values(
     predicate: Option<&Value>,
 ) -> Option<std::cmp::Ordering> {
     match (field?, predicate?) {
-        (Value::Number(a), Value::Number(b)) => {
-            match (as_integer(a), as_integer(b)) {
-                (Some(x), Some(y)) => Some(x.cmp(&y)),
-                _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
-            }
-        }
+        (Value::Number(a), Value::Number(b)) => cmp_numbers(a, b),
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::*;
+    use serde_json::json;
+    use std::cmp::Ordering::*;
+
+    /// 2^53 + 1 is not 2^53 as a float, and is above it.
+    #[test]
+    fn an_integer_and_a_float_compare_exactly_above_2_pow_53() {
+        let big = json!(9007199254740993_u64);
+        assert!(!json_eq(&big, &json!(9007199254740992.0)));
+        assert_eq!(
+            cmp_values(Some(&big), Some(&json!(9007199254740992.0))),
+            Some(Greater)
+        );
+        assert!(json_eq(&json!(42), &json!(42.0)));
+        assert_eq!(cmp_values(Some(&json!(1)), Some(&json!(1.5))), Some(Less));
+        assert_eq!(
+            cmp_values(Some(&json!(-1)), Some(&json!(-1.5))),
+            Some(Greater)
+        );
+        assert_eq!(
+            cmp_values(Some(&json!(2.5)), Some(&json!(2))),
+            Some(Greater)
+        );
+        assert_eq!(
+            cmp_values(Some(&json!(u64::MAX)), Some(&json!(1e30))),
+            Some(Less)
+        );
     }
 }

@@ -21,11 +21,25 @@ pub struct ReplaySinkGate {
     /// until the pipeline restarts, and the restart delivers the gap again
     /// (the source resumes from the lowest sink checkpoint).
     held: RwLock<HashSet<String>>,
+    /// Exactly-once sinks: their position is their progress record, which
+    /// every live transaction moves, so a held checkpoint cannot hold them.
+    /// After a failed or cancelled job they stay out of live delivery until
+    /// the pipeline restarts.
+    exactly_once: HashSet<String>,
 }
 
 impl ReplaySinkGate {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A gate whose `exactly_once` sinks stay excluded after a failed or
+    /// cancelled job.
+    pub fn with_exactly_once(exactly_once: Vec<String>) -> Self {
+        Self {
+            exactly_once: exactly_once.into_iter().collect(),
+            ..Self::default()
+        }
     }
 
     /// Whether `sink_id` is currently excluded from live delivery.
@@ -78,6 +92,9 @@ impl ReplaySinkGate {
             // Only a sink the job held out of live delivery missed events: a
             // sink already live (a finished job) or never paused (a dry run)
             // is not held.
+            if self.exactly_once.contains(id.as_ref()) {
+                continue;
+            }
             if g.remove(id.as_ref()) {
                 h.insert(id.as_ref().to_string());
             }
@@ -100,6 +117,16 @@ impl ReplaySinkGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exactly_once_sink_stays_excluded_after_a_failed_job() {
+        let gate = ReplaySinkGate::with_exactly_once(vec!["eos".into()]);
+        gate.exclude(["eos", "kafka"]);
+        gate.include_held(["eos", "kafka"]);
+        assert!(gate.is_excluded("eos"));
+        assert!(!gate.is_excluded("kafka"));
+        assert!(gate.is_held("kafka"));
+    }
 
     #[test]
     fn only_an_excluded_sink_is_held() {

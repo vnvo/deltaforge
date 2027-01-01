@@ -635,9 +635,7 @@ async fn delete_pipeline(
 struct DlqPeekParams {
     #[serde(default = "default_dlq_limit")]
     limit: usize,
-    #[allow(dead_code)]
     sink_id: Option<String>,
-    #[allow(dead_code)]
     error_kind: Option<String>,
 }
 
@@ -651,9 +649,22 @@ async fn handle_dlq_peek(
     Query(params): Query<DlqPeekParams>,
 ) -> ApiResult<Vec<Value>> {
     let limit = params.limit.min(1000);
+    // A filter applies to the whole queue, not to its first `limit`
+    // entries: a match deeper in the queue is still found.
+    let filtered = params.sink_id.is_some() || params.error_kind.is_some();
+    let scan = if filtered {
+        let count = st
+            .controller
+            .dlq_count(&name)
+            .await
+            .map_err(pipeline_error)?;
+        usize::try_from(count).unwrap_or(usize::MAX)
+    } else {
+        limit
+    };
     let mut entries = st
         .controller
-        .dlq_peek(&name, limit)
+        .dlq_peek(&name, scan)
         .await
         .map_err(pipeline_error)?;
 
@@ -676,6 +687,7 @@ async fn handle_dlq_peek(
                 .unwrap_or(false)
         });
     }
+    entries.truncate(limit);
 
     Ok(Json(entries))
 }
@@ -1252,6 +1264,24 @@ mod tests {
         ) -> Result<(), PipelineAPIError> {
             Ok(())
         }
+        async fn dlq_peek(
+            &self,
+            _name: &str,
+            limit: usize,
+        ) -> Result<Vec<Value>, PipelineAPIError> {
+            Ok(["a", "a", "b"]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| serde_json::json!({"seq": i, "meta": {"sink_id": s}}))
+                .take(limit)
+                .collect())
+        }
+        async fn dlq_count(
+            &self,
+            _name: &str,
+        ) -> Result<u64, PipelineAPIError> {
+            Ok(3)
+        }
         async fn snapshot_job_create(
             &self,
             name: &str,
@@ -1337,6 +1367,28 @@ mod tests {
             call(Method::GET, "/pipelines/demo/sources/pg/snapshots", None)
                 .await;
         assert!(status.is_server_error() || status.is_client_error());
+    }
+
+    /// A filtered peek finds a match past the first `limit` entries.
+    #[tokio::test]
+    async fn a_dlq_filter_searches_the_whole_queue() {
+        let app = router(AppState {
+            controller: Arc::new(ReplayMock::default()),
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/pipelines/demo/journal/dlq?limit=1&sink_id=b")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(StatusCode::OK, resp.status());
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let out: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["seq"], 2);
     }
 
     #[tokio::test]

@@ -1778,7 +1778,7 @@ impl StorageBackend for SqliteStorageBackend {
         db!(self, move |conn: &Connection| {
             Ok(conn.execute(
                 "DELETE FROM df_queue WHERE ns=?1 AND key=?2 AND id<=?3",
-                params![ns, key, up_to_id as i64],
+                params![ns, key, i64::try_from(up_to_id).unwrap_or(i64::MAX)],
             )?)
         })
     }
