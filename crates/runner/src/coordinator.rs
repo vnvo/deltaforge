@@ -2539,7 +2539,12 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                     .await?;
                     continue;
                 }
-                if let SourceItem::TxCommit { boundary, .. } = item {
+                // A commit, and a data-less boundary (the PostgreSQL idle
+                // checkpoint, a snapshot completion): the batch's commit
+                // boundary, so its checkpoint is saved.
+                if let SourceItem::TxCommit { boundary, .. }
+                | SourceItem::Boundary { boundary } = item
+                {
                     legacy_commit(b, boundary);
                     continue;
                 }
@@ -2585,9 +2590,15 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         // transaction): its checkpoint is its boundary, in aligned and
         // non-aligned batching alike (each sink acknowledges it with no
         // events), so the position is saved and the WAL feedback moves.
-        let commit_only_cp = is_commit_only(&b)
-            .then(|| b.boundary.as_ref().map(|bd| bd.checkpoint.clone()))
-            .flatten();
+        // Aligned batching: a batch's committed boundary is its checkpoint
+        // also when it has rows (a row-less boundary that arrived after them
+        // is later than their last event's); never for a piece of a split
+        // transaction.
+        let aligned = self.batch_cfg_eff.respect_source_tx.unwrap_or(true);
+        let commit_only_cp = (is_commit_only(&b)
+            || (aligned && b.piece.is_none()))
+        .then(|| b.boundary.as_ref().map(|bd| bd.checkpoint.clone()))
+        .flatten();
         // One trace per delivered batch: from its first event, through the
         // source (to this cut), processors, sinks and checkpoint commit.
         let trace = Trace::root(o11y::otlp::trace::BATCH, || batch_start(&b));
@@ -2714,9 +2725,8 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             reason,
             trace: _,
         } = p;
-        let last_cp = processed
-            .last_checkpoint
-            .or_else(|| commit_only_cp.map(Tok::from));
+        let last_cp =
+            commit_only_cp.map(Tok::from).or(processed.last_checkpoint);
 
         // 2) SCHEMA SENSING: observe and enrich events
         let mut events = processed.events;
@@ -10119,6 +10129,27 @@ mod tests {
     async fn a_row_less_boundary_is_saved_as_the_checkpoint() {
         use checkpoints::CheckpointStore as _;
         let (coord, _sink, store) = boundary_coord_store(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_p, pause_rx) = tokio::sync::watch::channel(PauseState::default());
+        tx.send(standalone_row(1)).await.unwrap();
+        tx.send(snapshot_completion_boundary()).await.unwrap();
+        drop(tx);
+        coord.run(rx, cancel, pause_rx).await.unwrap();
+        let saved = store.get_raw("src::sink::ctx").await.unwrap().unwrap();
+        assert!(
+            saved.windows(9).any(|w| w == b"snap-done"),
+            "saved: {:?}",
+            String::from_utf8_lossy(&saved)
+        );
+    }
+
+    /// A row-less boundary after buffered rows: the saved checkpoint is the
+    /// boundary's, not the last row's.
+    #[tokio::test]
+    async fn a_boundary_after_buffered_rows_is_the_saved_checkpoint() {
+        use checkpoints::CheckpointStore as _;
+        let (coord, _sink, store) = boundary_coord_store(100);
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let cancel = tokio_util::sync::CancellationToken::new();
         let (_p, pause_rx) = tokio::sync::watch::channel(PauseState::default());

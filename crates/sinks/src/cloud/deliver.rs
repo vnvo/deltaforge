@@ -99,7 +99,7 @@ pub(crate) async fn deliver<C: CloudClient>(
     client: &C,
     msgs: Vec<CloudMessage>,
     limits: &Limits,
-    timeout: Duration,
+    deadline: Instant,
     cancel: &CancellationToken,
     sink_id: &str,
 ) -> SinkResult<()> {
@@ -117,7 +117,6 @@ pub(crate) async fn deliver<C: CloudClient>(
         };
         lanes.entry((m.target.clone(), slot)).or_default().push(m);
     }
-    let deadline = Instant::now() + timeout;
     let mut results = futures::stream::iter(lanes.into_iter().map(
         |((target, _), lane)| async move {
             for chunk in chunks(&lane, limits) {
@@ -357,7 +356,7 @@ mod tests {
             fake,
             msgs,
             &l,
-            Duration::from_millis(ms),
+            Instant::now() + Duration::from_millis(ms),
             &CancellationToken::new(),
             "s",
         )

@@ -196,18 +196,41 @@ impl<B: Backend> Sink for CloudSink<B> {
         if events.is_empty() {
             return Ok(BatchResult::ok());
         }
-        let (msgs, dlq_failures) = self.prepare.prepare(events).await?;
+        // `send_timeout_secs` bounds the whole batch: preparation (schema
+        // registry calls), the client's first connection and delivery.
+        let deadline = std::time::Instant::now() + self.timeout;
+        let late = |what: &str| {
+            deltaforge_core::SinkError::Backpressure {
+            details: format!(
+                "{} sink {}: not delivered in time: {what} did not finish before \
+                 the send timeout",
+                B::KIND,
+                self.id
+            )
+            .into(),
+        }
+        };
+        let (msgs, dlq_failures) = tokio::time::timeout_at(
+            deadline.into(),
+            self.prepare.prepare(events),
+        )
+        .await
+        .map_err(|_| late("preparing the messages"))??;
         for (_, e) in &dlq_failures {
             counter!("deltaforge_sink_routing_errors_total", "pipeline" => self.pipeline.clone(), "sink" => self.id.clone(), "kind" => e.kind()).increment(1);
         }
         let count = msgs.len() as u64;
         let bytes: u64 = msgs.iter().map(|m| m.size() as u64).sum();
         if !msgs.is_empty() {
+            let backend =
+                tokio::time::timeout_at(deadline.into(), self.backend())
+                    .await
+                    .map_err(|_| late("connecting the client"))??;
             deliver(
-                self.backend().await?,
+                backend,
                 msgs,
                 &self.limits,
-                self.timeout,
+                deadline,
                 &self.cancel,
                 &self.id,
             )
