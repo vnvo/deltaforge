@@ -738,16 +738,13 @@ pub fn checkpoint_commit_version(connector: &str, raw: &[u8]) -> Option<u64> {
 }
 
 /// A bound above the commit version of every event delivered before a
-/// stream checkpoint of source `connector` (exclusive: an event at the
-/// bound or past it was not delivered). MySQL, MariaDB and MongoDB
-/// checkpoints hold the last version given (the bound is the next one); a
-/// PostgreSQL checkpoint holds its end LSN, past every commit LSN before it.
+/// checkpoint of source `connector` (exclusive: an event at the bound or
+/// past it was not delivered). Every engine's checkpoint can hold the
+/// version of an event it covers: MySQL, MariaDB and MongoDB hold the last
+/// version given, and PostgreSQL snapshot rows stand at their checkpoint's
+/// LSN (the anchor or the emit position). So the bound is the next one.
 pub fn checkpoint_commit_bound(connector: &str, raw: &[u8]) -> Option<u64> {
-    let v = checkpoint_commit_version(connector, raw)?;
-    match connector {
-        "postgresql" | "postgres" => Some(v),
-        _ => Some(v.saturating_add(1)),
-    }
+    Some(checkpoint_commit_version(connector, raw)?.saturating_add(1))
 }
 
 /// The highest [`checkpoint_commit_bound`] of the stored checkpoints of
@@ -822,8 +819,7 @@ mod commit_version_tests {
         assert_eq!(super::checkpoint_commit_version("other", b"{}"), None);
     }
 
-    /// The bound is exclusive: the next version for a clock engine, the end
-    /// LSN itself for PostgreSQL (past every commit LSN before it).
+    /// The bound is exclusive: the next version on every engine.
     #[test]
     fn the_bound_is_past_every_delivered_version() {
         let my = serde_json::json!({"file": "b.1", "pos": 4, "gtid_set": null,
@@ -838,8 +834,41 @@ mod commit_version_tests {
                 "postgresql",
                 pg.to_string().as_bytes()
             ),
-            Some((1 << 32) | 0x10)
+            Some(((1 << 32) | 0x10) + 1)
         );
+    }
+
+    /// A row that stands at its checkpoint's version (a PostgreSQL
+    /// snapshot row at the anchor LSN, the last event of the other
+    /// engines) is below the bound on every engine, also at the top of
+    /// the range.
+    #[test]
+    fn a_row_at_its_checkpoint_version_is_below_the_bound() {
+        let cases = [
+            (
+                "postgresql",
+                serde_json::json!({"lsn": "1/10", "tx_id": null}),
+            ),
+            ("postgres", serde_json::json!({"lsn": "0/0", "tx_id": null})),
+            (
+                "mysql",
+                serde_json::json!({"file": "b.1", "pos": 4,
+                "gtid_set": null, "commit_version": 5}),
+            ),
+            (
+                "mysql",
+                serde_json::json!({"file": "b.1", "pos": 4,
+                "gtid_set": null, "commit_version": u64::MAX - 1}),
+            ),
+        ];
+        for (engine, cp) in cases {
+            let raw = cp.to_string();
+            let row = super::checkpoint_commit_version(engine, raw.as_bytes())
+                .expect(engine);
+            let bound =
+                super::checkpoint_commit_bound(engine, raw.as_bytes()).unwrap();
+            assert!(row < bound, "{engine}: row {row} bound {bound}");
+        }
     }
 
     /// The highest version among the source's and its sinks' checkpoints;

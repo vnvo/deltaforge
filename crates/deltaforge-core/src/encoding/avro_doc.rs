@@ -162,11 +162,15 @@ pub(super) fn convert_document<O: Out>(
         metrics::counter!(METRIC_UNFIT).increment(1);
         refuse(reason)
     };
-    // An integer past 64 bits parses to an approximate double: such a
-    // document keeps its exact text.
-    if has_oversized_integer(text) {
-        return Err(unfit("an integer beyond 64 bits"));
+    // A number the parsed value does not hold exactly (an integer past 64
+    // bits, a decimal past double precision) would be written rounded, and
+    // two different documents would give the same output: such a document
+    // keeps its exact text.
+    if has_inexact_number(text) {
+        return Err(unfit("a number beyond 64-bit precision"));
     }
+    // serde_json's `float_roundtrip` (workspace feature) parses each
+    // decimal to the same double as the check above.
     let value: Value =
         serde_json::from_str(text).map_err(|_| unfit("not valid JSON"))?;
     if doc.schema.check(&value).is_err() {
@@ -175,9 +179,12 @@ pub(super) fn convert_document<O: Out>(
     convert_json(&value, &doc.schema, plan, cx, out)
 }
 
-/// Whether JSON `text` holds an integer literal (no fraction or exponent)
-/// outside the 64-bit signed and unsigned ranges.
-fn has_oversized_integer(text: &str) -> bool {
+/// Whether JSON `text` holds a number literal that its parsed value does
+/// not hold exactly: an integer literal (no fraction or exponent) outside
+/// the 64-bit signed and unsigned ranges, or any other literal whose double
+/// is not the same decimal value (`0.1` and `1e2` are exact; a twentieth
+/// significant digit, `1e400` and `1e-400` are not).
+fn has_inexact_number(text: &str) -> bool {
     let b = text.as_bytes();
     let (mut i, mut in_string) = (0, false);
     while i < b.len() {
@@ -206,10 +213,12 @@ fn has_oversized_integer(text: &str) -> bool {
                 i += 1;
             }
             let token = &text[start..i];
-            if !token.contains(['.', 'e', 'E'])
-                && token.parse::<i64>().is_err()
-                && token.parse::<u64>().is_err()
-            {
+            let exact = if token.contains(['.', 'e', 'E']) {
+                exact_decimal(token)
+            } else {
+                token.parse::<i64>().is_ok() || token.parse::<u64>().is_ok()
+            };
+            if !exact {
                 return true;
             }
             continue;
@@ -217,6 +226,50 @@ fn has_oversized_integer(text: &str) -> bool {
         i += 1;
     }
     false
+}
+
+/// Whether decimal literal `token` parses to a finite double of the same
+/// decimal value (the double's shortest form names the same number).
+fn exact_decimal(token: &str) -> bool {
+    match token.parse::<f64>() {
+        Ok(x) if x.is_finite() => {
+            decimal_value(token) == decimal_value(&format!("{x:e}"))
+        }
+        _ => false,
+    }
+}
+
+/// The value of a decimal literal as (negative, significant digits,
+/// exponent) with the digits stripped of leading and trailing zeros, so
+/// equal values give equal triples (every zero is `(false, "", 0)`).
+/// `None` for text that is not a decimal literal.
+fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
+    let (negative, rest) = match token.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, token),
+    };
+    let (mantissa, exp) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() && frac.is_empty() {
+        return None;
+    }
+    if !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let all = format!("{int}{frac}");
+    let lead = all.len() - all.trim_start_matches('0').len();
+    let digits = all.trim_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    // value = 0.<digits> x 10^point
+    let point = exp
+        .checked_add(int.len() as i64)?
+        .checked_sub(lead as i64)?;
+    Some((negative, digits.to_string(), point))
 }
 
 /// A checked JSON value as `plan`, the typed form of `doc`: walked
@@ -381,16 +434,76 @@ mod tests {
         assert!(typed.contains("\"Doc_3\""), "{typed}");
     }
 
-    /// Only an integer literal past 64 bits counts; strings, fractions and
-    /// exponents do not.
+    /// serde_json parses a decimal to the same double as `str::parse`, so
+    /// the exactness check judges the value that is written.
     #[test]
-    fn oversized_integers_are_found_outside_strings_only() {
-        assert!(has_oversized_integer(r#"{"a": 18446744073709551616}"#));
-        assert!(has_oversized_integer(r#"[-9223372036854775809]"#));
-        assert!(!has_oversized_integer(r#"{"a": 18446744073709551615}"#));
-        assert!(!has_oversized_integer(r#"{"a": "18446744073709551616"}"#));
-        assert!(!has_oversized_integer(r#"{"a": 1e400, "b": 1.5}"#));
-        assert!(!has_oversized_integer(r#"{"a\"1": 2}"#));
+    fn the_json_parser_rounds_as_the_check_does() {
+        for t in [
+            "0.10000000000000003",
+            "0.10000000000000005",
+            "0.12345678901234567891",
+            "2.2250738585072011e-308",
+            "4.9406564584124654e-324",
+            "1.7976931348623157e308",
+            "9007199254740993.0",
+            "123456789012345678901234567890.5",
+        ] {
+            let via_json: f64 = serde_json::from_str(t).unwrap();
+            assert_eq!(
+                via_json.to_bits(),
+                t.parse::<f64>().unwrap().to_bits(),
+                "{t}"
+            );
+        }
+    }
+
+    /// An integer literal past 64 bits and a decimal its double does not
+    /// name exactly count; numbers inside strings do not.
+    #[test]
+    fn inexact_numbers_are_found_outside_strings_only() {
+        assert!(has_inexact_number(r#"{"a": 18446744073709551616}"#));
+        assert!(has_inexact_number(r#"[-9223372036854775809]"#));
+        assert!(!has_inexact_number(r#"{"a": 18446744073709551615}"#));
+        assert!(!has_inexact_number(r#"[-9223372036854775808]"#));
+        assert!(!has_inexact_number(r#"{"a": "18446744073709551616"}"#));
+        assert!(!has_inexact_number(r#"{"a": "0.12345678901234567891"}"#));
+        assert!(!has_inexact_number(r#"{"a\"1": 2}"#));
+        // Decimals: exact when the double is the same decimal value.
+        for exact in [
+            "0.1",
+            "1.5",
+            "-2.25",
+            "1e2",
+            "1E+2",
+            "100.000",
+            "0.0",
+            "-0.0",
+            "0e10",
+            "5e-324",
+            "1.7976931348623157e308",
+            "9007199254740992.0",
+            "0.30000000000000004",
+            "1.0e-7",
+            "0.10000000000000003",
+            "0.10000000000000005",
+        ] {
+            assert!(!has_inexact_number(exact), "{exact}");
+        }
+        for inexact in [
+            "0.12345678901234567891",
+            "0.12345678901234567892",
+            "9007199254740993.0",
+            "9007199254740993e0",
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "2e-324",
+            "0.1000000000000000000001",
+            "1.7976931348623159e308",
+        ] {
+            assert!(has_inexact_number(inexact), "{inexact}");
+            assert!(has_inexact_number(&format!("{{\"a\": [{inexact}]}}")));
+        }
     }
 
     /// Two columns whose names differ by a suffix never share a record
