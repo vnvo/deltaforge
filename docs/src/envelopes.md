@@ -286,7 +286,10 @@ branch with its original text, counted by
 `Doc_1`, ... in the namespace `<row image namespace>.<column>`. A `json` node is
 its JSON text (a string keeps its quotes, so `"1"` and `1` differ). A `number` is a
 double: an integer beyond 2^53 does not fit it and the document is written as
-text. An optional field that may also be `null` is null in both cases (absent, or
+text. A document with a number that a 64-bit integer or a double cannot hold
+exactly (an integer beyond 64 bits, a decimal with more significant digits than a
+double keeps, such as `0.12345678901234567891`) is also written as its text, in
+every field type, `json` nodes included: the output never rounds a number. An optional field that may also be `null` is null in both cases (absent, or
 `null` in the document): promote it as `required` or not `nullable` to keep the
 difference. The record name stays the same across
 versions, so the registry's compatibility rules apply field by field (an added
