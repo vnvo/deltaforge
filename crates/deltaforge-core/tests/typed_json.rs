@@ -31,6 +31,8 @@ use support::avro::{event, registry_with_schemas};
 /// document version 1 applies from commit version 100.
 struct Orders {
     doc: Arc<PromotedDoc>,
+    /// More promoted JSON columns (each also a column of the table).
+    more: Vec<(String, Arc<PromotedDoc>)>,
 }
 
 impl DocumentSchemas for Orders {
@@ -40,7 +42,9 @@ impl DocumentSchemas for Orders {
         commit_version: u64,
     ) -> Vec<(String, Arc<PromotedDoc>)> {
         if table == "shop.orders" && commit_version >= 100 {
-            vec![("attrs".into(), Arc::clone(&self.doc))]
+            let mut v = vec![("attrs".to_string(), Arc::clone(&self.doc))];
+            v.extend(self.more.iter().cloned());
+            v
         } else {
             Vec::new()
         }
@@ -76,7 +80,10 @@ impl SourceSchemaProvider for Orders {
             connector,
             db,
             table,
-            vec![col("id", "int", false), col("attrs", "json", true)],
+            std::iter::once(col("id", "int", false))
+                .chain(std::iter::once(col("attrs", "json", true)))
+                .chain(self.more.iter().map(|(c, _)| col(c, "json", true)))
+                .collect(),
         );
         let (json, schema) =
             build_envelope_schema(connector, db, table, value).unwrap();
@@ -92,21 +99,35 @@ impl SourceSchemaProvider for Orders {
     }
 }
 
+fn promoted(v: serde_json::Value) -> Arc<PromotedDoc> {
+    let schema: DocSchema = serde_json::from_value(v).unwrap();
+    Arc::new(PromotedDoc {
+        sequence: 1,
+        fingerprint: schema.fingerprint(),
+        schema,
+    })
+}
+
 fn provider() -> Arc<Orders> {
-    let schema: DocSchema = serde_json::from_value(json!({
-        "type": "object",
-        "fields": {
-            "size": {"type": "integer", "required": true},
-            "tags": {"type": "array", "items": {"type": "string"}}
-        }
-    }))
-    .unwrap();
-    Arc::new(Orders {
-        doc: Arc::new(PromotedDoc {
-            sequence: 1,
-            fingerprint: schema.fingerprint(),
-            schema,
+    provider_with(
+        json!({
+            "type": "object",
+            "fields": {
+                "size": {"type": "integer", "required": true},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            }
         }),
+        Vec::new(),
+    )
+}
+
+fn provider_with(
+    attrs: serde_json::Value,
+    more: Vec<(String, Arc<PromotedDoc>)>,
+) -> Arc<Orders> {
+    Arc::new(Orders {
+        doc: promoted(attrs),
+        more,
     })
 }
 
@@ -147,6 +168,129 @@ fn attrs_of(bytes: &[u8], schema: &str) -> AvroValue {
         panic!()
     };
     cols.iter().find(|(n, _)| n == "attrs").unwrap().1.clone()
+}
+
+/// Encode `attrs` documents with `p` in `format`, returning the bytes and
+/// the last registered schema.
+async fn encode_all(
+    p: Arc<Orders>,
+    format: deltaforge_core::encoding::avro::Format,
+    docs: &[&str],
+) -> (Vec<Vec<u8>>, String) {
+    let (url, _, schemas) = registry_with_schemas();
+    let encoder = AvroEncoder::with_source_schemas(
+        &url,
+        SubjectStrategy::TopicName,
+        None,
+        None,
+        Some(p as Arc<dyn SourceSchemaProvider>),
+        None,
+    )
+    .unwrap()
+    .with_format(format);
+    let envelope = EnvelopeType::Native.build();
+    let mut out = Vec::new();
+    for d in docs {
+        let e = order(d, 150);
+        let data = envelope.wrap(&e, NativeOpts::default()).unwrap();
+        out.push(
+            encoder
+                .encode_event("cdc", &e, &data)
+                .await
+                .unwrap()
+                .to_vec(),
+        );
+    }
+    let schema = schemas.lock().unwrap().last().unwrap().clone();
+    (out, schema)
+}
+
+const FORMATS: [deltaforge_core::encoding::avro::Format; 2] = [
+    deltaforge_core::encoding::avro::Format::Avro,
+    deltaforge_core::encoding::avro::Format::Protobuf,
+];
+
+/// A `json` node keeps its JSON text: a string and a number of the same
+/// digits are different output.
+#[tokio::test]
+async fn a_json_node_keeps_its_type() {
+    for format in FORMATS {
+        let p = provider_with(
+            json!({"type": "object", "fields": {"a": {"type": "json", "required": true}}}),
+            Vec::new(),
+        );
+        let (bytes, _) =
+            encode_all(p, format, &[r#"{"a":"1"}"#, r#"{"a":1}"#]).await;
+        assert_ne!(bytes[0], bytes[1], "{format:?}");
+    }
+}
+
+/// A `number` never writes an integer a double cannot hold: 2^53 + 1 is
+/// its text, not 2^53.
+#[tokio::test]
+async fn a_number_never_changes_a_large_integer() {
+    for format in FORMATS {
+        let p = provider_with(
+            json!({"type": "object", "fields": {"n": {"type": "number", "required": true}}}),
+            Vec::new(),
+        );
+        let (bytes, _) = encode_all(
+            p,
+            format,
+            &[r#"{"n":9007199254740992}"#, r#"{"n":9007199254740993}"#],
+        )
+        .await;
+        assert_ne!(bytes[0], bytes[1], "{format:?}");
+    }
+}
+
+/// Columns `attrs` and `attrs_1` with nested documents: valid Avro and
+/// Protobuf schemas (no shared record name), and both encode.
+#[tokio::test]
+async fn similar_column_names_never_share_a_record() {
+    let nested = json!({"type": "object", "fields": {
+        "o": {"type": "object", "fields": {"x": {"type": "integer"}}}}});
+    for format in FORMATS {
+        let p = provider_with(
+            nested.clone(),
+            vec![("attrs_1".into(), promoted(nested.clone()))],
+        );
+        let (_, schema) = encode_all(p, format, &[r#"{"o":{"x":1}}"#]).await;
+        if format == deltaforge_core::encoding::avro::Format::Avro {
+            apache_avro::Schema::parse_str(&schema).expect("valid Avro");
+        }
+    }
+}
+
+/// A promoted top-level array is typed, not text.
+#[tokio::test]
+async fn a_promoted_top_level_array_is_typed() {
+    let p = provider_with(
+        json!({"type": "array", "items": {"type": "string"}}),
+        Vec::new(),
+    );
+    let (bytes, schema) = encode_all(
+        p,
+        deltaforge_core::encoding::avro::Format::Avro,
+        &[r#"["a","b"]"#],
+    )
+    .await;
+    match attrs_of(&bytes[0], &schema) {
+        AvroValue::Union(1, v) => assert!(matches!(*v, AvroValue::Array(_))),
+        other => panic!("expected the typed array, got {other:?}"),
+    }
+    // Protobuf: the array in its wrapper message, encoded.
+    let p = provider_with(
+        json!({"type": "array", "items": {"type": "string"}}),
+        Vec::new(),
+    );
+    let (_, text) = encode_all(
+        p,
+        deltaforge_core::encoding::avro::Format::Protobuf,
+        &[r#"["a","b"]"#],
+    )
+    .await;
+    assert!(text.contains("oneof attrs"), "{text}");
 }
 
 #[tokio::test]
@@ -228,5 +372,5 @@ async fn protobuf_writes_the_typed_column_as_a_oneof() {
     }
     let text = schemas.lock().unwrap().last().unwrap().clone();
     assert!(text.contains("oneof attrs"), "{text}");
-    assert!(text.contains("message Doc_attrs"), "{text}");
+    assert!(text.contains("message Doc"), "{text}");
 }

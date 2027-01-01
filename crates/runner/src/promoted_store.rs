@@ -290,14 +290,11 @@ impl PromotedCache {
         Ok(())
     }
 
-    /// Add `schema` for `key` from `from_version` on, before it is stored
-    /// (the promotion stores it next; a refresh afterwards reconciles).
-    /// Nothing changes when it is the key's latest schema already.
-    pub fn insert(&self, key: &str, from_version: u64, schema: &DocSchema) {
+    /// Add stored version `v` of `key` (just promoted by this process).
+    pub fn insert(&self, key: &str, v: &PromotedVersion) {
         let Some((table, column)) = key.split_once(':') else {
             return;
         };
-        let fingerprint = schema.fingerprint();
         let mut tables = self.tables.write();
         let columns = tables.entry(table.to_string()).or_default();
         let at = match columns.binary_search_by(|(c, _)| c.as_str().cmp(column))
@@ -309,22 +306,15 @@ impl PromotedCache {
             }
         };
         let versions = &mut columns[at].1;
-        if versions
-            .last()
-            .is_some_and(|(_, d)| d.fingerprint == fingerprint)
-        {
+        if versions.iter().any(|(_, d)| d.sequence == v.sequence) {
             return;
         }
-        let from = versions
-            .last()
-            .map_or(from_version, |(f, _)| from_version.max(*f));
-        let sequence = versions.last().map_or(1, |(_, d)| d.sequence + 1);
         versions.push((
-            from,
+            v.from_version,
             std::sync::Arc::new(deltaforge_core::doc_schema::PromotedDoc {
-                sequence,
-                fingerprint,
-                schema: schema.clone(),
+                sequence: v.sequence,
+                fingerprint: v.fingerprint.clone(),
+                schema: v.schema.clone(),
             }),
         ));
     }

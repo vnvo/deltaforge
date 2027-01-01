@@ -132,7 +132,16 @@ pub(super) fn convert_value<O: Out>(
         )),
         (Plan::Union(u), _) => convert_union(v, u, cx, out),
         // A JSON column with a promoted document: its typed branch.
-        (Plan::Record(_), CanonicalValue::Db(DbValue::Json(j))) => {
+        // A JSON column with a promoted document: its typed branch (a
+        // record, an array, or a top-level scalar).
+        (
+            Plan::Record(_)
+            | Plan::Array(_)
+            | Plan::Long
+            | Plan::Double
+            | Plan::Boolean,
+            CanonicalValue::Db(DbValue::Json(j)),
+        ) if cx.doc().is_some() => {
             super::doc_rows::convert_document(j.as_str(), plan, cx, out)
         }
         // Bytes encode as binary, exactly; never as another type.
