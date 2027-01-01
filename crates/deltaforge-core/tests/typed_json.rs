@@ -266,6 +266,42 @@ async fn a_number_never_changes_a_large_integer() {
     }
 }
 
+/// A decimal past double precision is never rounded, in a `json` node, a
+/// `number` field or an array item: two documents that differ only past
+/// the seventeenth digit give different output.
+#[tokio::test]
+async fn a_decimal_past_double_precision_keeps_its_text() {
+    let shapes = [
+        json!({"type": "object", "fields": {"a": {"type": "json", "required": true}}}),
+        json!({"type": "object", "fields": {"a": {"type": "number", "required": true}}}),
+        json!({"type": "object", "fields": {"a": {"type": "array",
+            "items": {"type": "number"}, "required": true}}}),
+    ];
+    let pairs = [
+        ("0.12345678901234567891", "0.12345678901234567892"),
+        ("9007199254740993.0", "9007199254740992.0"),
+        ("1e-400", "0.0"),
+    ];
+    for format in FORMATS {
+        for shape in &shapes {
+            let array = shape["fields"]["a"]["type"] == "array";
+            for (x, y) in pairs {
+                let doc = |n: &str| {
+                    if array {
+                        format!(r#"{{"a":[{n}]}}"#)
+                    } else {
+                        format!(r#"{{"a":{n}}}"#)
+                    }
+                };
+                let p = provider_with(shape.clone(), Vec::new());
+                let (bytes, _) =
+                    encode_all(p, format, &[&doc(x), &doc(y)]).await;
+                assert_ne!(bytes[0], bytes[1], "{format:?} {shape} {x} {y}");
+            }
+        }
+    }
+}
+
 /// Columns `attrs` and `attrs_1` with nested documents: valid Avro and
 /// Protobuf schemas (no shared record name), and both encode.
 #[tokio::test]
