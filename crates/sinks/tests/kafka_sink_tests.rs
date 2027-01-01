@@ -1064,6 +1064,45 @@ async fn kafka_sink_large_events() -> Result<()> {
     Ok(())
 }
 
+/// A record larger than the topic's limit (but under the producer's
+/// `message.max.bytes`) fails on its own; the others are delivered.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn a_record_over_the_topic_limit_is_a_per_event_failure() -> Result<()> {
+    let brokers = brokers();
+    get_kafka_container().await;
+    let topic = test_topic("topic_limit");
+    let admin: AdminClient<DefaultClientContext> = ClientConfig::new()
+        .set("bootstrap.servers", &brokers)
+        .create()?;
+    admin
+        .create_topics(
+            &[NewTopic::new(&topic, 1, TopicReplication::Fixed(1))
+                .set("max.message.bytes", "2000")],
+            &AdminOptions::new()
+                .operation_timeout(Some(Duration::from_secs(10))),
+        )
+        .await?;
+    sleep(Duration::from_millis(500)).await;
+    let sink =
+        make_sink("test-topic-limit", &brokers, &topic, EnvelopeCfg::Native)?;
+    let events = vec![
+        make_test_event(1),
+        random_event(2, 20_000),
+        make_test_event(3),
+    ];
+    let r = sink.send_batch(&events).await?;
+    let idx: Vec<usize> = r.dlq_failures.iter().map(|(i, _)| *i).collect();
+    assert_eq!(idx, [1], "{:?}", r.dlq_failures);
+    assert!(r.dlq_failures[0].1.is_dlq_eligible());
+    let consumer =
+        create_consumer(&brokers, &topic, "test-topic-limit-consumer")?;
+    let messages = consume_n(&consumer, 2, 15).await;
+    assert_eq!(messages.len(), 2);
+    delete_topic(&brokers, &topic).await?;
+    Ok(())
+}
+
 // =============================================================================
 // Concurrent Access Tests
 // =============================================================================
@@ -2088,4 +2127,17 @@ async fn kafka_sink_exactly_once_multiple_batches() -> Result<()> {
     info!("✓ 5 transactional batches delivered in order (100 events)");
     delete_topic(&brokers, &topic).await?;
     Ok(())
+}
+
+/// An event of about `n` bytes of random text (it does not compress, so a
+/// topic limit applies to its real size).
+fn random_event(id: i64, n: usize) -> deltaforge_core::Event {
+    let mut e = make_test_event(id);
+    let blob: String = (0..n / 32 + 1)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    e.after = Some(deltaforge_core::canonical::fixture::row(
+        serde_json::json!({"id": id, "blob": blob}),
+    ));
+    e
 }

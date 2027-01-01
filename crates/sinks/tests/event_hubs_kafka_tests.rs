@@ -25,7 +25,9 @@ use rdkafka::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::message::Message;
 use serde_json::{Value, json};
-use sink_test_common::{make_event_for_table, make_test_event};
+use sink_test_common::{
+    make_event_for_table, make_large_event, make_test_event,
+};
 use sinks::KafkaSink;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -36,12 +38,14 @@ use tokio_util::sync::CancellationToken;
 /// The emulator's connection string (its documented development key).
 const CONNECTION: &str = "Endpoint=sb://localhost;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;";
 
-/// The event hubs: `orders` (4 partitions), `resend` (1) and `pk` (2), each
-/// with consumer group `cg1`.
+/// The event hubs: `orders` (4 partitions), `resend` (1), `pk` (2), `small`
+/// (1) and `codec` (1), each with consumer group `cg1`.
 const CONFIG: &str = r#"{"UserConfig":{"NamespaceConfig":[{"Type":"EventHub","Name":"emulatorNs1","Entities":[
 {"Name":"orders","PartitionCount":4,"ConsumerGroups":[{"Name":"cg1"}]},
 {"Name":"resend","PartitionCount":1,"ConsumerGroups":[{"Name":"cg1"}]},
-{"Name":"pk","PartitionCount":2,"ConsumerGroups":[{"Name":"cg1"}]}]}],
+{"Name":"pk","PartitionCount":2,"ConsumerGroups":[{"Name":"cg1"}]},
+{"Name":"small","PartitionCount":1,"ConsumerGroups":[{"Name":"cg1"}]},
+{"Name":"codec","PartitionCount":1,"ConsumerGroups":[{"Name":"cg1"}]}]}],
 "LoggingConfig":{"Type":"Console"}}}"#;
 
 struct Emulator {
@@ -351,4 +355,53 @@ async fn a_resent_batch_carries_the_same_event_ids() {
     let want: BTreeSet<String> = events.iter().map(want_id).collect();
     assert_eq!(count.keys().cloned().collect::<BTreeSet<_>>(), want);
     assert!(count.values().all(|n| *n == 2), "{count:?}");
+}
+
+/// The sink's default codec (LZ4) is refused by Event Hubs: the sink stops
+/// with a fatal error (it is not retried forever).
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn the_default_lz4_stops_with_an_incident() {
+    emulator().await;
+    let s = sink_with(
+        "codec",
+        json!({"client_conf": {"compression.type": "lz4"}, "send_timeout_secs": 10}),
+        None,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let e = s.send_batch(&[make_test_event(1)]).await.unwrap_err();
+    assert!(
+        matches!(e, deltaforge_core::SinkError::Fatal { .. }),
+        "{e:?}"
+    );
+    assert!(e.to_string().contains("broker_refused"), "{e}");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// A record over `message.max.bytes` (1 MB on Event Hubs) fails on its own;
+/// the others arrive.
+#[tokio::test]
+#[ignore = "requires docker"]
+async fn an_oversized_record_is_a_per_event_failure() {
+    emulator().await;
+    let s = sink_with(
+        "small",
+        json!({"client_conf": {"message.max.bytes": "1000000"}}),
+        None,
+    )
+    .unwrap();
+    let events = vec![
+        make_test_event(1),
+        make_large_event(2, 1_200_000),
+        make_test_event(3),
+    ];
+    let r = s.send_batch(&events).await.unwrap();
+    let idx: Vec<usize> = r.dlq_failures.iter().map(|(i, _)| *i).collect();
+    assert_eq!(idx, [1], "{:?}", r.dlq_failures);
+    assert_eq!(read("small", 2).await.len(), 2);
 }
