@@ -281,6 +281,10 @@ async fn a_decimal_past_double_precision_keeps_its_text() {
         ("0.12345678901234567891", "0.12345678901234567892"),
         ("9007199254740993.0", "9007199254740992.0"),
         ("1e-400", "0.0"),
+        // Both are the shortest form of their double: they differ only if
+        // the JSON parser rounds as the exactness check does.
+        ("0.10000000000000003", "0.10000000000000005"),
+        ("1.7976931348623157e308", "1.7976931348623155e308"),
     ];
     for format in FORMATS {
         for shape in &shapes {

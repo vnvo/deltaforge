@@ -169,6 +169,8 @@ pub(super) fn convert_document<O: Out>(
     if has_inexact_number(text) {
         return Err(unfit("a number beyond 64-bit precision"));
     }
+    // serde_json's `float_roundtrip` (workspace feature) parses each
+    // decimal to the same double as the check above.
     let value: Value =
         serde_json::from_str(text).map_err(|_| unfit("not valid JSON"))?;
     if doc.schema.check(&value).is_err() {
@@ -432,6 +434,29 @@ mod tests {
         assert!(typed.contains("\"Doc_3\""), "{typed}");
     }
 
+    /// serde_json parses a decimal to the same double as `str::parse`, so
+    /// the exactness check judges the value that is written.
+    #[test]
+    fn the_json_parser_rounds_as_the_check_does() {
+        for t in [
+            "0.10000000000000003",
+            "0.10000000000000005",
+            "0.12345678901234567891",
+            "2.2250738585072011e-308",
+            "4.9406564584124654e-324",
+            "1.7976931348623157e308",
+            "9007199254740993.0",
+            "123456789012345678901234567890.5",
+        ] {
+            let via_json: f64 = serde_json::from_str(t).unwrap();
+            assert_eq!(
+                via_json.to_bits(),
+                t.parse::<f64>().unwrap().to_bits(),
+                "{t}"
+            );
+        }
+    }
+
     /// An integer literal past 64 bits and a decimal its double does not
     /// name exactly count; numbers inside strings do not.
     #[test]
@@ -459,6 +484,8 @@ mod tests {
             "9007199254740992.0",
             "0.30000000000000004",
             "1.0e-7",
+            "0.10000000000000003",
+            "0.10000000000000005",
         ] {
             assert!(!has_inexact_number(exact), "{exact}");
         }
