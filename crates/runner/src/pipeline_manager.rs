@@ -2763,6 +2763,41 @@ impl PipelineManager {
         dry_run: bool,
         allow_duplicates: bool,
     ) -> Result<String, PipelineAPIError> {
+        // Its own task: a request dropped mid-start (a client disconnect)
+        // never leaves ingestion paused or a job reserved and uncommitted.
+        let this = self.clone();
+        let name = name.to_string();
+        tokio::spawn(async move {
+            this.start_replay_now(
+                &name,
+                selected_sinks,
+                staged_sinks,
+                from_seq,
+                through_seq,
+                encoder_schema_policy,
+                dry_run,
+                allow_duplicates,
+            )
+            .await
+        })
+        .await
+        .map_err(|e| {
+            PipelineAPIError::Failed(anyhow::anyhow!("replay start task: {e}"))
+        })?
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_replay_now(
+        &self,
+        name: &str,
+        selected_sinks: Vec<String>,
+        staged_sinks: Vec<String>,
+        from_seq: u64,
+        through_seq: Option<u64>,
+        encoder_schema_policy: EncoderSchemaPolicy,
+        dry_run: bool,
+        allow_duplicates: bool,
+    ) -> Result<String, PipelineAPIError> {
         let ctx = self.replay_ctx_of(name)?;
         // Serialize the entire start against concurrent starts/cancels for this runtime, so
         // the shared reservation pin cannot be read/lowered/restored by two operations at
@@ -2789,6 +2824,21 @@ impl PipelineManager {
             )
         })
         .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?;
+
+        // A sink stranded out of live delivery (a progress-writing sink after
+        // a failed batch, or after a failed or cancelled job) missed changes
+        // no replay range can name: only the restart delivers them again.
+        if let Some(id) = selected_sinks
+            .iter()
+            .chain(&staged_sinks)
+            .find(|id| ctx.gate.is_stranded(id))
+        {
+            return Err(PipelineAPIError::Conflict(format!(
+                "sink {id} of pipeline '{name}' is out of live delivery until \
+                 the pipeline restarts (it missed changes after a failure or \
+                 a failed or cancelled replay); restart the pipeline first"
+            )));
+        }
 
         // A start past the journal head would skip the live events journaled
         // between the head and `from_seq` while the targets are excluded from
@@ -2824,6 +2874,57 @@ impl PipelineManager {
         .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?
         .with_allow_duplicates(allow_duplicates);
 
+        // Exclude the targets only at a quiesced commit-unit boundary: a
+        // live unit journaled before the exclusion but still being delivered
+        // would otherwise reach neither the target (excluded when its
+        // delivery runs) nor the replay (at or below a start at the head).
+        // Quiesced, every journaled unit was delivered live, and every later
+        // one is journaled past the head, inside the replayed range. The
+        // durable job is created only once quiesced: a crash before that
+        // leaves no job, a crash after it resumes a job whose every earlier
+        // unit reached its targets.
+        // An active job refuses a second one (the durable create decides;
+        // this only spares a quiesce that would be for nothing).
+        if let Some(active) = ctx
+            .store()
+            .get()
+            .await
+            .map_err(PipelineAPIError::Failed)?
+            .filter(|s| s.job.is_active())
+        {
+            return Err(PipelineAPIError::Conflict(format!(
+                "replay job {} is already active for pipeline '{name}'",
+                active.job.job_id
+            )));
+        }
+        use crate::replay_controller::IngestionControl;
+        let ingestion = crate::replay_controller::PauseIngestionControl::new(
+            ctx.pause.clone(),
+            ctx.quiesced.clone(),
+        );
+        let quiesced = job.holds_pause();
+        if quiesced {
+            let reached = tokio::time::timeout(
+                REPLAY_START_QUIESCE_TIMEOUT,
+                ingestion.quiesce(),
+            )
+            .await;
+            let refused = match reached {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(format!("{e:#}")),
+                Err(_) => Some(format!(
+                    "no transaction boundary within {}s",
+                    REPLAY_START_QUIESCE_TIMEOUT.as_secs()
+                )),
+            };
+            if let Some(why) = refused {
+                ingestion.resume().await;
+                return Err(PipelineAPIError::Conflict(format!(
+                    "pipeline '{name}': {why}; replay not started"
+                )));
+            }
+        }
+
         // Pre-install a RESERVATION pin (the lowest seq the job needs) before the durable
         // create, so concurrent retention cannot truncate the requested range during the
         // reserve window. Remember the prior pin to restore it if the create fails.
@@ -2834,54 +2935,16 @@ impl PipelineManager {
         if let Err(e) = self.reserve_replay_job(&ctx, &job).await {
             // No job was created: restore the pin we speculatively lowered.
             ctx.pin.store(prev_pin, Ordering::SeqCst);
+            if quiesced {
+                ingestion.resume().await;
+            }
             return Err(e);
         }
-
-        // Exclude the targets only at a quiesced commit-unit boundary: a
-        // live unit journaled before the exclusion but still being delivered
-        // would otherwise reach neither the target (excluded when its
-        // delivery runs) nor the replay (at or below a start at the head).
-        // Quiesced, every journaled unit was delivered live, and every later
-        // one is journaled past the head, inside the replayed range.
-        let ingestion = crate::replay_controller::PauseIngestionControl::new(
-            ctx.pause.clone(),
-            ctx.quiesced.clone(),
-        );
-        let quiesced = if job.holds_pause() {
-            use crate::replay_controller::IngestionControl;
-            match tokio::time::timeout(
-                REPLAY_START_QUIESCE_TIMEOUT,
-                ingestion.quiesce(),
-            )
-            .await
-            {
-                Ok(Ok(())) => true,
-                Ok(Err(e)) => {
-                    ingestion.resume().await;
-                    self.rollback_replay_job(&ctx, prev_pin).await?;
-                    return Err(PipelineAPIError::Conflict(format!(
-                        "pipeline '{name}': {e:#}; replay not started"
-                    )));
-                }
-                Err(_) => {
-                    ingestion.resume().await;
-                    self.rollback_replay_job(&ctx, prev_pin).await?;
-                    return Err(PipelineAPIError::Conflict(format!(
-                        "pipeline '{name}' did not reach a transaction boundary \
-                         within {}s; replay not started",
-                        REPLAY_START_QUIESCE_TIMEOUT.as_secs()
-                    )));
-                }
-            }
-        } else {
-            false
-        };
 
         // Exclude while quiesced, then resume before the controller exists:
         // its handoff quiesces again on its own, and no resume of this start
         // can release ingestion in the middle of that handoff.
         if quiesced {
-            use crate::replay_controller::IngestionControl;
             ctx.gate.exclude(job.selected_sinks.iter().cloned());
             ingestion.resume().await;
         }
@@ -7541,14 +7604,98 @@ spec:
             while !pause.borrow_and_update().replay {
                 pause.changed().await.unwrap();
             }
-            // Quiesce requested, not yet acknowledged: nothing excluded.
+            // Quiesce requested, not yet acknowledged: nothing excluded and
+            // no durable job (a crash now leaves nothing to resume).
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             assert!(!fx.gate.any_excluded(), "excluded before the quiesce");
+            let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+            assert!(
+                ctx.store().get().await.unwrap().is_none(),
+                "a durable job before the quiesce"
+            );
             fx._quiesced_tx.send(true).unwrap();
         };
         let (r, ()) = tokio::join!(start, watch);
         r.unwrap();
-        assert!(fx.gate.is_excluded("kafka"));
+        // The job exists (its empty range may already be handed off, with
+        // the acknowledgement still set).
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        assert!(ctx.store().get().await.unwrap().is_some());
+        if let Some((c, t)) = fx
+            .manager
+            .pipelines
+            .write()
+            .get_mut(&fx.name)
+            .unwrap()
+            .replay_controller
+            .take()
+        {
+            c.cancel();
+            t.abort();
+        }
+    }
+
+    /// A sink stranded out of live delivery (after a failed batch or a
+    /// failed or cancelled job) cannot be selected: no job, no quiesce.
+    #[tokio::test]
+    async fn a_stranded_sink_cannot_be_replayed_into() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        fx.gate.strand("kafka");
+        let r = fx
+            .manager
+            .start_replay(
+                &fx.name,
+                vec!["kafka".into()],
+                vec![],
+                0,
+                None,
+                EncoderSchemaPolicy::Current,
+                false,
+                false,
+            )
+            .await;
+        assert!(matches!(r, Err(PipelineAPIError::Conflict(_))), "{r:?}");
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        assert!(ctx.store().get().await.unwrap().is_none());
+        assert!(!fx.pause_tx.borrow().replay, "no quiesce");
+    }
+
+    /// A start whose request is dropped while it waits for the quiesce (a
+    /// client disconnect) still completes: the job is committed and
+    /// ingestion resumed, never left paused.
+    #[tokio::test]
+    async fn a_dropped_start_request_still_completes() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        let mut pause = fx.pause_tx.subscribe();
+        {
+            let start = fx.manager.start_replay(
+                &fx.name,
+                vec!["kafka".into()],
+                vec![],
+                0,
+                None,
+                EncoderSchemaPolicy::Current,
+                false,
+                false,
+            );
+            tokio::select! {
+                _ = start => panic!("the start cannot finish unquiesced"),
+                _ = async {
+                    while !pause.borrow_and_update().replay {
+                        pause.changed().await.unwrap();
+                    }
+                } => {}
+            }
+            // The request future is dropped here.
+        }
+        fx._quiesced_tx.send(true).unwrap();
+        let deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        while ctx.store().get().await.unwrap().is_none() {
+            assert!(tokio::time::Instant::now() < deadline, "start abandoned");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         if let Some((c, t)) = fx
             .manager
             .pipelines

@@ -2888,9 +2888,30 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         // 1) PROCESS: processors can modify/duplicate/drop events
         let proc_start = Instant::now();
         let proc_trace = trace.child("processors", || wall(proc_start));
+        // The transactions that end in this batch: a processor that drops
+        // a transaction's last row must not take its end with it.
+        let ending: Vec<String> = b
+            .raw
+            .iter()
+            .filter(|e| e.tx_end)
+            .filter_map(|e| e.transaction.as_ref().map(|t| t.id.clone()))
+            .collect();
         let processed =
             match (self.process_batch)(std::mem::take(&mut b.raw)).await {
-                Ok(p) => p,
+                Ok(mut p) => {
+                    for tx_id in &ending {
+                        let marked = p.events.iter().any(|e| {
+                            e.tx_end
+                                && e.transaction
+                                    .as_ref()
+                                    .is_some_and(|t| &t.id == tx_id)
+                        });
+                        if !marked {
+                            mark_tx_end(&mut p.events, tx_id);
+                        }
+                    }
+                    p
+                }
                 Err(e) => {
                     proc_trace.error(format!("{e:#}"));
                     trace.error(format!("{e:#}"));
@@ -3488,6 +3509,10 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                             .lock()
                             .expect("not poisoned")
                             .insert(sink_id.clone());
+                        // No replay job may select it either.
+                        if let Some(g) = &self.replay_gate {
+                            g.strand(sink_id);
+                        }
                         warn!(
                             pipeline = %self.pipeline_name,
                             sink = %sink_id,
@@ -5232,6 +5257,37 @@ mod tests {
         want.extend([false; 8]);
         want.push(true);
         assert_eq!(ends, want);
+    }
+
+    /// A processor that drops a transaction's last row does not take its
+    /// end with it: the last remaining row of the transaction ends it.
+    #[tokio::test]
+    async fn tx_end_survives_a_dropped_last_row() {
+        let store = Arc::new(checkpoints::MemCheckpointStore::new().unwrap());
+        let sink = MockSink::new("kafka", true);
+        let cfg = BatchConfig {
+            max_events: Some(100),
+            max_ms: Some(20),
+            respect_source_tx: Some(true),
+            max_inflight: Some(1),
+            ..BatchConfig::default()
+        };
+        let r = start(legacy_coord_with(
+            store.clone(),
+            vec![sink.clone() as ArcDynSink],
+            vec![
+                Arc::new(DropLastProcessor) as deltaforge_core::ArcDynProcessor
+            ],
+            None,
+            cfg,
+        ));
+        r.send(vec![begin("gtid:1")]).await;
+        r.send(split_rows("gtid:1", 1..4)).await;
+        r.send(vec![commit("gtid:1", b"c1")]).await;
+        until_stored(&store, "kafka", b"c1").await;
+        r.stop().await.unwrap();
+        assert_eq!(sink.ids(), vec![1, 2]);
+        assert_eq!(sink.tx_ends(), vec![false, true]);
     }
 
     /// The pieces of a split transaction never move the checkpoint into or
