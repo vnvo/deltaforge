@@ -811,8 +811,10 @@ async fn handle_rows(
     // with their checkpoint; shared across every row in this binlog event.
     let standalone_wm = standalone_row_watermark(ctx, &transaction);
     let fingerprint_str = loaded.fingerprint.to_string();
-    let is_outbox = op == Op::Create
-        && !ctx.outbox_tables.is_empty()
+    // Every row change of an outbox table is tagged: the outbox processor
+    // publishes inserts and drops updates and deletes, so none reaches
+    // ordinary sinks.
+    let is_outbox = !ctx.outbox_tables.is_empty()
         && ctx.outbox_tables.matches(&tm.database_name, &tm.table_name);
     let table = format!("{}.{}", tm.database_name, tm.table_name);
 
@@ -3943,6 +3945,54 @@ pub(crate) mod tests {
             Some(OUTBOX_SCHEMA_SENTINEL),
             "table absent from outbox list must NOT be tagged"
         );
+    }
+
+    /// Updates and deletes of an outbox table are tagged too (the outbox
+    /// processor drops them): untagged, they would reach ordinary sinks.
+    #[tokio::test]
+    async fn outbox_updates_and_deletes_are_tagged() {
+        let row = |sku: &[u8]| RowEvent {
+            column_values: vec![
+                ColumnValue::LongLong(1),
+                ColumnValue::String(sku.to_vec()),
+            ],
+        };
+        let (tx, mut rx) = mpsc::channel::<SourceItem>(8);
+        let mut ctx = make_runctx(tx);
+        ctx.outbox_tables = AllowList::new(&["shop.orders".to_string()]);
+        prove_orders(&mut ctx).await;
+        handle_update_rows(
+            &mut ctx,
+            &make_header(),
+            UpdateRowsEvent {
+                table_id: TABLE_ID,
+                included_columns_before: vec![true, true],
+                included_columns_after: vec![true, true],
+                rows: vec![(row(b"a"), row(b"b"))],
+            },
+        )
+        .await
+        .expect("ok");
+        handle_delete_rows(
+            &mut ctx,
+            &make_header(),
+            DeleteRowsEvent {
+                table_id: TABLE_ID,
+                included_columns: vec![true, true],
+                rows: vec![row(b"b")],
+            },
+        )
+        .await
+        .expect("ok");
+        for op in [Op::Update, Op::Delete] {
+            let ev = recv_event(&mut rx).await.expect("event");
+            assert_eq!(ev.op, op);
+            assert_eq!(
+                ev.source.schema.as_deref(),
+                Some(OUTBOX_SCHEMA_SENTINEL),
+                "{op:?}"
+            );
+        }
     }
 
     #[tokio::test]

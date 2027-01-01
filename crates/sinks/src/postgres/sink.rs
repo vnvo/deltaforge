@@ -1039,6 +1039,11 @@ fn plain(quoted: &str) -> String {
 
 #[async_trait]
 impl Sink for PostgresSink {
+    /// Each batch commits the sink's progress row with its rows.
+    fn writes_progress(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

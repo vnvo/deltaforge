@@ -1122,6 +1122,11 @@ fn segments(
 
 #[async_trait]
 impl Sink for MySqlSink {
+    /// Each batch commits the sink's progress row with its rows.
+    fn writes_progress(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> &str {
         &self.id
     }

@@ -88,7 +88,9 @@ Errors:
 | Status | Code | When |
 |--------|------|------|
 | 400 | `BAD_REQUEST` | malformed request: unknown/unsupported encoder policy, invalid range (`through_seq < from_seq`, or a `from_seq` past the journal head), a selected sink that is not part of the pipeline, an empty target set, a staged sink (not supported), a replay that would leave the commit quorum unsatisfiable, or an exactly-once Kafka sink selected without `allow_duplicates: true` |
-| 409 | `CONFLICT` | a replay job is already active for this pipeline, or the pipeline changed (stop/restart/reconfigure) during the start |
+| 409 | `CONFLICT` | a replay job is already active for this pipeline, the pipeline changed (stop/restart/reconfigure) during the start, or it did not reach a transaction boundary within 60 s |
+
+A start pauses ingestion at a transaction boundary (with no batch in delivery) before it takes the selected sinks out of live delivery, then resumes it: every change journaled before that point reached the sinks live, and every later one is in the replayed range, also with `from_seq` at the journal head.
 | 500 | `INTERNAL_ERROR` | storage or internal failure |
 
 **Exactly-once Kafka sinks.** A replay re-sends history on purpose, so into a Kafka sink with `exactly_once: true` it can only deliver duplicates of what `read_committed` consumers already saw. It is refused unless the request sets `allow_duplicates: true`. The replay is then written under its own `transactional.id` (`deltaforge-{pipeline}-{sink}-replay-{job_id}`), each envelope as one transaction, and never moves the sink's committed position; the job's status shows `allow_duplicates: true`.

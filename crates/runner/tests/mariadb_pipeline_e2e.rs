@@ -941,6 +941,13 @@ async fn an_outbox_insert_is_routed_by_the_outbox_processor() {
                  event_type VARCHAR(64), payload LONGTEXT CHECK (json_valid(payload))) \
                  ENGINE=BLACKHOLE"
             ),
+            // An outbox table that keeps rows (cleaned up later by the
+            // application): its updates and deletes are outbox events too.
+            format!(
+                "CREATE TABLE {db}.kept (id INT AUTO_INCREMENT PRIMARY KEY, \
+                 aggregate_type VARCHAR(64), aggregate_id VARCHAR(64), \
+                 event_type VARCHAR(64), payload LONGTEXT CHECK (json_valid(payload)))"
+            ),
         ],
     )
     .await;
@@ -955,8 +962,8 @@ spec:
     config:
       id: src-mp-outbox
       dsn: "{dsn}"
-      tables: ["{db}.orders", "{db}.outbox"]
-      outbox: {{tables: ["{db}.outbox"]}}
+      tables: ["{db}.orders", "{db}.outbox", "{db}.kept"]
+      outbox: {{tables: ["{db}.outbox", "{db}.kept"]}}
       snapshot: {{mode: never}}
   processors:
     - type: outbox
@@ -1006,5 +1013,31 @@ spec:
     let v: serde_json::Value = serde_json::from_slice(&normal[0]).unwrap();
     assert_eq!(v["source"]["table"], "orders", "{v}");
     assert_eq!(v["after"]["sku"], "sku-1", "{v}");
+
+    // A kept outbox row, its update and its cleanup delete: only the insert
+    // is published; the update and delete never reach the sink's topic
+    // (the next message there is the next business row).
+    sql(
+        i,
+        &[
+            format!(
+                "INSERT INTO {db}.kept (aggregate_type, aggregate_id, \
+                 event_type, payload) VALUES ('Order', '2', 'Kept', '{{}}')"
+            ),
+            format!("UPDATE {db}.kept SET payload = '{{\"x\": 1}}'"),
+            format!("DELETE FROM {db}.kept"),
+            format!("INSERT INTO {db}.orders VALUES (2, 'sku-2')"),
+        ],
+    )
+    .await;
+    let kept = consume_raw(&format!("{db}_Kept"), 0, 1).await;
+    assert_eq!(kept.len(), 1);
+    let normal = consume_raw(&format!("{db}_json"), 0, 2).await;
+    let v: serde_json::Value = serde_json::from_slice(&normal[1]).unwrap();
+    assert_eq!(
+        v["source"]["table"], "orders",
+        "an outbox change leaked: {v}"
+    );
+    assert_eq!(v["after"]["sku"], "sku-2", "{v}");
     mgr.stop_pipeline("mp-outbox").await.ok();
 }

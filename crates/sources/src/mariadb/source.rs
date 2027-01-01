@@ -1422,8 +1422,9 @@ impl Run<'_> {
             data_collection_order: None,
             split: false,
         };
-        let is_outbox = op == Op::Create
-            && !self.src.outbox_tables.is_empty()
+        // Every row change of an outbox table is tagged: the outbox
+        // processor publishes inserts and drops updates and deletes.
+        let is_outbox = !self.src.outbox_tables.is_empty()
             && self
                 .src
                 .outbox_tables

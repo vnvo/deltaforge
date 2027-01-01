@@ -1028,6 +1028,11 @@ impl Drop for PipelineRuntime {
     }
 }
 
+/// How long a replay start waits for the pipeline to reach a commit-unit
+/// boundary before it refuses (an open transaction that does not end).
+const REPLAY_START_QUIESCE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
 /// Everything needed to build a [`ReplayController`] for a replay-enabled pipeline. Held on
 /// the runtime so a start request (Slice 4 REST) or a startup resume can spin one up. Cheap
 /// to clone (Arc handles + a watch sender), so it can be lifted out from under the pipelines
@@ -2063,7 +2068,7 @@ impl PipelineManager {
             // (which flips the gate and reports the pin). The gate is installed from the
             // durable job below, before any live delivery, so a crash cannot strand a pause.
             let gate = Arc::new(ReplaySinkGate::with_exactly_once(
-                exactly_once_ids(&spec),
+                progress_sink_ids(&spec),
             ));
             let pin = Arc::new(AtomicU64::new(u64::MAX));
             builder = builder.replay_gate(Arc::clone(&gate));
@@ -2832,10 +2837,63 @@ impl PipelineManager {
             return Err(e);
         }
 
+        // Exclude the targets only at a quiesced commit-unit boundary: a
+        // live unit journaled before the exclusion but still being delivered
+        // would otherwise reach neither the target (excluded when its
+        // delivery runs) nor the replay (at or below a start at the head).
+        // Quiesced, every journaled unit was delivered live, and every later
+        // one is journaled past the head, inside the replayed range.
+        let ingestion = crate::replay_controller::PauseIngestionControl::new(
+            ctx.pause.clone(),
+            ctx.quiesced.clone(),
+        );
+        let quiesced = if job.holds_pause() {
+            use crate::replay_controller::IngestionControl;
+            match tokio::time::timeout(
+                REPLAY_START_QUIESCE_TIMEOUT,
+                ingestion.quiesce(),
+            )
+            .await
+            {
+                Ok(Ok(())) => true,
+                Ok(Err(e)) => {
+                    ingestion.resume().await;
+                    self.rollback_replay_job(&ctx, prev_pin).await?;
+                    return Err(PipelineAPIError::Conflict(format!(
+                        "pipeline '{name}': {e:#}; replay not started"
+                    )));
+                }
+                Err(_) => {
+                    ingestion.resume().await;
+                    self.rollback_replay_job(&ctx, prev_pin).await?;
+                    return Err(PipelineAPIError::Conflict(format!(
+                        "pipeline '{name}' did not reach a transaction boundary \
+                         within {}s; replay not started",
+                        REPLAY_START_QUIESCE_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        } else {
+            false
+        };
+
+        // Exclude while quiesced, then resume before the controller exists:
+        // its handoff quiesces again on its own, and no resume of this start
+        // can release ingestion in the middle of that handoff.
+        if quiesced {
+            use crate::replay_controller::IngestionControl;
+            ctx.gate.exclude(job.selected_sinks.iter().cloned());
+            ingestion.resume().await;
+        }
+
         // Commit (promote the pin + install the gate + spawn/attach the controller) only if
         // the pipeline is still the same live runtime generation. Otherwise roll the reserved
         // job back, clearing the reservation pin ONLY once cancellation is durably confirmed.
-        if self.commit_replay_job(&ctx, &job) {
+        let committed = self.commit_replay_job(&ctx, &job);
+        if !committed && quiesced {
+            ctx.gate.include(job.selected_sinks.iter().cloned());
+        }
+        if committed {
             Ok(job_id)
         } else {
             self.rollback_replay_job(&ctx, prev_pin).await?;
@@ -3120,6 +3178,20 @@ fn exactly_once_ids(spec: &PipelineSpec) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The sinks whose position is a progress record they write in the target
+/// with every batch (exactly-once Kafka and the database sinks): after a
+/// failed or cancelled replay job they stay out of live delivery until the
+/// pipeline restarts, as a held checkpoint cannot hold them.
+fn progress_sink_ids(spec: &PipelineSpec) -> Vec<String> {
+    let mut ids = exactly_once_ids(spec);
+    ids.extend(spec.spec.sinks.iter().filter_map(|s| match s {
+        deltaforge_config::SinkCfg::Mysql(c) => Some(c.id.clone()),
+        deltaforge_config::SinkCfg::Postgres(c) => Some(c.id.clone()),
+        _ => None,
+    }));
+    ids
 }
 
 /// A replay re-sends history on purpose, so into an exactly-once sink it
@@ -7426,6 +7498,71 @@ spec:
         }
     }
 
+    /// Acknowledge the next replay quiesce (as the coordinator does at a
+    /// commit-unit boundary) once, and withdraw the acknowledgement once the
+    /// start excluded its targets: a later quiesce (the handoff) stays
+    /// unacknowledged.
+    fn ack_next_quiesce(fx: &ReplayFixture) {
+        let mut rx = fx.pause_tx.subscribe();
+        let ack = fx._quiesced_tx.clone();
+        let gate = Arc::clone(&fx.gate);
+        tokio::spawn(async move {
+            while !rx.borrow_and_update().replay {
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            let _ = ack.send(true);
+            while !gate.any_excluded() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            let _ = ack.send(false);
+        });
+    }
+
+    /// A start excludes its targets only once ingestion is quiesced at a
+    /// commit-unit boundary (no live unit in delivery), then resumes
+    /// ingestion: a unit journaled before the exclusion was delivered live.
+    #[tokio::test]
+    async fn a_replay_start_excludes_only_at_a_quiesced_boundary() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        let mut pause = fx.pause_tx.subscribe();
+        let start = fx.manager.start_replay(
+            &fx.name,
+            vec!["kafka".into()],
+            vec![],
+            0,
+            None,
+            EncoderSchemaPolicy::Current,
+            false,
+            false,
+        );
+        let watch = async {
+            while !pause.borrow_and_update().replay {
+                pause.changed().await.unwrap();
+            }
+            // Quiesce requested, not yet acknowledged: nothing excluded.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(!fx.gate.any_excluded(), "excluded before the quiesce");
+            fx._quiesced_tx.send(true).unwrap();
+        };
+        let (r, ()) = tokio::join!(start, watch);
+        r.unwrap();
+        assert!(fx.gate.is_excluded("kafka"));
+        if let Some((c, t)) = fx
+            .manager
+            .pipelines
+            .write()
+            .get_mut(&fx.name)
+            .unwrap()
+            .replay_controller
+            .take()
+        {
+            c.cancel();
+            t.abort();
+        }
+    }
+
     /// A start past the journal head is refused before any job exists or
     /// any sink is excluded from live delivery.
     #[tokio::test]
@@ -7610,6 +7747,7 @@ spec:
     #[tokio::test]
     async fn concurrent_starts_preserve_winner_pin() {
         let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        ack_next_quiesce(&fx);
         let start = || {
             fx.manager.start_replay(
                 &fx.name,
@@ -7629,13 +7767,26 @@ spec:
             .iter()
             .filter(|r| matches!(r, Err(PipelineAPIError::Conflict(_))))
             .count();
-        assert_eq!(oks, 1, "exactly one concurrent start wins");
-        assert_eq!(conflicts, 1, "the other start is a conflict");
-        assert_eq!(
-            fx.pin.load(Ordering::SeqCst),
-            1,
-            "the winning job's reservation pin is retained"
-        );
+        // The starts serialize: either the second finds the first active (a
+        // conflict) or, the first (empty) job having already finished, it
+        // starts the next job; never two active jobs.
+        assert_eq!(oks + conflicts, 2, "{results:?}");
+        assert!(oks >= 1);
+        // While a winner's job is active, the loser never cleared its pin.
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        let active = ctx
+            .store()
+            .get()
+            .await
+            .unwrap()
+            .is_some_and(|s| s.job.is_active());
+        if active && conflicts == 1 {
+            assert_eq!(
+                fx.pin.load(Ordering::SeqCst),
+                1,
+                "the winning job's reservation pin is retained"
+            );
+        }
         // Tear down the winner's spawned controller (blocked at handoff quiesce).
         if let Some((c, t)) = fx
             .manager

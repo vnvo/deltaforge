@@ -246,6 +246,50 @@ fn begin_split(
     (whole, piece)
 }
 
+/// Mark the last event of transaction `tx_id` in `events` as its end
+/// (`tx_end`). A transaction delivered in pieces keeps its last row in the
+/// last piece, still buffered at its commit.
+fn mark_tx_end(events: &mut [Event], tx_id: &str) {
+    if let Some(last) = events
+        .iter_mut()
+        .rev()
+        .find(|e| e.transaction.as_ref().is_some_and(|t| t.id == tx_id))
+    {
+        last.tx_end = true;
+    }
+}
+
+/// `piece`'s rows as batches of at most `max_events` rows and `max_bytes`
+/// (a single row larger than `max_bytes` is a batch of its own), in order.
+fn cut_pieces(
+    piece: &mut BuildingBatch,
+    max_events: usize,
+    max_bytes: usize,
+) -> Vec<BuildingBatch> {
+    let mut out = Vec::new();
+    let mut cur = BuildingBatch::with_capacity(max_events);
+    cur.started_at = piece.started_at;
+    for ev in std::mem::take(&mut piece.raw) {
+        let size = event_size_hint(&ev);
+        if !cur.raw.is_empty()
+            && (cur.raw.len() >= max_events || cur.bytes + size > max_bytes)
+        {
+            let started = cur.started_at;
+            out.push(std::mem::replace(
+                &mut cur,
+                BuildingBatch::with_capacity(max_events),
+            ));
+            cur.started_at = started;
+        }
+        cur.bytes += size;
+        cur.raw.push(ev);
+    }
+    if !cur.raw.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// Close the open transaction at a commit marker. The boundary `checkpoint`
 /// (the commit record's position) is stamped onto the batch's last event so the
 /// batch checkpoints at the boundary rather than at the last data row. For an
@@ -1437,6 +1481,12 @@ pub struct Coordinator<Tok> {
     /// included) would otherwise move it past the rows they did not
     /// deliver, and the restart replays from it.
     held_sinks: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Held sinks whose position is a progress record they write with every
+    /// batch (`Sink::writes_progress`): holding the stored checkpoint cannot
+    /// hold them (a later batch, or a restart's reconciliation with that
+    /// record, would move past the failed batch), so they get no further
+    /// batch or barrier until the pipeline restarts.
+    parked_sinks: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The committed positions of exactly-once sinks that batches must end
     /// at (`None`: no exactly-once sink).
     exactly_once_cuts: std::sync::Mutex<Option<ExactlyOnceCuts>>,
@@ -1686,6 +1736,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
         Coordinator {
             snapshot_gaps: Default::default(),
             held_sinks: Default::default(),
+            parked_sinks: Default::default(),
             pipeline_name: self.pipeline_name.into(),
             sinks: self.sinks,
             batch_cfg_eff,
@@ -1911,6 +1962,24 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
     /// Get access to schema sensor state (for API exposure).
     pub fn schema_sensor(&self) -> Option<&Arc<SchemaSensorState>> {
         self.schema_sensor.as_ref()
+    }
+
+    /// Whether `sink_id` failed a batch and writes its own progress: it
+    /// stays out of delivery until the pipeline restarts.
+    fn is_parked(&self, sink_id: &str) -> bool {
+        self.parked_sinks
+            .lock()
+            .expect("not poisoned")
+            .contains(sink_id)
+    }
+
+    /// The error a parked sink reports for a batch or barrier it is not
+    /// given.
+    fn parked_error(sink_id: &str) -> SinkError {
+        SinkError::Other(anyhow::anyhow!(
+            "sink {sink_id} failed an earlier batch and writes its own \
+             progress: it gets no further batch until the pipeline restarts"
+        ))
     }
 
     /// Whether a replay job currently excludes `sink_id` from live delivery.
@@ -2379,11 +2448,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                         tx_tracker.begin(&tx_id)?;
                         *capture_tx_start = capture_accum.len();
                     }
-                    SourceItem::Event(ev) => {
+                    SourceItem::Event(mut ev) => {
                         // Every transactional event must belong
                         // to the open transaction.
                         tx_tracker.observe_event(&ev)?;
                         if ev.transaction.is_some() {
+                            // Only the transaction's last row ends it: set
+                            // at its commit (`mark_tx_end`).
+                            ev.tx_end = false;
                             // Accumulate the raw event for replay before
                             // it is moved into the batch.
                             if replay_on {
@@ -2462,11 +2534,15 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                                         )
                                         .await?;
                                     }
-                                    if !piece.raw.is_empty() {
-                                        piece.piece = Some(state.next(false));
+                                    // The rows buffered up to the cap go
+                                    // out in pieces within the batch
+                                    // limits, as every later piece does.
+                                    for mut p in cut_pieces(
+                                        &mut piece, max_events, max_bytes,
+                                    ) {
+                                        p.piece = Some(state.next(false));
                                         send_to_delivery(
-                                            deliver_tx, inflight, piece,
-                                            "split_tx",
+                                            deliver_tx, inflight, p, "split_tx",
                                         )
                                         .await?;
                                     }
@@ -2566,6 +2642,10 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                         // may close it exactly once - a stale or
                         // duplicate marker cannot advance twice.
                         tx_tracker.commit(&tx_id)?;
+                        // Its last row ends the transaction (in the
+                        // batch, and in its replay envelope).
+                        mark_tx_end(&mut b.raw, &tx_id);
+                        mark_tx_end(capture_accum, &tx_id);
                         // Commit boundary: close the open tx with
                         // the boundary's checkpoint + watermark
                         // (atomic), flush only if soft limits are
@@ -3117,9 +3197,11 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 span.attr("deltaforge.sink", sink_id.clone());
                 span.attr("deltaforge.sink.required", required);
             }
+            let parked = self.is_parked(&sink_id);
 
             async move {
                 let result = match deadline {
+                    _ if parked => Err(Self::parked_error(&sink_id)),
                     Some(d) => {
                         match tokio::time::timeout(
                             d,
@@ -3397,6 +3479,22 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                         "sink failed a batch: its checkpoint is held until \
                          the pipeline restarts"
                     );
+                    if self
+                        .sinks
+                        .iter()
+                        .any(|s| s.id() == sink_id && s.writes_progress())
+                    {
+                        self.parked_sinks
+                            .lock()
+                            .expect("not poisoned")
+                            .insert(sink_id.clone());
+                        warn!(
+                            pipeline = %self.pipeline_name,
+                            sink = %sink_id,
+                            "the sink writes its own progress: it gets no \
+                             further batch until the pipeline restarts"
+                        );
+                    }
                 }
                 // Also a sink back from a failed or cancelled replay job:
                 // it missed the job's journaled live events, so its
@@ -3616,8 +3714,10 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
         let deadline = self.sink_batch_deadline;
         let outcomes = join_all(live_sinks.iter().map(|sink| {
             let (ctx, kind) = (&ctx, &barrier.kind);
+            let parked = self.is_parked(sink.id());
             async move {
                 let result = match deadline {
+                    _ if parked => Err(Self::parked_error(sink.id())),
                     Some(d) => tokio::time::timeout(d, sink.barrier(kind, ctx))
                         .await
                         .unwrap_or_else(|_| {
@@ -5067,10 +5167,15 @@ mod tests {
         drop(tx);
         coord.run(rx, cancel, pause_rx).await.unwrap();
 
-        // The cap passes at the 4th row: the first piece holds 3 rows, then
-        // pieces of 2; the last piece (rows 5, 6) carries the commit.
-        assert_eq!(sink.batch_sizes(), vec![3, 2, 2, 2]);
+        // The cap passes at the 4th row: the 3 rows buffered go out in
+        // pieces of at most 2 (the batch size), then pieces of 2; the last
+        // piece (rows 5, 6) carries the commit.
+        assert_eq!(sink.batch_sizes(), vec![2, 1, 2, 2, 2]);
         assert_eq!(sink.ids(), vec![0, 1, 2, 3, 4, 5, 6, 10, 11]);
+        // Only each transaction's last row ends it.
+        let mut ends = vec![false; 6];
+        ends.extend([true, false, true]);
+        assert_eq!(sink.tx_ends(), ends);
         let mut splits = vec![true; 7];
         splits.extend([false, false]);
         assert_eq!(sink.splits(), splits);
@@ -5078,6 +5183,55 @@ mod tests {
             store.get_raw("src::sink::kafka").await.unwrap().as_deref(),
             Some(&b"cp-2"[..])
         );
+    }
+
+    /// `tx_end` marks only a transaction's last row, whole or split, and no
+    /// piece passes the batch size (the rows buffered up to the cap
+    /// included): 3 rows whole, then 9 rows with a cap of 5.
+    #[tokio::test]
+    async fn tx_end_and_piece_sizes_follow_the_limits() {
+        use checkpoints::MemCheckpointStore;
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let sink = MockSink::new("kafka", true);
+        let cfg = BatchConfig {
+            max_events: Some(2),
+            max_ms: Some(60_000),
+            respect_source_tx: Some(true),
+            max_inflight: Some(1),
+            max_tx_events: Some(5),
+            oversized_tx: Some(deltaforge_config::OversizedTxPolicy::Split),
+            ..BatchConfig::default()
+        };
+        let coord = tx_coord(store.clone(), Arc::clone(&sink), cfg);
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (_pause_tx, pause_rx) =
+            tokio::sync::watch::channel(PauseState::default());
+        tx.send(begin("gtid:1")).await.unwrap();
+        for i in 0..3 {
+            tx.send(SourceItem::event(tx_event(i, "gtid:1", b"cp-0")))
+                .await
+                .unwrap();
+        }
+        tx.send(commit("gtid:1", b"cp-1")).await.unwrap();
+        tx.send(begin("gtid:2")).await.unwrap();
+        for i in 10..19 {
+            tx.send(SourceItem::event(tx_event(i, "gtid:2", b"cp-1")))
+                .await
+                .unwrap();
+        }
+        tx.send(commit("gtid:2", b"cp-2")).await.unwrap();
+        drop(tx);
+        coord.run(rx, cancel, pause_rx).await.unwrap();
+        let sizes = sink.batch_sizes();
+        assert_eq!(sizes[0], 3, "a whole transaction is one batch: {sizes:?}");
+        assert!(sizes[1..].iter().all(|n| *n <= 2), "{sizes:?}");
+        assert_eq!(sizes[1..].iter().sum::<usize>(), 9);
+        let ends = sink.tx_ends();
+        let mut want = vec![false, false, true];
+        want.extend([false; 8]);
+        want.push(true);
+        assert_eq!(ends, want);
     }
 
     /// The pieces of a split transaction never move the checkpoint into or
@@ -5107,10 +5261,10 @@ mod tests {
         drop(tx);
         coord.run(rx, cancel, pause_rx).await.unwrap();
 
-        // The whole transaction before it goes as its own batch; the first
-        // piece holds the split rows 0..2; then the piece 3, 4; row 5 waits
-        // for the commit and is discarded at the stop.
-        assert_eq!(sink.batch_sizes(), vec![1, 3, 2]);
+        // The whole transaction before it goes as its own batch; the split
+        // rows 0..2 go as pieces of at most 2 (0, 1 and 2); then the piece
+        // 3, 4; row 5 waits for the commit and is discarded at the stop.
+        assert_eq!(sink.batch_sizes(), vec![1, 2, 1, 2]);
         assert_eq!(sink.ids(), vec![100, 0, 1, 2, 3, 4]);
         assert_eq!(
             store.get_raw("src::sink::kafka").await.unwrap().as_deref(),
@@ -5157,13 +5311,14 @@ mod tests {
         items.extend(tx_rows(0..7, "gtid:1", b"cp-0"));
         items.push(commit("gtid:1", b"cp-1"));
         let sink = run_split(items).await;
-        assert_eq!(sink.batch_sizes(), vec![3, 2, 2]);
+        assert_eq!(sink.batch_sizes(), vec![2, 1, 2, 2]);
         assert_eq!(
             sink.pieces(),
             vec![
                 piece("gtid:1", 0, false),
                 piece("gtid:1", 1, false),
-                piece("gtid:1", 2, true),
+                piece("gtid:1", 2, false),
+                piece("gtid:1", 3, true),
             ]
         );
     }
@@ -5179,7 +5334,7 @@ mod tests {
         items.extend(tx_rows(0..6, "gtid:1", b"cp-0"));
         items.push(commit("gtid:1", b"cp-1"));
         let sink = run_split(items).await;
-        assert_eq!(sink.batch_sizes(), vec![1, 3, 2, 1]);
+        assert_eq!(sink.batch_sizes(), vec![1, 2, 1, 2, 1]);
         assert_eq!(sink.ids(), vec![100, 0, 1, 2, 3, 4, 5]);
         assert_eq!(
             sink.pieces(),
@@ -5187,7 +5342,8 @@ mod tests {
                 None,
                 piece("gtid:1", 0, false),
                 piece("gtid:1", 1, false),
-                piece("gtid:1", 2, true),
+                piece("gtid:1", 2, false),
+                piece("gtid:1", 3, true),
             ]
         );
     }
@@ -5239,8 +5395,10 @@ mod tests {
             vec![
                 piece("gtid:1", 0, false),
                 piece("gtid:1", 1, false),
+                piece("gtid:1", 2, false),
                 piece("gtid:1", 0, false),
-                piece("gtid:1", 1, true),
+                piece("gtid:1", 1, false),
+                piece("gtid:1", 2, true),
             ]
         );
     }
@@ -6723,6 +6881,59 @@ mod tests {
         assert_eq!(stored(&store, "redis").await, None, "but stays held");
     }
 
+    /// A sink that writes its own progress and fails a batch (optional, or
+    /// under a quorum) gets no later batch until the restart: a later write
+    /// would move its progress record past the failed batch, and the
+    /// restart's reconciliation with that record would skip it. A sink that
+    /// does not write progress keeps receiving (its checkpoint held).
+    #[tokio::test]
+    async fn a_failed_progress_sink_gets_no_later_batch() {
+        for policy in [None, Some(CommitPolicy::Quorum { quorum: 1 })] {
+            let store =
+                Arc::new(checkpoints::MemCheckpointStore::new().unwrap());
+            let req = MockSink::new("kafka", policy.is_none());
+            let eos = MockSink::progress("eos", false);
+            let plain = MockSink::new("redis", false);
+            let r = start(legacy_coord(
+                store.clone(),
+                vec![
+                    req.clone() as ArcDynSink,
+                    eos.clone() as ArcDynSink,
+                    plain.clone() as ArcDynSink,
+                ],
+                vec![],
+                policy.clone(),
+            ));
+            eos.set_fail(true);
+            plain.set_fail(true);
+            r.send(vec![begin("gtid:1")]).await;
+            r.send(
+                (1..2)
+                    .map(|i| SourceItem::event(tx_event(i, "gtid:1", b"b1")))
+                    .collect(),
+            )
+            .await;
+            r.send(vec![commit("gtid:1", b"c1")]).await;
+            until_stored(&store, "kafka", b"c1").await;
+            eos.set_fail(false);
+            plain.set_fail(false);
+            r.send(vec![begin("gtid:2")]).await;
+            r.send(
+                (3..4)
+                    .map(|i| SourceItem::event(tx_event(i, "gtid:2", b"c1")))
+                    .collect(),
+            )
+            .await;
+            r.send(vec![commit("gtid:2", b"c2")]).await;
+            until_stored(&store, "kafka", b"c2").await;
+            r.stop().await.unwrap();
+            assert_eq!(eos.ids(), Vec::<i64>::new(), "{policy:?}: parked");
+            assert_eq!(stored(&store, "eos").await, None, "{policy:?}");
+            assert_eq!(plain.ids(), vec![3], "{policy:?}: not parked");
+            assert_eq!(stored(&store, "redis").await, None, "{policy:?}: held");
+        }
+    }
+
     /// Sinks with different routing outcomes: one receives the rows, one is
     /// routed none of them. Both acknowledge the commit-only batch and
     /// advance to the commit boundary.
@@ -7342,6 +7553,10 @@ mod tests {
         /// identity; any other boundary is undecided.
         proves:
             std::sync::Mutex<HashMap<String, deltaforge_core::BoundaryOutcome>>,
+        /// `Sink::writes_progress`.
+        progress: AtomicBool,
+        /// `tx_end` of every delivered event, in order.
+        tx_ends: std::sync::Mutex<Vec<bool>>,
     }
 
     impl MockSink {
@@ -7356,7 +7571,22 @@ mod tests {
                 splits: std::sync::Mutex::new(Vec::new()),
                 pieces: std::sync::Mutex::new(Vec::new()),
                 proves: Default::default(),
+                progress: AtomicBool::new(false),
+                tx_ends: std::sync::Mutex::new(Vec::new()),
             })
+        }
+
+        /// `tx_end` of every delivered event, in order.
+        fn tx_ends(&self) -> Vec<bool> {
+            self.tx_ends.lock().unwrap().clone()
+        }
+
+        /// A sink that writes its own progress (exactly-once Kafka, the
+        /// database sinks).
+        fn progress(id: &str, required: bool) -> Arc<Self> {
+            let s = Self::new(id, required);
+            s.progress.store(true, std::sync::atomic::Ordering::Relaxed);
+            s
         }
 
         /// `(tx_id, index, last)` of each delivered batch's piece, in order.
@@ -7410,6 +7640,10 @@ mod tests {
             &self.id
         }
 
+        fn writes_progress(&self) -> bool {
+            self.progress.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         async fn settle_uncertain(
             &self,
             evidence: &deltaforge_core::incident::Evidence,
@@ -7456,6 +7690,10 @@ mod tests {
             self.delivered
                 .fetch_add(events.len(), std::sync::atomic::Ordering::Relaxed);
             self.batch_sizes.lock().unwrap().push(events.len());
+            self.tx_ends
+                .lock()
+                .unwrap()
+                .extend(events.iter().map(|e| e.tx_end));
             self.splits.lock().unwrap().extend(
                 events
                     .iter()

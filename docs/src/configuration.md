@@ -702,7 +702,7 @@ batch:
 | `max_inflight` | int | `1` | Max concurrent batches |
 | `max_tx_events` | int | `10000` (`split`), `250000` (`fail`) | Events of one source transaction before `oversized_tx` applies |
 | `max_tx_bytes` | int | 16 MiB (`split`), 128 MiB (`fail`) | Decoded memory of one source transaction before `oversized_tx` applies (see [Capacity envelope](capacity-envelope.md#memory-of-a-held-transaction)) |
-| `oversized_tx` | `split` \| `fail` | `split`; `fail` with an optional exactly-once Kafka sink, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of the batch size (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
+| `oversized_tx` | `split` \| `fail` | `split`; `fail` with an optional exactly-once Kafka sink, durable_v2 S3 or replay capture | A transaction above the caps: `split` delivers it in pieces of at most the batch size (`max_events`, `max_bytes`) (see [Guarantees](guarantees.md#large-transactions)); `fail` stops the pipeline |
 | `source_queue_events` | int | `8192` | Items the queue between the source and the coordinator holds (1 to 4294967295) |
 | `source_queue_bytes` | int | 2 x `max_bytes` (32 MiB) | Decoded memory the queue between the source and the coordinator holds (1 to 4294967295; see [Capacity envelope](capacity-envelope.md)) |
 

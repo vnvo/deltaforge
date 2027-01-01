@@ -80,8 +80,7 @@ All sinks receive the same batch simultaneously. The relative order of events is
 
 When `batch.respect_source_tx: true` (the default), the coordinator checks each event's `tx_end` flag before splitting a batch:
 
-- **MySQL**: `tx_end` is set on the last row of each XID (transaction commit) event.
-- **PostgreSQL**: `tx_end` is set on the COMMIT WAL record.
+- `tx_end` is true only on the last row of each source transaction (MySQL and MariaDB: the last row before its XID event; PostgreSQL: the last row before its COMMIT), in the native envelope too. A transaction delivered in pieces has it only on the last row of its last piece. A row outside a transaction has it set.
 
 The batch accumulator will not split a batch at a point that would separate rows from the same transaction. If the batch limit (`max_events` or `max_bytes`) is reached mid-transaction, the batch grows beyond the limit to include all remaining rows in that transaction.
 
@@ -207,7 +206,7 @@ When an optional sink fails for batch B (events at LSN 100):
 1. Required sinks succeed → their checkpoints advance to LSN 100.
 2. The optional sink's checkpoint **stays at its prior position** (LSN 50, say).
 3. The pipeline continues to batch B+1 (events at LSN 101+). The source's in-memory position is now 101, not 50.
-4. The optional sink receives batch B+1 with events at LSN 101+. It may succeed or fail again: its checkpoint stays at LSN 50 for the rest of the session either way. A later success never moves a sink's checkpoint past a batch that sink failed (in both batching modes).
+4. The optional sink receives batch B+1 with events at LSN 101+. It may succeed or fail again: its checkpoint stays at LSN 50 for the rest of the session either way. A later success never moves a sink's checkpoint past a batch that sink failed (in both batching modes). A sink that writes its own progress record in the target with every batch (an exactly-once Kafka sink, the PostgreSQL and MySQL sinks) gets no batch or barrier after its failure until the restart: a later write would move that record past batch B, and the restart raises the stored position to the record.
 5. **Until restart**: if the optional sink stays failing, the source's in-memory position keeps marching forward. The failed events between the sink's stuck checkpoint and "now" are **not in any retry queue** for this session.
 6. **On restart**: the source reads `MIN(required_cp, optional_cp) = 50` and replays from 50. The optional sink (back from outage, presumably) catches up. The replay is source-level: every sink receives it, so sinks already past LSN 50 see duplicates and dedup or accept (idempotent design).
 
