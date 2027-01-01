@@ -140,10 +140,15 @@ pub(crate) fn statements(
                         }
                     })
                     .collect();
-                // A table of key columns only: a no-op update.
+                // A table of key columns only: a no-op update (the new key
+                // equals the stored one). Qualified: with `AS new` a bare
+                // column name is ambiguous.
                 let set = if set.is_empty() {
                     let q = quote_ident(&def.key[0]);
-                    vec![format!("{q} = {q}")]
+                    vec![match flavor {
+                        Flavor::Mysql => format!("{q} = new.{q}"),
+                        Flavor::Mariadb => format!("{q} = VALUES({q})"),
+                    }]
                 } else {
                     set
                 };
@@ -286,6 +291,28 @@ mod tests {
             row: Some(row),
             old: None,
         }
+    }
+
+    #[test]
+    fn a_key_only_table_upserts_without_an_ambiguous_column() {
+        let mut d = def();
+        d.columns.retain(|(n, _)| n == "id");
+        let r = fixture::row(serde_json::json!({"id": 1}));
+        let sql = |f| {
+            statements(&d, &[step(Kind::Upsert, &r)], f).unwrap()[0]
+                .sql
+                .clone()
+        };
+        assert!(
+            sql(Flavor::Mysql)
+                .ends_with("AS new ON DUPLICATE KEY UPDATE `id` = new.`id`"),
+            "{}",
+            sql(Flavor::Mysql)
+        );
+        assert!(
+            sql(Flavor::Mariadb)
+                .ends_with("ON DUPLICATE KEY UPDATE `id` = VALUES(`id`)")
+        );
     }
 
     #[test]
