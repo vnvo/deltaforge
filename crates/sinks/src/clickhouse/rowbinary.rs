@@ -27,6 +27,8 @@ use deltaforge_core::canonical::{
 pub enum EncodeError {
     /// `got` names the value's kind, never the value.
     Type { expected: String, got: String },
+    /// The event has no `_version` (see `derive_version`).
+    Version(String),
 }
 
 impl std::fmt::Display for EncodeError {
@@ -34,6 +36,9 @@ impl std::fmt::Display for EncodeError {
         match self {
             EncodeError::Type { expected, got } => {
                 write!(f, "cannot encode {got} as ClickHouse {expected}")
+            }
+            EncodeError::Version(details) => {
+                write!(f, "ClickHouse _version: {details}")
             }
         }
     }

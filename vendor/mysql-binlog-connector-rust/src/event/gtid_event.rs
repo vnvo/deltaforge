@@ -8,6 +8,11 @@ use std::io::Cursor;
 pub struct GtidEvent {
     pub flags: u8,
     pub gtid: String,
+    /// When the transaction was committed on its originating server, in
+    /// microseconds since the epoch (MySQL 8.0.1 and later; replicas keep
+    /// it). DeltaForge patch.
+    #[serde(default)]
+    pub original_commit_us: Option<u64>,
 }
 
 impl GtidEvent {
@@ -21,7 +26,39 @@ impl GtidEvent {
         Self::write_uuid(cursor, &mut gtid)?;
         let gno = cursor.read_u64::<LittleEndian>()?;
         write!(gtid, ":{gno}")?;
-        Ok(GtidEvent { flags, gtid })
+        let original_commit_us = Self::read_commit_timestamps(cursor)?;
+        Ok(GtidEvent {
+            flags,
+            gtid,
+            original_commit_us,
+        })
+    }
+
+    /// After the GTID: the logical clock (type code 2, `last_committed`,
+    /// `sequence_number`), then `immediate_commit_timestamp` (7 bytes; its
+    /// top bit set when `original_commit_timestamp`, 7 bytes, follows;
+    /// otherwise the original is the immediate one). `None` for a server
+    /// that writes no timestamps.
+    fn read_commit_timestamps(cursor: &mut Cursor<&Vec<u8>>) -> Result<Option<u64>, BinlogError> {
+        const LOGICAL_TIMESTAMP_TYPECODE: u8 = 2;
+        const ORIGINAL_FOLLOWS: u64 = 1 << 55;
+        let left = |c: &Cursor<&Vec<u8>>| (c.get_ref().len() as u64).saturating_sub(c.position());
+        if left(cursor) < 1 + 16 + 7 {
+            return Ok(None);
+        }
+        if cursor.read_u8()? != LOGICAL_TIMESTAMP_TYPECODE {
+            return Ok(None);
+        }
+        let _last_committed = cursor.read_u64::<LittleEndian>()?;
+        let _sequence_number = cursor.read_u64::<LittleEndian>()?;
+        let immediate = cursor.read_uint::<LittleEndian>(7)?;
+        if immediate & ORIGINAL_FOLLOWS == 0 {
+            return Ok(Some(immediate));
+        }
+        if left(cursor) < 7 {
+            return Ok(None);
+        }
+        Ok(Some(cursor.read_uint::<LittleEndian>(7)?))
     }
 
     pub fn read_uuid(cursor: &mut Cursor<&Vec<u8>>) -> Result<String, BinlogError> {
@@ -55,6 +92,53 @@ mod tests {
         b.extend_from_slice(&sid);
         b.extend_from_slice(&gno.to_le_bytes());
         b
+    }
+
+    fn with_timestamps(mut b: Vec<u8>, immediate: u64, original: Option<u64>) -> Vec<u8> {
+        b.push(2);
+        b.extend_from_slice(&7u64.to_le_bytes());
+        b.extend_from_slice(&8u64.to_le_bytes());
+        let flagged = if original.is_some() {
+            immediate | (1 << 55)
+        } else {
+            immediate
+        };
+        b.extend_from_slice(&flagged.to_le_bytes()[..7]);
+        if let Some(o) = original {
+            b.extend_from_slice(&o.to_le_bytes()[..7]);
+        }
+        b.extend_from_slice(&[0xfc, 0, 1]); // transaction length and more
+        b
+    }
+
+    /// The original commit timestamp is read when the server writes it, the
+    /// immediate one stands for it when the original is not written, and
+    /// an event without timestamps has none.
+    #[test]
+    fn the_original_commit_timestamp_is_read() {
+        let sid = [7u8; 16];
+        let ts = 1_767_225_600_123_456u64;
+        let b = with_timestamps(event(0, sid, 5), ts + 9, Some(ts));
+        assert_eq!(
+            GtidEvent::parse(&mut Cursor::new(&b))
+                .unwrap()
+                .original_commit_us,
+            Some(ts)
+        );
+        let b = with_timestamps(event(0, sid, 5), ts, None);
+        assert_eq!(
+            GtidEvent::parse(&mut Cursor::new(&b))
+                .unwrap()
+                .original_commit_us,
+            Some(ts)
+        );
+        let b = event(0, sid, 5);
+        assert_eq!(
+            GtidEvent::parse(&mut Cursor::new(&b))
+                .unwrap()
+                .original_commit_us,
+            None
+        );
     }
 
     #[test]

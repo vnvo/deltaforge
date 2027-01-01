@@ -213,9 +213,20 @@ pub enum EngineAnchor {
         gtid_set: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lineage: Option<String>,
+        /// The commit version of the generation's rows, and where the
+        /// stream's versions continue from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_version: Option<u64>,
     },
     /// A MariaDB GTID position and the topology lineage hash.
-    Mariadb { gtid: String, lineage: String },
+    Mariadb {
+        gtid: String,
+        lineage: String,
+        /// The commit version of the generation's rows, and where the
+        /// stream's versions continue from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_version: Option<u64>,
+    },
     /// A MongoDB stream position, its resume token (hex) and the replica
     /// set id.
     Mongodb {

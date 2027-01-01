@@ -1592,6 +1592,7 @@ mod floor_tests {
             lineage: Some(lineage.into()),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }
     }
 

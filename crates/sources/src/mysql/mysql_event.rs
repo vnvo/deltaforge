@@ -730,7 +730,8 @@ fn build_source_info(
             // `last_pos` is the current event's end_log_pos (next_event_position).
             Some(ctx.last_pos),
             Some(row_ordinal),
-        ),
+        )
+        .with_commit_version(ctx.tx_version),
     };
     // The stable id is required at the source boundary - fail closed if it
     // cannot be derived (MySQL always has a server_id, so the server-id+file
@@ -1011,6 +1012,9 @@ async fn handle_gtid(
         }
     });
     ctx.current_gtid = Some(gtid_str.clone());
+    // Its commit version, from the commit time on the originating server
+    // (a server that writes none: the previous version + 1).
+    ctx.begin_version(gt.original_commit_us.unwrap_or(0));
     ctx.in_explicit_txn = false;
     // New transaction boundary: reset the DDL message ordinal and the
     // QueryEvent and rows-event ordinals.
@@ -1347,7 +1351,8 @@ async fn emit_ddl_event(
             Some(ctx.last_file.clone()),
             Some(ctx.last_pos),
             None,
-        ),
+        )
+        .with_commit_version(ctx.tx_version),
     };
 
     let lineage = ddl_source_lineage(ctx);
@@ -1374,6 +1379,7 @@ async fn emit_ddl_event(
             // The DDL statement completes its (autocommit) transaction.
             &ctx.executed_through_current().map(|s| s.to_string()),
             checkpoint_lineage(&ctx.registry_scope),
+            ctx.tx_version,
         ),
         ctx.checkpoint_memo.members(),
     ));
@@ -2063,6 +2069,9 @@ pub(crate) mod tests {
             current_gtid: Some(
                 "3e11fa47-71ca-11e1-9e33-c80aa9429562:5".to_string(),
             ),
+            version_clock: Default::default(),
+            version_before_tx: None,
+            tx_version: None,
             in_explicit_txn: true,
             binlog_server_version: None,
             message_ordinal: 0,
@@ -2511,6 +2520,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: format!("{UUID}:6"),
+                original_commit_us: None,
             },
         )
         .await
@@ -2541,6 +2551,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: format!("{UUID}:7"),
+                original_commit_us: None,
             },
         )
         .await
@@ -2557,6 +2568,63 @@ pub(crate) mod tests {
             (cp.file.as_str(), cp.pos, cp.gtid_set.clone()),
             ("mysql-bin.000004", 1650, Some(format!("{UUID}:1-6")))
         );
+    }
+
+    /// Each transaction's commit version is the larger of its commit time
+    /// and the previous version + 1 (a clock that steps back still gives a
+    /// larger one); an abandoned transaction read again gets the same
+    /// version again, and the rows' checkpoint carries the version before
+    /// the transaction.
+    #[tokio::test]
+    async fn commit_versions_grow_and_repeat_after_a_resume() {
+        let (tx, mut rx) = mpsc::channel::<SourceItem>(64);
+        let mut ctx = make_runctx(tx);
+        ctx.current_gtid = None;
+        ctx.in_explicit_txn = false;
+        ctx.last_gtid = Some(GtidSet::parse(&format!("{UUID}:1-5")).unwrap());
+        ctx.last_file = "mysql-bin.000004".into();
+        ctx.last_pos = 1000;
+        prove_orders(&mut ctx).await;
+        let map = (*ctx.table_map[&TABLE_ID]).clone();
+        let gtid = |n: u64, us: u64| GtidEvent {
+            flags: 0,
+            gtid: format!("{UUID}:{n}"),
+            original_commit_us: Some(us),
+        };
+        let rows = WriteRowsEvent {
+            table_id: TABLE_ID,
+            included_columns: vec![true, true],
+            rows: vec![RowEvent {
+                column_values: vec![
+                    ColumnValue::LongLong(1),
+                    ColumnValue::String(b"sku".to_vec()),
+                ],
+            }],
+        };
+        handle_gtid(&mut ctx, gtid(6, 5_000)).await.unwrap();
+        assert_eq!(ctx.tx_version, Some(5_000));
+        ctx.last_pos = 1650;
+        emit_tx_commit(&mut ctx).await;
+        // The clock stepped back: the next version is still larger.
+        handle_gtid(&mut ctx, gtid(7, 4_000)).await.unwrap();
+        assert_eq!(ctx.tx_version, Some(5_001));
+        handle_table_map(&mut ctx, Arc::new(map.clone()))
+            .await
+            .unwrap();
+        handle_write_rows(&mut ctx, &make_header(), rows.clone())
+            .await
+            .unwrap();
+        let row = recv_event(&mut rx).await.expect("the row");
+        assert_eq!(row.source.position.commit_version, Some(5_001));
+        let cp: MySqlCheckpoint =
+            serde_json::from_slice(row.checkpoint().unwrap().as_bytes())
+                .unwrap();
+        assert_eq!(cp.commit_version, Some(5_000));
+        // The stream is lost inside transaction 7: read again, it gets the
+        // same version.
+        ctx.abandon_open_transaction().await.unwrap();
+        handle_gtid(&mut ctx, gtid(7, 4_000)).await.unwrap();
+        assert_eq!(ctx.tx_version, Some(5_001));
     }
 
     #[tokio::test]
@@ -3892,6 +3960,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: "uuid-a:11".into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -3934,6 +4003,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: gtid.into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -3990,6 +4060,7 @@ pub(crate) mod tests {
                 GtidEvent {
                     flags: 0,
                     gtid: bad.into(),
+                    original_commit_us: None,
                 },
             )
             .await;
@@ -4012,6 +4083,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: "uuid-a:11".into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -4057,6 +4129,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: gtid.into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -4076,6 +4149,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: gtid.into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -4095,6 +4169,7 @@ pub(crate) mod tests {
             GtidEvent {
                 flags: 0,
                 gtid: "uuid-a:6".into(),
+                original_commit_us: None,
             },
         )
         .await
@@ -4181,6 +4256,7 @@ pub(crate) mod tests {
             900,
             &Some("3e11fa47-71ca-11e1-9e33-c80aa9429562:1-5".to_string()),
             checkpoint_lineage(&ctx.registry_scope),
+            ctx.version_clock.last(),
         );
         assert_eq!(boundary.checkpoint.as_bytes(), expected.as_bytes());
         // Watermark is present (even for an empty tx) and represents the SAME
@@ -4647,6 +4723,7 @@ pub(crate) mod tests {
             EventData::Gtid(GtidEvent {
                 flags: 0,
                 gtid: format!("{UUID}:{gno}"),
+                original_commit_us: None,
             })
         }
 

@@ -341,6 +341,7 @@ mod tests {
         let other = crate::snapshot_queue::EngineAnchor::Mariadb {
             gtid: "0-1-1".into(),
             lineage: "x".into(),
+            commit_version: None,
         };
         assert_eq!(anchor_of(&other), None);
     }

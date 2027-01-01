@@ -1455,15 +1455,19 @@ impl PostgresSource {
 
         // 6. The start barrier: no row before the whole cohort entered
         // the generation.
-        let publisher =
-            Arc::new(crate::snapshot_publish::GenerationPublisher::copying(
+        let publisher = Arc::new(
+            crate::snapshot_publish::GenerationPublisher::copying(
                 queue.clone(),
                 tx.clone(),
                 control.clone(),
                 &run,
                 serde_json::to_value(&anchor)
                     .map_err(|e| other(anyhow::anyhow!("anchor: {e}")))?,
-            ));
+            )
+            // Rows stand at the anchor LSN: every change committed
+            // after it has a larger commit LSN.
+            .with_commit_version(postgres_publication::parse_lsn(&anchor.lsn)),
+        );
         if let Err(e) = publisher.start().await {
             return Err(self
                 .concurrent_owner(queue, control.generation, &run)

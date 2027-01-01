@@ -88,6 +88,7 @@ fn checkpoint(
         lineage: lineage.map(str::to_string),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     })
     .unwrap()
 }

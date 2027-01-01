@@ -4,9 +4,11 @@
 //! joined by the separator. A table with neither is a hard error — never fall
 //! back to ES auto-id, which would silently break upsert and delete.
 //!
-//! In a composite id each value escapes `\` and the separator with `\`, so
-//! two different keys never give the same id (`("a_b", "c")` is `a\_b_c`,
-//! `("a", "b_c")` is `a_b\_c`). A single-field id is the value as it is.
+//! In a composite id each value escapes `\` and every character of the
+//! separator with `\`, so two different keys never give the same id
+//! (`("a_b", "c")` is `a\_b_c`, `("a", "b_c")` is `a_b\_c`; with `::`,
+//! `("a:", "b")` is `a\:::b` and `("a", ":b")` is `a::\:b`). A single-field
+//! id is the value as it is.
 
 use deltaforge_core::{Event, SinkError};
 
@@ -67,11 +69,25 @@ pub fn derive_id(
     if parts.len() == 1 {
         return Ok(parts.pop().expect("one part"));
     }
-    let escaped: Vec<String> = parts
+    Ok(parts
         .iter()
-        .map(|p| p.replace('\\', "\\\\").replace(sep, &format!("\\{sep}")))
-        .collect();
-    Ok(escaped.join(sep))
+        .map(|p| escape(p, sep))
+        .collect::<Vec<_>>()
+        .join(sep))
+}
+
+/// `value` with `\` before every `\` and every character of `sep`: only the
+/// joining separators are left unescaped, so the parts can be told apart
+/// whatever the separator (`::` with `a:` is `a\:`).
+fn escape(value: &str, sep: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c == '\\' || sep.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -110,6 +126,22 @@ mod tests {
         assert_eq!(two.unwrap(), "us_east\\_1");
         let bs = derive_id(&ev(json!({"a": "x\\", "b": "_y"})), &[], &pk, "_");
         assert_eq!(bs.unwrap(), "x\\\\_\\_y");
+    }
+
+    /// A separator of several characters: a value ending or starting with
+    /// part of it never joins into another key's id.
+    #[test]
+    fn a_long_separator_never_makes_ids_collide() {
+        let pk = vec!["a".to_string(), "b".to_string()];
+        let id = |a: &str, b: &str| {
+            derive_id(&ev(json!({"a": a, "b": b})), &[], &pk, "::").unwrap()
+        };
+        assert_eq!(id("a:", "b"), "a\\:::b");
+        assert_eq!(id("a", ":b"), "a::\\:b");
+        let all =
+            [id("a:", "b"), id("a", ":b"), id("a::", "b"), id("a", "::b")];
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len());
     }
 
     #[test]

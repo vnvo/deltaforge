@@ -190,6 +190,7 @@ impl Ahead {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         };
     }
 }
@@ -2868,6 +2869,7 @@ mod tests {
                 lineage: None,
                 snapshot_completed: None,
                 snapshot_chain: None,
+                commit_version: None,
             }
         }
 
@@ -4235,6 +4237,7 @@ mod tests {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         };
         let fail = |e| capture_failure("s", &tables, 3, &at, e);
         for code in [0, 1205, 1213] {
@@ -4299,6 +4302,7 @@ mod tests {
             EventData::Gtid(GtidEvent {
                 flags: 0,
                 gtid: format!("{U}:{n}"),
+                original_commit_us: None,
             })
         };
         let query = |sql: &str| {
@@ -4325,6 +4329,7 @@ mod tests {
                     lineage: None,
                     snapshot_completed: None,
                     snapshot_chain: None,
+                    commit_version: None,
                 },
                 table_map: HashMap::new(),
                 broken: false,
@@ -4411,6 +4416,7 @@ mod tests {
                 lineage: None,
                 snapshot_completed: None,
                 snapshot_chain: None,
+                commit_version: None,
             },
             table_map: HashMap::from([(1, ("d".to_string(), "a".to_string()))]),
             broken: false,

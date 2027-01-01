@@ -1783,6 +1783,7 @@ pub(crate) async fn read_server_status(
         lineage: Some(lineage_hash.to_string()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     })
 }
 
@@ -3127,6 +3128,7 @@ pub(crate) mod tests {
             EventData::Gtid(GtidEvent {
                 flags: 0,
                 gtid: format!("{U}:{n}"),
+                original_commit_us: None,
             })
         }
 
@@ -3578,6 +3580,7 @@ pub(crate) mod tests {
             mysql_binlog_connector_rust::event::gtid_event::GtidEvent {
                 flags: 0,
                 gtid: gtid.into(),
+                original_commit_us: None,
             },
         )
     }
@@ -3699,6 +3702,7 @@ pub(crate) mod tests {
             lineage: Some("l".into()),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }
     }
 

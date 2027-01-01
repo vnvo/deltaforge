@@ -68,6 +68,7 @@ async fn current_position(
             .filter(|s| !s.is_empty()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     })
 }
 

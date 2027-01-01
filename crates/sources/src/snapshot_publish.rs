@@ -64,6 +64,9 @@ pub struct GenerationPublisher {
     run: String,
     incomplete: Incomplete,
     seq: Mutex<Progress>,
+    /// The commit version of every row (a point-in-time generation: its
+    /// anchor's; see `SourcePosition::commit_version`).
+    commit_version: Option<u64>,
 }
 
 impl GenerationPublisher {
@@ -83,7 +86,16 @@ impl GenerationPublisher {
             run: run.to_string(),
             incomplete: Incomplete::Fixed(CheckpointMeta::from_vec(incomplete)),
             seq: Mutex::new(Progress::default()),
+            commit_version: None,
         }
+    }
+
+    /// Rows published carry `version` as their commit version: the anchor's
+    /// place in the commit order, so a change committed after the anchor
+    /// outranks a row, and one committed before it does not.
+    pub fn with_commit_version(mut self, version: Option<u64>) -> Self {
+        self.commit_version = version;
+        self
     }
 
     /// A point-in-time generation's publisher: every chunk boundary carries
@@ -259,6 +271,11 @@ impl GenerationPublisher {
         &self,
         mut events: Vec<Event>,
     ) -> Result<(), PublishError> {
+        if let Some(v) = self.commit_version {
+            for ev in &mut events {
+                ev.source.position.commit_version = Some(v);
+            }
+        }
         let Some(mut last) = events.pop() else {
             return Ok(());
         };

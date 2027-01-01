@@ -299,7 +299,20 @@ impl Sink for ElasticsearchSink {
                 }
             };
 
-            let version = derive_es_version(ev, self.version_source.clone());
+            let version =
+                match derive_es_version(ev, self.version_source.clone()) {
+                    Ok(v) => v,
+                    Err(details) => {
+                        dlq.push((
+                            i,
+                            SinkError::Serialization {
+                                details: format!("elasticsearch: {details}")
+                                    .into(),
+                            },
+                        ));
+                        continue;
+                    }
+                };
             actions.push(BulkAction {
                 index: alias,
                 id,

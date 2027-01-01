@@ -160,6 +160,11 @@ pub(crate) trait Stream<E: Engine>: Send {
         generation: u64,
         chain: &str,
     ) -> CheckpointMeta;
+    /// The commit version of a chunk's rows emitted at `pos` (a boundary
+    /// past the chunk's bound): not below any transaction handed over
+    /// before, and below every transaction committed after (see
+    /// `SourcePosition::commit_version`).
+    fn commit_version(&mut self, pos: &E::Pos) -> u64;
     /// Hand `item` to the coordinator (`Err`: the output closed).
     fn send(
         &mut self,
@@ -1110,11 +1115,16 @@ async fn emit<E: Engine, S: Stream<E>>(
         checkpoint: s.checkpoint_at(pos),
         durable_watermark: d.watermark(pos, false),
     };
+    let version = s.commit_version(pos);
     let mut rows: Vec<Event> = read
         .rows
         .into_iter()
         .zip(keep)
         .filter_map(|(ev, k)| k.then_some(ev))
+        .map(|mut ev| {
+            ev.source.position.commit_version = Some(version);
+            ev
+        })
         .collect();
     let kept = rows.len() as u64;
     match rows.pop() {

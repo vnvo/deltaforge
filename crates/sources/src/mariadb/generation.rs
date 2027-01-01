@@ -596,7 +596,9 @@ impl MariadbSource {
             }
             None => anchored.anchor.clone(),
         };
-        let start = MariadbCheckpoint::new(lineage.to_string(), start);
+        // The rows' commit version: the current time.
+        let start = MariadbCheckpoint::new(lineage.to_string(), start)
+            .with_commit_version(Some(crate::mysql::anchor_version(None)));
 
         // 5. Seal the plan, record the anchor and this run as the owner.
         let (version, control) = queue
@@ -607,6 +609,7 @@ impl MariadbSource {
                 EngineAnchor::Mariadb {
                     gtid: start.position.to_string(),
                     lineage: lineage.to_string(),
+                    commit_version: start.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -662,13 +665,16 @@ impl MariadbSource {
 
         // 6. The start barrier: no row before the whole cohort entered the
         // generation.
-        let publisher = Arc::new(GenerationPublisher::copying(
-            queue.clone(),
-            tx.clone(),
-            control.clone(),
-            &run,
-            serde_json::to_value(&start).map_err(other)?,
-        ));
+        let publisher = Arc::new(
+            GenerationPublisher::copying(
+                queue.clone(),
+                tx.clone(),
+                control.clone(),
+                &run,
+                serde_json::to_value(&start).map_err(other)?,
+            )
+            .with_commit_version(start.commit_version),
+        );
         if let Err(e) = publisher.start().await {
             return Err(self
                 .concurrent_owner(control.generation, &run)
@@ -875,7 +881,8 @@ impl MariadbSource {
         let plan = self
             .plan_generation(&mut conn, version, &control, drift)
             .await?;
-        let anchor = MariadbCheckpoint::new(lineage.to_string(), start);
+        let anchor = MariadbCheckpoint::new(lineage.to_string(), start)
+            .with_commit_version(Some(crate::mysql::anchor_version(None)));
         let (_, control) = queue
             .seal_and_run_as(
                 version,
@@ -884,6 +891,7 @@ impl MariadbSource {
                 EngineAnchor::Mariadb {
                     gtid: anchor.position.to_string(),
                     lineage: lineage.to_string(),
+                    commit_version: anchor.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -985,23 +993,22 @@ impl MariadbSource {
                           this lineage"
                     .into(),
             })?;
-        let position = |raw: &[u8]| {
+        let checkpoint = |raw: &[u8]| {
             MariadbCheckpoint::parse(raw)
                 .ok()
                 .filter(|c| c.lineage == lineage)
-                .map(|c| c.position)
                 .ok_or_else(|| SourceError::Checkpoint {
                     details: "a sink's snapshot progress is not a position of \
                               this lineage"
                         .into(),
                 })
         };
-        let start = match &resume.from {
-            Some(raw) => position(raw)?,
-            None => anchor.position.clone(),
-        };
+        // The stream resumes at the sinks' position with its versions: the
+        // versions given after the anchor continue, never go back to it.
+        let from = resume.from.as_deref().map(checkpoint).transpose()?;
+        let (start, start_version) = resumed_start(from, &anchor);
         let hold = match &resume.hold {
-            Some(raw) => position(raw)?,
+            Some(raw) => checkpoint(raw)?.position,
             None => anchor.position.clone(),
         };
         let opts = self.connect_opts()?;
@@ -1037,7 +1044,8 @@ impl MariadbSource {
         Ok(OnlinePrep {
             control,
             run,
-            start: MariadbCheckpoint::new(lineage.to_string(), start),
+            start: MariadbCheckpoint::new(lineage.to_string(), start)
+                .with_commit_version(start_version),
             anchor,
             cursor: resume.cursor,
             seq: resume.seq,
@@ -1111,9 +1119,53 @@ impl MariadbSource {
 
 /// The stream start of a completed generation, as this source's lineage
 /// knows it (`None` when it records another lineage).
+/// Where a resumed online generation's stream starts, and the version its
+/// clock continues after: the sinks' position with its version (else the
+/// anchor's), or the anchor.
+fn resumed_start(
+    from: Option<MariadbCheckpoint>,
+    anchor: &MariadbCheckpoint,
+) -> (MariadbGtidPosition, Option<u64>) {
+    match from {
+        Some(c) => (c.position, c.commit_version.or(anchor.commit_version)),
+        None => (anchor.position.clone(), anchor.commit_version),
+    }
+}
+
 pub(crate) fn completed_start(
     anchor: MariadbCheckpoint,
     lineage: &str,
+    version: &mut Option<u64>,
 ) -> Option<MariadbGtidPosition> {
+    *version = anchor.commit_version;
     (anchor.lineage == lineage).then_some(anchor.position)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    const L: &str = "0123456789abcdef0123456789abcdef";
+
+    fn at(gtid: &str, version: Option<u64>) -> MariadbCheckpoint {
+        MariadbCheckpoint::new(
+            L.into(),
+            MariadbGtidPosition::parse(gtid).unwrap(),
+        )
+        .with_commit_version(version)
+    }
+
+    /// A resumed online generation continues the versions its sinks' position
+    /// holds, never the older anchor's (which would give later transactions
+    /// smaller versions than the ones already written).
+    #[test]
+    fn a_resume_continues_the_sinks_versions() {
+        let anchor = at("0-1-5", Some(100));
+        let (pos, v) = resumed_start(Some(at("0-1-9", Some(900))), &anchor);
+        assert_eq!((pos.to_string(), v), ("0-1-9".to_string(), Some(900)));
+        let (_, v) = resumed_start(Some(at("0-1-9", None)), &anchor);
+        assert_eq!(v, Some(100));
+        let (pos, v) = resumed_start(None, &anchor);
+        assert_eq!((pos.to_string(), v), ("0-1-5".to_string(), Some(100)));
+    }
 }

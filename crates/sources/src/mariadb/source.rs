@@ -170,6 +170,13 @@ struct Run<'a> {
     topology: [u8; 16],
     /// The signal table (`database`, `table`), if configured.
     signals: Option<(String, String)>,
+    /// The commit versions of the stream's transactions (see
+    /// `deltaforge_core::VersionClock`).
+    version_clock: deltaforge_core::VersionClock,
+    /// The open transaction's commit version.
+    tx_version: Option<u64>,
+    /// The last committed transaction's version (the checkpoint's).
+    committed_version: Option<u64>,
 }
 
 impl MariadbSource {
@@ -284,7 +291,7 @@ impl MariadbSource {
                         .into(),
                     });
                 }
-                Some(cp.position)
+                Some((cp.position, cp.commit_version))
             }
             _ => None,
         };
@@ -296,7 +303,7 @@ impl MariadbSource {
         let guard = |recorded: &super::drift::ServerIdentity| {
             let before = recorded.profile();
             same_cluster(&before, &profile)?;
-            if let Some(p) = &stream_resume {
+            if let Some((p, _)) = &stream_resume {
                 check_local_domain(&before, &profile, p)?;
             }
             Ok(())
@@ -331,17 +338,20 @@ impl MariadbSource {
             .await?;
         let mut generation_run = None;
         let mut online_prep: Option<OnlinePrep> = None;
+        let mut start_version = None;
         let (position, origin) = match start {
             Start::Stream { completed_anchor } => {
                 match (stream_resume, completed_anchor, &stored) {
-                    (Some(p), _, _) => (p, CaptureOrigin::Resume),
+                    (Some((p, v)), _, _) => {
+                        start_version = v;
+                        (p, CaptureOrigin::Resume)
+                    }
                     (None, Some(anchor), _) => (
-                        completed_start(anchor, &lineage).ok_or_else(|| {
-                            SourceError::Lineage {
-                                details: "the completed snapshot belongs to \
+                        completed_start(anchor, &lineage, &mut start_version)
+                            .ok_or_else(|| SourceError::Lineage {
+                            details: "the completed snapshot belongs to \
                                           another lineage"
-                                    .into(),
-                            }
+                                .into(),
                         })?,
                         CaptureOrigin::Snapshot,
                     ),
@@ -374,6 +384,7 @@ impl MariadbSource {
                     )
                     .await?;
                 let start = prep.start.position.clone();
+                start_version = prep.start.commit_version;
                 online_prep = Some(prep);
                 (start, CaptureOrigin::Snapshot)
             }
@@ -396,6 +407,7 @@ impl MariadbSource {
                     )
                     .await?;
                 let start = prep.start.position.clone();
+                start_version = prep.start.commit_version;
                 online_prep = Some(prep);
                 (start, CaptureOrigin::Snapshot)
             }
@@ -415,6 +427,7 @@ impl MariadbSource {
                     )
                     .await?;
                 let start = ran.start.position.clone();
+                start_version = ran.start.commit_version;
                 generation_run = Some(ran);
                 (start, CaptureOrigin::Snapshot)
             }
@@ -423,6 +436,7 @@ impl MariadbSource {
             .initialize_sink_checkpoints(
                 &self.id,
                 &MariadbCheckpoint::new(lineage.clone(), position.clone())
+                    .with_commit_version(start_version)
                     .to_bytes(),
             )
             .await
@@ -564,6 +578,9 @@ impl MariadbSource {
             signals: crate::snapshot_jobs::split_table(
                 &self.snapshot_cfg.signal_table,
             ),
+            version_clock: deltaforge_core::VersionClock::after(start_version),
+            tx_version: None,
+            committed_version: start_version,
         };
         run.step().await?;
         let mut reconnects = 0u32;
@@ -845,6 +862,7 @@ impl Run<'_> {
         crate::mysql::mysql_helpers::with_members(
             CheckpointMeta::from_vec(
                 MariadbCheckpoint::new(self.lineage.clone(), pos.clone())
+                    .with_commit_version(self.committed_version)
                     .to_bytes(),
             ),
             &self.progress,
@@ -1007,6 +1025,10 @@ impl Run<'_> {
     /// The stream was lost inside a transaction: it is sent again in full
     /// after the reconnect.
     async fn abandon(&mut self) {
+        // The transaction is read again and gets the same version again.
+        self.version_clock =
+            deltaforge_core::VersionClock::after(self.committed_version);
+        self.tx_version = None;
         if let Some(g) = self.group.take() {
             let _ = self
                 .send(SourceItem::TxAbort {
@@ -1044,6 +1066,12 @@ impl Run<'_> {
                         g.gtid
                     )));
                 }
+                // Its commit version: MariaDB writes no commit time finer
+                // than the event's seconds.
+                self.tx_version = Some(
+                    self.version_clock
+                        .next(u64::from(header.timestamp) * 1_000_000),
+                );
                 self.group = Some(Group {
                     gtid: g.gtid,
                     standalone: g.standalone(),
@@ -1173,6 +1201,7 @@ impl Run<'_> {
         self.position
             .apply(group.gtid)
             .map_err(|e| SourceError::Lineage { details: e.into() })?;
+        self.committed_version = self.tx_version.take();
         // Verdicts are asked for rows at this position or later; a running
         // online copy proves its chunks from earlier positions.
         if self.chunked.is_none() {
@@ -1419,7 +1448,8 @@ impl Run<'_> {
                     Some(group.file.clone()),
                     Some(group.pos),
                     Some(ordinal),
-                ),
+                )
+                .with_commit_version(self.tx_version),
             };
             let id = deltaforge_core::EventId::mariadb_row(
                 group.gtid.domain_id,
@@ -1504,6 +1534,20 @@ fn new_lookback() -> Lookback {
 }
 
 impl crate::online_snapshot::Stream<online::Mdb> for Run<'_> {
+    /// At a boundary: the last committed transaction's version; the
+    /// current time when the stream has committed none yet.
+    fn commit_version(&mut self, _pos: &MariadbGtidPosition) -> u64 {
+        match self.committed_version {
+            Some(v) => v,
+            None => {
+                let v =
+                    self.version_clock.next(crate::mysql::anchor_version(None));
+                self.committed_version = Some(v);
+                v
+            }
+        }
+    }
+
     fn source_id(&self) -> &str {
         &self.src.id
     }

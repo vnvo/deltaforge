@@ -170,6 +170,7 @@ async fn position(port: u16, hash: &str) -> MySqlCheckpoint {
             .filter(|g| !g.is_empty()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     }
 }
 

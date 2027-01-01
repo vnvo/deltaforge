@@ -1480,6 +1480,7 @@ mod tests {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         })
     }
 

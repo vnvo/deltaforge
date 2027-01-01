@@ -161,6 +161,17 @@ which ran for every transaction. The text is unchanged; `read_uuid` (used by
 unit tests of the exact text (a real server UUID, every byte value, the
 number extremes) and of a truncated event.
 
+## GTID commit timestamps
+
+`GtidEvent::parse` also reads the transaction's commit timestamps after the
+GTID: the logical clock (type code 2, `last_committed`, `sequence_number`),
+then `immediate_commit_timestamp` (7 bytes) and, when its top bit is set,
+`original_commit_timestamp` (7 bytes). `original_commit_us` is the original
+one (the immediate one when the original is not written), in microseconds;
+`None` for an event without them. DeltaForge versions Elasticsearch and
+ClickHouse rows by it. File: `src/event/gtid_event.rs`, with a unit test of
+both forms and of an event without timestamps.
+
 ## Shared and reused table maps
 
 Table maps are shared, not copied: `BinlogParser::table_map_event_by_table_id`
