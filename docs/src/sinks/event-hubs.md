@@ -44,7 +44,8 @@ sinks:
 - `sasl.password` is the namespace (or event hub) connection string, from a
   secret reference.
 - `compression.type: none` is required on the Standard tier: the sink's
-  default (`lz4`) is not accepted. Premium and Dedicated accept `gzip` only.
+  default (`lz4`) is not accepted, and the sink stops with a fatal error
+  (`broker_refused`, `UnsupportedForMessageFormat`). Premium and Dedicated accept `gzip` only.
 - The timeouts follow Microsoft's guidance: a request timeout of at least
   20 s, and metadata and idle connections renewed before Azure closes idle
   connections (240 s).
@@ -59,7 +60,9 @@ sinks:
 | Topics | create the event hubs first: Kafka topic creation is not available |
 | Idempotent producer | supported (the sink's default) |
 
-Keep records below 1 MB (`message.max.bytes: "1000000"`).
+Set `message.max.bytes: "1000000"`: a larger record then fails on its own
+before it is sent (dead letter queue, else the pipeline stops; see
+[failure modes](kafka.md#failure-modes)).
 
 ## Local tests with the Event Hubs emulator
 
@@ -79,7 +82,8 @@ client_conf:
   (namespace `emulatorNs1`); they cannot be created at run time.
 - The emulator advertises its Kafka listener as port 9092: map host port
   9092 to it. Another host port fails.
-- The emulator accepts neither `lz4` nor `gzip`: set `compression.type: none`.
+- The emulator accepts neither `lz4` nor `gzip` (the sink stops with
+  `broker_refused`): set `compression.type: none`.
 - It has no Kafka transactions. A sink with `exactly_once: true` fails at
   start, but only after about 8 minutes of retries (`init_transactions`).
 

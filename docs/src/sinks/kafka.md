@@ -338,8 +338,9 @@ In the table below, "retries" means a **bounded in-sink retry** (exponential bac
 | **Broker unavailable** | Connection refused, timeout | Retries with backoff; blocks checkpoint | Restore broker; check network |
 | **Topic not found** | `UnknownTopicOrPartition` | Fails batch; retries | Create topic or enable auto-create |
 | **Authentication failure** | `SaslAuthenticationFailed`, invalid credentials | **Fatal**: the sink stops with the cause, no retry | Correct the credentials |
-| **Authorization failure** | `TopicAuthorizationFailed` | Fails fast, no retry | Grant ACLs for producer |
-| **Message too large** | `MessageSizeTooLarge` | Fails message permanently | Increase `message.max.bytes` or filter large events |
+| **Authorization failure** | `TopicAuthorizationFailed`, `ClusterAuthorizationFailed` | **Fatal** (`broker_refused`): the sink stops, no retry | Grant ACLs for producer |
+| **Message too large** | A record over `message.max.bytes` (checked before send), or `MessageSizeTooLarge` from the broker (the topic's `max.message.bytes`) | That record fails on its own: it goes to the dead letter queue when one is set, else the pipeline stops (`sink_conversion_failed`, class `message_too_large`); the other records are delivered. A record batch the broker refuses is sent again one record at a time to find the large one. With `exactly_once: true` the batch's transaction aborts and the sink stops (fatal, `message_too_large`) | Raise the topic's `max.message.bytes`, or lower `message.max.bytes` so such a record fails before it is sent |
+| **Broker refusal** | `UnsupportedForMessageFormat`, `UnsupportedCompressionType`, `InvalidRecord`, `InvalidMessage`, `InvalidRequiredAcks`, `InvalidTopic`, `PolicyViolation` | **Fatal** (`broker_refused`): the sink stops, no retry | Change the setting the broker refuses (for example `compression.type`) |
 | **Leader election** | `NotLeaderForPartition` | Automatic retry after metadata refresh | Wait for election; usually transient |
 | **Disk full** | `KafkaStorageException` | Bounded in-sink retry, then holds checkpoint and backpressures | Add disk space; purge old segments |
 | **Network partition** | Timeouts, partial failures | Retries; may produce duplicates | Restore network; idempotence prevents dups |
