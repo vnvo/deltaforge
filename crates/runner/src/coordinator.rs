@@ -1410,12 +1410,75 @@ pub struct ReplayCapture {
     /// retry would fail the append with a CaptureIdentityConflict. Bind it from the unit's
     /// own schema state, never a mutable global sequence sampled during capture.
     pub registry_seq_fn: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
-    /// The journal seq of the last commit unit live ingestion captured (0
-    /// before the first since the start). After a restart the source reads
-    /// units the journal already holds again (the append keeps their seq,
-    /// below the head): a replay start clamps its cursor to this, so a unit
-    /// read again but not yet delivered is still in the replayed range.
-    pub live_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Whether live ingestion passed the units the journal held at the
+    /// start (see [`ReplayRecovery`]).
+    pub recovery: Arc<ReplayRecovery>,
+}
+
+/// Orders two source checkpoints (`Source::compare_checkpoints`).
+pub type CheckpointOrderFn = crate::pipeline_manager::CheckpointCmpFn;
+
+/// After a restart the source reads again the units between the lowest
+/// sink checkpoint and where capture stopped. A unit the journal still
+/// holds keeps its seq (the append finds it), at or below the head, so a
+/// replay started meanwhile could skip one not yet delivered again. Until
+/// live ingestion reaches the boundary of the newest unit retained at the
+/// start, a replay start is refused (it is retried).
+pub struct ReplayRecovery {
+    /// The checkpoint of the newest unit the journal retained at the
+    /// start (`None`: none retained, nothing can be found again).
+    target: Option<Vec<u8>>,
+    caught_up: std::sync::atomic::AtomicBool,
+    compare: CheckpointOrderFn,
+}
+
+impl ReplayRecovery {
+    /// `caught_up` when every stored checkpoint is at or past `target` (the
+    /// source reads nothing the journal holds again).
+    pub fn new(
+        target: Option<Vec<u8>>,
+        caught_up: bool,
+        compare: CheckpointOrderFn,
+    ) -> Self {
+        Self {
+            caught_up: std::sync::atomic::AtomicBool::new(
+                caught_up || target.is_none(),
+            ),
+            target,
+            compare,
+        }
+    }
+
+    /// Nothing to catch up (tests, a fresh journal).
+    pub fn caught_up_now() -> Self {
+        Self::new(
+            None,
+            true,
+            Arc::new(|_, _| deltaforge_core::CheckpointOrder::Equal),
+        )
+    }
+
+    /// Whether live ingestion passed every unit retained at the start.
+    pub fn caught_up(&self) -> bool {
+        self.caught_up.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Live ingestion captured a unit ending at `checkpoint`.
+    fn observe(&self, checkpoint: &[u8]) {
+        if self.caught_up() {
+            return;
+        }
+        if let Some(t) = &self.target
+            && matches!(
+                (self.compare)(checkpoint, t),
+                deltaforge_core::CheckpointOrder::After
+                    | deltaforge_core::CheckpointOrder::Equal
+            )
+        {
+            self.caught_up
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
 }
 
 /// Fail-closed replay-capture errors for invalid raw events. A commit unit that cannot
@@ -1968,7 +2031,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 .into());
             }
         }
-        let appended = cap.journal.append(&payload).await.map_err(|e| {
+        cap.journal.append(&payload).await.map_err(|e| {
             counter!(
                 "deltaforge_replay_capture_failures_total",
                 "pipeline" => self.pipeline_name.to_string(),
@@ -1978,8 +2041,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 "replay journal capture failed (fail closed; checkpoint not advanced)",
             )
         })?;
-        cap.live_seq
-            .store(appended.seq, std::sync::atomic::Ordering::SeqCst);
+        cap.recovery.observe(boundary.checkpoint.as_bytes());
         counter!(
             "deltaforge_replay_captured_total",
             "pipeline" => self.pipeline_name.to_string(),
@@ -4264,7 +4326,7 @@ mod tests {
             },
             max_envelope_bytes,
             registry_seq_fn: Arc::new(|| None),
-            live_seq: Default::default(),
+            recovery: Arc::new(ReplayRecovery::caught_up_now()),
         };
         Coordinator::builder("cap-test")
             .sinks(sinks)
@@ -4333,7 +4395,7 @@ mod tests {
             },
             max_envelope_bytes: 0,
             registry_seq_fn: Arc::new(|| None),
-            live_seq: Default::default(),
+            recovery: Arc::new(ReplayRecovery::caught_up_now()),
         };
         Coordinator::builder("cap-test")
             .sinks(sinks)
@@ -5225,6 +5287,39 @@ mod tests {
         assert_eq!(
             store.get_raw("src::sink::kafka").await.unwrap().as_deref(),
             Some(&b"cp-2"[..])
+        );
+    }
+
+    /// Recovery is done once live ingestion captures a unit at or past the
+    /// newest unit retained at the start; not before, and never undone.
+    #[test]
+    fn replay_recovery_follows_live_capture() {
+        let cmp: CheckpointOrderFn = Arc::new(|a, b| match a.cmp(b) {
+            std::cmp::Ordering::Less => {
+                deltaforge_core::CheckpointOrder::Before
+            }
+            std::cmp::Ordering::Equal => {
+                deltaforge_core::CheckpointOrder::Equal
+            }
+            std::cmp::Ordering::Greater => {
+                deltaforge_core::CheckpointOrder::After
+            }
+        });
+        let r = ReplayRecovery::new(Some(vec![5]), false, Arc::clone(&cmp));
+        r.observe(&[3]);
+        assert!(!r.caught_up());
+        r.observe(&[5]);
+        assert!(r.caught_up());
+        r.observe(&[1]);
+        assert!(r.caught_up(), "never undone");
+        let incomparable: CheckpointOrderFn =
+            Arc::new(|_, _| deltaforge_core::CheckpointOrder::Incomparable);
+        let r = ReplayRecovery::new(Some(vec![5]), false, incomparable);
+        r.observe(&[9]);
+        assert!(!r.caught_up(), "incomparable stays waiting");
+        assert!(
+            ReplayRecovery::new(None, false, cmp).caught_up(),
+            "nothing retained"
         );
     }
 

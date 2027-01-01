@@ -24,7 +24,7 @@ use deltaforge_core::CheckpointOrder;
 
 /// Comparison function for opaque checkpoint bytes.
 /// Each source provides its own implementation via `Source::compare_checkpoints`.
-type CheckpointCmpFn =
+pub(crate) type CheckpointCmpFn =
     Arc<dyn Fn(&[u8], &[u8]) -> CheckpointOrder + Send + Sync>;
 
 /// Whether opaque checkpoint bytes are a snapshot position
@@ -1061,9 +1061,9 @@ pub(crate) struct ReplayContext {
     commit_policy: Option<deltaforge_config::CommitPolicy>,
     delivery: Arc<dyn ReplayDelivery>,
     pin: Arc<AtomicU64>,
-    /// The journal seq of the last unit live ingestion captured (see
-    /// `ReplayCapture::live_seq`).
-    live_seq: Arc<AtomicU64>,
+    /// Whether live ingestion passed the units journaled before the start
+    /// (see `ReplayRecovery`): a replay start waits for it.
+    recovery: Arc<crate::coordinator::ReplayRecovery>,
     batch_limit: usize,
     /// Serializes the whole start (reserve/commit/rollback) and cancel operations for this
     /// runtime, so concurrent starts cannot interleave their shared reservation-pin
@@ -2078,12 +2078,26 @@ impl PipelineManager {
                 progress_sink_ids(&spec),
             ));
             let pin = Arc::new(AtomicU64::new(u64::MAX));
-            let live_seq = Arc::new(AtomicU64::new(0));
+            let recovery = Arc::new(
+                replay_recovery(
+                    journal.as_ref(),
+                    self.ckpt_store.as_ref(),
+                    &source_id,
+                    {
+                        let cmp = Arc::clone(&source);
+                        let f: crate::coordinator::CheckpointOrderFn =
+                            Arc::new(move |a, b| cmp.compare_checkpoints(a, b));
+                        f
+                    },
+                )
+                .await
+                .context("replay recovery position")?,
+            );
             builder = builder.replay_gate(Arc::clone(&gate));
             builder = builder.quiesce_ack(quiesce_ack_tx.clone());
             builder =
                 builder.replay_capture(crate::coordinator::ReplayCapture {
-                    live_seq: Arc::clone(&live_seq),
+                    recovery: Arc::clone(&recovery),
                     journal: Arc::clone(&journal),
                     identity,
                     max_envelope_bytes: replay_cfg.max_envelope_bytes,
@@ -2193,7 +2207,7 @@ impl PipelineManager {
                 commit_policy: spec.spec.commit_policy.clone(),
                 delivery,
                 pin,
-                live_seq,
+                recovery,
                 batch_limit,
                 lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
             });
@@ -2868,7 +2882,7 @@ impl PipelineManager {
 
         let job_id = uuid::Uuid::now_v7().to_string();
         let now = now_ms();
-        let mut job = ReplayJob::new(
+        let job = ReplayJob::new(
             job_id.clone(),
             name,
             &ctx.incarnation,
@@ -2893,6 +2907,16 @@ impl PipelineManager {
         // durable job is created only once quiesced: a crash before that
         // leaves no job, a crash after it resumes a job whose every earlier
         // unit reached its targets.
+        // After a restart the source reads again units the journal holds
+        // (they keep their seq, at or below the head): until live ingestion
+        // passed them, a start at the head could skip one not yet delivered.
+        if job.holds_pause() && !ctx.recovery.caught_up() {
+            return Err(PipelineAPIError::Conflict(format!(
+                "pipeline '{name}' is still delivering again the changes \
+                 journaled before its restart; retry the replay when it caught up"
+            )));
+        }
+
         // An active job refuses a second one (the durable create decides;
         // this only spares a quiesce that would be for nothing).
         if let Some(active) = ctx
@@ -2948,29 +2972,6 @@ impl PipelineManager {
                 )));
             }
         }
-        // Start no later than the last unit live ingestion delivered: after
-        // a restart the source reads units the journal already holds again
-        // (they keep their seq), and one not yet delivered live must still
-        // be in the replayed range. Quiesced, every unit up to it reached
-        // the targets live. At most more duplicates, never a gap.
-        let live = ctx.live_seq.load(Ordering::SeqCst);
-        if quiesced && live < job.cursor {
-            job = ReplayJob::new(
-                job.job_id.clone(),
-                name,
-                &ctx.incarnation,
-                job.selected_sinks.clone(),
-                job.staged_sinks.clone(),
-                live,
-                job.through_seq,
-                job.encoder_schema_policy.clone(),
-                job.dry_run,
-                now,
-            )
-            .map_err(|e| PipelineAPIError::BadRequest(e.to_string()))?
-            .with_allow_duplicates(allow_duplicates);
-        }
-
         // Pre-install a RESERVATION pin (the lowest seq the job needs) before the durable
         // create, so concurrent retention cannot truncate the requested range during the
         // reserve window. Remember the prior pin to restore it if the create fails.
@@ -3285,6 +3286,67 @@ fn exactly_once_ids(spec: &PipelineSpec) -> Vec<String> {
                 Some(k.id.clone())
             }
             _ => None,
+        })
+        .collect()
+}
+
+/// The replay recovery state at a start: the checkpoint of the newest
+/// retained journal unit, and whether every stored checkpoint of the source
+/// and its sinks is already at or past it (the source then reads none of
+/// the journal's units again).
+async fn replay_recovery(
+    journal: &dyn crate::replay_journal::JournalLog,
+    store: &dyn CheckpointStore,
+    source_id: &str,
+    compare: crate::coordinator::CheckpointOrderFn,
+) -> Result<crate::coordinator::ReplayRecovery> {
+    let meta = journal.stream_meta().await?;
+    let newest = match meta.oldest_seq {
+        None => None,
+        Some(_) => journal
+            .read_since(meta.head_seq.saturating_sub(1), 1)
+            .await?
+            .into_iter()
+            .next(),
+    };
+    let Some(newest) = newest else {
+        return Ok(crate::coordinator::ReplayRecovery::new(
+            None, true, compare,
+        ));
+    };
+    let target = hex_bytes(&newest.payload.boundary.checkpoint_hex)?;
+    let sinks = format!("{source_id}::sink::");
+    let mut stored = 0usize;
+    let mut all_past = true;
+    for key in store.list_with_prefix(source_id).await? {
+        if key != source_id && !key.starts_with(&sinks) {
+            continue;
+        }
+        if let Some(raw) = store.get_raw(&key).await? {
+            stored += 1;
+            if !matches!(
+                compare(&raw, &target),
+                CheckpointOrder::After | CheckpointOrder::Equal
+            ) {
+                all_past = false;
+            }
+        }
+    }
+    Ok(crate::coordinator::ReplayRecovery::new(
+        Some(target),
+        stored > 0 && all_past,
+        compare,
+    ))
+}
+
+/// `hex` as bytes.
+fn hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    anyhow::ensure!(hex.len().is_multiple_of(2), "invalid hex length");
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&hex[i..i + 2], 16)
+                .map_err(|e| anyhow::anyhow!("invalid hex: {e}"))
         })
         .collect()
 }
@@ -7531,7 +7593,6 @@ spec:
         manager: PipelineManager,
         gate: Arc<ReplaySinkGate>,
         pin: Arc<AtomicU64>,
-        live_seq: Arc<AtomicU64>,
         pause_tx: watch::Sender<PauseState>,
         _quiesced_tx: watch::Sender<bool>,
         name: String,
@@ -7546,7 +7607,6 @@ spec:
         let incarnation = "inc-1".to_string();
         let gate = Arc::new(ReplaySinkGate::new());
         let pin = Arc::new(AtomicU64::new(u64::MAX));
-        let live_seq = Arc::new(AtomicU64::new(0));
         let (pause_tx, _pause_rx) = watch::channel(PauseState::default());
         // Keep the quiesced sender alive so a spawned controller blocks at handoff quiesce
         // rather than failing closed.
@@ -7572,7 +7632,9 @@ spec:
             commit_policy: None,
             delivery: Arc::new(NoopDelivery),
             pin: pin.clone(),
-            live_seq: live_seq.clone(),
+            recovery: Arc::new(
+                crate::coordinator::ReplayRecovery::caught_up_now(),
+            ),
             batch_limit: 10,
             lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
@@ -7606,7 +7668,6 @@ spec:
             manager,
             gate,
             pin,
-            live_seq,
             pause_tx,
             _quiesced_tx: quiesced_tx,
             name,
@@ -7716,49 +7777,94 @@ spec:
         }
     }
 
-    /// After a restart, live ingestion reads units the journal holds again:
-    /// a start at the head begins no later than the last unit live
-    /// ingestion delivered (here seq 1), so seq 2, read again but not yet
-    /// delivered, is replayed.
+    /// Orders single-byte checkpoints by value.
+    fn byte_order() -> crate::coordinator::CheckpointOrderFn {
+        Arc::new(|a, b| match a.cmp(b) {
+            std::cmp::Ordering::Less => CheckpointOrder::Before,
+            std::cmp::Ordering::Equal => CheckpointOrder::Equal,
+            std::cmp::Ordering::Greater => CheckpointOrder::After,
+        })
+    }
+
+    /// At a start: recovery is done when nothing is retained, or when the
+    /// source and every sink are at or past the newest retained unit;
+    /// otherwise (a sink behind it, or no stored checkpoint) it waits.
     #[tokio::test]
-    async fn a_replay_start_begins_no_later_than_live_ingestion() {
-        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
-        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
-        ctx.journal.append(&envelope(1)).await.unwrap();
-        ctx.journal.append(&envelope(2)).await.unwrap();
-        for (live, want) in [(1u64, 1u64), (2, 2)] {
-            fx.live_seq.store(live, Ordering::SeqCst);
-            ack_next_quiesce(&fx);
-            fx.manager
-                .start_replay(
-                    &fx.name,
-                    vec!["kafka".into()],
-                    vec![],
-                    2,
-                    None,
-                    EncoderSchemaPolicy::Current,
-                    false,
-                    false,
-                )
-                .await
-                .unwrap();
-            let job = ctx.store().get().await.unwrap().unwrap().job;
-            assert_eq!(job.from_seq, want, "live at {live}");
-            if let Some((c, t)) = fx
-                .manager
-                .pipelines
-                .write()
-                .get_mut(&fx.name)
-                .unwrap()
-                .replay_controller
-                .take()
-            {
-                c.cancel();
-                t.abort();
-            }
-            let _ = fx.manager.cancel_replay(&fx.name).await;
-            fx.gate.include(["kafka"]);
+    async fn replay_recovery_waits_for_units_read_again() {
+        use crate::replay_journal::JournalLog;
+        use checkpoints::CheckpointStore;
+        let backend: ArcStorageBackend = Arc::new(MemoryStorageBackend::new());
+        let identity = deltaforge_core::replay::PipelineIdentity {
+            pipeline: "p".into(),
+            incarnation: "inc-1".into(),
+            source_lineage: None,
+        };
+        let journal = BackendJournalLog::new(backend, identity);
+        let store = checkpoints::MemCheckpointStore::new().unwrap();
+        async fn rec(
+            j: &BackendJournalLog,
+            s: &checkpoints::MemCheckpointStore,
+        ) -> Result<crate::coordinator::ReplayRecovery> {
+            replay_recovery(j, s, "src", byte_order()).await
         }
+        assert!(
+            rec(&journal, &store).await.unwrap().caught_up(),
+            "empty journal"
+        );
+        journal.append(&envelope(1)).await.unwrap();
+        journal.append(&envelope(3)).await.unwrap();
+        assert!(
+            !rec(&journal, &store).await.unwrap().caught_up(),
+            "no checkpoint"
+        );
+        store.put_raw("src", &[3]).await.unwrap();
+        store.put_raw("src::sink::kafka", &[2]).await.unwrap();
+        assert!(
+            !rec(&journal, &store).await.unwrap().caught_up(),
+            "a sink behind"
+        );
+        store.put_raw("src::sink::kafka", &[4]).await.unwrap();
+        assert!(rec(&journal, &store).await.unwrap().caught_up(), "all past");
+        // Another source's checkpoint is not read.
+        store.put_raw("src2::sink::kafka", &[0]).await.unwrap();
+        assert!(rec(&journal, &store).await.unwrap().caught_up());
+    }
+
+    /// While live ingestion has not passed the units read again after a
+    /// restart, a start is refused (no job, no quiesce) and can be retried.
+    #[tokio::test]
+    async fn a_replay_start_waits_for_recovery() {
+        let fx = replay_fixture(Arc::new(MemoryStorageBackend::new())).await;
+        fx.manager
+            .pipelines
+            .write()
+            .get_mut(&fx.name)
+            .unwrap()
+            .replay_ctx
+            .as_mut()
+            .unwrap()
+            .recovery = Arc::new(crate::coordinator::ReplayRecovery::new(
+            Some(vec![5]),
+            false,
+            byte_order(),
+        ));
+        let r = fx
+            .manager
+            .start_replay(
+                &fx.name,
+                vec!["kafka".into()],
+                vec![],
+                0,
+                None,
+                EncoderSchemaPolicy::Current,
+                false,
+                false,
+            )
+            .await;
+        assert!(matches!(r, Err(PipelineAPIError::Conflict(_))), "{r:?}");
+        let ctx = fx.manager.replay_ctx_of(&fx.name).unwrap();
+        assert!(ctx.store().get().await.unwrap().is_none());
+        assert!(!fx.pause_tx.borrow().replay, "no quiesce");
     }
 
     /// A sink that fails a batch while the start drains (stranded after the
