@@ -158,6 +158,7 @@ pub(crate) async fn establish(
         lineage: Some(lineage.clone()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     };
     let Some(r0) = mysql_checkpoint_position(
         &r0_cp.file,
@@ -756,6 +757,7 @@ async fn establish_per_table(
         lineage: Some(lineage.clone()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     };
     let Some(r0) = mysql_checkpoint_position(
         &r0_cp.file,

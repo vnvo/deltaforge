@@ -29,7 +29,7 @@ sinks:
 | `auto_create_index` | no | `true` | Must be `true`: the sink writes only to indices it creates (see [Destination ownership](#destination-ownership-and-fencing)); `false` is rejected |
 | `id_fields` | no | `[]` | Fields forming `_id`; empty → source primary key |
 | `id_separator` | no | `_` | Separator joining composite `_id` values |
-| `version_source` | no | `source_position` | External `version`: `source_position` (LSN/binlog) or `ts_ms` |
+| `version_source` | no | `source_position` | External `version`: `source_position` (the event's commit version, see below) or `ts_ms` |
 | `auth` | no | none | `basic` (`username`/`password`) or `api_key` (`api_key`); `${ENV}` supported |
 | `tls` | no | none | TLS settings: `ca_file`, `cert_file`, `key_file`, `insecure_skip_verify`. The URL scheme selects TLS. See [TLS](../configuration.md#tls). |
 | `send_timeout_secs` | no | `30` | Per-`_bulk` timeout (timeouts → backpressure) |
@@ -41,8 +41,27 @@ Each batch is sent as **one `_bulk` request**:
 
 - Insert / update → `index` action carrying the source `after` document.
 - Delete → `delete` action.
-- Every action uses `version_type=external` with `version` = the source
-  position, so Elasticsearch keeps the **highest version per `_id`**.
+- Every action uses `version_type=external_gte` with `version` = the event's
+  commit version, so Elasticsearch keeps the **highest version per `_id`**.
+
+The commit version is the event's place in the source's commit order: a later
+change of the same row always has a larger or equal one.
+
+| Source | Commit version |
+|---|---|
+| PostgreSQL | The transaction's commit LSN. A snapshot row: the snapshot's LSN (its start LSN; in an `online` snapshot, the LSN at which its chunk is emitted). |
+| MySQL | The transaction's original commit time in microseconds (kept by replicas, so a failover does not go back), but never below the previous version + 1. |
+| MariaDB | The transaction's commit second in microseconds, never below the previous version + 1. |
+| MongoDB | The cluster time. |
+
+On MySQL and MariaDB, a server clock that steps back does not make versions go
+down: the next transaction gets the previous version + 1 until the clock passes
+it. The last version is kept in the source checkpoint, so a restart gives every
+event the version it had before. A snapshot row gets the time of its snapshot's
+start, and the stream's versions continue after it. Changes of one transaction
+share a version and apply in delivery order. An event without a commit version (an
+event a processor made) goes to the DLQ with `version_source: source_position`.
+
 
 ### Document `_id`
 
@@ -104,8 +123,9 @@ External versioning makes that safe:
 
 - Replays and out-of-order batches converge to the source's current state —
   Elasticsearch keeps the highest `version` per `_id`.
-- A stale write is rejected with `409 version_conflict`; the sink treats that as
-  **success** (the document was already superseded), not a failure.
+- A stale write (a lower version) is rejected with `409 version_conflict`; the
+  sink treats that as **success** (the document was already superseded), not a
+  failure. The same version again (a replay) writes the same document again.
 
 Per-document non-retryable errors (e.g. a mapping conflict) are routed to the
 **DLQ** with their row's index; whole-batch retryable conditions (429/503,

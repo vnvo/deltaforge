@@ -6585,6 +6585,7 @@ spec:
                 lineage: None,
                 snapshot_completed: completed,
                 snapshot_chain: None,
+                commit_version: None,
             }
         };
         let anchor = at("1-5", None);

@@ -290,6 +290,15 @@ pub struct SourcePosition {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_ordinal: Option<u32>,
 
+    /// The event's place in the source's commit order, as a number that
+    /// only grows: a later commit of the same row has a larger or equal
+    /// value. Sinks that keep the highest version per key (Elasticsearch,
+    /// ClickHouse) use it. PostgreSQL: the commit LSN (a snapshot row: the
+    /// snapshot's LSN). MySQL, MariaDB: see [`VersionClock`]. MongoDB: the
+    /// cluster time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_version: Option<u64>,
+
     // Snapshot-specific fields
     /// Durable snapshot generation for stable snapshot-row identity. Serialized
     /// (optional) - has lasting operational value.
@@ -299,6 +308,40 @@ pub struct SourcePosition {
     // Generic sequence (for other sources)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<String>,
+}
+
+/// The commit versions of a source whose commit times come from a clock
+/// (MySQL, MariaDB): each transaction's version is the larger of its commit
+/// time in microseconds and the previous version + 1. Versions then grow
+/// strictly in commit order, also when the server clock steps back, and a
+/// pipeline started again from empty state starts near the current time,
+/// above the versions it wrote before. The last version is kept in the
+/// source checkpoint, so a restart gives every event the same version again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VersionClock {
+    last: Option<u64>,
+}
+
+impl VersionClock {
+    /// A clock that continues after `last` (from a checkpoint).
+    pub fn after(last: Option<u64>) -> Self {
+        Self { last }
+    }
+
+    /// The next version for a commit at `commit_us`.
+    pub fn next(&mut self, commit_us: u64) -> u64 {
+        let v = match self.last {
+            Some(l) => commit_us.max(l.saturating_add(1)),
+            None => commit_us,
+        };
+        self.last = Some(v);
+        v
+    }
+
+    /// The last version given, for the checkpoint.
+    pub fn last(&self) -> Option<u64> {
+        self.last
+    }
 }
 
 impl SourcePosition {
@@ -332,6 +375,12 @@ impl SourcePosition {
             xmin,
             ..Default::default()
         }
+    }
+
+    /// This position with `version` as its commit version.
+    pub fn with_commit_version(mut self, version: Option<u64>) -> Self {
+        self.commit_version = version;
+        self
     }
 
     /// Create generic position info
@@ -1643,5 +1692,23 @@ mod tests {
         assert_eq!(parsed.type_mapping, TypeMapping::V1);
         assert_eq!(parsed.before, original.before);
         assert_eq!(parsed.after, original.after);
+    }
+}
+
+#[cfg(test)]
+mod version_clock_tests {
+    use super::VersionClock;
+
+    /// A clock that steps back, or stands still, never gives a smaller or
+    /// equal version; a clock read from a checkpoint continues the same way.
+    #[test]
+    fn versions_grow_when_the_clock_steps_back() {
+        let mut c = VersionClock::default();
+        assert_eq!(c.next(1_000), 1_000);
+        assert_eq!(c.next(500), 1_001);
+        assert_eq!(c.next(1_001), 1_002);
+        assert_eq!(c.next(5_000), 5_000);
+        let mut again = VersionClock::after(Some(1_001));
+        assert_eq!(again.next(1_001), 1_002);
     }
 }

@@ -480,6 +480,7 @@ pub(crate) async fn prove_with<P: Probe>(
         lineage: Some(lineage.clone()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     };
     let Some(d) = mysql_checkpoint_position(
         &d_cp.file,
@@ -1035,6 +1036,7 @@ fn before_ddl(ctx: &RunCtx, lineage: &str) -> MySqlCheckpoint {
         lineage: Some(lineage.to_string()),
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: None,
     }
 }
 
@@ -1705,6 +1707,7 @@ mod tests {
                 lineage: None,
                 snapshot_completed: None,
                 snapshot_chain: None,
+                commit_version: None,
             }
         }
 

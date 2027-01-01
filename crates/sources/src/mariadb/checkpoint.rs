@@ -25,6 +25,9 @@ pub struct MariadbCheckpoint {
     pub snapshot_completed: Option<u64>,
     /// That generation's snapshot chain.
     pub snapshot_chain: Option<String>,
+    /// The last commit version given at this position (see
+    /// `deltaforge_core::VersionClock`).
+    pub commit_version: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -37,6 +40,8 @@ struct Wire {
     snapshot_completed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_chain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit_version: Option<u64>,
     /// A running online generation's progress mark: the generation layer
     /// reads it ([`crate::snapshot_position::classify`]); as a stream
     /// position the checkpoint is the same without it.
@@ -56,6 +61,7 @@ impl From<MariadbCheckpoint> for Wire {
             gtid: c.position.to_string(),
             snapshot_completed: c.snapshot_completed,
             snapshot_chain: c.snapshot_chain,
+            commit_version: c.commit_version,
             _snapshot_progress: None,
             _snapshot_job: None,
         }
@@ -77,6 +83,7 @@ impl TryFrom<Wire> for MariadbCheckpoint {
             position: MariadbGtidPosition::parse(&w.gtid)?,
             snapshot_completed: w.snapshot_completed,
             snapshot_chain: w.snapshot_chain,
+            commit_version: w.commit_version,
         })
     }
 }
@@ -89,7 +96,14 @@ impl MariadbCheckpoint {
             position,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }
+    }
+
+    /// This checkpoint with `version` as its last commit version.
+    pub fn with_commit_version(mut self, version: Option<u64>) -> Self {
+        self.commit_version = version;
+        self
     }
 
     /// The stored bytes.
@@ -191,6 +205,7 @@ impl crate::snapshot_position::EngineOrder for MariadbOrder {
         Some(EngineAnchor::Mariadb {
             gtid: cp.position.to_string(),
             lineage: cp.lineage,
+            commit_version: cp.commit_version,
         })
     }
 }
@@ -199,12 +214,19 @@ impl crate::snapshot_position::EngineOrder for MariadbOrder {
 /// or malformed).
 pub(crate) fn anchor_of(a: &EngineAnchor) -> Option<MariadbCheckpoint> {
     match a {
-        EngineAnchor::Mariadb { gtid, lineage } => {
+        EngineAnchor::Mariadb {
+            gtid,
+            lineage,
+            commit_version,
+        } => {
             super::topology_bytes(lineage)?;
-            Some(MariadbCheckpoint::new(
-                lineage.clone(),
-                MariadbGtidPosition::parse(gtid).ok()?,
-            ))
+            Some(
+                MariadbCheckpoint::new(
+                    lineage.clone(),
+                    MariadbGtidPosition::parse(gtid).ok()?,
+                )
+                .with_commit_version(*commit_version),
+            )
         }
         EngineAnchor::Postgres { .. }
         | EngineAnchor::Mysql { .. }
@@ -371,6 +393,7 @@ mod tests {
             Some(EngineAnchor::Mariadb {
                 gtid: "0-7-5,1-7-2".into(),
                 lineage: L.into(),
+                commit_version: None,
             })
         );
         let anchor = at(L, "0-7-5,1-7-2");
@@ -388,6 +411,7 @@ mod tests {
             EngineAnchor::Mariadb {
                 gtid: "0-7-5,1-7-2".into(),
                 lineage: L.into(),
+                commit_version: None,
             }
         );
         let anchor = anchor_of(&engine).unwrap();
@@ -397,16 +421,19 @@ mod tests {
             EngineAnchor::Mariadb {
                 gtid: "x".into(),
                 lineage: L.into(),
+                commit_version: None,
             },
             EngineAnchor::Mariadb {
                 gtid: "0-7-5".into(),
                 lineage: "nope".into(),
+                commit_version: None,
             },
             EngineAnchor::Mysql {
                 file: "b.1".into(),
                 pos: 4,
                 gtid_set: None,
                 lineage: None,
+                commit_version: None,
             },
         ] {
             assert_eq!(anchor_of(&foreign), None, "{foreign:?}");

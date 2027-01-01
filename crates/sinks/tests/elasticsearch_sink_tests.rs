@@ -499,8 +499,8 @@ async fn replay_and_out_of_order_are_idempotent() {
     )];
     sink.send_batch(&insert).await.unwrap();
 
-    // Replay the same batch — external version 10 == 10, ES returns 409, which
-    // the sink treats as success (no DLQ, no change).
+    // Replay the same batch: version 10 again (`external_gte`) writes the
+    // same document again; no DLQ.
     let res = sink.send_batch(&insert).await.unwrap();
     assert!(res.dlq_failures.is_empty(), "replay must not DLQ");
 

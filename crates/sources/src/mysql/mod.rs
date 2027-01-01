@@ -142,6 +142,11 @@ pub struct MySqlCheckpoint {
     /// generation (absent on completions written before chains).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_chain: Option<String>,
+    /// The last commit version given at this position (see
+    /// `deltaforge_core::VersionClock`): a resume continues after it, so
+    /// every event gets the version it got before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_version: Option<u64>,
 }
 
 /// The format of a stored MySQL GTID set. Format 2 sets are exact. Earlier
@@ -167,6 +172,8 @@ struct MySqlCheckpointWire {
     snapshot_completed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_chain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit_version: Option<u64>,
 }
 
 impl From<MySqlCheckpoint> for MySqlCheckpointWire {
@@ -179,6 +186,7 @@ impl From<MySqlCheckpoint> for MySqlCheckpointWire {
             lineage: c.lineage,
             snapshot_completed: c.snapshot_completed,
             snapshot_chain: c.snapshot_chain,
+            commit_version: c.commit_version,
         }
     }
 }
@@ -212,6 +220,7 @@ impl TryFrom<MySqlCheckpointWire> for MySqlCheckpoint {
             lineage: w.lineage,
             snapshot_completed: w.snapshot_completed,
             snapshot_chain: w.snapshot_chain,
+            commit_version: w.commit_version,
         })
     }
 }
@@ -338,6 +347,16 @@ pub(crate) struct RunCtx {
     /// event before it is merged into `last_gtid`'s accumulated executed set.
     /// Used as the immutable per-event identity coordinate.
     current_gtid: Option<String>,
+    /// The commit versions of the stream's transactions (see
+    /// `deltaforge_core::VersionClock`), continued from the start
+    /// checkpoint.
+    version_clock: deltaforge_core::VersionClock,
+    /// The clock's last version before the open transaction: a checkpoint
+    /// inside it carries this, so a resume gives the transaction its
+    /// version again.
+    version_before_tx: Option<u64>,
+    /// The open transaction's commit version.
+    tx_version: Option<u64>,
     /// Whether the current GTID transaction has entered an explicit `BEGIN` block
     /// (multi-event transaction ending in `Xid`/`COMMIT`/`ROLLBACK`). A GTID-backed
     /// autocommit statement (DDL, `FLUSH`, ...) never sets this, so it is its own
@@ -503,6 +522,7 @@ fn my_anchor_of(
             pos,
             gtid_set,
             lineage,
+            commit_version,
         } => Some(MySqlCheckpoint {
             file: file.clone(),
             pos: *pos,
@@ -510,6 +530,7 @@ fn my_anchor_of(
             lineage: lineage.clone(),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: *commit_version,
         }),
         crate::snapshot_queue::EngineAnchor::Postgres { .. }
         | crate::snapshot_queue::EngineAnchor::Mariadb { .. }
@@ -1027,6 +1048,7 @@ impl MySqlSource {
                     pos: anchor.pos,
                     gtid_set: anchor.gtid_set,
                     lineage: anchor.lineage,
+                    commit_version: anchor.commit_version,
                 },
             )),
             mark_generation: (progress.generation != 0)
@@ -1174,6 +1196,9 @@ impl MySqlSource {
                 )
                 .await?;
         }
+        // The rows' commit version: after the floor's (a generation that
+        // holds its sinks' floor), else the current time.
+        position.commit_version = Some(anchor_version(position.commit_version));
         crate::snapshot_probe::record_phase(
             crate::snapshot_probe::Phase::PreflightAnchor,
             t0.elapsed(),
@@ -1190,6 +1215,7 @@ impl MySqlSource {
                     pos: position.pos,
                     gtid_set: position.gtid_set.clone(),
                     lineage: position.lineage.clone(),
+                    commit_version: position.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -1260,15 +1286,17 @@ impl MySqlSource {
 
         // 5. The start barrier: no row before the whole cohort entered the
         // generation.
-        let publisher =
-            Arc::new(crate::snapshot_publish::GenerationPublisher::copying(
+        let publisher = Arc::new(
+            crate::snapshot_publish::GenerationPublisher::copying(
                 queue.clone(),
                 tx.clone(),
                 control.clone(),
                 &run,
                 serde_json::to_value(&position)
                     .map_err(|e| other(anyhow::anyhow!("anchor: {e}")))?,
-            ));
+            )
+            .with_commit_version(position.commit_version),
+        );
         if let Err(e) = publisher.start().await {
             return Err(self
                 .concurrent_owner(control.generation, &run)
@@ -1655,6 +1683,8 @@ impl MySqlSource {
                 )
                 .await?;
         }
+        // Chunk rows and the stream's versions continue after the anchor's.
+        anchor.commit_version = Some(anchor_version(anchor.commit_version));
         let hold = checkpoint_set(&anchor)?;
         let (_, control) = queue
             .seal_and_run_as(
@@ -1666,6 +1696,7 @@ impl MySqlSource {
                     pos: anchor.pos,
                     gtid_set: anchor.gtid_set.clone(),
                     lineage: anchor.lineage.clone(),
+                    commit_version: anchor.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -2063,6 +2094,7 @@ impl MySqlSource {
                         lineage: Some(lineage_hash.clone()),
                         snapshot_completed: None,
                         snapshot_chain: None,
+                        commit_version: None,
                     })
                 }
                 None => None,
@@ -2354,6 +2386,12 @@ impl MySqlSource {
 
         let backend = Arc::clone(&self.backend);
 
+        // Versions continue after the start checkpoint's (a snapshot's
+        // anchor, or the committed resume position).
+        let start_version = snapshot_start
+            .as_ref()
+            .or(stream_resume.as_ref())
+            .and_then(|c| c.commit_version);
         let mut ctx = RunCtx {
             signals: crate::snapshot_jobs::split_table(
                 &self.snapshot_cfg.signal_table,
@@ -2403,6 +2441,9 @@ impl MySqlSource {
             last_pos: init_pos,
             last_gtid: init_gtid,
             current_gtid: None,
+            version_clock: deltaforge_core::VersionClock::after(start_version),
+            version_before_tx: None,
+            tx_version: None,
             in_explicit_txn: false,
             binlog_server_version: None,
             message_ordinal: 0,
@@ -2950,6 +2991,7 @@ impl MySqlSource {
                         gtid_set,
                         snapshot_completed: None,
                         snapshot_chain: None,
+                        commit_version: ctx.checkpoint_version(),
                     }
                 })
                 .await;
@@ -3022,8 +3064,19 @@ impl crate::snapshot_position::EngineOrder for MyOrder {
             pos: cp.pos,
             gtid_set: cp.gtid_set,
             lineage: cp.lineage,
+            commit_version: cp.commit_version,
         })
     }
+}
+
+/// The commit version of a snapshot anchor: after `prior` (the version a
+/// held floor carries), else the current time in microseconds.
+pub(crate) fn anchor_version(prior: Option<u64>) -> u64 {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    deltaforge_core::VersionClock::after(prior).next(now_us)
 }
 
 /// [`compare_mysql_checkpoints`] of two stream positions.
@@ -3505,18 +3558,37 @@ impl RunCtx {
         }
     }
 
+    /// The commit version a checkpoint at [`Self::resume_point`] carries:
+    /// the last version before the open transaction, else the last one.
+    pub(crate) fn checkpoint_version(&self) -> Option<u64> {
+        if self.transaction_open() {
+            self.version_before_tx
+        } else {
+            self.version_clock.last()
+        }
+    }
+
+    /// The transaction whose GTID event was just read, committed at
+    /// `commit_us`, gets its commit version.
+    pub(crate) fn begin_version(&mut self, commit_us: u64) {
+        self.version_before_tx = self.version_clock.last();
+        self.tx_version = Some(self.version_clock.next(commit_us));
+    }
+
     /// The checkpoint of the rows read now: [`Self::resume_point`] under the
     /// current lineage, shared with the last checkpoint built when that is
     /// the same boundary (the commit that opened the rows' transaction).
     pub(crate) fn row_checkpoint(&mut self) -> deltaforge_core::CheckpointMeta {
         let scope = self.registry_scope.current().ok();
         let lineage = scope.as_ref().map(|s| s.lineage().lineage_hash.as_str());
+        let version = self.checkpoint_version();
         if let (Some(cp), true) = (&self.txn_eval_cp, self.transaction_open()) {
             return self.checkpoint_memo.get(
                 &cp.file,
                 cp.pos,
                 cp.gtid_set.as_deref(),
                 lineage,
+                version,
             );
         }
         let gtid = self.gtid_text();
@@ -3525,6 +3597,7 @@ impl RunCtx {
             self.last_pos,
             gtid.as_deref(),
             lineage,
+            version,
         )
     }
 
@@ -3537,8 +3610,15 @@ impl RunCtx {
     ) -> deltaforge_core::CheckpointMeta {
         let scope = self.registry_scope.current().ok();
         let lineage = scope.as_ref().map(|s| s.lineage().lineage_hash.as_str());
-        self.checkpoint_memo
-            .get(&self.last_file, self.last_pos, gtid, lineage)
+        // The committed transaction's version.
+        let version = self.version_clock.last();
+        self.checkpoint_memo.get(
+            &self.last_file,
+            self.last_pos,
+            gtid,
+            lineage,
+            version,
+        )
     }
 
     /// Before a stream is reopened: a transaction cut short by the
@@ -3577,6 +3657,10 @@ impl RunCtx {
             "source" => self.source_id.clone(),
         )
         .increment(1);
+        // The transaction is read again and gets the same version again.
+        self.version_clock =
+            deltaforge_core::VersionClock::after(self.version_before_tx);
+        self.tx_version = None;
         if let Some(tx_id) = self.current_gtid.take()
             && !mysql_event::emit(
                 &self.tx,
@@ -3636,6 +3720,7 @@ impl RunCtx {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: self.version_clock.last(),
         });
         gtid
     }
@@ -3750,6 +3835,7 @@ async fn initialize_sink_checkpoints(ctx: &RunCtx) -> SourceResult<()> {
         gtid_set,
         snapshot_completed: None,
         snapshot_chain: None,
+        commit_version: ctx.checkpoint_version(),
     })
     .map_err(|e| SourceError::Checkpoint {
         details: format!("encode the start checkpoint: {e}").into(),
@@ -4432,6 +4518,7 @@ async fn run_failover_reconciliation(
             lineage: Some(current_lineage),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }),
     )
     .await
@@ -4755,6 +4842,7 @@ mod compare_checkpoints_tests {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         };
         let raw = serde_json::to_vec(&new).unwrap();
         assert!(String::from_utf8_lossy(&raw).contains(r#""gtid_format":2"#));
@@ -4855,6 +4943,7 @@ mod compare_checkpoints_tests {
             lineage: Some(lineage.into()),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         })
         .unwrap()
     }
@@ -5001,6 +5090,7 @@ mod snapshot_completion_tests {
             lineage: Some(LINEAGE.into()),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }
     }
 
@@ -5078,6 +5168,7 @@ mod my_completion_tests {
             lineage: Some("0123456789abcdef0123456789abcdef".into()),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         }
     }
 

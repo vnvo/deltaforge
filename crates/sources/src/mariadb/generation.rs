@@ -596,7 +596,9 @@ impl MariadbSource {
             }
             None => anchored.anchor.clone(),
         };
-        let start = MariadbCheckpoint::new(lineage.to_string(), start);
+        // The rows' commit version: the current time.
+        let start = MariadbCheckpoint::new(lineage.to_string(), start)
+            .with_commit_version(Some(crate::mysql::anchor_version(None)));
 
         // 5. Seal the plan, record the anchor and this run as the owner.
         let (version, control) = queue
@@ -607,6 +609,7 @@ impl MariadbSource {
                 EngineAnchor::Mariadb {
                     gtid: start.position.to_string(),
                     lineage: lineage.to_string(),
+                    commit_version: start.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -662,13 +665,16 @@ impl MariadbSource {
 
         // 6. The start barrier: no row before the whole cohort entered the
         // generation.
-        let publisher = Arc::new(GenerationPublisher::copying(
-            queue.clone(),
-            tx.clone(),
-            control.clone(),
-            &run,
-            serde_json::to_value(&start).map_err(other)?,
-        ));
+        let publisher = Arc::new(
+            GenerationPublisher::copying(
+                queue.clone(),
+                tx.clone(),
+                control.clone(),
+                &run,
+                serde_json::to_value(&start).map_err(other)?,
+            )
+            .with_commit_version(start.commit_version),
+        );
         if let Err(e) = publisher.start().await {
             return Err(self
                 .concurrent_owner(control.generation, &run)
@@ -875,7 +881,8 @@ impl MariadbSource {
         let plan = self
             .plan_generation(&mut conn, version, &control, drift)
             .await?;
-        let anchor = MariadbCheckpoint::new(lineage.to_string(), start);
+        let anchor = MariadbCheckpoint::new(lineage.to_string(), start)
+            .with_commit_version(Some(crate::mysql::anchor_version(None)));
         let (_, control) = queue
             .seal_and_run_as(
                 version,
@@ -884,6 +891,7 @@ impl MariadbSource {
                 EngineAnchor::Mariadb {
                     gtid: anchor.position.to_string(),
                     lineage: lineage.to_string(),
+                    commit_version: anchor.commit_version,
                 },
                 &run,
                 chrono::Utc::now().timestamp_millis(),
@@ -1037,7 +1045,8 @@ impl MariadbSource {
         Ok(OnlinePrep {
             control,
             run,
-            start: MariadbCheckpoint::new(lineage.to_string(), start),
+            start: MariadbCheckpoint::new(lineage.to_string(), start)
+                .with_commit_version(anchor.commit_version),
             anchor,
             cursor: resume.cursor,
             seq: resume.seq,
@@ -1114,6 +1123,8 @@ impl MariadbSource {
 pub(crate) fn completed_start(
     anchor: MariadbCheckpoint,
     lineage: &str,
+    version: &mut Option<u64>,
 ) -> Option<MariadbGtidPosition> {
+    *version = anchor.commit_version;
     (anchor.lineage == lineage).then_some(anchor.position)
 }

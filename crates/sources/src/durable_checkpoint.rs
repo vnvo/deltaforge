@@ -2510,6 +2510,7 @@ mod tests {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         };
         let raw = serde_json::to_vec(&cp).unwrap();
         let parsed: MySqlCheckpoint = serde_json::from_slice(&raw).unwrap();

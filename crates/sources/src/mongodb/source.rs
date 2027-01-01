@@ -16,8 +16,8 @@ use deltaforge_core::incident::{
 use deltaforge_core::{
     CaptureBoundary, CaptureOrigin, CaptureStart, CheckpointMeta,
     CheckpointOrder, Event, EventId, Op, Source, SourceBoundary, SourceError,
-    SourceHandle, SourceInfo, SourceItem, SourceReady, SourceResult, SourceTx,
-    Transaction, TypeMapping,
+    SourceHandle, SourceInfo, SourceItem, SourcePosition, SourceReady,
+    SourceResult, SourceTx, Transaction, TypeMapping,
 };
 use metrics::{counter, gauge};
 use mongodb::Client;
@@ -120,6 +120,11 @@ pub fn classify(e: &mongodb::error::Error) -> StreamAction {
 /// writes `_data` as hex of a key string that starts with the timestamp
 /// (`0x82`, then the time and the increment, big-endian). `None` when the
 /// token is not of that form.
+/// A cluster time `(seconds, increment)` as one number in its order.
+pub(crate) fn cluster_version(t: (u32, u32)) -> u64 {
+    (u64::from(t.0) << 32) | u64::from(t.1)
+}
+
 pub fn token_cluster_time(token: &[u8]) -> Option<(u32, u32)> {
     let d = RawDocument::from_bytes(token).ok()?;
     let b = hex::decode(d.get_str("_data").ok()?).ok()?;
@@ -629,7 +634,12 @@ impl Emit<'_> {
             schema: None,
             table: coll,
             snapshot: None,
-            position: Default::default(),
+            // The cluster time only grows in commit order (the changes of
+            // one transaction share it).
+            position: SourcePosition {
+                commit_version: Some(cluster_version(cp.cluster_time)),
+                ..Default::default()
+            },
         };
         let mut ev = Event::new_row(
             EventId::mongodb_row(&self.lineage, cp.cluster_time, cp.seq),
@@ -656,6 +666,10 @@ impl Emit<'_> {
 }
 
 impl crate::online_snapshot::Stream<Mg> for Emit<'_> {
+    fn commit_version(&mut self, pos: &MongoPos) -> u64 {
+        cluster_version(pos.cluster_time)
+    }
+
     fn source_id(&self) -> &str {
         &self.src.id
     }

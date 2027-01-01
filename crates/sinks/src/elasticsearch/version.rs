@@ -1,24 +1,24 @@
 //! Derive the external `version` for ES upserts — monotonic with commit order.
 //!
-//! `version_type=external` makes ES keep the highest version per `_id`, so
-//! replays and out-of-order batches converge to the source's current state.
-//! Reuses the ClickHouse LSN parser (both sinks need a monotonic u64 position).
+//! `version_type=external_gte` makes ES keep the highest version per `_id`, so
+//! replays and out-of-order batches converge to the source's current state;
+//! changes of one transaction share a version and apply in delivery order.
+//! The same rule as the ClickHouse `_version`.
 
-use crate::clickhouse::version::lsn_to_u64;
-use deltaforge_config::EsVersionSource;
+use deltaforge_config::{ChVersionSource, EsVersionSource};
 use deltaforge_core::Event;
 
-pub fn derive_es_version(ev: &Event, src: EsVersionSource) -> u64 {
-    match src {
-        EsVersionSource::TsMs => ev.ts_ms.max(0) as u64,
-        EsVersionSource::SourcePosition => ev
-            .source
-            .position
-            .lsn
-            .as_deref()
-            .and_then(lsn_to_u64)
-            .unwrap_or_else(|| ev.ts_ms.max(0) as u64),
-    }
+pub fn derive_es_version(
+    ev: &Event,
+    src: EsVersionSource,
+) -> Result<u64, String> {
+    crate::clickhouse::version::derive_version(
+        ev,
+        match src {
+            EsVersionSource::TsMs => ChVersionSource::TsMs,
+            EsVersionSource::SourcePosition => ChVersionSource::SourcePosition,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -42,26 +42,16 @@ mod tests {
     }
 
     #[test]
-    fn uses_lsn_when_present() {
-        let e = ev(Some("16/B374D848"), 1000);
+    fn uses_the_commit_version() {
+        let mut e = ev(None, 1000);
+        assert!(
+            derive_es_version(&e, EsVersionSource::SourcePosition).is_err()
+        );
+        e.source.position.commit_version = Some(42);
         assert_eq!(
             derive_es_version(&e, EsVersionSource::SourcePosition),
-            (0x16u64 << 32) | 0xB374_D848
+            Ok(42)
         );
-    }
-
-    #[test]
-    fn falls_back_to_ts_ms_without_lsn() {
-        let e = ev(None, 1234);
-        assert_eq!(
-            derive_es_version(&e, EsVersionSource::SourcePosition),
-            1234
-        );
-    }
-
-    #[test]
-    fn ts_ms_source_ignores_lsn() {
-        let e = ev(Some("16/B374D848"), 1234);
-        assert_eq!(derive_es_version(&e, EsVersionSource::TsMs), 1234);
+        assert_eq!(derive_es_version(&e, EsVersionSource::TsMs), Ok(1000));
     }
 }

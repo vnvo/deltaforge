@@ -1180,6 +1180,15 @@ static PG_VERSION: std::sync::LazyLock<String> =
         concat!("deltaforge-", env!("CARGO_PKG_VERSION")).to_string()
     });
 
+/// The transaction's commit LSN as the event's commit version: every change
+/// of a later transaction has a larger one (a row changed twice in one
+/// transaction shares it, applied in delivery order).
+fn commit_version(ctx: &RunCtx) -> Option<u64> {
+    ctx.current_final_lsn
+        .as_deref()
+        .and_then(super::postgres_publication::parse_lsn)
+}
+
 /// Build SourceInfo for PostgreSQL events.
 ///
 /// Caches the formatted LSN string to avoid re-formatting when consecutive
@@ -1221,6 +1230,7 @@ fn build_source_info(
             );
             // Immutable stable-identity coordinates.
             p.tx_final_lsn = ctx.current_final_lsn.clone();
+            p.commit_version = commit_version(ctx);
             p.relation_oid = Some(relation_oid);
             p.change_ordinal = Some(change_ordinal);
             p
@@ -1672,6 +1682,8 @@ async fn handle_truncate(
                 // One ordinal for the truncate message; relation OID
                 // disambiguates the truncated tables.
                 p.tx_final_lsn = ctx.current_final_lsn.clone();
+                p.commit_version = commit_version(ctx);
+                p.commit_version = commit_version(ctx);
                 p.relation_oid = Some(*rel_id);
                 p.change_ordinal = Some(change_ordinal);
                 p

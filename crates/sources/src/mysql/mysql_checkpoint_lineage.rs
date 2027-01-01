@@ -406,6 +406,7 @@ mod tests {
             lineage: lineage.map(str::to_string),
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         })
         .unwrap()
     }
@@ -539,6 +540,7 @@ mod tests {
             lineage: None,
             snapshot_completed: None,
             snapshot_chain: None,
+            commit_version: None,
         };
         let incomplete =
             crate::snapshot_position::encode_chained("c", 2, &anchor);

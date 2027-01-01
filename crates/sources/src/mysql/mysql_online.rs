@@ -948,6 +948,16 @@ impl Engine for My {
 struct MyStream<'a>(&'a mut RunCtx);
 
 impl online_snapshot::Stream<My> for MyStream<'_> {
+    /// At a boundary: the last transaction's version (a chunk row at it
+    /// holds a state no older than that transaction's); the current time
+    /// when the stream has given none yet.
+    fn commit_version(&mut self, _pos: &GtidSet) -> u64 {
+        match self.0.version_clock.last() {
+            Some(v) => v,
+            None => self.0.version_clock.next(super::anchor_version(None)),
+        }
+    }
+
     fn source_id(&self) -> &str {
         &self.0.source_id
     }
@@ -985,6 +995,7 @@ impl online_snapshot::Stream<My> for MyStream<'_> {
                 self.0.last_pos,
                 &Some(pos.text()),
                 checkpoint_lineage(&self.0.registry_scope),
+                self.0.version_clock.last(),
             ),
             self.0.checkpoint_memo.members(),
         )
@@ -1003,6 +1014,7 @@ impl online_snapshot::Stream<My> for MyStream<'_> {
             lineage: checkpoint_lineage(&self.0.registry_scope),
             snapshot_completed: Some(generation),
             snapshot_chain: Some(chain.to_string()),
+            commit_version: self.0.version_clock.last(),
         };
         CheckpointMeta::from_vec(
             deltaforge_core::json_out::to_vec(&cp)

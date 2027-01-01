@@ -77,6 +77,7 @@ pub fn project_row(
                 expected: format!("{expected} for column `{}`", col.name),
                 got,
             },
+            other => other,
         })?;
     }
 
@@ -86,7 +87,8 @@ pub fn project_row(
     buf.extend_from_slice(op.as_bytes());
 
     // _version (UInt64)
-    let version = derive_version(event, p.version_source.clone());
+    let version = derive_version(event, p.version_source.clone())
+        .map_err(EncodeError::Version)?;
     buf.extend_from_slice(&version.to_le_bytes());
 
     // _deleted (UInt8)

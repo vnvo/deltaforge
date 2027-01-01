@@ -38,6 +38,9 @@ pub(crate) fn mk_event(
             snapshot: None,
             position: SourcePosition {
                 lsn: lsn.map(String::from),
+                // As the PostgreSQL source sets it (here from the given LSN).
+                commit_version: lsn
+                    .and_then(crate::clickhouse::version::lsn_to_u64),
                 ..Default::default()
             },
         },

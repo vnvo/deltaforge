@@ -721,6 +721,11 @@ impl Engine for Pg {
 struct PgStream<'a>(&'a mut RunCtx);
 
 impl online_snapshot::Stream<Pg> for PgStream<'_> {
+    /// Every transaction committed after `pos` has a larger commit LSN.
+    fn commit_version(&mut self, pos: &Lsn) -> u64 {
+        pos.as_u64()
+    }
+
     fn source_id(&self) -> &str {
         &self.0.source_id
     }

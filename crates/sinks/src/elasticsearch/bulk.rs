@@ -39,7 +39,7 @@ pub fn build_bulk_body(actions: &[BulkAction]) -> Vec<u8> {
             "_index": a.index,
             "_id": a.id,
             "version": a.version,
-            "version_type": "external",
+            "version_type": "external_gte",
         });
         if let Some(doc) = &a.doc {
             out.push_str(&json!({ "index": meta }).to_string());
@@ -185,14 +185,14 @@ mod tests {
         assert_eq!(a0["index"]["_index"], "i");
         assert_eq!(a0["index"]["_id"], "1");
         assert_eq!(a0["index"]["version"], 5);
-        assert_eq!(a0["index"]["version_type"], "external");
+        assert_eq!(a0["index"]["version_type"], "external_gte");
 
         let d0: Value = serde_json::from_str(lines[1]).unwrap();
         assert_eq!(d0["name"], "a");
 
         let a1: Value = serde_json::from_str(lines[2]).unwrap();
         assert_eq!(a1["delete"]["_id"], "2");
-        assert_eq!(a1["delete"]["version_type"], "external");
+        assert_eq!(a1["delete"]["version_type"], "external_gte");
     }
 
     #[test]
