@@ -251,7 +251,7 @@ and filters.
 | **Snapshots** | `snapshots.json` | Snapshot rows/s per pipeline and table, queued snapshots, free snapshot connections, chunk retries, unsafe anchors |
 | **Sources** | `sources.json` | Events by operation, bytes, lag, errors, reconnects, aborted transactions, schema cache, table activation windows (MySQL and PostgreSQL), MySQL control pool and proof, PostgreSQL WAL feedback, stream recycles and TOAST |
 | **Sinks** | `sinks.json` | Per-sink events, bytes, latency, errors, timeouts, reconnects, checkpoint status and age, transactional commits and aborts, Kafka producer queue and retries, Avro schema cache, S3, ClickHouse and Elasticsearch |
-| **Operations** | `operations.json` | Open incidents, failed and paused pipelines, panics, schema drift, lifecycle, credential rotation, Vault leases, replay, oversized transactions, processors, stage latency, per-table metric admission, state store markers, build info |
+| **Operations** | `operations.json` | Open incidents, failed and paused pipelines, panics, lifecycle, credential rotation, Vault leases, replay, oversized transactions, processors, stage latency, per-table metric admission, state store markers, build info |
 
 A test (`crates/runner/tests/dashboards.rs`) fails when a dashboard queries a
 metric the code does not emit, or queries a histogram in a form the exporter

@@ -190,8 +190,6 @@ fn controller(
         Arc::new(CoordinatorReplayDelivery::new(
             build_batch_processor(Arc::from(vec![]), "replay-e2e".to_string()),
             sinks,
-            None,
-            None,
             "replay-e2e",
         ));
     ReplayController::new(
@@ -299,8 +297,6 @@ async fn pg_at_least_once_after_interruption() {
     let manual_delivery = CoordinatorReplayDelivery::new(
         build_batch_processor(Arc::from(vec![]), "replay-e2e".to_string()),
         manual_sinks,
-        None,
-        None,
         "replay-e2e",
     );
     manual_delivery

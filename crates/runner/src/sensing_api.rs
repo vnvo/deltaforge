@@ -1,16 +1,14 @@
-//! Sensing API - Schema sensing and drift detection endpoints.
+//! Sensing API - Schema sensing endpoints.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use rest_api::{
-    CacheStats, ColumnDrift, DriftInfo, InferredField, InferredSchemaDetail,
-    InferredSchemaInfo, PipelineAPIError, SensingController, TableCacheStats,
+    CacheStats, InferredField, InferredSchemaDetail, InferredSchemaInfo,
+    PipelineAPIError, SensingController, TableCacheStats,
 };
 use schema_sensing::InferredSchemaType;
 use serde_json::Value;
 
-use crate::drift_detector::DriftEvent;
 use crate::pipeline_manager::PipelineManager;
 
 /// Newtype wrapper providing SensingController implementation.
@@ -89,61 +87,6 @@ impl SensingController for SensingApi {
 
         serde_json::to_value(json_schema)
             .map_err(|e| PipelineAPIError::Failed(e.into()))
-    }
-
-    async fn get_drift(
-        &self,
-        pipeline: &str,
-    ) -> Result<Vec<DriftInfo>, PipelineAPIError> {
-        let sensor_state = self.0.get_sensor(pipeline)?;
-        let guard = sensor_state.drift_detector().lock();
-
-        Ok(guard
-            .all_summaries()
-            .into_iter()
-            .map(|summary| {
-                // Get detailed drift events for this table
-                let columns = guard
-                    .tracker(&summary.table)
-                    .map(|tracker| build_column_drift(tracker.drift_events()))
-                    .unwrap_or_default();
-
-                DriftInfo {
-                    table: summary.table,
-                    has_drift: summary.total_drift_events > 0,
-                    columns,
-                    events_analyzed: 0, // TODO: add total_events to DriftSummary
-                    events_with_drift: summary.total_drift_events as u64,
-                }
-            })
-            .collect())
-    }
-
-    async fn get_table_drift(
-        &self,
-        pipeline: &str,
-        table: &str,
-    ) -> Result<DriftInfo, PipelineAPIError> {
-        let sensor_state = self.0.get_sensor(pipeline)?;
-        let guard = sensor_state.drift_detector().lock();
-
-        let tracker = guard.tracker(table).ok_or_else(|| {
-            PipelineAPIError::NotFound(format!(
-                "drift info for table {}",
-                table
-            ))
-        })?;
-
-        let summary = tracker.summary();
-        let columns = build_column_drift(tracker.drift_events());
-
-        Ok(DriftInfo {
-            table: summary.table,
-            has_drift: summary.total_drift_events > 0,
-            columns,
-            events_analyzed: 0,
-            events_with_drift: summary.total_drift_events as u64,
-        })
     }
 
     async fn get_cache_stats(
@@ -254,53 +197,4 @@ fn extract_nested_info(
         InferredSchemaType::Struct { fields, .. } => (None, Some(fields.len())),
         _ => (None, None),
     }
-}
-
-// ============================================================================
-// Drift Column Aggregation
-// ============================================================================
-
-/// Build ColumnDrift entries from DriftEvents, grouped by column.
-fn build_column_drift(events: &[DriftEvent]) -> Vec<ColumnDrift> {
-    let mut by_column: HashMap<String, Vec<&DriftEvent>> = HashMap::new();
-
-    for event in events {
-        by_column
-            .entry(event.column.clone())
-            .or_default()
-            .push(event);
-    }
-
-    by_column
-        .into_iter()
-        .map(|(column, events)| {
-            let expected_type = events
-                .first()
-                .map(|e| e.expected.clone())
-                .unwrap_or_default();
-
-            let observed_types: Vec<String> = events
-                .iter()
-                .map(|e| e.observed.clone())
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-
-            let mismatch_count: u64 = events.iter().map(|e| e.count).sum();
-
-            let examples: Vec<String> = events
-                .iter()
-                .flat_map(|e| e.samples.iter().cloned())
-                .take(5)
-                .collect();
-
-            ColumnDrift {
-                column,
-                expected_type,
-                observed_types,
-                mismatch_count,
-                examples,
-            }
-        })
-        .collect()
 }

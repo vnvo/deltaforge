@@ -21,7 +21,7 @@ pub use schemas::{
     SchemaState, SchemaVersionInfo, TableReloadStatus,
 };
 pub use sensing::{
-    CacheStats, ColumnDrift, DriftInfo, InferredField, InferredSchemaDetail,
+    CacheStats, InferredField, InferredSchemaDetail,
     InferredSchemaInfo, SensingController, SensingState, TableCacheStats,
 };
 
@@ -42,7 +42,7 @@ pub fn router_with_schemas(
     router(app_state).merge(schemas::router(schema_state))
 }
 
-/// Build router with schema sensing and drift detection routes.
+/// Build router with schema sensing routes.
 pub fn router_with_sensing(
     app_state: AppState,
     sensing_state: SensingState,

@@ -745,7 +745,7 @@ commit_policy:
 
 ## Schema sensing
 
-Schema sensing automatically infers and tracks schema from event payloads. See the [Schema Sensing documentation](schemasensing.md) for detailed information on how it works, drift detection, and API endpoints.
+Schema sensing automatically infers and tracks schema from event payloads. See the [Schema Sensing documentation](schemasensing.md) for detailed information on how it works, the memory bound, and API endpoints.
 
 > **Performance tip**: Schema sensing can be CPU-intensive, especially with deep JSON inspection. Consider your throughput requirements when configuring:
 > - Set `enabled: false` if you don't need runtime schema inference
@@ -782,11 +782,12 @@ schema_sensing:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable schema sensing |
+| `max_keys` | int | `1000` | Most sensed document keys per pipeline; the least recently used is removed past it |
 | `deep_inspect.enabled` | bool | `true` | Inspect nested JSON |
 | `deep_inspect.max_depth` | int | `10` | Max nesting depth |
 | `deep_inspect.max_sample_size` | int | `1000` | Max events for deep analysis |
-| `sampling.warmup_events` | int | `1000` | Events to fully analyze first |
-| `sampling.sample_rate` | int | `10` | After warmup, analyze 1 in N |
+| `sampling.warmup_events` | int | `1000` | Events of the pipeline to fully analyze first |
+| `sampling.sample_rate` | int | `10` | After warmup, analyze 1 event in N |
 | `sampling.structure_cache` | bool | `true` | Cache structure fingerprints |
 | `sampling.structure_cache_size` | int | `100` | Max cached structures |
 | `high_cardinality.enabled` | bool | `true` | Detect dynamic map keys |
