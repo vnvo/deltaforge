@@ -48,6 +48,9 @@ pub mod memory_limit;
 pub use journal::{DlqMeta, JournalEntry};
 
 pub mod canonical;
+
+/// Document schemas: the closed subset promoted schemas use.
+pub mod doc_schema;
 pub use canonical::{CanonicalRow, CanonicalValue, TypeMapping};
 pub mod canonical_json;
 

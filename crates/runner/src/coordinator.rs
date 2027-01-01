@@ -999,7 +999,7 @@ impl SchemaSensorState {
     pub fn candidate(&self, key: &str) -> Option<schema_sensing::DocSchema> {
         let sensor = self.sensor.lock();
         sensor.get_schema(key).map(|s| {
-            schema_sensing::DocSchema::from_inferred(s, self.config.max_depth())
+            schema_sensing::promoted::from_inferred(s, self.config.max_depth())
         })
     }
 
@@ -1067,7 +1067,7 @@ impl SchemaSensorState {
                 .map(|(k, s)| {
                     (
                         k.to_string(),
-                        schema_sensing::DocSchema::from_inferred(
+                        schema_sensing::promoted::from_inferred(
                             s,
                             self.config.max_depth(),
                         ),
@@ -1096,10 +1096,11 @@ impl SchemaSensorState {
     /// Observe a batch of events.
     ///
     /// Schema sensing inspects document structures only: untyped document
-    /// columns and processor-added extensions. Declared relational columns
-    /// (a JSON column included) already have an authoritative schema; their
-    /// values are never sensed, and an event's `schema_version` (its source
-    /// schema reference) is never rewritten.
+    /// columns, processor-added extensions, and the content of declared
+    /// JSON columns (their type is declared, their content is not). Other
+    /// declared columns already have an authoritative schema and are never
+    /// sensed, and an event's `schema_version` (its source schema
+    /// reference) is never rewritten.
     ///
     /// The sampling decision is taken once per event, before any work: an
     /// event that is not sampled is not read and takes no lock.
@@ -1135,15 +1136,30 @@ impl SchemaSensorState {
             // pipeline, whose source reads one database, so that names a
             // table uniquely here (never a key across sources; see
             // `SourceRelationIdentity`).
+            // Documents: untyped document columns, processor extensions,
+            // and the content of declared JSON columns (its text parsed
+            // here, on sampled events only; the column's type is declared,
+            // its content is not).
+            use std::borrow::Cow;
             let mut documents = after
                 .iter()
                 .filter_map(|(n, v)| match v {
                     deltaforge_core::CanonicalValue::Document(d) => {
-                        Some((n, d))
+                        Some((n, Cow::Borrowed(d.value())))
                     }
+                    deltaforge_core::CanonicalValue::Db(
+                        deltaforge_core::canonical::DbValue::Json(j),
+                    ) => serde_json::from_str(j.as_str())
+                        .ok()
+                        .map(|v| (n, Cow::Owned(v))),
                     _ => None,
                 })
-                .chain(after.extensions().iter().map(|(n, d)| (n.as_str(), d)))
+                .chain(
+                    after
+                        .extensions()
+                        .iter()
+                        .map(|(n, d)| (n.as_str(), Cow::Borrowed(d.value()))),
+                )
                 .peekable();
             if documents.peek().is_none() {
                 continue;
@@ -1151,8 +1167,7 @@ impl SchemaSensorState {
             let table = &event.source.full_table_name();
             let sensor = sensor.get_or_insert_with(|| self.sensor.lock());
             for (name, doc) in documents {
-                evolutions +=
-                    Self::observe_document(sensor, table, name, doc.value());
+                evolutions += Self::observe_document(sensor, table, name, &doc);
             }
         }
 
@@ -11419,6 +11434,35 @@ mod sensing_tests {
             .unwrap()
             .unwrap();
         assert_eq!(v.sequence, 2);
+    }
+
+    /// The content of a declared JSON column is sensed (the target of typed
+    /// JSON); invalid JSON text is skipped.
+    #[test]
+    fn a_json_column_content_is_sensed() {
+        use deltaforge_core::canonical::{CanonicalRow, DbValue, JsonText};
+        let state = SchemaSensorState::new(SchemaSensingConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let mut e = doc_event(1);
+        e.after = Some(
+            CanonicalRow::new(vec![(
+                "attrs".to_string(),
+                deltaforge_core::CanonicalValue::Db(DbValue::Json(
+                    JsonText::new(r#"{"size": 3, "tags": ["a"]}"#.into())
+                        .unwrap(),
+                )),
+            )])
+            .unwrap(),
+        );
+        state.observe_and_enrich(&mut [e]);
+        let key = format!("{}:attrs", doc_event(0).source.full_table_name());
+        let schema = state.candidate(&key).expect("sensed");
+        assert!(matches!(
+            schema.kind,
+            schema_sensing::DocKind::Object { .. }
+        ));
     }
 
     /// One sampling decision per event, before any work: past warmup, an
