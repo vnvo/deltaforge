@@ -1,0 +1,473 @@
+<!DOCTYPE HTML>
+<html lang="en" class="navy sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>MySQL - DeltaForge CDC Framework - User Guide</title>
+
+
+        <!-- Custom HTML head -->
+        <!-- SEO Meta Tags -->
+        <meta name="author" content="Vahid Negahdari">
+        <meta name="keywords" content="CDC, Change Data Capture, Rust, Kafka, Redis, MySQL, Postgres, streaming, data pipeline, real-time, Debezium alternative, ETL">
+        <meta name="robots" content="index, follow">
+        <link rel="canonical" href="https://vnvo.github.io/deltaforge/">
+        
+        <!-- Open Graph / Facebook -->
+        <meta property="og:type" content="website">
+        <meta property="og:url" content="https://vnvo.github.io/deltaforge/">
+        <meta property="og:title" content="DeltaForge - CDC Framework">
+        <meta property="og:description" content="A modular, config-driven Change Data Capture (CDC) micro-framework built in Rust. Stream database changes to Kafka and Redis.">
+        <meta property="og:image" content="https://vnvo.github.io/deltaforge/assets/deltaforge-blc.png">
+        <meta property="og:site_name" content="DeltaForge Documentation">
+        
+        <!-- Twitter Card -->
+        <meta name="twitter:card" content="summary_large_image">
+        <meta name="twitter:url" content="https://vnvo.github.io/deltaforge/">
+        <meta name="twitter:title" content="DeltaForge - CDC Framework">
+        <meta name="twitter:description" content="A modular, config-driven Change Data Capture (CDC) micro-framework built in Rust. Stream database changes to Kafka and Redis.">
+        <meta name="twitter:image" content="https://vnvo.github.io/deltaforge/assets/deltaforge-blc.png">
+        
+        <!-- Structured Data (JSON-LD) -->
+        <script type="application/ld+json">
+        {
+          "@context": "https://schema.org",
+          "@type": "SoftwareSourceCode",
+          "name": "DeltaForge",
+          "description": "A modular, config-driven Change Data Capture (CDC) micro-framework built in Rust",
+          "url": "https://github.com/vnvo/deltaforge",
+          "codeRepository": "https://github.com/vnvo/deltaforge",
+          "programmingLanguage": "Rust",
+          "license": "https://opensource.org/licenses/MIT",
+          "author": {
+            "@type": "Person",
+            "name": "Vahid Negahdari",
+            "url": "https://github.com/vnvo"
+          },
+          "keywords": ["CDC", "Change Data Capture", "Rust", "Kafka", "Redis", "MySQL", "Postgres", "streaming"]
+        }
+        </script>
+        <meta name="description" content="A modular, config-driven Change Data Capture (CDC) micro-framework built in Rust. Stream database changes to Kafka, Redis and etc.">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-2459343d.css">
+        <link rel="stylesheet" href="../css/chrome-ae938929.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../css/custom-55d982ab.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "navy";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-01c94173.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-0aa5f634.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('navy')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div class="sidebar-footer">
+                <a href="https://github.com/vnvo/deltaforge/releases">
+                    <img src="https://img.shields.io/github/v/release/vnvo/deltaforge?label=version" alt="Version">
+                </a>
+                <a href="https://github.com/vnvo/deltaforge/blob/main/LICENSE-MIT">
+                    <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="License">
+                </a>
+                <img src="https://img.shields.io/badge/arch-amd64|arm64-blue" alt="Arch">
+                <img src="https://img.shields.io/badge/rustc-1.89+-blue.svg" alt="MSRV">
+            </div>            
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-rust">Rust</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-coal">Coal</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Navy</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-ayu">Ayu</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <h1 class="menu-title">DeltaForge CDC Framework - User Guide</h1>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/vnvo/deltaforge" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/vnvo/deltaforge/edit/main/docs/src/src/sinks/mysql.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main>
+                        <h1 id="mysql-sink"><a class="header" href="#mysql-sink">MySQL sink</a></h1>
+<p>The <code>mysql</code> sink keeps each target table equal to its source table in a
+MySQL or MariaDB database. Each batch commits in one target transaction
+together with the sink’s progress row, so every source change is applied
+exactly once and a source transaction is never visible half applied.</p>
+<p>Sources: MySQL, MariaDB, PostgreSQL and MongoDB (see
+<a href="../sources/mongodb.html#database-sinks">MongoDB source</a>). Target: MySQL 8.0.19 or later
+(tested with MySQL 8.4); MariaDB 10.6 or later (tested with 10.6 and 11.4;
+the upsert form is chosen from the server).</p>
+<h2 id="configuration"><a class="header" href="#configuration">Configuration</a></h2>
+<pre><code class="language-yaml">sinks:
+  - type: mysql
+    config:
+      id: replica
+      dsn: "mysql://deltaforge@replica.internal:3306/?ssl-mode=VERIFY_IDENTITY"
+      table: "${schema}.${table}"
+</code></pre>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Field</th><th>Type</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>id</code></td><td>string</td><td><em>(required)</em></td><td>Sink identifier</td></tr>
+<tr><td><code>dsn</code></td><td>string</td><td></td><td>Connection URL. TLS follows its settings (<code>ssl-mode</code>, <code>ssl-ca</code>), as for the MySQL source</td></tr>
+<tr><td><code>dsn_secret</code></td><td>secret reference</td><td></td><td>The whole URL from a secret. Set exactly one of <code>dsn</code> and <code>dsn_secret</code></td></tr>
+<tr><td><code>credentials</code></td><td><code>{username, password}</code> secret references</td><td></td><td>Credentials for a <code>dsn</code> without them (not with <code>dsn_secret</code>)</td></tr>
+<tr><td><code>table</code></td><td>string</td><td><code>${schema}.${table}</code></td><td>The target table, <code>database.table</code>. <code>${db}</code>, <code>${schema}</code> and <code>${table}</code> are the source’s names; <code>${schema}</code> is the source schema of a PostgreSQL source and the database of a MySQL source. Must contain <code>${table}</code></td></tr>
+<tr><td><code>create_tables</code></td><td>bool</td><td><code>true</code></td><td>Create a missing target table (and its database)</td></tr>
+<tr><td><code>progress_table</code></td><td>string</td><td><code>deltaforge.deltaforge_progress</code></td><td>The table of the progress rows, as <code>database.table</code>; created when missing</td></tr>
+<tr><td><code>send_timeout_secs</code></td><td>int</td><td>30</td><td>Lock wait limit of a batch transaction; the batch is retried after twice this time</td></tr>
+<tr><td><code>keyless_full_row</code></td><td>list</td><td><code>[]</code></td><td>Source tables without a primary key that the sink takes anyway (patterns); see <a href="#tables-without-a-primary-key">Tables without a primary key</a></td></tr>
+</tbody>
+</table>
+</div>
+<p><code>required: false</code> and <code>oversized_tx: split</code> are refused, and the pipeline
+needs transaction-aligned batching (the default).</p>
+<p>Privileges of the sink’s user: <code>CREATE</code> (databases and tables, or
+<code>create_tables: false</code> and existing tables), <code>ALTER</code> (the table comment),
+<code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> on the target tables and the progress
+table.</p>
+<h2 id="how-changes-are-applied"><a class="header" href="#how-changes-are-applied">How changes are applied</a></h2>
+<ul>
+<li>An insert and a snapshot row are an upsert by the primary key (MySQL
+<code>INSERT ... AS new ON DUPLICATE KEY UPDATE</code>, MariaDB <code>... VALUES()</code>); an
+update is an upsert of the new row; a delete deletes by key; an update
+that changes the key deletes the old row and inserts the new one.</li>
+<li>A value the source did not send (a PostgreSQL unchanged TOAST value) is
+left out of the update; the row must then exist in the target.</li>
+<li>A truncate deletes the target table’s rows inside the batch transaction
+(<code>TRUNCATE</code> would commit by itself). A table the sink does not own is
+refused (<code>sink_destination_conflict</code>).</li>
+<li>Tables the sink creates use a binary collation without padding
+(<code>utf8mb4_0900_bin</code>; MariaDB <code>utf8mb4_nopad_bin</code>), so text keys compare as
+the source’s values do (<code>A</code>, <code>a</code> and <code>a </code> are three rows). An existing table
+is refused (class <code>key_collation</code>) when a text key column, or the table’s
+default collation (which an added or retyped column takes), is another
+collation; this is checked again at every schema change, for example when
+a text column becomes part of the key.</li>
+<li>Changes apply in source order, as multi-row statements in which no key
+repeats.</li>
+<li>The session is strict (<code>STRICT_ALL_TABLES</code>) and in UTC: a value the column
+cannot hold stops the pipeline (<code>sink_conversion_failed</code>); it is never cut
+or changed. MySQL zero dates are kept.</li>
+<li>A unique index that the operator adds to a target table must not cover
+rows the source keeps apart: an upsert matches any unique index.</li>
+</ul>
+<h2 id="types"><a class="header" href="#types">Types</a></h2>
+<p>A MySQL or MariaDB source’s declared column types are used as they are
+(<code>decimal(10,2)</code>, <code>enum('a','b')</code>, <code>varchar(64)</code>): the target table has the
+source’s types. A PostgreSQL source’s types are mapped:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>PostgreSQL</th><th>MySQL</th></tr>
+</thead>
+<tbody>
+<tr><td><code>smallint</code>, <code>integer</code>, <code>bigint</code></td><td><code>SMALLINT</code>, <code>INT</code>, <code>BIGINT</code></td></tr>
+<tr><td><code>numeric(p,s)</code></td><td><code>DECIMAL(p,s)</code> (<code>DECIMAL(65,30)</code> when p is over 65 or not given; a value that does not fit is refused)</td></tr>
+<tr><td><code>real</code>, <code>double precision</code></td><td><code>FLOAT</code>, <code>DOUBLE</code> (<code>NaN</code> and infinities are refused)</td></tr>
+<tr><td><code>boolean</code></td><td><code>TINYINT(1)</code></td></tr>
+<tr><td><code>text</code>, <code>varchar(n)</code></td><td><code>LONGTEXT</code>, <code>VARCHAR(n)</code> (a key column: <code>VARCHAR(768)</code> at most)</td></tr>
+<tr><td><code>bytea</code></td><td><code>LONGBLOB</code></td></tr>
+<tr><td><code>json</code>, <code>jsonb</code></td><td><code>JSON</code></td></tr>
+<tr><td><code>date</code></td><td><code>DATE</code> (<code>infinity</code> and years outside 0 to 9999 are refused)</td></tr>
+<tr><td><code>time(p)</code></td><td><code>TIME(p)</code></td></tr>
+<tr><td><code>timestamp(p)</code></td><td><code>DATETIME(p)</code></td></tr>
+<tr><td><code>timestamptz(p)</code></td><td><code>DATETIME(p)</code> holding UTC</td></tr>
+<tr><td><code>uuid</code></td><td><code>CHAR(36)</code></td></tr>
+<tr><td>arrays</td><td><code>JSON</code> (an array)</td></tr>
+<tr><td>other types</td><td><code>LONGTEXT</code> (the source’s text)</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="exactly-once-and-fencing"><a class="header" href="#exactly-once-and-fencing">Exactly once and fencing</a></h2>
+<p>As for the <a href="postgres.html#exactly-once-and-fencing">PostgreSQL sink</a>: the sink
+claims its progress row at start (the fence goes up by one), and each batch
+transaction ends with an update of the row that holds only while the fence
+is still the claimed one. A restart skips what the target committed; after
+a takeover, the old server’s next commit fails and writes nothing (its
+transaction is rolled back at once). A failed batch commits nothing. An
+initial snapshot moves the committed position into its generation at its
+start, as for the PostgreSQL sink.</p>
+<h2 id="target-tables"><a class="header" href="#target-tables">Target tables</a></h2>
+<p>A missing table is created (InnoDB, <code>utf8mb4</code>) with the source’s columns and
+primary key, and marked as the sink’s own by its comment
+(<code>deltaforge:&lt;pipeline&gt;/&lt;sink&gt;</code>, with <code>%</code> and <code>/</code> in a name written as
+<code>%25</code> and <code>%2F</code>). An existing table is taken when it carries
+this marker, or has no comment and no rows. A table with another owner’s
+marker, or rows and no marker, stops the pipeline
+(<code>sink_destination_conflict</code>).</p>
+<h2 id="schema-changes"><a class="header" href="#schema-changes">Schema changes</a></h2>
+<p>Before the first row of a new source schema version, the sink compares the
+version with the target table and changes the table:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Source change</th><th>Target change</th></tr>
+</thead>
+<tbody>
+<tr><td>A column added</td><td><code>ADD COLUMN</code>. On a table with rows, existing rows get the source column’s default when it is a constant (a number or a string) or none (NULL); any other default, or one the sink cannot read, stops the pipeline</td></tr>
+<tr><td>A column dropped</td><td><code>DROP COLUMN</code></td></tr>
+<tr><td>A type widened (a wider integer, a longer <code>varchar</code> or <code>varbinary</code>, a larger <code>text</code> or <code>blob</code> type, more <code>decimal</code> digits, <code>float</code> to <code>double</code>, more fractional seconds, a longer <code>bit</code>, <code>enum</code> or <code>set</code> labels added at the end)</td><td><code>MODIFY COLUMN</code></td></tr>
+<tr><td>The primary key changed</td><td>The primary key is replaced (MySQL refuses it when the rows break the new key)</td></tr>
+</tbody>
+</table>
+</div>
+<p>A MongoDB source’s key columns keep their types: a change of a key column’s
+type (for example integer <code>_id</code> values, then a string <code>_id</code>) is never
+widened, because in the target the new keys could merge with existing ones.
+It stops the pipeline with incident <code>target_schema_change</code> (class
+<code>key_type_changed</code>).</p>
+<p>MySQL commits DDL at once, so a schema change cannot be in the transaction
+of the rows. When a table’s version changes in the middle of a batch, the
+sink cuts the batch at the end of the last source transaction before the
+change: it commits the rows before the cut with that transaction’s
+position, changes the table, then commits the remaining rows with the
+batch’s position. A restart after the cut goes on from the cut. When the
+change is in the same source transaction as rows of the old version, the
+batch cannot be cut there: the sink changes the table only when the change
+keeps those rows exact (a nullable column added without a default, or a
+widening), and otherwise stops the pipeline (<code>target_schema_change</code>, class
+<code>change_inside_transaction</code>).</p>
+<p>A change that cannot be made exactly stops the pipeline with incident
+<code>target_schema_change</code>, before any row of the new version: columns that
+disappear and appear in one version of a table with rows (it can be a
+rename), a column added with a default such as <code>CURRENT_TIMESTAMP</code> on a
+table with rows, or a type change that is not a widening. Change the
+target table as the source changed it (for example <code>ALTER TABLE ... RENAME COLUMN</code>), then resume: the sink compares the table again and goes
+on.</p>
+<h2 id="resync-a-table"><a class="header" href="#resync-a-table">Resync a table</a></h2>
+<p>As for the <a href="postgres.html#resync-a-table">PostgreSQL sink</a>: a table job that
+names the sink makes a target table that differs from its source exact
+again, while the pipeline keeps running:</p>
+<pre><code class="language-http">POST /pipelines/{name}/sources/{source}/snapshots
+{"tables": ["shop.orders"], "resync": ["replica"]}
+</code></pre>
+<p>The job’s rows are upserted; the key of every row the job and the stream
+write during the job is recorded in a key table next to the target
+(<code>&lt;table&gt;__df_resync</code>, comment <code>deltaforge-resync:&lt;pipeline&gt;/&lt;sink&gt;</code>), in
+the same transaction as the rows. A table of that name without this comment
+is never used or dropped: the resync is refused. When every
+row was copied, one transaction deletes the target rows whose key was not
+recorded and empties the key table. The key table is created before the
+first transaction that needs it and dropped after the last one (MySQL
+commits DDL at once; a key table left by a stop is empty and is used
+again). A cancelled job deletes nothing. A table without a primary key
+cannot be resynced.</p>
+<h2 id="tables-without-a-primary-key"><a class="header" href="#tables-without-a-primary-key">Tables without a primary key</a></h2>
+<p>As for the PostgreSQL sink: listed in <code>keyless_full_row</code>, an update or
+delete changes exactly one row whose old values all match (<code>&lt;=&gt;</code>, <code>LIMIT 1</code>); the old row must be complete; a missing row stops the pipeline.</p>
+<h2 id="metrics"><a class="header" href="#metrics">Metrics</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Metric</th><th>Labels</th><th>Meaning</th></tr>
+</thead>
+<tbody>
+<tr><td><code>deltaforge_sink_mysql_rows_total</code></td><td><code>pipeline</code>, <code>sink</code></td><td>Row changes committed</td></tr>
+<tr><td><code>deltaforge_sink_exactly_once_skipped_batches_total</code></td><td><code>pipeline</code>, <code>sink</code></td><td>Batches skipped because the target had committed them</td></tr>
+</tbody>
+</table>
+</div>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../sinks/postgres.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../sinks/sqs.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../sinks/postgres.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../sinks/sqs.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-c2a407aa.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-a0b12cfe.js"></script>
+
+        <!-- Custom JS scripts -->
+
+
+
+    </div>
+    </body>
+</html>
