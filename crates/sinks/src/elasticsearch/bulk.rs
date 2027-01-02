@@ -25,6 +25,9 @@ pub enum ItemOutcome {
     Superseded,
     /// Non-retryable per-document error (e.g. mapping conflict).
     Failed(String),
+    /// The cluster could not take the item now (`429`, `408`, a `5xx`):
+    /// the whole batch is sent again, never dead-lettered.
+    Retry(String),
     /// The write alias the action targeted does not exist: the fence moved
     /// (or the index is gone). Fatal for the batch, never dead-lettered.
     Fenced,
@@ -99,6 +102,23 @@ pub fn parse_bulk_response(body: &[u8]) -> Result<Vec<ItemOutcome>, SinkError> {
             }
             _ => {
                 let err = action.get("error");
+                let text = |err: Option<&Value>| {
+                    let kind = err
+                        .and_then(|e| e.get("type"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("unknown");
+                    let reason = err
+                        .and_then(|e| e.get("reason"))
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("");
+                    format!("{status} {kind}: {reason}")
+                };
+                if matches!(status, 408 | 429 | 500..=599)
+                    || error_type == Some("es_rejected_execution_exception")
+                {
+                    outcomes.push(ItemOutcome::Retry(text(err)));
+                    continue;
+                }
                 let kind = err
                     .and_then(|e| e.get("type"))
                     .and_then(|t| t.as_str())
@@ -135,6 +155,30 @@ mod tests {
             out,
             [ItemOutcome::Ok, ItemOutcome::Fenced, ItemOutcome::Fenced]
         );
+    }
+
+    /// A per-item 429, 408, 5xx or rejected execution is a retry of the
+    /// batch, never a document failure; a 400 is a document failure.
+    #[test]
+    fn overloaded_items_are_retried_not_dead_lettered() {
+        let item = |status: u64, ty: &str| {
+            json!({"index": {"_index": "i", "_id": "1", "status": status,
+                "error": {"type": ty, "reason": "r"}}})
+        };
+        let body = json!({"errors": true, "items": [
+            item(429, "es_rejected_execution_exception"),
+            item(503, "unavailable_shards_exception"),
+            item(500, "x"),
+            item(408, "x"),
+            item(504, "x"),
+            item(400, "es_rejected_execution_exception"),
+            item(400, "mapper_parsing_exception"),
+        ]});
+        let out = parse_bulk_response(body.to_string().as_bytes()).unwrap();
+        for o in &out[..6] {
+            assert!(matches!(o, ItemOutcome::Retry(_)), "{o:?}");
+        }
+        assert!(matches!(out[6], ItemOutcome::Failed(_)), "{:?}", out[6]);
     }
 
     /// A 404 on an index action and a 409 that is not a version conflict

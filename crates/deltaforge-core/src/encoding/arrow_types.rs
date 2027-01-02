@@ -356,9 +356,11 @@ fn normalize_pg_type(data_type: &str) -> String {
 fn decimal_data_type(col: &ColumnDesc) -> DataType {
     let p = col.precision.unwrap_or(38);
     let s = col.scale.unwrap_or(0);
-
-    // Decimal128: 1 <= precision <= 38, 0 <= scale <= precision.
-    if !(1..=38).contains(&p) {
+    // Decimal128: 1 <= precision <= 38, 0 <= scale <= precision. A declared
+    // scale below zero or above the precision (PostgreSQL 15+) is shaped
+    // into one that holds every value.
+    let (p, s) = decimal_shape(p, s);
+    if p > 38 {
         warn!(
             column = %col.name,
             precision = p,
@@ -366,8 +368,20 @@ fn decimal_data_type(col: &ColumnDesc) -> DataType {
         );
         return DataType::Utf8;
     }
-    let s = s.clamp(0, p);
     DataType::Decimal128(p as u8, s as i8)
+}
+
+/// The exact `(precision, scale)`, with precision >= scale >= 0 and
+/// precision >= 1, of a type that holds every value of a declared
+/// `decimal(p, s)`: a negative scale (`numeric(4,-2)`) has `p - s` integer
+/// digits and no fraction; a scale above the precision (`numeric(2,4)`)
+/// has `s` fraction digits and no integer digit.
+pub fn decimal_shape(p: i64, s: i64) -> (u32, u32) {
+    let frac = s.max(0);
+    let int = p.saturating_sub(s).max(0);
+    let total = int.saturating_add(frac).max(1);
+    let clamp = |v: i64| u32::try_from(v).unwrap_or(u32::MAX);
+    (clamp(total), clamp(frac))
 }
 
 // =============================================================================
@@ -502,12 +516,24 @@ mod tests {
         assert_eq!(f.data_type(), &DataType::Utf8);
     }
 
+    /// A scale above the precision or below zero gives a valid Decimal128
+    /// that holds every value of the declared type (never a clamp that
+    /// refuses them): numeric(10,20) values have 20 fraction digits,
+    /// numeric(4,-2) values 6 integer digits.
     #[test]
-    fn mysql_decimal_clamps_scale_to_precision() {
+    fn decimal_scales_outside_the_precision_hold_every_value() {
         let o = opts();
-        let f = mysql_column_to_arrow(&decimal_col("x", 10, 20), &o);
-        // scale clamped to precision so the Field is valid.
-        assert_eq!(f.data_type(), &DataType::Decimal128(10, 10));
+        let t = |p, s| {
+            mysql_column_to_arrow(&decimal_col("x", p, s), &o)
+                .data_type()
+                .clone()
+        };
+        assert_eq!(t(10, 20), DataType::Decimal128(20, 20));
+        assert_eq!(t(2, 4), DataType::Decimal128(4, 4));
+        assert_eq!(t(4, -2), DataType::Decimal128(6, 0));
+        assert_eq!(t(37, -2), DataType::Utf8);
+        assert_eq!(t(1, 39), DataType::Utf8);
+        assert_eq!(t(4, 2046), DataType::Utf8);
     }
 
     #[test]

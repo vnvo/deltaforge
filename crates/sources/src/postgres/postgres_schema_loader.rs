@@ -970,7 +970,16 @@ fn build_column(row: &tokio_postgres::Row) -> PostgresColumn {
     if let Some(len) = char_max_len {
         col = col.with_char_max_length(len);
     }
-    if let (Some(prec), Some(scale)) = (num_precision, num_scale) {
+    // A `numeric` typmod is read exactly (its scale is 11-bit signed:
+    // information_schema reports `numeric(4,-2)` with scale 2046).
+    let declared =
+        crate::postgres::postgres_event_schema::numeric_precision_scale(
+            &udt_name,
+            type_modifier,
+        );
+    if let Some((prec, scale)) = declared {
+        col = col.with_numeric(prec, scale);
+    } else if let (Some(prec), Some(scale)) = (num_precision, num_scale) {
         col = col.with_numeric(prec, scale);
     }
     if is_identity == "YES" {

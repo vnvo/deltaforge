@@ -100,11 +100,14 @@ source did not send.
 
 ### Values
 
-Key columns are typed: a string as text, a 32- or 64-bit integer as an
-integer, a UUID binary as uuid, and any other value as its canonical Extended
-JSON text. An ObjectId is `{"$oid":"<24 hex digits>"}`, so an ObjectId key
-and a string key with the same text are different keys. A key that is not
-valid BSON stops the pipeline.
+Key columns are typed: a 32- or 64-bit integer as an integer, a UUID binary
+as uuid, any other value as its canonical Extended JSON text, and a string
+as text: itself, or its JSON string text (with quotes) when it reads as
+JSON. An ObjectId is `{"$oid":"<24 hex digits>"}`, the boolean `true` is
+`true`, and the strings `{"$oid":"..."}` and `true` are `"{\"$oid\":...}"`
+and `"true"`, so two different key values never have the same text. A
+string such as `user-1` stays `user-1`. A key that is not valid BSON stops
+the pipeline.
 
 `document` is JSON:
 

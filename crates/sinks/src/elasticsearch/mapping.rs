@@ -13,8 +13,13 @@ pub fn es_field_type(c: &ColDesc) -> Value {
     let dt = c.data_type.to_lowercase();
     match dt.as_str() {
         "boolean" | "bool" => json!({"type": "boolean"}),
+        // Each integer type holds its column's whole range (an unsigned
+        // column needs the next wider type).
+        "tinyint" if c.unsigned => json!({"type": "short"}),
         "tinyint" => json!({"type": "byte"}),
+        "smallint" if c.unsigned => json!({"type": "integer"}),
         "smallint" => json!({"type": "short"}),
+        "int" | "integer" if c.unsigned => json!({"type": "long"}),
         "int" | "integer" | "mediumint" => json!({"type": "integer"}),
         "bigint" => {
             if c.unsigned {
@@ -25,21 +30,20 @@ pub fn es_field_type(c: &ColDesc) -> Value {
         }
         "float" | "double" | "real" => json!({"type": "double"}),
         "decimal" | "numeric" => {
-            // scaling_factor = 10^scale keeps `scaled_float` exact for the
-            // declared scale (e.g. decimal(12,2) -> factor 100). Prefer the
-            // numeric metadata; fall back to parsing the type string, since some
-            // loaders (and Postgres) leave `scale` unset but carry it in
-            // `full_type` — without this a decimal collapses to factor 1.
-            let scale = c
-                .scale
-                .map(|s| s.max(0) as u32)
-                .or_else(|| {
-                    crate::clickhouse::types::parse_decimal_str(&c.full_type)
-                        .map(|(_, s)| s)
-                })
-                .unwrap_or(0);
-            let factor = 10f64.powi(scale as i32);
-            json!({"type": "scaled_float", "scaling_factor": factor})
+            // `scaled_float` stores value * 10^scale as a long: exact for the
+            // declared scale while every value is exact in the double it is parsed as (15 digits). A
+            // wider decimal, or one without a declared precision
+            // (PostgreSQL `numeric`, which `scaled_float` would round), is its
+            // exact text. A scale below zero or above the precision is
+            // shaped first (`numeric(4,-2)` has no fraction).
+            use crate::clickhouse::types::{decimal_shape, declared_decimal};
+            match declared_decimal(c).map(|(p, s)| decimal_shape(p, s)) {
+                Some((p, s)) if p <= 15 => json!({
+                    "type": "scaled_float",
+                    "scaling_factor": 10f64.powi(s as i32)
+                }),
+                _ => json!({"type": "keyword"}),
+            }
         }
         "date" | "datetime" | "timestamp" | "timestamptz" => {
             // Accept both encodings the source produces: converted epoch millis
@@ -166,6 +170,60 @@ mod tests {
             ..col("x", "bigint", "bigint unsigned")
         };
         assert_eq!(es_field_type(&c)["type"], "unsigned_long");
+    }
+
+    /// Every unsigned integer column gets a type that holds its whole
+    /// range (255, 65535, 4294967295).
+    #[test]
+    fn unsigned_integers_fit_their_range() {
+        let u = |dt: &str| {
+            es_field_type(&ColDesc {
+                unsigned: true,
+                ..col("x", dt, dt)
+            })["type"]
+                .clone()
+        };
+        assert_eq!(u("tinyint"), "short");
+        assert_eq!(u("smallint"), "integer");
+        assert_eq!(u("mediumint"), "integer");
+        assert_eq!(u("int"), "long");
+        assert_eq!(u("bigint"), "unsigned_long");
+        assert_eq!(
+            es_field_type(&col("x", "tinyint", "tinyint"))["type"],
+            "byte"
+        );
+        assert_eq!(
+            es_field_type(&col("x", "smallint", "smallint"))["type"],
+            "short"
+        );
+    }
+
+    /// A decimal mapping is always valid and exact: a negative scale has
+    /// factor 1, a scale above the precision its own factor, a decimal
+    /// wider than a long or without a declared precision is exact text
+    /// (never `scaling_factor: null`).
+    #[test]
+    fn decimal_scales_give_a_valid_exact_mapping() {
+        let meta = |p, s| ColDesc {
+            precision: Some(p),
+            scale: Some(s),
+            ..col("x", "numeric", "numeric")
+        };
+        let sf = |f: f64| json!({"type": "scaled_float", "scaling_factor": f});
+        assert_eq!(es_field_type(&meta(4, -2)), sf(1.0));
+        assert_eq!(es_field_type(&meta(2, 4)), sf(10000.0));
+        assert_eq!(es_field_type(&meta(15, 2)), sf(100.0));
+        assert_eq!(es_field_type(&meta(16, 2))["type"], "keyword");
+        assert_eq!(es_field_type(&meta(65, 30))["type"], "keyword");
+        assert_eq!(es_field_type(&meta(4, 2046))["type"], "keyword");
+        assert_eq!(
+            es_field_type(&col("x", "numeric", "numeric"))["type"],
+            "keyword"
+        );
+        assert_eq!(
+            es_field_type(&col("x", "numeric", "numeric(4,-2)")),
+            sf(1.0)
+        );
     }
 
     #[test]
