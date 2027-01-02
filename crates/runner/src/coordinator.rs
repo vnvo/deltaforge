@@ -1000,6 +1000,8 @@ pub struct SchemaSensorState {
     auto: Mutex<AutoPromotion>,
     /// How often the automatic policy looks for stable candidates.
     auto_every: Duration,
+    /// Schema change records (design 5.5), when the pipeline keeps them.
+    changes: Option<Arc<crate::sensing_changes::ChangeTracker>>,
 }
 
 /// Reads the bound past every commit version the sinks acknowledged.
@@ -1049,6 +1051,7 @@ impl SchemaSensorState {
             sensing: tokio::sync::RwLock::new(()),
             auto: Mutex::new(AutoPromotion::default()),
             auto_every: AUTO_PROMOTION_EVERY,
+            changes: None,
         }
     }
 
@@ -1069,6 +1072,29 @@ impl SchemaSensorState {
     ) -> Self {
         self.promoted_cache = Some(cache);
         self
+    }
+
+    /// Keep schema change records in `changes`.
+    pub fn with_changes(
+        mut self,
+        changes: Arc<crate::sensing_changes::ChangeTracker>,
+    ) -> Self {
+        self.changes = Some(changes);
+        self
+    }
+
+    /// The schema change records, when kept.
+    pub fn changes(
+        &self,
+    ) -> Option<&Arc<crate::sensing_changes::ChangeTracker>> {
+        self.changes.as_ref()
+    }
+
+    /// Store and publish the change records made so far.
+    pub async fn flush_changes(&self) {
+        if let Some(c) = &self.changes {
+            c.flush().await;
+        }
     }
 
     /// Held shared around sensing a batch (see `sensing`).
@@ -1177,7 +1203,14 @@ impl SchemaSensorState {
         // acknowledged before (after a restart from a slower sink's
         // checkpoint, those are sent again and keep their version).
         let from = self.next_commit_version().max(delivered.unwrap_or(0));
+        let previous = match &self.changes {
+            Some(_) => store.versions(key).await?.pop().map(|p| p.schema),
+            None => None,
+        };
         let v = store.promote(key, schema, from, by).await?;
+        if let Some(c) = &self.changes {
+            c.promoted(key, previous.as_ref(), &v.schema, v.sequence);
+        }
         if let Some(cache) = &self.promoted_cache {
             cache.insert(key, &v);
         }
@@ -1194,6 +1227,8 @@ impl SchemaSensorState {
             },
         )
         .increment(1);
+        drop(_sensing);
+        self.flush_changes().await;
         Ok(Some(v))
     }
 
@@ -1323,7 +1358,14 @@ impl SchemaSensorState {
             let table = &event.source.full_table_name();
             let sensor = sensor.get_or_insert_with(|| self.sensor.lock());
             for (name, doc) in documents {
-                evolutions += Self::observe_document(sensor, table, name, &doc);
+                evolutions += Self::observe_document(
+                    sensor,
+                    table,
+                    name,
+                    &doc,
+                    self.changes.as_deref(),
+                    self.config.max_depth(),
+                );
             }
         }
 
@@ -1337,12 +1379,26 @@ impl SchemaSensorState {
         table: &str,
         name: &str,
         value: &serde_json::Value,
+        changes: Option<&crate::sensing_changes::ChangeTracker>,
+        max_depth: usize,
     ) -> usize {
         if value.is_null() {
             return 0;
         }
         let key = format!("{table}:{name}");
-        match sensor.observe_value(&key, value) {
+        let result = sensor.observe_value(&key, value);
+        // A new or changed candidate is a change record (rate-limited).
+        if let (
+            Some(changes),
+            Ok(ObserveResult::Evolved { .. } | ObserveResult::NewSchema { .. }),
+        ) = (changes, &result)
+            && let Some(inferred) = sensor.get_schema(&key)
+        {
+            let candidate =
+                schema_sensing::promoted::from_inferred(inferred, max_depth);
+            changes.candidate(&key, &candidate, std::time::Instant::now());
+        }
+        match result {
             Ok(ObserveResult::Evolved {
                 new_fingerprint,
                 new_sequence,
@@ -1553,6 +1609,8 @@ pub struct Coordinator<Tok> {
     schema_sensor: Option<Arc<SchemaSensorState>>,
     /// Optional DLQ writer for routing per-event failures.
     dlq_writer: Option<Arc<crate::dlq::DlqWriter>>,
+    /// Data contracts on document keys (schema sensing design 5.4).
+    contracts: Option<Arc<crate::contracts::Contracts>>,
     /// Optional replay capture (enabled by `journal.replay`).
     replay_capture: Option<ReplayCapture>,
     /// Optional per-sink replay gate. When a replay job pauses a live sink (or holds a
@@ -1680,6 +1738,8 @@ pub struct CoordinatorBuilder<Tok> {
     process_fn: Option<ProcessBatchFn<Tok>>,
     schema_sensor: Option<Arc<SchemaSensorState>>,
     dlq_writer: Option<Arc<crate::dlq::DlqWriter>>,
+    /// Data contracts on document keys (schema sensing design 5.4).
+    contracts: Option<Arc<crate::contracts::Contracts>>,
     replay_capture: Option<ReplayCapture>,
     replay_gate: Option<Arc<crate::replay_gate::ReplaySinkGate>>,
     quiesce_ack: Option<watch::Sender<bool>>,
@@ -1704,6 +1764,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             process_fn: None,
             schema_sensor: None,
             dlq_writer: None,
+            contracts: None,
             replay_capture: None,
             replay_gate: None,
             quiesce_ack: None,
@@ -1790,6 +1851,14 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
         self
     }
 
+    pub fn contracts(
+        mut self,
+        contracts: Option<Arc<crate::contracts::Contracts>>,
+    ) -> Self {
+        self.contracts = contracts;
+        self
+    }
+
     pub fn dlq_writer(mut self, writer: Arc<crate::dlq::DlqWriter>) -> Self {
         self.dlq_writer = Some(writer);
         self
@@ -1847,6 +1916,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static>
             process_batch: self.process_fn.expect("process_fn is required"),
             schema_sensor: self.schema_sensor,
             dlq_writer: self.dlq_writer,
+            contracts: self.contracts,
             replay_capture: self.replay_capture,
             replay_gate: self.replay_gate,
             quiesce_ack: self.quiesce_ack,
@@ -2063,6 +2133,56 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
     /// Get access to schema sensor state (for API exposure).
     pub fn schema_sensor(&self) -> Option<&Arc<SchemaSensorState>> {
         self.schema_sensor.as_ref()
+    }
+
+    /// Apply the data contracts to a processed batch: an event under a
+    /// `dlq` contract whose document misfits is written to the DLQ and
+    /// left out; a `fail` contract (or a `dlq` one whose DLQ write is not
+    /// kept, or no DLQ) stops the batch with `document_contract_violated`,
+    /// before any sink saw it.
+    async fn enforce_contracts(
+        &self,
+        contracts: &crate::contracts::Contracts,
+        events: Vec<Event>,
+    ) -> Result<Vec<Event>> {
+        use deltaforge_config::ContractEnforce;
+        let ending = ending_transactions(&events);
+        let mut kept = Vec::with_capacity(events.len());
+        for event in events {
+            let Some(v) = contracts.check(&event) else {
+                kept.push(event);
+                continue;
+            };
+            counter!(
+                crate::contracts::METRIC_VIOLATIONS,
+                "pipeline" => self.pipeline_name.to_string(),
+                "enforce" => v.enforce.as_str(),
+            )
+            .increment(1);
+            if v.enforce == ContractEnforce::Dlq
+                && let Some(dlq) = &self.dlq_writer
+            {
+                let err = SinkError::Serialization {
+                    details: v.describe().into(),
+                };
+                if dlq.write(&event, "contract", &err).await
+                    == crate::dlq::DlqWrite::Persisted
+                {
+                    warn!(
+                        pipeline = %self.pipeline_name,
+                        key = %v.key,
+                        path = %v.path,
+                        "a document broke its data contract: written to the DLQ"
+                    );
+                    continue;
+                }
+            }
+            return Err(crate::contracts::ContractViolationError(v).into());
+        }
+        // A transaction whose last row went to the DLQ ends at its last
+        // delivered row.
+        restore_tx_ends(&mut kept, &ending);
+        Ok(kept)
     }
 
     /// Whether `sink_id` failed a batch and writes its own progress: it
@@ -3124,6 +3244,7 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
             if let Err(e) = sensor_state.auto_promote().await {
                 warn!(pipeline = %self.pipeline_name, error = %e, "automatic schema promotion failed");
             }
+            sensor_state.flush_changes().await;
 
             histogram!(
                 "deltaforge_stage_latency_seconds",
@@ -3140,6 +3261,13 @@ impl<Tok: Send + Clone + From<CheckpointMeta> + 'static> Coordinator<Tok> {
                 )
                 .increment(evolutions as u64);
             }
+        }
+
+        // 2b) DATA CONTRACTS: a document that does not fit the promoted
+        // version its key's contract enforces goes to the DLQ (and no sink)
+        // or stops the batch; decided before any sink sees the batch.
+        if let Some(contracts) = &self.contracts {
+            events = self.enforce_contracts(contracts, events).await?;
         }
 
         // Recompute size after processing
@@ -5354,6 +5482,176 @@ mod tests {
                 .caught_up(),
             "nothing retained"
         );
+    }
+
+    /// `db.table:doc` promoted as `{n: integer}` (required) from commit 0.
+    struct DocVersion;
+
+    impl deltaforge_core::doc_schema::DocumentSchemas for DocVersion {
+        fn for_table(
+            &self,
+            table: &str,
+            _v: u64,
+        ) -> Vec<(String, Arc<deltaforge_core::doc_schema::PromotedDoc>)>
+        {
+            if table != "db.table" {
+                return Vec::new();
+            }
+            let schema: deltaforge_core::doc_schema::DocSchema =
+                serde_json::from_value(serde_json::json!(
+                    {"type": "object", "fields": {"n": {"type": "integer", "required": true}}}
+                ))
+                .unwrap();
+            vec![(
+                "doc".into(),
+                Arc::new(deltaforge_core::doc_schema::PromotedDoc {
+                    sequence: 1,
+                    fingerprint: schema.fingerprint(),
+                    schema,
+                }),
+            )]
+        }
+    }
+
+    /// Runs five events (the third misfits its contract) through a
+    /// coordinator with a contract `enforce` and optionally a DLQ; returns
+    /// the run result, the sink and the DLQ length.
+    async fn run_contract(
+        enforce: deltaforge_config::ContractEnforce,
+        with_dlq: bool,
+    ) -> (Result<()>, Arc<MockSink>, u64) {
+        use checkpoints::MemCheckpointStore;
+        let store = Arc::new(MemCheckpointStore::new().unwrap());
+        let backend: storage::ArcStorageBackend =
+            Arc::new(storage::MemoryStorageBackend::new());
+        let dlq = Arc::new(crate::dlq::DlqWriter::new(
+            backend,
+            "c".to_string(),
+            deltaforge_config::DlqStreamConfig::default(),
+            256 * 1024,
+        ));
+        let sink = MockSink::new("kafka", true);
+        let cfg = SchemaSensingConfig {
+            enabled: true,
+            contracts: vec![deltaforge_config::ContractConfig {
+                key: "db.table:doc".into(),
+                enforce,
+            }],
+            ..Default::default()
+        };
+        let contracts =
+            crate::contracts::Contracts::new(&cfg, Arc::new(DocVersion))
+                .map(Arc::new);
+        let mut b = Coordinator::builder("c")
+            .sinks(vec![Arc::clone(&sink) as ArcDynSink])
+            .batch_config(Some(BatchConfig {
+                max_events: Some(10),
+                max_ms: Some(50),
+                respect_source_tx: None,
+                max_inflight: Some(1),
+                ..BatchConfig::default()
+            }))
+            .commit_fn(
+                "kafka",
+                build_commit_fn(store, "src::sink::kafka".into()),
+            )
+            .process_fn(build_batch_processor(Arc::from(vec![]), "c".into()))
+            .contracts(contracts);
+        if with_dlq {
+            b = b.dlq_writer(Arc::clone(&dlq));
+        }
+        let coord = b.build();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let (_p, pause_rx) = tokio::sync::watch::channel(PauseState::default());
+        for i in 0..5 {
+            let text = if i == 2 {
+                r#"{"n": "x"}"#
+            } else {
+                r#"{"n": 1}"#
+            };
+            let row = deltaforge_core::CanonicalRow::new(vec![
+                (
+                    "id".into(),
+                    deltaforge_core::CanonicalValue::Db(
+                        deltaforge_core::canonical::DbValue::int(
+                            i,
+                            deltaforge_core::canonical::IntWidth::W64,
+                        )
+                        .unwrap(),
+                    ),
+                ),
+                (
+                    "doc".into(),
+                    deltaforge_core::CanonicalValue::Db(
+                        deltaforge_core::canonical::DbValue::Json(
+                            deltaforge_core::canonical::JsonText::new(
+                                text.into(),
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                ),
+            ])
+            .unwrap();
+            let mut ev = Event::new_row(
+                deltaforge_core::EventId::mysql_row_server(1, "t", 1, i as u32),
+                deltaforge_core::SourceInfo {
+                    version: "t".into(),
+                    connector: "mysql".into(),
+                    name: "t".into(),
+                    db: "db".into(),
+                    schema: None,
+                    table: "table".into(),
+                    ts_ms: 0,
+                    snapshot: None,
+                    position: deltaforge_core::SourcePosition::default(),
+                },
+                deltaforge_core::Op::Create,
+                None,
+                Some(row),
+                deltaforge_core::TypeMapping::V2,
+                0,
+                0,
+            );
+            ev.source.position.commit_version = Some(10 + i as u64);
+            if i == 4 {
+                ev.set_checkpoint(CheckpointMeta::from_vec(b"cp".to_vec()));
+            }
+            tx.send(SourceItem::event(ev)).await.unwrap();
+        }
+        drop(tx);
+        let r = coord
+            .run(rx, tokio_util::sync::CancellationToken::new(), pause_rx)
+            .await;
+        let n = dlq.len().await.unwrap();
+        (r, sink, n)
+    }
+
+    /// `dlq`: the misfit goes to the DLQ and to no sink, the rest is
+    /// delivered. `fail`, and `dlq` without a DLQ: the batch stops with
+    /// `document_contract_violated` before any sink saw it.
+    #[tokio::test]
+    async fn contracts_route_misfits_before_the_sinks() {
+        use deltaforge_config::ContractEnforce;
+        let (r, sink, dlq) = run_contract(ContractEnforce::Dlq, true).await;
+        r.unwrap();
+        assert_eq!(sink.ids(), vec![0, 1, 3, 4]);
+        assert_eq!(dlq, 1);
+        for (enforce, with_dlq) in
+            [(ContractEnforce::Fail, true), (ContractEnforce::Dlq, false)]
+        {
+            let (r, sink, dlq) = run_contract(enforce, with_dlq).await;
+            let err = r.unwrap_err();
+            let d = crate::incidents::classify_coordinator_exit(&err, 1);
+            assert_eq!(
+                d.reason_code,
+                deltaforge_core::incident::ReasonCode::DocumentContractViolated,
+                "{err:#}"
+            );
+            assert!(sink.ids().is_empty(), "no sink saw the batch");
+            assert_eq!(dlq, 0);
+            assert!(!format!("{err:#}").contains("\"x\""), "never the value");
+        }
     }
 
     /// `tx_end` marks only a transaction's last row, whole or split, and no
@@ -11928,6 +12226,72 @@ mod sensing_tests {
             .unwrap()
             .unwrap();
         assert_eq!(v.from_version, 801);
+    }
+
+    /// A new candidate, a changed one and a promotion each make a change
+    /// record (the promotion diffs against the previous version), stored
+    /// once flushed; the same shape again makes none.
+    #[tokio::test]
+    async fn sensing_and_promotion_make_change_records() {
+        use crate::promoted_store::PromotedBy::Operator;
+        use crate::sensing_changes::ChangeKind;
+        let backend: storage::ArcStorageBackend =
+            Arc::new(storage::MemoryStorageBackend::new());
+        let cfg = deltaforge_config::ChangesConfig {
+            min_interval_secs: 0,
+            ..Default::default()
+        };
+        let tracker = Arc::new(crate::sensing_changes::ChangeTracker::new(
+            "p", &cfg, backend, None,
+        ));
+        let s = Arc::into_inner(promoting(
+            deltaforge_config::PromotionMode::Operator,
+        ))
+        .unwrap()
+        .with_changes(Arc::clone(&tracker));
+        let s = Arc::new(s);
+        let key = format!("{}:meta", doc_event(0).source.full_table_name());
+        s.observe_and_enrich(&mut [versioned(1, 10)]);
+        s.observe_and_enrich(&mut [versioned(2, 11)]);
+        let mut e = versioned(3, 12);
+        e.after
+            .as_mut()
+            .unwrap()
+            .set_extension(
+                "meta",
+                Document::new(serde_json::json!({ "n": 1, "tag": "x" })),
+            )
+            .unwrap();
+        s.observe_and_enrich(&mut [e]);
+        s.flush_changes().await;
+        s.promote(&key, None, Operator).await.unwrap().unwrap();
+        let given: schema_sensing::DocSchema =
+            serde_json::from_value(serde_json::json!({"type": "json"}))
+                .unwrap();
+        s.promote(&key, Some(given), Operator)
+            .await
+            .unwrap()
+            .unwrap();
+        let recs = tracker.log().since(0, 100).await.unwrap();
+        let kinds: Vec<ChangeKind> = recs.iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ChangeKind::CandidateNew,
+                ChangeKind::CandidateChanged,
+                ChangeKind::Promoted,
+                ChangeKind::Promoted
+            ],
+            "{recs:?}"
+        );
+        assert!(recs.iter().all(|r| r.key == key));
+        assert_eq!(recs[1].diff.added, vec!["$.tag"]);
+        assert_eq!(recs[2].old_fingerprint, None);
+        assert_eq!(
+            recs[3].old_fingerprint.as_deref(),
+            Some(recs[2].new_fingerprint.as_str())
+        );
+        assert_eq!(recs[3].sequence, Some(2));
     }
 
     /// Once promotions are closed (the pipeline is deleted), none is

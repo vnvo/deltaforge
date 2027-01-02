@@ -44,6 +44,16 @@ pub trait SensingController: Send + Sync {
         pipeline: &str,
     ) -> Result<CacheStats, PipelineAPIError>;
 
+    /// Schema change records after `since` (at most `limit`), oldest first.
+    async fn list_changes(
+        &self,
+        _pipeline: &str,
+        _since: u64,
+        _limit: usize,
+    ) -> Result<Vec<serde_json::Value>, PipelineAPIError> {
+        Err(PipelineAPIError::NotFound("schema change records".into()))
+    }
+
     /// Every document key with its latest promoted version.
     async fn list_promoted(
         &self,
@@ -213,6 +223,7 @@ pub fn router(state: SensingState) -> Router {
         .route("/pipelines/{pipeline}/sensing/stats", get(get_cache_stats))
         // Promoted schemas
         .route("/pipelines/{pipeline}/sensing/promoted", get(list_promoted))
+        .route("/pipelines/{pipeline}/sensing/changes", get(list_changes))
         .route(
             "/pipelines/{pipeline}/sensing/schemas/{table}/{column}/versions",
             get(promoted_versions),
@@ -254,6 +265,29 @@ async fn export_json_schema(
 ) -> ApiResult<serde_json::Value> {
     st.controller
         .export_json_schema(&pipeline, &table)
+        .await
+        .map(Json)
+        .map_err(pipeline_error)
+}
+
+/// `since` (exclusive, default 0) and `limit` (default 100, at most 1000).
+#[derive(Debug, Deserialize)]
+struct ChangesQuery {
+    since: Option<u64>,
+    limit: Option<usize>,
+}
+
+async fn list_changes(
+    State(st): State<SensingState>,
+    Path(pipeline): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<ChangesQuery>,
+) -> ApiResult<Vec<serde_json::Value>> {
+    st.controller
+        .list_changes(
+            &pipeline,
+            q.since.unwrap_or(0),
+            q.limit.unwrap_or(100).clamp(1, 1000),
+        )
         .await
         .map(Json)
         .map_err(pipeline_error)

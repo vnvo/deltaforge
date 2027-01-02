@@ -1,5 +1,6 @@
 mod auto_restart;
 pub mod config_overlay;
+pub mod contracts;
 pub mod coordinator;
 pub mod destination_ownership;
 pub mod dlq;
@@ -26,6 +27,7 @@ pub mod schema_context;
 pub mod schema_migrate;
 mod schema_provider;
 mod sensing_api;
+pub mod sensing_changes;
 pub mod state_binding;
 pub mod storage_secrets;
 pub mod store_pressure;

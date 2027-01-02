@@ -164,11 +164,14 @@ pub enum ReasonCode {
     /// A processor failed on a batch: nothing of the batch was delivered and
     /// the checkpoint stays before it.
     ProcessorFailed,
+    /// A document does not fit the promoted version its data contract
+    /// enforces (`enforce: fail`, or `dlq` without a usable DLQ).
+    DocumentContractViolated,
 }
 
 impl ReasonCode {
     /// Every reason (bounded metric label values).
-    pub const ALL: [ReasonCode; 42] = [
+    pub const ALL: [ReasonCode; 43] = [
         Self::PgDifferentCluster,
         Self::PgContinuityUnproven,
         Self::PgFailoverSlotUnavailable,
@@ -211,6 +214,7 @@ impl ReasonCode {
         Self::SnapshotRequirementUnmet,
         Self::SplitTransactionFailed,
         Self::ProcessorFailed,
+        Self::DocumentContractViolated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -267,6 +271,7 @@ impl ReasonCode {
             Self::SnapshotRequirementUnmet => "snapshot_requirement_unmet",
             Self::SplitTransactionFailed => "split_transaction_failed",
             Self::ProcessorFailed => "processor_failed",
+            Self::DocumentContractViolated => "document_contract_violated",
         }
     }
 }
@@ -453,6 +458,8 @@ pub enum CauseCode {
     TransactionProtocol,
     /// A processor failed on a batch.
     ProcessorFailed,
+    /// A document broke its data contract.
+    DocumentContract,
     CoordinatorOther,
     /// The coordinator stopped on its own without an error.
     CoordinatorEnded,
@@ -489,6 +496,7 @@ impl CauseCode {
             Self::OversizedReplayEnvelope => "oversized_replay_envelope",
             Self::TransactionProtocol => "transaction_protocol",
             Self::ProcessorFailed => "processor_failed",
+            Self::DocumentContract => "document_contract",
             Self::CoordinatorOther => "coordinator_other",
             Self::CoordinatorEnded => "coordinator_ended",
             Self::IncidentLimit => "incident_limit",
@@ -582,6 +590,14 @@ pub enum EvidenceKey {
     Pieces,
     /// A processor's id (as in the pipeline's `processors`).
     ProcessorId,
+    /// A sensed document key (`<namespace.table>:<column>`).
+    DocumentKey,
+    /// A path inside a document (`$.a.b[]`).
+    DocumentPath,
+    /// The type a schema expects at a path.
+    ExpectedType,
+    /// The type found at a path (never the value).
+    ObservedType,
 }
 
 impl EvidenceKey {
@@ -642,6 +658,10 @@ impl EvidenceKey {
             Self::TransactionId => "transaction_id",
             Self::Pieces => "pieces",
             Self::ProcessorId => "processor_id",
+            Self::DocumentKey => "document_key",
+            Self::DocumentPath => "document_path",
+            Self::ExpectedType => "expected_type",
+            Self::ObservedType => "observed_type",
         }
     }
 }
@@ -1130,6 +1150,17 @@ pub fn explain(
             ev.show(K::RequiredValue),
             ev.show(K::SettingValue),
         ),
+        ReasonCode::DocumentContractViolated => format!(
+            "A document of {} does not fit the promoted version its data \
+             contract enforces (at {}: expected {}, found {}). Nothing of the \
+             batch was delivered and the checkpoint stays before it. Fix the \
+             data, promote a version it fits, or relax the contract \
+             (enforce: dlq), then resume the pipeline.",
+            ev.show(K::DocumentKey),
+            ev.show(K::DocumentPath),
+            ev.show(K::ExpectedType),
+            ev.show(K::ObservedType),
+        ),
         ReasonCode::ProcessorFailed => format!(
             "Processor {} failed on a batch ({}). Nothing of the batch was \
              delivered and the checkpoint stays before it, so a restart \
@@ -1340,6 +1371,32 @@ pub fn processor_failed(failure: &crate::ProcessorFailure) -> IncidentDraft {
     .with_evidence(|e| {
         e.text(EvidenceKey::ProcessorId, &failure.processor_id)
             .text(EvidenceKey::ReasonClass, &failure.class);
+    })
+    .with_actions(&[ActionCode::InspectLogs])
+}
+
+/// The `document_contract_violated` incident: halted safe (nothing of the
+/// batch was delivered), the key, path and types as evidence (never the
+/// value).
+pub fn document_contract_violated(
+    key: &str,
+    path: &str,
+    expected: &str,
+    observed: &str,
+) -> IncidentDraft {
+    IncidentDraft::new(
+        ReasonCode::DocumentContractViolated,
+        Component::Coordinator,
+        Retryability::OperatorAction,
+        SafetyState::HaltedSafe,
+        CauseCode::DocumentContract,
+    )
+    .discriminate("key", key)
+    .with_evidence(|e| {
+        e.text(EvidenceKey::DocumentKey, key)
+            .text(EvidenceKey::DocumentPath, path)
+            .text(EvidenceKey::ExpectedType, expected)
+            .text(EvidenceKey::ObservedType, observed);
     })
     .with_actions(&[ActionCode::InspectLogs])
 }
