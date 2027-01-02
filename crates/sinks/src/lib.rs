@@ -125,6 +125,34 @@ pub use secret_resolve::{
     ResolvedSinkCreds, ResolvedSinkSecrets, resolve_sink_secrets,
 };
 
+/// The DDL-derived schema provider (Path A) of each sink, by sink id:
+/// each provider has its own sink's type options (`unsigned_bigint_mode`,
+/// `enum_mode`, `naive_timestamp_mode`), never another sink's.
+#[derive(Clone, Default)]
+pub struct SinkSchemas(
+    std::collections::HashMap<String, Arc<dyn SourceSchemaProvider>>,
+);
+
+impl SinkSchemas {
+    pub fn new(
+        by_sink: std::collections::HashMap<
+            String,
+            Arc<dyn SourceSchemaProvider>,
+        >,
+    ) -> Self {
+        Self(by_sink)
+    }
+
+    /// The provider of sink `id`, if it has one.
+    pub fn for_sink(&self, id: &str) -> Option<Arc<dyn SourceSchemaProvider>> {
+        self.0.get(id).cloned()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Build all sinks from a pipeline specification.
 ///
 /// This function creates sink instances for each sink configuration in the
@@ -194,7 +222,7 @@ pub fn build_sinks_with_schemas(
     ps: &PipelineSpec,
     cancel: CancellationToken,
     pipeline: &str,
-    source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+    source_schemas: Option<SinkSchemas>,
     arrow_schema_resolver: Option<s3::SchemaResolver>,
     documents: Option<s3::DocumentResolver>,
     clickhouse_resolver: Option<clickhouse::ClickHouseSchemaResolver>,
@@ -229,7 +257,7 @@ pub fn build_sinks_deferring_durable_s3(
     ps: &PipelineSpec,
     cancel: CancellationToken,
     pipeline: &str,
-    source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+    source_schemas: Option<SinkSchemas>,
     arrow_schema_resolver: Option<s3::SchemaResolver>,
     documents: Option<s3::DocumentResolver>,
     clickhouse_resolver: Option<clickhouse::ClickHouseSchemaResolver>,
@@ -257,7 +285,7 @@ fn build_sinks_impl(
     ps: &PipelineSpec,
     cancel: CancellationToken,
     pipeline: &str,
-    source_schemas: Option<Arc<dyn SourceSchemaProvider>>,
+    source_schemas: Option<SinkSchemas>,
     arrow_schema_resolver: Option<s3::SchemaResolver>,
     documents: Option<s3::DocumentResolver>,
     clickhouse_resolver: Option<clickhouse::ClickHouseSchemaResolver>,
@@ -334,7 +362,9 @@ fn build_sinks_impl(
                                 cfg,
                                 cancel.clone(),
                                 pipeline,
-                                source_schemas.clone(),
+                                source_schemas
+                                    .as_ref()
+                                    .and_then(|s| s.for_sink(&cfg.id)),
                                 secrets.for_sink(&cfg.id),
                             )?
                             .with_table_resolver(es_resolver.clone()),
@@ -346,7 +376,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                         )?) as ArcDynSink,
                         cfg.filter.clone(),
@@ -356,7 +388,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                             es_resolver.clone(),
                         )?) as ArcDynSink,
@@ -367,7 +401,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                             es_resolver.clone(),
                         )?) as ArcDynSink,
@@ -378,7 +414,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                             es_resolver.clone(),
                         )?) as ArcDynSink,
@@ -389,7 +427,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                             es_resolver.clone(),
                         )?) as ArcDynSink,
@@ -400,7 +440,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                         )?) as ArcDynSink,
                         cfg.filter.clone(),
@@ -410,7 +452,9 @@ fn build_sinks_impl(
                             cfg,
                             cancel.clone(),
                             pipeline,
-                            source_schemas.clone(),
+                            source_schemas
+                                .as_ref()
+                                .and_then(|s| s.for_sink(&cfg.id)),
                             secrets.for_sink(&cfg.id),
                         )?) as ArcDynSink,
                         cfg.filter.clone(),

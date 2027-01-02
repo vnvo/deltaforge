@@ -287,6 +287,80 @@ pub fn build_envelope_schema(
     Ok((schema_str, schema))
 }
 
+/// The native envelope schema `native` (from [`build_envelope_schema`],
+/// possibly with typed JSON columns) in the shape of the sink's envelope:
+/// Debezium's `{"schema": null, "payload": <native>}`, or the CloudEvents
+/// attributes with `data` holding the row images (and their extension
+/// slots), `op`, `type_mapping` and `unchanged_columns`. The record is
+/// named after the shape, so its subject under a record-name strategy is
+/// its own.
+pub fn shaped_envelope(
+    native: &str,
+    shape: super::avro::EnvelopeShape,
+) -> Result<String, EncodingError> {
+    use super::avro::EnvelopeShape;
+    let v: serde_json::Value = serde_json::from_str(native)
+        .map_err(|e| EncodingError::Avro(format!("envelope schema: {e}")))?;
+    let ns = v["namespace"].clone();
+    let field = |name: &str| -> Result<serde_json::Value, EncodingError> {
+        v["fields"]
+            .as_array()
+            .and_then(|f| f.iter().find(|f| f["name"] == name))
+            .cloned()
+            .ok_or_else(|| {
+                EncodingError::Avro(format!("envelope schema has no {name}"))
+            })
+    };
+    let shaped = match shape {
+        EnvelopeShape::Native => return Ok(native.to_string()),
+        EnvelopeShape::Debezium => json!({
+            "type": "record",
+            "name": "DebeziumEnvelope",
+            "namespace": ns,
+            "fields": [
+                {"name": "schema", "type": "null", "default": null},
+                {"name": "payload", "type": v}
+            ]
+        }),
+        EnvelopeShape::CloudEvents => {
+            let string = |name: &str| json!({"name": name, "type": "string"});
+            let data = json!({
+                "type": "record",
+                "name": "Data",
+                "namespace": ns,
+                "fields": [
+                    field("before")?,
+                    field("after")?,
+                    field("before_extensions")?,
+                    field("after_extensions")?,
+                    string("op"),
+                    string("type_mapping"),
+                    {"name": "unchanged_columns",
+                     "type": {"type": "array", "items": "string"},
+                     "default": []}
+                ]
+            });
+            json!({
+                "type": "record",
+                "name": "CloudEvent",
+                "namespace": ns,
+                "fields": [
+                    string("specversion"),
+                    string("id"),
+                    string("source"),
+                    string("type"),
+                    string("time"),
+                    string("datacontenttype"),
+                    {"name": "subject", "type": ["null", "string"], "default": null},
+                    {"name": "data", "type": data}
+                ]
+            })
+        }
+    };
+    serde_json::to_string(&shaped)
+        .map_err(|e| EncodingError::Avro(format!("envelope schema: {e}")))
+}
+
 /// Version of the DDL event record (the `-v2` in its subject). Bump it, and
 /// the subject suffix with it, whenever the record changes incompatibly.
 pub const DDL_MAPPING_VERSION: u32 = 2;

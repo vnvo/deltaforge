@@ -100,8 +100,8 @@ pub(super) enum Wire {
     /// The null branch of a union: nothing is written.
     Null,
     Scalar(Scalar),
-    /// An Avro enum: its symbol index is the enum value.
-    Enum,
+    /// An Avro enum: the Protobuf value number of each symbol index.
+    Enum(Arc<[u32]>),
     Message(Arc<MessageWire>),
     /// Per Avro branch, the field number and wire of its value (`None` for
     /// the null branch: the field is absent).
@@ -310,12 +310,15 @@ pub(super) fn generate(
     })
 }
 
+/// An enum's values (name, number) and the number of each symbol index.
+type EnumNumbering = (Vec<(String, u32)>, Arc<[u32]>);
+
 /// A named Avro type already generated.
 #[derive(Clone)]
 enum Named {
     /// A message, or `None` while its fields are being generated.
     Message(String, Option<Arc<MessageWire>>),
-    Enum(String),
+    Enum(String, Arc<[u32]>),
     Fixed,
 }
 
@@ -350,6 +353,57 @@ enum Shape {
 }
 
 impl Generator<'_> {
+    /// The values of enum `name` with Avro `symbols`, and the value number
+    /// of each symbol index. A symbol keeps its number in the subject's
+    /// registered versions (newest first); a new symbol takes the next
+    /// number after every number used. Values of earlier versions stay (no
+    /// record of this version uses them), so every stored value decodes to
+    /// the symbol it was written as. The first version numbers symbols in
+    /// order (0 first, as Protobuf needs).
+    fn enum_values(
+        &self,
+        name: &str,
+        symbols: &[String],
+    ) -> Result<EnumNumbering, EncodingError> {
+        let mut known: Vec<(String, u32)> = Vec::new();
+        for def in self
+            .prior
+            .iter()
+            .filter_map(|f| f.enums.iter().find(|d| d.name == name))
+        {
+            for (v, n) in &def.values {
+                if !known.iter().any(|(kv, kn)| kv == v || kn == n) {
+                    known.push((v.clone(), *n));
+                }
+            }
+        }
+        let mut next = known.iter().map(|(_, n)| *n + 1).max().unwrap_or(0);
+        let mut values = known.clone();
+        let mut numbers = Vec::with_capacity(symbols.len());
+        for s in symbols {
+            let v = format!("{name}_{s}");
+            let n = match known.iter().find(|(kv, _)| *kv == v) {
+                Some((_, n)) => *n,
+                None => {
+                    let n = next;
+                    next = next.checked_add(1).ok_or_else(|| {
+                        err(format!("enum {name}: no number"))
+                    })?;
+                    values.push((v, n));
+                    n
+                }
+            };
+            numbers.push(n);
+        }
+        values.sort_by_key(|(_, n)| *n);
+        if values.first().map(|(_, n)| *n) != Some(0) {
+            return Err(err(format!(
+                "enum {name} has no value 0 in its registered versions"
+            )));
+        }
+        Ok((values, numbers.into()))
+    }
+
     /// A name for a message or enum of Avro name `simple` in `namespace`.
     fn take_name(&mut self, simple: &str, namespace: Option<&str>) -> String {
         let mut name = simple.to_string();
@@ -476,6 +530,19 @@ impl Generator<'_> {
         ctx: &str,
         source: Option<&str>,
     ) -> Result<(Label, String, Wire), EncodingError> {
+        // Items that were only ever null (an inferred `[]` or `[null]`):
+        // an empty wrapper message per item, so the count stays and a
+        // later item type adds the wrapper's `value` field.
+        if matches!(schema, AvroSchema::Null) {
+            let name = self.take_name(ctx, None);
+            let (message, _) = self.number(&name, Vec::new())?;
+            self.file.messages.push(message);
+            return Ok((
+                Label::None,
+                name,
+                Wire::Wrapped(0, Box::new(Wire::Null)),
+            ));
+        }
         let (label, ty, wire) = self.plain_type(schema, ctx, source)?;
         if label == Label::Repeated || matches!(wire, Wire::Map(_)) {
             return self.wrapper(ctx, value_shape(label, ty, wire, None));
@@ -543,17 +610,14 @@ impl Generator<'_> {
                 let full = e.name.fullname(None);
                 let name =
                     self.take_name(&e.name.name, e.name.namespace.as_deref());
+                let (values, numbers) = self.enum_values(&name, &e.symbols)?;
                 self.file.enums.push(EnumDef {
-                    values: e
-                        .symbols
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (format!("{name}_{s}"), i as u32))
-                        .collect(),
+                    values,
                     name: name.clone(),
                 });
-                self.named.insert(full, Named::Enum(name.clone()));
-                (Label::None, name, Wire::Enum)
+                self.named
+                    .insert(full, Named::Enum(name.clone(), numbers.clone()));
+                (Label::None, name, Wire::Enum(numbers))
             }
             AvroSchema::Record(r) => {
                 let wire = self.record(r)?;
@@ -575,7 +639,9 @@ impl Generator<'_> {
                             name.fullname(None)
                         )));
                     }
-                    Some(Named::Enum(n)) => (Label::None, n, Wire::Enum),
+                    Some(Named::Enum(n, numbers)) => {
+                        (Label::None, n, Wire::Enum(numbers))
+                    }
                     Some(Named::Fixed) => scalar(Scalar::Bytes),
                     None => {
                         return Err(err(format!(
@@ -664,6 +730,19 @@ impl Generator<'_> {
                 branches,
             };
             return self.wrapper(ctx, shape);
+        }
+        // Items that were only ever null (an inferred `[]` or `[null]`):
+        // an empty wrapper message per item, so the count stays and a
+        // later item type adds the wrapper's `value` field.
+        if matches!(schema, AvroSchema::Null) {
+            let name = self.take_name(ctx, None);
+            let (message, _) = self.number(&name, Vec::new())?;
+            self.file.messages.push(message);
+            return Ok((
+                Label::None,
+                name,
+                Wire::Wrapped(0, Box::new(Wire::Null)),
+            ));
         }
         let (label, ty, wire) = self.plain_type(schema, ctx, source)?;
         if label == Label::Repeated || matches!(wire, Wire::Map(_)) {
@@ -1446,6 +1525,58 @@ mod tests {
         let m = v2.message("AfterValue").unwrap();
         assert_eq!(m.reserved_numbers, BTreeSet::from([2]));
         assert!(m.reserved_names.is_empty(), "b is still a field");
+    }
+
+    /// An enum value keeps its number across versions: a symbol added
+    /// before another takes a new number, and a dropped one stays, so a
+    /// record written with an earlier schema decodes to the symbol it was
+    /// written as.
+    #[test]
+    fn enum_values_keep_their_numbers_across_versions() {
+        let status = |symbols: serde_json::Value| {
+            avro(serde_json::json!([
+                {"name": "st", "type": {"type": "enum", "name": "Status", "symbols": symbols}}
+            ]))
+        };
+        let values = |f: &ProtoFile| f.enums[0].values.clone();
+        let v1 = g(&status(serde_json::json!(["paid", "shipped"])), &[]).file;
+        assert_eq!(
+            values(&v1),
+            [("Status_paid".into(), 0), ("Status_shipped".into(), 1)]
+        );
+        let v2 = g(
+            &status(serde_json::json!(["pending", "paid", "shipped"])),
+            std::slice::from_ref(&v1),
+        )
+        .file;
+        assert_eq!(
+            values(&v2),
+            [
+                ("Status_paid".into(), 0),
+                ("Status_shipped".into(), 1),
+                ("Status_pending".into(), 2)
+            ]
+        );
+        let text = v2.render();
+        assert_eq!(parse(&text).unwrap(), v2);
+        let v3 = g(
+            &status(serde_json::json!(["paid"])),
+            std::slice::from_ref(&v2),
+        )
+        .file;
+        assert_eq!(values(&v3), values(&v2), "a dropped symbol stays");
+    }
+
+    /// Array items seen only as null (an inferred `[]` or `[null, null]`)
+    /// have a Protobuf form: an empty wrapper message per item.
+    #[test]
+    fn null_only_array_items_have_a_protobuf_form() {
+        let schema = avro(serde_json::json!([
+            {"name": "tags", "type": ["null", {"type": "array", "items": "null"}], "default": null}
+        ]));
+        let file = g(&schema, &[]).file;
+        let text = file.render();
+        assert_eq!(parse(&text).unwrap(), file);
     }
 
     #[test]

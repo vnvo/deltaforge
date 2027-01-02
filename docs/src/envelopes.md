@@ -336,6 +336,8 @@ The Kafka, Redis, NATS, HTTP, SQS, SNS, Kinesis and Pub/Sub sinks take `protobuf
 DeltaForge makes the Protobuf schema (proto3) from the same envelope schema that the Avro encoding uses: DDL-derived when the source has the table's schema, inferred from the event when it does not. One `.proto` file per table version:
 
 - The envelope is the first message of the file (message index `[0]`). Each Avro record is a message, each Avro field a field.
+- A DDL-derived schema takes the sink's envelope, in Avro and Protobuf: with `debezium` the record has `schema` (always null) and `payload` (the native record); with `cloudevents` it has the CloudEvents attributes and `data` with the row images, `op`, `type_mapping` and `unchanged_columns`.
+- An array whose items were only ever null (an inferred `[]` or `[null, null]`) is a repeated empty message; a later item type adds its `value` field.
 - The package is the Avro namespace, for example `deltaforge.cdc.mysql.shop.orders`.
 - A nullable column is an `optional` field: a null value is an absent field, apart from a zero value or an empty string.
 
@@ -347,7 +349,7 @@ DeltaForge makes the Protobuf schema (proto3) from the same envelope schema that
 | `string` | `string` |
 | `string` of a MySQL or MariaDB `BIGINT UNSIGNED` column (`unsigned_bigint_mode: string`) | `uint64` (exact) |
 | `bytes`, `fixed` | `bytes` |
-| `timestamp-millis`, `timestamp-micros` (UTC instants: MySQL `TIMESTAMP`, PostgreSQL `timestamptz`) | `google.protobuf.Timestamp` |
+| `timestamp-millis`, `timestamp-micros` (UTC instants: MySQL `TIMESTAMP`, PostgreSQL `timestamptz`) | `google.protobuf.Timestamp` (years 0001 to 9999; a value outside fails the event, `sink_conversion_failed`) |
 | `date`, `time-*`, `local-timestamp-*`, `uuid` | `string` (ISO-8601; a UUID in its hyphenated form) |
 | `enum` (`enum_mode: enum`) | `enum` (values `<Enum>_<symbol>`) |
 | record | message |
@@ -366,6 +368,7 @@ Protobuf finds a field by its number, not by its name. A column keeps its field 
 - A dropped column's number and name are `reserved`. A column that comes back gets its earlier number back, from an older version, when that number is free and the type is the same.
 - A column whose Protobuf type changes gets a new number, and the old number is reserved.
 - A new column gets the next free number (numbers 19000 to 19999 are skipped).
+- An enum value keeps its number in every later version: a new symbol gets the next free number wherever the source adds it, and a dropped symbol stays in the enum, so a record written earlier reads back as the symbol it was written as.
 
 DeltaForge reads back only the schemas it wrote. If the subject's latest schema has another form, the event fails: DeltaForge cannot keep the field numbers.
 

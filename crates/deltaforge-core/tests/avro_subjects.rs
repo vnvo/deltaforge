@@ -68,3 +68,101 @@ async fn topic_name_keeps_one_subject_per_topic() {
         ["cdc-value-v2", "cdc-value-v2"]
     );
 }
+
+/// A DDL-derived schema (Path A) takes the sink's envelope: Debezium and
+/// CloudEvents rows encode in Avro and Protobuf as native ones do, and the
+/// Avro record reads back with the row where the envelope puts it.
+#[tokio::test]
+async fn ddl_schemas_take_the_debezium_and_cloudevents_envelopes() {
+    use deltaforge_core::encoding::avro::{EnvelopeShape, Format};
+    use support::avro::registry_with_schemas;
+    for (envelope, shape, row_at, record) in [
+        (
+            EnvelopeType::Debezium,
+            EnvelopeShape::Debezium,
+            "payload",
+            "DebeziumEnvelope",
+        ),
+        (
+            EnvelopeType::CloudEvents {
+                type_prefix: "com.acme".into(),
+            },
+            EnvelopeShape::CloudEvents,
+            "data",
+            "CloudEvent",
+        ),
+    ] {
+        for format in [Format::Avro, Format::Protobuf] {
+            let (url, seen, schemas) = registry_with_schemas();
+            let encoder = AvroEncoder::with_source_schemas(
+                &url,
+                SubjectStrategy::RecordName,
+                None,
+                None,
+                Some(Arc::new(Provider { extra: 2 }) as _),
+                None,
+            )
+            .unwrap()
+            .with_format(format)
+            .with_envelope(shape);
+            let e = event("orders", true);
+            let wrapper = envelope.build();
+            let data = wrapper.wrap(&e, NativeOpts::default()).unwrap();
+            let bytes = encoder
+                .encode_event("cdc", &e, &data)
+                .await
+                .unwrap_or_else(|err| panic!("{shape:?} {format:?}: {err}"));
+            let subject = seen.lock().unwrap()[0].clone();
+            assert!(subject.contains(record), "{subject}");
+            if format == Format::Avro {
+                let schema =
+                    apache_avro::Schema::parse_str(&schemas.lock().unwrap()[0])
+                        .unwrap();
+                let value = apache_avro::from_avro_datum(
+                    &schema,
+                    &mut &bytes[5..],
+                    None,
+                )
+                .unwrap();
+                let json: serde_json::Value =
+                    apache_avro::from_value(&value).unwrap();
+                let after = &json[row_at]["after"];
+                assert_eq!(after["id"], serde_json::json!(1), "{json}");
+            }
+        }
+    }
+}
+
+/// An inferred Protobuf schema takes a first event whose array is empty or
+/// holds only nulls, and widens when a later event has typed items.
+#[tokio::test]
+async fn protobuf_inference_takes_empty_and_null_only_arrays() {
+    use deltaforge_core::canonical::{CanonicalValue, Document};
+    use deltaforge_core::encoding::avro::Format;
+    for first in [serde_json::json!([]), serde_json::json!([null, null])] {
+        let (url, _) = registry();
+        let encoder = AvroEncoder::with_source_schemas(
+            &url,
+            SubjectStrategy::TopicName,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_format(Format::Protobuf);
+        let envelope = EnvelopeType::Native.build();
+        for tags in [first.clone(), serde_json::json!(["a", null])] {
+            let mut e = event("orders", false);
+            e.after.as_mut().unwrap().set(
+                "tags",
+                CanonicalValue::Document(Document::new(tags.clone())),
+            );
+            let data = envelope.wrap(&e, NativeOpts::default()).unwrap();
+            encoder
+                .encode_event("cdc", &e, &data)
+                .await
+                .unwrap_or_else(|err| panic!("{first} then {tags}: {err}"));
+        }
+    }
+}
