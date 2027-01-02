@@ -108,6 +108,15 @@ pub fn key_columns(
     for item in document_key {
         let (name, value) =
             item.map_err(|e| format!("a document key is not valid BSON: {e}"))?;
+        // A dotted name is a shard key field inside a sub-document: the
+        // post-image has no top-level field of that name, so the key
+        // would lose it.
+        if name.contains('.') {
+            return Err(format!(
+                "the shard key field {name} is inside a sub-document; such \
+                 shard keys are not supported"
+            ));
+        }
         out.push((name.to_string(), key_value(value)?));
     }
     if out.is_empty() {
@@ -335,5 +344,8 @@ mod tests {
             ["region", "_id"]
         );
         let _ = bson::doc! {};
+        // A shard key field inside a sub-document is refused, never lost.
+        let e = key_columns(&rawdoc! {"a.b": 5i32, "_id": 1i32}).unwrap_err();
+        assert!(e.contains("a.b") && e.contains("not supported"), "{e}");
     }
 }

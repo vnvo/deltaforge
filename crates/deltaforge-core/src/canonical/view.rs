@@ -124,6 +124,88 @@ pub fn column_view(
         .or_else(|| row.extensions().get(name).map(|d| d.value().clone()))
 }
 
+/// Whether JSON texts `a` and `b` hold the same value at `path` (object
+/// keys below the document; empty for the document), exactly: numbers
+/// compare by decimal value (`42` is `42.0`, but two decimals that round
+/// to one double differ, and `1e400` is read), object keys in any order. A
+/// missing path and JSON null are the same. `None` when a text cannot be
+/// read, or nests deeper than 128 levels below the path.
+pub fn json_eq_at(a: &str, b: &str, path: &[&str]) -> Option<bool> {
+    use serde_json::value::RawValue;
+    fn at<'a>(text: &'a str, path: &[&str]) -> Option<Option<&'a RawValue>> {
+        let mut cur: &'a RawValue = serde_json::from_str(text).ok()?;
+        for seg in path {
+            if !cur.get().trim_start().starts_with('{') {
+                return Some(None);
+            }
+            let map: std::collections::BTreeMap<String, &'a RawValue> =
+                serde_json::from_str(cur.get()).ok()?;
+            match map.get(*seg) {
+                Some(v) => cur = v,
+                None => return Some(None),
+            }
+        }
+        Some((cur.get().trim() != "null").then_some(cur))
+    }
+    fn eq(a: &RawValue, b: &RawValue, depth: usize) -> Option<bool> {
+        if depth > 128 {
+            return None;
+        }
+        type Obj<'a> = std::collections::BTreeMap<String, &'a RawValue>;
+        let (ta, tb) = (a.get().trim(), b.get().trim());
+        let number =
+            |t: &str| t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+        match (ta.as_bytes().first()?, tb.as_bytes().first()?) {
+            (b'{', b'{') => {
+                let x: Obj<'_> = serde_json::from_str(ta).ok()?;
+                let y: Obj<'_> = serde_json::from_str(tb).ok()?;
+                if x.len() != y.len() {
+                    return Some(false);
+                }
+                for (k, v) in &x {
+                    match y.get(k) {
+                        Some(w) if eq(v, w, depth + 1)? => {}
+                        _ => return Some(false),
+                    }
+                }
+                Some(true)
+            }
+            (b'[', b'[') => {
+                let x: Vec<&RawValue> = serde_json::from_str(ta).ok()?;
+                let y: Vec<&RawValue> = serde_json::from_str(tb).ok()?;
+                if x.len() != y.len() {
+                    return Some(false);
+                }
+                for (v, w) in x.iter().zip(&y) {
+                    if !eq(v, w, depth + 1)? {
+                        return Some(false);
+                    }
+                }
+                Some(true)
+            }
+            _ if number(ta) && number(tb) => {
+                use crate::doc_schema::decimal_value;
+                Some(match (decimal_value(ta), decimal_value(tb)) {
+                    (Some(x), Some(y)) => x == y,
+                    // An exponent beyond 64 bits: only the same text is
+                    // known to be the same number.
+                    _ => ta == tb,
+                })
+            }
+            _ if number(ta) || number(tb) => Some(false),
+            _ => Some(
+                serde_json::from_str::<Value>(ta).ok()?
+                    == serde_json::from_str::<Value>(tb).ok()?,
+            ),
+        }
+    }
+    match (at(a, path)?, at(b, path)?) {
+        (Some(x), Some(y)) => eq(x, y, 0),
+        (None, None) => Some(true),
+        _ => Some(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +249,60 @@ mod tests {
         let row = CanonicalRow::new(vec![("doc".into(), j("1e400"))]).unwrap();
         assert!(exact_row_view(&row, m).unwrap_err().contains("column doc"));
         assert!(row_view(&row, m).contains_key("doc"));
+    }
+
+    /// Exact equality at a path: decimal values (never doubles), any key
+    /// order, escapes decoded, null is absent, paths descend only into
+    /// objects; a text the parser cannot nest that deep is unreadable.
+    #[test]
+    fn json_eq_at_compares_exact_values() {
+        let same = |a: &str, b: &str, p: &[&str]| json_eq_at(a, b, p);
+        for (a, b) in [
+            ("42", "42.0"),
+            ("-0", "0.0e5"),
+            ("1e2", "100"),
+            ("1e400", "10E399"),
+            (r#"{"a":1,"b":2}"#, r#"{ "b": 2, "a": 1 }"#),
+            (r#""\u0041""#, r#""A""#),
+            ("null", "null"),
+            ("[1, [2]]", "[1.0,[2e0]]"),
+        ] {
+            assert_eq!(same(a, b, &[]), Some(true), "{a} = {b}");
+        }
+        for (a, b) in [
+            ("0.12345678901234567891", "0.12345678901234567892"),
+            ("1e99999999999999999999", "2e99999999999999999999"),
+            ("1", r#""1""#),
+            ("true", "1"),
+            ("[1]", "[1, 1]"),
+            (r#"{"a":1}"#, r#"{"a":1,"b":null}"#),
+            ("[]", "{}"),
+        ] {
+            assert_eq!(same(a, b, &[]), Some(false), "{a} != {b}");
+        }
+        assert_eq!(
+            same(r#"{"a":{"b":null}}"#, r#"{"a":{}}"#, &["a", "b"]),
+            Some(true)
+        );
+        assert_eq!(
+            same(r#"{"a":[{"b":1}]}"#, r#"{"a":[{"b":2}]}"#, &["a", "b"]),
+            Some(true)
+        );
+        assert_eq!(
+            same(r#"{"a":{"b":1}}"#, r#"{"a":1}"#, &["a", "b"]),
+            Some(false)
+        );
+        // A duplicate key: the last one, as the parsed document keeps it.
+        assert_eq!(same(r#"{"a":1,"a":2}"#, r#"{"a":2}"#, &["a"]), Some(true));
+        // Deep nesting is compared to 128 levels, then unreadable (never a
+        // stack overflow).
+        let nest = |n: usize, leaf: &str| {
+            format!("{}{leaf}{}", "[".repeat(n), "]".repeat(n))
+        };
+        assert_eq!(same(&nest(100, "1"), &nest(100, "1.0"), &[]), Some(true));
+        assert_eq!(same(&nest(100, "1"), &nest(100, "2"), &[]), Some(false));
+        assert_eq!(same(&nest(200, "1"), &nest(200, "1"), &[]), None);
+        assert_eq!(same(&nest(200, "1"), "[]", &[]), Some(false));
     }
 
     #[test]

@@ -667,3 +667,118 @@ async fn changed_is_false_for_unchanged_toast_after_column() {
     .await;
     assert!(out.is_empty(), "an unchanged TOAST column is not changed");
 }
+
+fn json_col(text: &str) -> CanonicalValue {
+    CanonicalValue::Db(DbValue::Json(JsonText::new(text.into()).unwrap()))
+}
+
+async fn changed_at(
+    path: &str,
+    before: CanonicalRow,
+    after: CanonicalRow,
+) -> bool {
+    let mut ev = row_event("db", "t", Op::Update, after);
+    ev.before = Some(before);
+    let cfg = FilterProcessorCfg {
+        fields: vec![pred_no_value(path, FieldOp::Changed)],
+        ..Default::default()
+    };
+    run(cfg, vec![ev]).await.len() == 1
+}
+
+/// Two JSON decimals that round to one double are a change; equal values
+/// in another form (key order, `42.0`, spaces) are not; a number a double
+/// cannot load is read, never dropped as "absent on both sides".
+#[tokio::test]
+async fn changed_compares_json_decimals_exactly() {
+    let j = |t: &str| one_col("j", json_col(t));
+    let cases = [
+        (
+            "j.p",
+            r#"{"p": 0.12345678901234567891, "q": 1}"#,
+            r#"{"p": 0.12345678901234567892, "q": 1}"#,
+            true,
+        ),
+        (
+            "j",
+            r#"{"p": 0.12345678901234567891}"#,
+            r#"{"p": 0.12345678901234567892}"#,
+            true,
+        ),
+        (
+            "j.q",
+            r#"{"p": 0.12345678901234567891, "q": 1}"#,
+            r#"{"p": 0.12345678901234567892, "q": 1}"#,
+            false,
+        ),
+        (
+            "j",
+            r#"{"a": 42, "b": [1, "x"]}"#,
+            r#"{ "b" : [1.0, "x"], "a": 42.0 }"#,
+            false,
+        ),
+        ("j.p", r#"{"p": 1e400}"#, r#"{"p": 1e401}"#, true),
+        ("j.p", r#"{"p": 1e400}"#, r#"{"p": 10e399}"#, false),
+        (
+            "j.p",
+            r#"{"p": 18446744073709551616}"#,
+            r#"{"p": 18446744073709551617}"#,
+            true,
+        ),
+        ("j.p", r#"{"p": null}"#, r#"{}"#, false),
+        ("j.p", r#"{"p": 1}"#, r#"{}"#, true),
+        ("j.p", r#"{"p": "1"}"#, r#"{"p": 1}"#, true),
+    ];
+    for (path, b, a, want) in cases {
+        assert_eq!(
+            changed_at(path, j(b), j(a)).await,
+            want,
+            "{path}: {b} -> {a}"
+        );
+    }
+    // SQL NULL or another type on one side: the JSON side is still read
+    // exactly.
+    let null = || one_col("j", CanonicalValue::Null);
+    let text =
+        |t: &str| one_col("j", CanonicalValue::Db(DbValue::Text(t.into())));
+    for (path, b, a, want) in [
+        ("j.n", null(), j(r#"{"n": 1, "other": 2}"#), true),
+        ("j.n", null(), j(r#"{"n": 1, "other": 1e400}"#), true),
+        ("j.n", j(r#"{"n": 1e400}"#), null(), true),
+        ("j.n", null(), j(r#"{"n": null, "other": 1e400}"#), false),
+        ("j", null(), j("null"), false),
+        ("j", j(r#"{"n": 1e400}"#), text("x"), true),
+        ("j.n", text("x"), j(r#"{"n": 1e400}"#), true),
+        ("j", text("x"), j(r#""x""#), false),
+    ] {
+        assert_eq!(changed_at(path, b, a).await, want, "{path}");
+    }
+}
+
+/// A MySQL MINIMAL before image does not send the column: an update that
+/// sets it (to SQL NULL too) passes; a column neither image sends does
+/// not.
+#[tokio::test]
+async fn changed_passes_a_column_the_before_image_did_not_send() {
+    let before = CanonicalRow::new(vec![
+        ("id".into(), int64(1)),
+        ("s".into(), CanonicalValue::Unchanged),
+    ])
+    .unwrap();
+    for new in [CanonicalValue::Null, int64(5)] {
+        let after =
+            CanonicalRow::new(vec![("id".into(), int64(1)), ("s".into(), new)])
+                .unwrap();
+        assert!(changed_at("s", before.clone(), after).await);
+    }
+    let after = CanonicalRow::new(vec![
+        ("id".into(), int64(1)),
+        ("s".into(), CanonicalValue::Unchanged),
+    ])
+    .unwrap();
+    assert!(!changed_at("s", before.clone(), after).await);
+    let key_only = one_col("id", int64(1));
+    assert!(
+        changed_at("s", key_only, one_col("s", CanonicalValue::Null)).await
+    );
+}

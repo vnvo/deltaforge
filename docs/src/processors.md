@@ -690,13 +690,13 @@ The `path` field is a dot-separated path into `event.after`, e.g. `"status"` or 
  
 ### Notes
  
-**Numeric equality** — integers compare exactly at any width (BIGINT included, though native JSON renders it as a string); an integer and a float compare by value, so `42` and `42.0` are equal. A path can descend into a JSON column (`payload.status`). A predicate on a PostgreSQL column whose value an update did not send (unchanged TOAST) fails the batch; `changed` treats it as unchanged.
+**Numeric equality**: integers compare exactly at any width (BIGINT included, though native JSON renders it as a string); an integer and a float compare by value, so `42` and `42.0` are equal. A path can descend into a JSON column (`payload.status`). A predicate on a PostgreSQL column whose value an update did not send (unchanged TOAST) fails the batch; `changed` treats it as unchanged. `changed` compares JSON columns exactly at the path: two decimals that round to the same double are different values, while key order, spacing and `42` against `42.0` are not a change.
  
 **`not_in` with a missing field** — if the field is absent from the event, the event passes. Absence is not membership in any set.
  
 **`regex` on non-string fields** — silently does not match. Use `exists` first if the field may be absent or non-string.
  
-**`changed` and the before image** — the predicate reads `event.before`, which is only populated for `update` operations from sources configured with full row images. Verify your source has `REPLICA IDENTITY FULL` (PostgreSQL) or `binlog_row_image = FULL` (MySQL) before using `changed` in production.
+**`changed` and the before image**: the predicate reads `event.before`, which is only populated for `update` operations from sources configured with full row images. Verify your source has `REPLICA IDENTITY FULL` (PostgreSQL) or `binlog_row_image = FULL` (MySQL) before using `changed` in production. A column the before image does not send (MySQL `binlog_row_image = MINIMAL`) has an unknown old value: `changed` passes every update that sends the column, also one that sets it to NULL.
  
 ### Performance
  

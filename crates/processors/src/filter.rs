@@ -39,7 +39,8 @@ use async_trait::async_trait;
 use deltaforge_config::{
     FieldOp, FieldPredicate, FilterProcessorCfg, MatchMode, OpFilter,
 };
-use deltaforge_core::canonical::view::row_view;
+use deltaforge_core::canonical::DbValue;
+use deltaforge_core::canonical::view::{json_eq_at, row_view};
 use deltaforge_core::{BatchContext, CanonicalValue, Event, Op, Processor};
 use metrics::counter;
 use regex::Regex;
@@ -321,13 +322,40 @@ fn resolve_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 /// `changed` — passes if the field value differs between before and after,
 /// or if either image is missing (Create has no before; Delete has no after).
 /// A column PostgreSQL did not send in the after image (unchanged TOAST) is
-/// unchanged by definition.
+/// unchanged by definition; a column the before image did not send (MySQL
+/// MINIMAL) is changed when the after image has it. JSON columns compare
+/// exactly (see [`json_eq_at`]).
 fn eval_changed(event: &Event, path: &str) -> bool {
     match (&event.before, &event.after) {
         (Some(b), Some(a)) => {
             let column = path.split('.').next().unwrap_or_default();
-            if let Some(CanonicalValue::Unchanged) = a.get(column) {
-                return false;
+            let (old, new) = (b.get(column), a.get(column));
+            match (old, new) {
+                (_, Some(CanonicalValue::Unchanged)) => return false,
+                // The before image did not send the column (a MySQL
+                // MINIMAL image): its old value is unknown, so a sent new
+                // one (SQL NULL too) may be a change.
+                (None | Some(CanonicalValue::Unchanged), Some(_)) => {
+                    return true;
+                }
+                // A JSON column on either side compares at the path
+                // exactly: decimals that round to one double differ, and
+                // a value the path view cannot load (`1e400`) is read. The
+                // other side is its JSON text (SQL NULL is `null`).
+                (Some(x), Some(y)) if is_json(x) || is_json(y) => {
+                    let (x, y) = (
+                        json_text(x, event.type_mapping),
+                        json_text(y, event.type_mapping),
+                    );
+                    let rest: Vec<&str> = path.split('.').skip(1).collect();
+                    return match json_eq_at(&x, &y, &rest) {
+                        Some(same) => !same,
+                        // Unreadable text: only the same text is known to
+                        // be unchanged.
+                        None => x != y,
+                    };
+                }
+                _ => {}
             }
             let bv = Value::Object(row_view(b, event.type_mapping));
             let av = Value::Object(row_view(a, event.type_mapping));
@@ -339,6 +367,25 @@ fn eval_changed(event: &Event, path: &str) -> bool {
         }
         // Create (no before) or Delete (no after) — unconditionally pass.
         _ => true,
+    }
+}
+
+fn is_json(v: &CanonicalValue) -> bool {
+    matches!(v, CanonicalValue::Db(DbValue::Json(_)))
+}
+
+/// A value as JSON text: a JSON column's own text, any other value its
+/// path view (exact: integers as numbers, SQL NULL as `null`).
+fn json_text(
+    v: &CanonicalValue,
+    mapping: deltaforge_core::TypeMapping,
+) -> std::borrow::Cow<'_, str> {
+    match v {
+        CanonicalValue::Db(DbValue::Json(j)) => j.as_str().into(),
+        other => deltaforge_core::canonical::view::value_view(other, mapping)
+            .unwrap_or(Value::Null)
+            .to_string()
+            .into(),
     }
 }
 

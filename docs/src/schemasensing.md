@@ -244,7 +244,7 @@ A promoted schema uses a closed subset that maps to Avro, Protobuf and Arrow:
 | `number` | A double |
 | `json` | The value kept as JSON text |
 
-Each type can be `nullable`. What the subset cannot say (a field with two
+Each type can be `nullable`; null fits only a nullable type (`json` too). What the subset cannot say (a field with two
 types other than null, a map with dynamic keys, a value deeper than
 `deep_inspect.max_depth`) is `json`: said explicitly, nothing lost. Example:
 
@@ -325,6 +325,14 @@ schema_sensing:
   image (a delete is not checked). An event without a commit version (made by a
   processor), or a key without a promoted version yet, is not checked. A number a
   64-bit integer or a double cannot hold exactly does not fit.
+- The key's name is a column, or a processor-added extension when the event has
+  no column of that name (schema sensing keys both the same way). A null or
+  absent document is checked as JSON null. A value that is not a document (for
+  example a `TEXT` value after a column type change) does not fit: the error names
+  its type, never its text. A PostgreSQL value the source did not send (unchanged
+  TOAST) is not checked.
+- When one event breaks a `fail` contract and a `dlq` contract, `fail` applies,
+  whatever the column order.
 - A replay makes the same decision: `dlq` leaves the event out (live delivery put
   it in the DLQ), `fail` fails the replay job.
 - Contracts need `enabled: true`. Counter:
