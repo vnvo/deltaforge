@@ -78,7 +78,11 @@ pub fn mysql_type(
             }
         }
         ColumnType::Decimal => match declared_decimal(declared) {
-            Some((p, s)) if p <= 65 && s <= 30 => format!("DECIMAL({p},{s})"),
+            // PostgreSQL allows a scale above the precision
+            // (`numeric(2,4)`); MySQL does not: the wide type holds it.
+            Some((p, s)) if p <= 65 && s <= 30 && s <= p => {
+                format!("DECIMAL({p},{s})")
+            }
             _ => "DECIMAL(65,30)".to_string(),
         },
         ColumnType::Float32 => "FLOAT".to_string(),
@@ -373,6 +377,14 @@ mod tests {
         };
         assert_eq!(pg(ColumnType::Uuid, None, false), "CHAR(36)");
         assert_eq!(pg(ColumnType::Decimal, None, false), "DECIMAL(65,30)");
+        assert_eq!(
+            pg(ColumnType::Decimal, Some("numeric(2,4)"), false),
+            "DECIMAL(65,30)"
+        );
+        assert_eq!(
+            pg(ColumnType::Decimal, Some("numeric(4,4)"), false),
+            "DECIMAL(4,4)"
+        );
         assert_eq!(
             pg(ColumnType::Decimal, Some("numeric(10,2)"), false),
             "DECIMAL(10,2)"

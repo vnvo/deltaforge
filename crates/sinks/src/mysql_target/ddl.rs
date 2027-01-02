@@ -383,7 +383,11 @@ pub(crate) fn widens(old: &str, new: &str) -> bool {
                 Some((p.trim().parse().ok()?, s.trim().parse().ok()?))
             };
             match (ps(&oa), ps(&na)) {
-                (Some((p, s)), Some((p2, s2))) => s2 >= s && p2 - s2 >= p - s,
+                // A scale above the precision is no MySQL type: never a
+                // widening (and no subtraction below zero).
+                (Some((p, s)), Some((p2, s2))) if s <= p && s2 <= p2 => {
+                    s2 >= s && p2 - s2 >= p - s
+                }
                 _ => false,
             }
         }
@@ -735,6 +739,9 @@ mod tests {
         assert!(!widens("varchar(20000)", "text"));
         assert!(widens("decimal(10,2)", "decimal(12,3)"));
         assert!(!widens("decimal(10,2)", "decimal(10,3)"));
+        assert!(!widens("decimal(10,2)", "decimal(2,4)"));
+        assert!(!widens("decimal(2,4)", "decimal(10,4)"));
+        assert!(widens("decimal(4,4)", "decimal(5,4)"));
         assert!(widens("datetime(3)", "datetime(6)"));
         assert!(widens("enum('a','b')", "enum('a','b','c')"));
         assert!(!widens("enum('a','b')", "enum('b','a')"));

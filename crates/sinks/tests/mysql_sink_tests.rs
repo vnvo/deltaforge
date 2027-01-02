@@ -958,7 +958,12 @@ async fn case_a_foreign_table_with_the_key_table_name_is_never_used(url: &str) {
     c.query_drop("INSERT INTO mirror.users__df_resync VALUES (42)")
         .await
         .unwrap();
-    for comment in ["", "deltaforge:p/b resync", "deltaforge:p/a"] {
+    for comment in [
+        "",
+        "deltaforge-resync:p/b",
+        "deltaforge:p/a",
+        "deltaforge:p/a resync",
+    ] {
         c.query_drop(format!(
             "ALTER TABLE mirror.users__df_resync COMMENT = '{comment}'"
         ))

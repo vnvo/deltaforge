@@ -105,7 +105,8 @@ start, as for the PostgreSQL sink.
 
 A missing table is created (InnoDB, `utf8mb4`) with the source's columns and
 primary key, and marked as the sink's own by its comment
-(`deltaforge:<pipeline>/<sink>`). An existing table is taken when it carries
+(`deltaforge:<pipeline>/<sink>`, with `%` and `/` in a name written as
+`%25` and `%2F`). An existing table is taken when it carries
 this marker, or has no comment and no rows. A table with another owner's
 marker, or rows and no marker, stops the pipeline
 (`sink_destination_conflict`).
@@ -162,7 +163,9 @@ POST /pipelines/{name}/sources/{source}/snapshots
 
 The job's rows are upserted; the key of every row the job and the stream
 write during the job is recorded in a key table next to the target
-(`<table>__df_resync`), in the same transaction as the rows. When every
+(`<table>__df_resync`, comment `deltaforge-resync:<pipeline>/<sink>`), in
+the same transaction as the rows. A table of that name without this comment
+is never used or dropped: the resync is refused. When every
 row was copied, one transaction deletes the target rows whose key was not
 recorded and empties the key table. The key table is created before the
 first transaction that needs it and dropped after the last one (MySQL

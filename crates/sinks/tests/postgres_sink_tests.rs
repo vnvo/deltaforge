@@ -793,7 +793,12 @@ async fn a_foreign_table_with_the_key_table_name_is_never_used() {
     )
     .await
     .unwrap();
-    for comment in ["NULL", "'deltaforge:p/b resync'", "'deltaforge:p/a'"] {
+    for comment in [
+        "NULL",
+        "'deltaforge-resync:p/b'",
+        "'deltaforge:p/a'",
+        "'deltaforge:p/a resync'",
+    ] {
         c.batch_execute(&format!(
             "COMMENT ON TABLE mirror.users__df_resync IS {comment}"
         ))
