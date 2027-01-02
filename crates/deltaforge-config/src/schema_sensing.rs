@@ -762,8 +762,14 @@ mod tests {
         )
         .unwrap();
         cfg.validate_contracts().unwrap();
-        assert_eq!(cfg.contract("shop.orders:attrs"), Some(ContractEnforce::Dlq));
-        assert_eq!(cfg.contract("shop.orders:attrs_b"), Some(ContractEnforce::Fail));
+        assert_eq!(
+            cfg.contract("shop.orders:attrs"),
+            Some(ContractEnforce::Dlq)
+        );
+        assert_eq!(
+            cfg.contract("shop.orders:attrs_b"),
+            Some(ContractEnforce::Fail)
+        );
         assert_eq!(cfg.contract("shop.orders:attr"), None);
         assert_eq!(cfg.changes.retain, 10_000);
         for bad in ["orders", ":attrs", "shop.orders:", ""] {
@@ -777,6 +783,11 @@ mod tests {
         let mut c = cfg.clone();
         c.changes.retain = 0;
         assert!(c.validate_contracts().is_err());
-        assert!(serde_yaml::from_str::<ContractConfig>("{key: 'a:b', enforce: drop}").is_err());
+        assert!(
+            serde_yaml::from_str::<ContractConfig>(
+                "{key: 'a:b', enforce: drop}"
+            )
+            .is_err()
+        );
     }
 }
