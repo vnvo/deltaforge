@@ -52,6 +52,17 @@ pub(crate) fn resync_table(schema: &str, name: &str) -> String {
     format!("{}.{}", quote_ident(schema), quote_ident(&table))
 }
 
+/// Whether `comment` is the resync key table marker of the sink with
+/// ownership marker `marker`.
+pub(crate) fn is_resync_marker(comment: Option<&str>, marker: &str) -> bool {
+    comment == Some(resync_marker(marker).as_str())
+}
+
+/// The comment of a resync key table of the sink with marker `marker`.
+pub(crate) fn resync_marker(marker: &str) -> String {
+    format!("{marker} resync")
+}
+
 /// The ownership marker of `(pipeline, sink)`.
 pub(crate) fn marker(pipeline: &str, sink: &str) -> String {
     format!("deltaforge:{pipeline}/{sink}")

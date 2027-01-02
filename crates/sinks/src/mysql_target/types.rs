@@ -127,6 +127,44 @@ pub fn mysql_type(
     })
 }
 
+/// Refuses finite decimal `text` when MySQL column type `column_type`
+/// cannot hold it exactly. MySQL rounds extra fraction digits with only a
+/// note, also in strict mode, so two distinct keys could become one row.
+/// Trailing fraction zeros are not lost. A column that is not a decimal
+/// is not checked here.
+pub(crate) fn decimal_fits(
+    text: &str,
+    column_type: &str,
+) -> Result<(), Unmappable> {
+    let (base, args, _) = super::ddl::parts(column_type);
+    if !matches!(base.as_str(), "decimal" | "numeric" | "dec" | "fixed") {
+        return Ok(());
+    }
+    let (p, s) = match args.split_once(',') {
+        Some((p, s)) => (p.trim().parse::<usize>(), s.trim().parse::<usize>()),
+        None if args.is_empty() => (Ok(10), Ok(0)),
+        None => (args.trim().parse::<usize>(), Ok(0)),
+    };
+    let (Ok(p), Ok(s)) = (p, s) else {
+        return Err(refuse(format!(
+            "the column type {column_type} has no readable precision"
+        )));
+    };
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let int_digits = int.trim_start_matches('0').len();
+    let frac_digits = frac.trim_end_matches('0').len();
+    if frac_digits > s || int_digits > p.saturating_sub(s) {
+        return Err(refuse(format!(
+            "the decimal has {int_digits} integer and {frac_digits} fraction \
+             digits; the column {column_type} holds {} and {s} (MySQL would \
+             round it)",
+            p.saturating_sub(s)
+        )));
+    }
+    Ok(())
+}
+
 fn refuse(why: impl Into<String>) -> Unmappable {
     Unmappable(why.into())
 }
@@ -180,8 +218,8 @@ fn db_value(d: &DbValue) -> Result<Value, Unmappable> {
         DbValue::UInt { value, .. } => Value::UInt(*value),
         DbValue::Decimal(x) => match x {
             Decimal::Finite(_) => {
-                // MySQL refuses (strict mode) a value with more than 65
-                // digits or more fraction than the column holds.
+                // The column's precision is checked by the caller
+                // (`decimal_fits`): MySQL rounds extra fraction digits.
                 Value::Bytes(decimal_text(x).as_bytes().to_vec())
             }
             _ => return Err(refuse("MySQL cannot hold NaN or an infinity")),
@@ -287,6 +325,35 @@ fn array_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A decimal the column would round is refused: PostgreSQL numeric
+    /// with more than 30 fraction digits into DECIMAL(65,30) (two distinct
+    /// keys would be one row), too many integer digits, a declared scale;
+    /// trailing fraction zeros are kept exactly, so they fit.
+    #[test]
+    fn a_decimal_the_column_would_round_is_refused() {
+        let f30 = format!("0.{}", "1".repeat(30));
+        let f31 = format!("0.{}1", "1".repeat(30));
+        let i35 = "9".repeat(35);
+        let ok = |t: &str, c: &str| decimal_fits(t, c).is_ok();
+        assert!(ok(&f30, "decimal(65,30)"));
+        assert!(!ok(&f31, "decimal(65,30)"));
+        assert!(!ok(&f31.replacen("0.", "-0.", 1), "DECIMAL(65,30)"));
+        assert!(ok(&format!("{f30}000"), "decimal(65,30)"));
+        assert!(ok(&i35, "decimal(65,30)"));
+        assert!(!ok(&format!("{i35}9"), "decimal(65,30)"));
+        assert!(ok("-12345678.99", "decimal(10,2)"));
+        assert!(!ok("123456789.0", "decimal(10,2)"));
+        assert!(!ok("1.239", "decimal(10,2) unsigned"));
+        assert!(ok("0.5", "decimal(1,1)"));
+        assert!(ok("9999999999", "decimal"));
+        assert!(!ok("0.5", "decimal"));
+        assert!(!ok("12", "decimal(1)"));
+        assert!(ok("0.123", "double"));
+        assert!(!ok("1", "decimal(x,2)"));
+        let err = decimal_fits(&f31, "decimal(65,30)").unwrap_err();
+        assert!(!err.0.contains("111"), "never the value: {}", err.0);
+    }
     use deltaforge_core::canonical::{CivilDate, TimeValue};
 
     #[test]

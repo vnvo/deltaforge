@@ -774,6 +774,60 @@ async fn a_resync_makes_a_drifted_table_exact() {
     assert!(!key_table_exists(&dsn).await);
 }
 
+/// A table with the key table's name but without this sink's resync
+/// marker (another sink's, or the user's) is never written, swept with or
+/// dropped: each resync step is refused and both tables stay as they were.
+#[tokio::test]
+#[ignore]
+async fn a_foreign_table_with_the_key_table_name_is_never_used() {
+    let (_c, dsn) = start_pg().await;
+    let (s, _) = sink(&dsn, "a").await;
+    s.send_batch_with_context(&[ins(1, "a@x"), ins(2, "b@x")], &ctx(1))
+        .await
+        .unwrap();
+    drop(s);
+    let c = client(&dsn).await;
+    c.batch_execute(
+        "CREATE TABLE mirror.users__df_resync (id bigint PRIMARY KEY);
+         INSERT INTO mirror.users__df_resync VALUES (42)",
+    )
+    .await
+    .unwrap();
+    for comment in ["NULL", "'deltaforge:p/b resync'", "'deltaforge:p/a'"] {
+        c.batch_execute(&format!(
+            "COMMENT ON TABLE mirror.users__df_resync IS {comment}"
+        ))
+        .await
+        .unwrap();
+        for (n, (batch, job)) in [
+            (vec![], job_ctx(2, 7, true, true)),
+            (vec![], job_ctx(2, 8, true, false)),
+            (vec![read(1, "a@x")], job_ctx(2, 9, false, false)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (s, _) = sink(&dsn, "a").await;
+            let err =
+                s.send_batch_with_context(&batch, &job).await.unwrap_err();
+            assert!(
+                err.to_string().contains("not this sink's resync key table"),
+                "{comment} step {n}: {err}"
+            );
+        }
+        assert!(key_table_exists(&dsn).await, "{comment}");
+        let kept: Vec<i64> = c
+            .query("SELECT id FROM mirror.users__df_resync", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(kept, vec![42], "{comment}");
+        assert_eq!(rows(&dsn).await.len(), 2, "{comment}");
+    }
+}
+
 /// A cancelled job (its done mark says so) sweeps nothing: rows the job
 /// did not copy stay; the key table is dropped.
 #[tokio::test]

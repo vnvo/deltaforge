@@ -167,7 +167,7 @@ pub(crate) fn create_key_table_sql(
         cols.join(", "),
         key.join(", "),
         exact_collation_of(flavor),
-        quote_literal(&format!("{marker} resync"))
+        quote_literal(&crate::postgres::ddl::resync_marker(marker))
     )
 }
 
@@ -184,7 +184,38 @@ pub(crate) const COMMENT_SQL: &str = "SELECT TABLE_COMMENT FROM information_sche
 /// integer type (`int(11)` and `int` are one type; `tinyint(1)` stays),
 /// `integer` as `int`.
 pub(crate) fn normal_type(t: &str) -> String {
-    let t = t.trim().to_ascii_lowercase().replace("integer", "int");
+    // Lowercase and collapse spaces outside quotes only: an ENUM or SET
+    // label is case- and space-exact ('open' is not 'OPEN').
+    let mut norm = String::with_capacity(t.len());
+    let mut quoted = false;
+    let mut space = false;
+    for c in t.trim().chars() {
+        if quoted {
+            norm.push(c);
+            if c == '\'' {
+                quoted = false; // a doubled quote reopens at once
+            }
+        } else if c == '\'' {
+            if space && !norm.is_empty() {
+                norm.push(' ');
+            }
+            space = false;
+            quoted = true;
+            norm.push(c);
+        } else if c.is_whitespace() {
+            space = true;
+        } else {
+            if space && !norm.is_empty() {
+                norm.push(' ');
+            }
+            space = false;
+            norm.push(c.to_ascii_lowercase());
+        }
+    }
+    let t = match norm.strip_prefix("integer") {
+        Some(rest) => format!("int{rest}"),
+        None => norm,
+    };
     for base in ["bigint", "mediumint", "smallint", "tinyint", "int"] {
         if let Some(rest) = t.strip_prefix(base)
             && let Some(rest) = rest.strip_prefix('(')
@@ -195,7 +226,7 @@ pub(crate) fn normal_type(t: &str) -> String {
             return format!("{base}{tail}").trim().to_string();
         }
     }
-    t.split_whitespace().collect::<Vec<_>>().join(" ")
+    t
 }
 
 /// Compares an existing table with `def` and its owner marker (an empty
@@ -270,21 +301,24 @@ pub(crate) fn compare(
 
 /// A MySQL type split into its base name, its arguments and its
 /// `unsigned` flag (`decimal(10,2) unsigned` -> `decimal`, `10,2`, true).
-fn parts(t: &str) -> (String, String, bool) {
+pub(crate) fn parts(t: &str) -> (String, String, bool) {
     let n = normal_type(t);
-    let unsigned = n.contains("unsigned");
-    let n = n.replace("unsigned", "").replace("zerofill", "");
-    let n = n.trim();
-    match n.split_once('(') {
-        Some((b, rest)) => (
-            b.trim().to_string(),
-            rest.rsplit_once(')')
-                .map(|(a, _)| a.trim().to_string())
-                .unwrap_or_default(),
-            unsigned,
-        ),
-        None => (n.to_string(), String::new(), unsigned),
-    }
+    // The flags follow the arguments (never inside an ENUM label).
+    let (head, args, tail) = match n.split_once('(') {
+        Some((b, rest)) => match rest.rsplit_once(')') {
+            Some((a, tail)) => (b, a, tail),
+            None => (b, rest, ""),
+        },
+        None => (n.as_str(), "", ""),
+    };
+    let flags = |s: &str| s.split_whitespace().any(|w| w == "unsigned");
+    let unsigned = flags(head) || flags(tail);
+    let base = head
+        .split_whitespace()
+        .filter(|w| *w != "unsigned" && *w != "zerofill")
+        .collect::<Vec<_>>()
+        .join(" ");
+    (base, args.trim().to_string(), unsigned)
 }
 
 /// Whether every value of MySQL type `old` converts to `new` without a
@@ -361,7 +395,9 @@ pub(crate) fn widens(old: &str, new: &str) -> bool {
         }
         ("bit", "bit") => num(&oa).unwrap_or(1) <= num(&na).unwrap_or(1),
         // New labels only at the end keep every stored value.
-        ("enum", "enum") | ("set", "set") => na.starts_with(&oa),
+        ("enum", "enum") | ("set", "set") => {
+            na == oa || na.starts_with(&format!("{oa},"))
+        }
         _ => false,
     }
 }
@@ -703,6 +739,41 @@ mod tests {
         assert!(widens("enum('a','b')", "enum('a','b','c')"));
         assert!(!widens("enum('a','b')", "enum('b','a')"));
         assert!(widens("float", "double"));
+    }
+
+    /// ENUM and SET labels are exact (case, spaces, quotes): only the
+    /// type words are normalized; a changed label is a retype, never a
+    /// widening.
+    #[test]
+    fn enum_and_set_labels_are_exact() {
+        assert_ne!(normal_type("enum('open')"), normal_type("enum('OPEN')"));
+        assert_eq!(normal_type("ENUM('open')"), normal_type("enum('open')"));
+        assert_ne!(normal_type("set('a  b')"), normal_type("set('a b')"));
+        assert_eq!(normal_type("enum('integer')"), "enum('integer')");
+        assert_eq!(normal_type("INTEGER UNSIGNED"), "int unsigned");
+        assert_eq!(normal_type("enum('it''S','x y')"), "enum('it''S','x y')");
+        assert!(!widens("enum('open')", "enum('OPEN')"));
+        assert!(!widens("set('a')", "set('A','b')"));
+        assert!(!widens("enum('a','b')", "enum('a','bc')"));
+        assert!(widens("enum('a')", "enum('a','B')"));
+        assert_eq!(
+            parts("enum('unsigned')"),
+            ("enum".into(), "'unsigned'".into(), false)
+        );
+        assert_eq!(
+            parts("DECIMAL(10,2) UNSIGNED"),
+            ("decimal".into(), "10,2".into(), true)
+        );
+        assert_eq!(parts("int unsigned"), ("int".into(), String::new(), true));
+        let e = table(&[("id", "bigint"), ("st", "enum('OPEN')")]);
+        let d = def(&[("id", "bigint"), ("st", "enum('open')")]);
+        assert!(matches!(
+            compare(&d, &e, "m", true),
+            Err(Mismatch::Differs { retyped, .. }) if retyped.len() == 1 && retyped[0].0 == "st"
+        ));
+        assert!(plan_changes(&d, &e, true).is_err());
+        let same = def(&[("id", "bigint"), ("st", "ENUM('OPEN')")]);
+        assert!(compare(&same, &e, "m", true).is_ok());
     }
 
     #[test]

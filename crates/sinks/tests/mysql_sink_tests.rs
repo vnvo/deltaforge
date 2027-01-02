@@ -933,6 +933,63 @@ async fn case_a_resync_makes_a_drifted_table_exact(url: &str) {
     assert!(!key_table_exists(url).await);
 }
 
+/// A table with the key table's name but without this sink's resync
+/// marker (another sink's, or the user's) is never written, swept with or
+/// dropped: each resync step is refused and both tables stay as they were.
+#[tokio::test]
+#[ignore]
+async fn a_foreign_table_with_the_key_table_name_is_never_used() {
+    let (_c, url) = start_mysql().await;
+    case_a_foreign_table_with_the_key_table_name_is_never_used(&url).await;
+}
+
+async fn case_a_foreign_table_with_the_key_table_name_is_never_used(url: &str) {
+    let (s, _) = sink(url).await;
+    s.send_batch_with_context(&[ins(1, "a@x"), ins(2, "b@x")], &ctx(1))
+        .await
+        .unwrap();
+    drop(s);
+    let mut c = conn(url).await;
+    c.query_drop(
+        "CREATE TABLE mirror.users__df_resync (id BIGINT PRIMARY KEY)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO mirror.users__df_resync VALUES (42)")
+        .await
+        .unwrap();
+    for comment in ["", "deltaforge:p/b resync", "deltaforge:p/a"] {
+        c.query_drop(format!(
+            "ALTER TABLE mirror.users__df_resync COMMENT = '{comment}'"
+        ))
+        .await
+        .unwrap();
+        for (n, (batch, job)) in [
+            (vec![], job_ctx(2, 7, true, true)),
+            (vec![], job_ctx(2, 8, true, false)),
+            (vec![read(1, "a@x")], job_ctx(2, 9, false, false)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (s, _) = sink(url).await;
+            let err =
+                s.send_batch_with_context(&batch, &job).await.unwrap_err();
+            assert!(
+                err.to_string().contains("not this sink's resync key table"),
+                "{comment:?} step {n}: {err}"
+            );
+        }
+        assert!(key_table_exists(url).await, "{comment:?}");
+        let kept: Vec<i64> = c
+            .query("SELECT id FROM mirror.users__df_resync")
+            .await
+            .unwrap();
+        assert_eq!(kept, vec![42], "{comment:?}");
+        assert_eq!(rows(url).await.len(), 2, "{comment:?}");
+    }
+}
+
 /// A cancelled job sweeps nothing; the key table is dropped.
 #[tokio::test]
 #[ignore]
@@ -1046,6 +1103,7 @@ async fn mariadb_cases(tag: &str) {
     case!(case_a_resync_makes_a_drifted_table_exact);
     case!(case_a_cancelled_resync_deletes_nothing);
     case!(case_a_resync_of_an_empty_source_table_empties_the_target);
+    case!(case_a_foreign_table_with_the_key_table_name_is_never_used);
 }
 
 #[tokio::test]
