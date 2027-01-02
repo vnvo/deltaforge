@@ -75,7 +75,10 @@ set.
   the schema registry wire format (no base64). The registry subject uses
   the topic name.
 - **Attributes:** `df-event-id`, `content-type`, `df-key`, then the event's
-  routing headers. At most 100 attributes. A routing header name must have
+  routing headers. A `df-event-id` routing header (the outbox `event_id`) is
+  the `df-event-id` value; another of these names as a routing header fails
+  the event (DLQ). A raw payload (outbox `raw_payload`) has
+  `content-type: application/json`. At most 100 attributes. A routing header name must have
   1 to 256 bytes and must not start with `goog`; a value can have at most
   1,024 bytes.
 - **Calls:** at most 1,000 messages and 9.5 MB; the client sends one

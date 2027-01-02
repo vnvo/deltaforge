@@ -132,7 +132,7 @@ async fn start() -> Infra {
         .expect("start schema registry");
     let mysql = GenericImage::new("mysql", "8.4")
         .with_wait_for(WaitFor::message_on_stderr(
-            "ready for connections. Version: '8.4",
+            "port: 3306  MySQL Community Server",
         ))
         .with_env_var("MYSQL_ROOT_PASSWORD", ROOT_PW)
         .with_cmd(vec![

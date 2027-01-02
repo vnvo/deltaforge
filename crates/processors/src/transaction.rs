@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use common::AllowList;
 use deltaforge_config::TransactionProcessorCfg;
 use deltaforge_core::canonical::Document;
-use deltaforge_core::canonical::view::row_view;
+use deltaforge_core::canonical::view::{exact_row_view, exact_value_view};
 use deltaforge_core::{
     BatchContext, CanonicalRow, CanonicalValue, Event, EventId, EventRouting,
     Op, Processor,
@@ -135,7 +135,7 @@ impl Processor for TransactionProcessor {
             {
                 group.push(next);
             }
-            self.transaction(&id, group, &mut out);
+            self.transaction(&id, group, &mut out)?;
         }
         Ok(out)
     }
@@ -153,9 +153,11 @@ struct Grouping {
     key: Option<String>,
 }
 
-/// The row entry of an event: its op and both images as path views; the
-/// columns the source did not send are listed, never rendered.
-fn row_entry(e: &Event) -> Value {
+/// The row entry of an event: its op and both images as exact views (a
+/// JSON number a document would round, or JSON the parser cannot load, is
+/// an error); the columns the source did not send are listed, never
+/// rendered.
+fn row_entry(e: &Event) -> Result<Value, String> {
     let op = match e.op {
         Op::Create => "c",
         Op::Update => "u",
@@ -163,14 +165,16 @@ fn row_entry(e: &Event) -> Value {
         Op::Read => "r",
         Op::Truncate => "t",
     };
-    let image = |r: &Option<CanonicalRow>| match r {
-        Some(row) => Value::Object(row_view(row, e.type_mapping)),
-        None => Value::Null,
+    let image = |r: &Option<CanonicalRow>| -> Result<Value, String> {
+        Ok(match r {
+            Some(row) => Value::Object(exact_row_view(row, e.type_mapping)?),
+            None => Value::Null,
+        })
     };
     let mut m = Map::new();
     m.insert("op".into(), json!(op));
-    m.insert("before".into(), image(&e.before));
-    m.insert("after".into(), image(&e.after));
+    m.insert("before".into(), image(&e.before)?);
+    m.insert("after".into(), image(&e.after)?);
     let unchanged: Vec<&str> = e
         .after
         .iter()
@@ -181,7 +185,25 @@ fn row_entry(e: &Event) -> Value {
     if !unchanged.is_empty() {
         m.insert("unchanged_columns".into(), json!(unchanged));
     }
-    Value::Object(m)
+    Ok(Value::Object(m))
+}
+
+/// The key column's value of `e`: from the after image (its column, else
+/// its extension of that name, as a script processor adds one), else (a
+/// column the after image does not carry or left unchanged, as under a
+/// MySQL MINIMAL row image) from the before image the same way.
+fn key_value(e: &Event, column: &str) -> Result<Option<Value>, String> {
+    for image in [e.after.as_ref(), e.before.as_ref()].into_iter().flatten() {
+        if let Some(v) = image.get(column)
+            && let Some(v) = exact_value_view(v, e.type_mapping)?
+        {
+            return Ok(Some(v));
+        }
+        if let Some(d) = image.extensions().get(column) {
+            return Ok(Some(d.value().clone()));
+        }
+    }
+    Ok(None)
 }
 
 /// A scalar as a key string; NULL, objects and arrays give none.
@@ -202,7 +224,7 @@ impl TransactionProcessor {
             && self.tables.matches(e.source.namespace(), &e.source.table)
     }
 
-    fn group(&self, group: &[Event]) -> Grouping {
+    fn group(&self, group: &[Event]) -> Result<Grouping, String> {
         let mut g = Grouping {
             tables: Map::new(),
             counts: Map::new(),
@@ -223,15 +245,12 @@ impl TransactionProcessor {
                 && &e.source.table == t
             {
                 key_seen = true;
-                let image = e.after.as_ref().or(e.before.as_ref());
-                g.key = image.and_then(|r| {
-                    row_view(r, e.type_mapping).get(column).and_then(key_text)
-                });
+                g.key = key_value(e, column)?.as_ref().and_then(key_text);
             }
             if g.oversized {
                 continue;
             }
-            let entry = row_entry(e);
+            let entry = row_entry(e)?;
             g.bytes += serde_json::to_vec(&entry).map(|v| v.len()).unwrap_or(0);
             if g.rows > self.cfg.max_rows || g.bytes > self.cfg.max_bytes {
                 // Stop building: the marker needs only the counts.
@@ -246,15 +265,20 @@ impl TransactionProcessor {
                 }
             }
         }
-        g
+        Ok(g)
     }
 
     /// One transaction's events into `out`, with its grouped event (or
     /// marker) last.
-    fn transaction(&self, id: &str, group: Vec<Event>, out: &mut Vec<Event>) {
+    fn transaction(
+        &self,
+        id: &str,
+        group: Vec<Event>,
+        out: &mut Vec<Event>,
+    ) -> Result<()> {
         let Some(first) = group.iter().position(|e| self.grouped(e)) else {
             out.extend(group);
-            return;
+            return Ok(());
         };
         if group[first].transaction.as_ref().is_some_and(|t| t.split) {
             // A piece of a transaction above the pipeline's transaction cap
@@ -265,9 +289,14 @@ impl TransactionProcessor {
                 "pipeline" => self.pipeline.clone(), "processor" => self.id.clone())
             .increment(1);
             out.extend(group);
-            return;
+            return Ok(());
         }
-        let g = self.group(&group);
+        let g = self.group(&group).map_err(|why| {
+            anyhow::anyhow!(
+                "transaction processor {}: transaction {id}: {why}",
+                self.id
+            )
+        })?;
         let parent = group[first].clone();
         let last = group.last().expect("a group has an event");
         let (ts_ms, received_at_ms, tx_end) = (
@@ -338,6 +367,7 @@ impl TransactionProcessor {
             received_at_ms,
             ..parent
         });
+        Ok(())
     }
 
     fn warn_oversized(&self, id: &str, rows: usize, bytes: usize) {
@@ -681,6 +711,73 @@ mod tests {
                 "shop.items": [{"op": "d", "before": {"id": 0}, "after": null}],
             })
         );
+    }
+
+    /// Under a MySQL MINIMAL row image the key column is only in the
+    /// before image: the grouped event keeps that key.
+    #[tokio::test]
+    async fn the_key_comes_from_the_before_image_when_after_lacks_it() {
+        let p = proc(cfg());
+        let mut upd =
+            ev(Some("t1"), 1, "orders", Op::Update, json!({"total": 5}));
+        upd.before = Some(fixture::row(json!({"id": 42})));
+        let out = run(&p, tx("t1", vec![upd])).await;
+        let grouped = out.last().unwrap();
+        assert_eq!(
+            grouped.routing.as_ref().and_then(|r| r.key.as_deref()),
+            Some("42")
+        );
+    }
+
+    /// A key a script processor added as an extension of the after image
+    /// is the grouped event's key.
+    #[tokio::test]
+    async fn the_key_comes_from_an_extension() {
+        use deltaforge_core::canonical::Document;
+        let p = proc(cfg());
+        let mut e =
+            ev(Some("t1"), 1, "orders", Op::Create, json!({"total": 5}));
+        e.after
+            .as_mut()
+            .unwrap()
+            .set_extension("id", Document::new(json!(77)))
+            .unwrap();
+        let out = run(&p, tx("t1", vec![e])).await;
+        assert_eq!(
+            out.last()
+                .unwrap()
+                .routing
+                .as_ref()
+                .and_then(|r| r.key.as_deref()),
+            Some("77")
+        );
+    }
+
+    /// A JSON column whose numbers a document would round, or that the
+    /// parser cannot load (1e400, 130 nested arrays), fails the batch with
+    /// the column named: never rounded, never a panic.
+    #[tokio::test]
+    async fn an_inexact_or_unloadable_json_column_fails_the_batch() {
+        use deltaforge_core::canonical::{CanonicalValue, DbValue, JsonText};
+        let p = proc(cfg());
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        for text in [
+            "0.1000000000000000055511151231257827".to_string(),
+            "1000000000000000.3".to_string(),
+            "1e400".to_string(),
+            deep,
+        ] {
+            let mut e =
+                ev(Some("t1"), 1, "orders", Op::Create, json!({"id": 1}));
+            e.after.as_mut().unwrap().set(
+                "attrs",
+                CanonicalValue::Db(DbValue::Json(JsonText::new(text).unwrap())),
+            );
+            let events = tx("t1", vec![e]);
+            let ctx = BatchContext::from_batch(&events);
+            let err = p.process(events, &ctx).await.unwrap_err().to_string();
+            assert!(err.contains("column attrs"), "{err}");
+        }
     }
 
     #[test]
