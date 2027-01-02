@@ -300,6 +300,63 @@ version. After a restart, a promotion waits until the pipeline has sensed an eve
 removes its promoted schemas. The counter
 `deltaforge_sensing_promotions_total{pipeline,by}` counts promotions.
 
+## Data Contracts
+
+A contract enforces the promoted version of a document key. A document that does
+not fit the version for its event's commit version is not delivered:
+
+```yaml
+schema_sensing:
+  enabled: true
+  contracts:
+    - key: "shop.orders:attrs"   # <namespace.table>:<column>, as the API names keys
+      enforce: dlq               # dlq | fail
+```
+
+- `dlq`: the event goes to the pipeline DLQ (sink `contract`, error
+  `document_contract_violated: <key> (version <n>) at <path>: expected <type>,
+  found <type>`) and to no sink. The rest of the batch is delivered. Without a DLQ,
+  or when the DLQ does not keep the entry, the batch stops as with `fail`: an event
+  is never dropped.
+- `fail`: the batch stops before any sink receives it, with incident
+  `document_contract_violated` (evidence: `document_key`, `document_path`,
+  `expected_type`, `observed_type`). The checkpoint stays before the batch.
+- The check runs after processors (on what the sinks would receive), on the after
+  image (a delete is not checked). An event without a commit version (made by a
+  processor), or a key without a promoted version yet, is not checked. A number a
+  64-bit integer or a double cannot hold exactly does not fit.
+- A replay makes the same decision: `dlq` leaves the event out (live delivery put
+  it in the DLQ), `fail` fails the replay job.
+- Contracts need `enabled: true`. Counter:
+  `deltaforge_sensing_contract_violations_total{pipeline,enforce}`.
+
+## Schema Change Records
+
+A new candidate, a changed candidate and a promotion each make a record: the key,
+the kind (`candidate_new`, `candidate_changed`, `promoted`), the old and new
+fingerprints, the promoted sequence, and the paths that changed
+(`diff: {added, removed, retyped}`, paths such as `$.a.b` and `$.items[]`).
+
+```yaml
+schema_sensing:
+  changes:
+    min_interval_secs: 60   # at most one candidate record per key per interval
+    retain: 10000           # records kept for the API
+    url: "https://hooks.example/schema"      # optional: POST each record (JSON)
+    kafka:                                   # optional: produce each record
+      brokers: "kafka:9092"
+      topic: "schema-changes"                # the record key is the document key
+```
+
+- A candidate change within `min_interval_secs` of the key's last record waits: the
+  next record's diff is against the last published schema, so no change is hidden
+  (`deltaforge_sensing_changes_suppressed_total`). Promotions always make a record.
+- `GET /pipelines/{name}/sensing/changes?since=<seq>&limit=<n>` lists the kept
+  records, oldest first.
+- Publishing is best effort: 3 attempts per record; a record that is not published
+  stays in the store (`deltaforge_sensing_change_publish_failures_total`).
+  Deleting the pipeline removes its records.
+
 ## Memory Bound
 
 The sensor keeps state for each document key (`table:column`). `max_keys`

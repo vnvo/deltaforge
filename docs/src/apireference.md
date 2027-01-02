@@ -789,6 +789,21 @@ GET /pipelines/{name}/sensing/schemas/{table}/{column}/versions
 
 Returns every promoted version of the key, oldest first.
 
+### List Schema Change Records
+
+```http
+GET /pipelines/{name}/sensing/changes?since=0&limit=100
+```
+
+Returns the kept change records after `since` (exclusive; default 0), at most
+`limit` (default 100, at most 1000), oldest first:
+
+```json
+[{"seq": 12, "at_ms": 1798900000000, "key": "shop.orders:attrs",
+  "kind": "promoted", "old_fingerprint": null, "new_fingerprint": "9f2c...",
+  "sequence": 1, "diff": {"added": ["$", "$.size"], "removed": [], "retyped": []}}]
+```
+
 ---
 
 ## Dead Letter Queue
@@ -944,6 +959,7 @@ Reason codes:
 | `sink_ack_uncertain` | An S3 durable publish whose HEAD update response was lost and HEAD could not be reread (a Kafka transaction commit whose outcome stays unknown stops the pipeline as `unclassified_failure` until an operator recovery path exists) | `halted_uncertain` | Only a read of exactly that boundary, never a later batch: at the start of a later run the sink rereads the HEAD object the incident names (`object_key`, `expected_generation` = epoch, seq and entry the update was conditioned on, `content_identity`) and resolves it as `sink_boundary_committed` (HEAD's chain holds the proposed entry at the proposed seq) or `sink_boundary_absent` (the complete, integrity-checked chain back to the conditioned generation holds another entry there, or HEAD is still at that generation). A truncated, compacted, corrupt or unreadable history leaves it open |
 | `source_decode_failed` | A source value cannot be decoded exactly by its column's declared type (undecodable bytes for the column's character set, a MySQL ENUM index 0 or one beyond the definition, a SET bit outside the definition, a PostgreSQL value that does not parse under the pinned session, an unchanged TOAST value outside an update). Evidence: `table`, `column`, `source_type`, never the value. The source stops before the transaction: with transaction-aligned batching (the default) none of its events is delivered, and the checkpoint stays before it | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |
 | `sink_conversion_failed` | A sink cannot represent an event's value exactly in its encoding (for example an Avro field), or the event has a column its schema version does not define. Evidence: `column`, `source_type`, `target_type`, never the value. With a DLQ that durably acknowledges the event, it is dead-lettered and the checkpoint advances past it; otherwise the pipeline stops before it | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |
+| `document_contract_violated` | A document does not fit the promoted version its data contract enforces (`enforce: fail`, or `dlq` without a DLQ that kept the entry). Evidence: `document_key`, `document_path`, `expected_type`, `observed_type` (never the value). Nothing of the batch was delivered; the checkpoint stays before it. Retryability `operator_action` | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |
 | `processor_failed` | A processor failed on a batch. Evidence: `processor_id`, `reason_class` (for a `wasm` processor its failure class: `err`, `trap`, `fuel`, `memory`, `timeout`, `host`; otherwise `error`). The error text is in the log only. Nothing of the batch was delivered; the checkpoint stays before it. Retryability `operator_action` | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |
 | `split_transaction_failed` | A source transaction delivered in pieces (`oversized_tx: split`) could not be delivered: an exactly-once Kafka sink could not commit it as one Kafka transaction, or a piece passed `sink_batch_deadline_secs` (any sink). Evidence: `transaction_id`, `pieces` (delivered so far), `reason_class` (`timeout`: open longer than `transaction_timeout_ms`, or the deadline; `fenced`: another producer took the transactional id; `delivery`; `abort`), `attempts` (automatic restarts so far). Nothing of the transaction is visible to `read_committed` consumers; the checkpoint stays before it. Unless `fenced`, the pipeline restarts automatically (5 s, 30 s, 120 s; at most 3 times for one transaction); retryability is `operator_action` when no restart follows | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |
 | `sink_schema_rejected` | A sink's Schema Registry rejected a schema as incompatible with the subject's registered versions (HTTP 409). Evidence: `subject`. Never dead-lettered; the checkpoint does not pass the event. (A registry outage is retried, not an incident of its own) | `halted_safe` | `pipeline_recovered`: the restarted pipeline reaches verified running |

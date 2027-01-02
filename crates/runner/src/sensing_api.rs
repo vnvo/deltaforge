@@ -127,6 +127,29 @@ impl SensingController for SensingApi {
         })
     }
 
+    async fn list_changes(
+        &self,
+        pipeline: &str,
+        since: u64,
+        limit: usize,
+    ) -> Result<Vec<Value>, PipelineAPIError> {
+        let sensor_state = self.0.get_sensor(pipeline)?;
+        let changes = sensor_state.changes().ok_or_else(|| {
+            PipelineAPIError::NotFound("schema change records".into())
+        })?;
+        let recs = changes
+            .log()
+            .since(since, limit)
+            .await
+            .map_err(PipelineAPIError::Failed)?;
+        recs.into_iter()
+            .map(|r| {
+                serde_json::to_value(r)
+                    .map_err(|e| PipelineAPIError::Failed(e.into()))
+            })
+            .collect()
+    }
+
     async fn list_promoted(
         &self,
         pipeline: &str,

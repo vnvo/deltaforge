@@ -352,6 +352,24 @@ fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
     Some((negative, digits.to_string(), point))
 }
 
+/// Check JSON `text` against `doc`: a misfit names the path and the
+/// expected and observed types (never the value); text that is not JSON,
+/// or holds a number the parsed value does not hold exactly, misfits at
+/// `$`.
+pub fn check_text(text: &str, doc: &DocSchema) -> Result<(), Misfit> {
+    let at_root = |observed: &str| Misfit {
+        path: "$".into(),
+        expected: doc.name(),
+        observed: observed.into(),
+    };
+    if has_inexact_number(text) {
+        return Err(at_root("a number beyond 64-bit precision"));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| at_root("invalid JSON"))?;
+    doc.check(&value)
+}
+
 /// A promoted version of a document key, as encoders use it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromotedDoc {

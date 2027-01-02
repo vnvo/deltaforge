@@ -48,6 +48,129 @@ pub struct SchemaSensingConfig {
     /// How a candidate document schema becomes a promoted version.
     #[serde(default)]
     pub promotion: PromotionConfig,
+
+    /// Document keys whose promoted version is enforced: a document that
+    /// does not fit it goes to the DLQ or stops the pipeline.
+    #[serde(default)]
+    pub contracts: Vec<ContractConfig>,
+
+    /// Schema change records (new and changed candidates, promotions):
+    /// kept for the API and optionally published.
+    #[serde(default)]
+    pub changes: ChangesConfig,
+}
+
+/// A data contract on one document key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContractConfig {
+    /// `<namespace.table>:<column>`, as the sensing API names keys.
+    pub key: String,
+    pub enforce: ContractEnforce,
+}
+
+/// What a document that does not fit its promoted version gets.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractEnforce {
+    /// Written to the pipeline DLQ and left out of delivery.
+    Dlq,
+    /// The pipeline stops (incident `document_contract_violated`).
+    Fail,
+}
+
+impl ContractEnforce {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dlq => "dlq",
+            Self::Fail => "fail",
+        }
+    }
+}
+
+/// Schema change records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangesConfig {
+    /// At most one candidate record per key per this many seconds (a
+    /// suppressed change is in the next record's diff). Promotions are
+    /// never suppressed.
+    #[serde(default = "default_changes_interval")]
+    pub min_interval_secs: u64,
+    /// Records kept for the API.
+    #[serde(default = "default_changes_retain")]
+    pub retain: u64,
+    /// POST each record to this URL (JSON, best effort).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Produce each record to a Kafka topic (best effort).
+    #[serde(default)]
+    pub kafka: Option<ChangesKafkaConfig>,
+}
+
+impl Default for ChangesConfig {
+    fn default() -> Self {
+        Self {
+            min_interval_secs: default_changes_interval(),
+            retain: default_changes_retain(),
+            url: None,
+            kafka: None,
+        }
+    }
+}
+
+/// The Kafka topic change records go to.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangesKafkaConfig {
+    pub brokers: String,
+    pub topic: String,
+    #[serde(default)]
+    pub client_conf: std::collections::BTreeMap<String, String>,
+}
+
+fn default_changes_interval() -> u64 {
+    60
+}
+
+fn default_changes_retain() -> u64 {
+    10_000
+}
+
+impl SchemaSensingConfig {
+    /// The contract on `key`, if any.
+    pub fn contract(&self, key: &str) -> Option<ContractEnforce> {
+        self.contracts
+            .iter()
+            .find(|c| c.key == key)
+            .map(|c| c.enforce)
+    }
+
+    /// Refuse contracts whose key is not `table:column`, and duplicates.
+    pub fn validate_contracts(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for c in &self.contracts {
+            match c.key.rsplit_once(':') {
+                Some((t, col)) if !t.is_empty() && !col.is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "schema_sensing.contracts: key `{}` is not \
+                         `<namespace.table>:<column>`",
+                        c.key
+                    ));
+                }
+            }
+            if !seen.insert(c.key.as_str()) {
+                return Err(format!(
+                    "schema_sensing.contracts: key `{}` is listed twice",
+                    c.key
+                ));
+            }
+        }
+        if self.changes.retain == 0 {
+            return Err(
+                "schema_sensing.changes.retain must be at least 1".into()
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Promotion of candidate document schemas (operator only by default).
@@ -107,6 +230,8 @@ impl Default for SchemaSensingConfig {
             high_cardinality: HighCardinalityConfig::default(),
             max_keys: default_max_keys(),
             promotion: PromotionConfig::default(),
+            contracts: Vec::new(),
+            changes: ChangesConfig::default(),
         }
     }
 }
@@ -626,5 +751,32 @@ mod tests {
         assert!(!config.should_sample(13));
         assert!(!config.should_sample(14));
         assert!(config.should_sample(15)); // 15 % 5 == 0
+    }
+
+    /// Contracts parse from YAML; a key must be `table:column`, once;
+    /// `retain` at least 1; the contract of a key is found exactly.
+    #[test]
+    fn contracts_are_validated() {
+        let cfg: SchemaSensingConfig = serde_yaml::from_str(
+            "enabled: true\ncontracts:\n  - {key: 'shop.orders:attrs', enforce: dlq}\n  - {key: 'shop.orders:attrs_b', enforce: fail}\nchanges: {min_interval_secs: 5, url: 'http://x'}",
+        )
+        .unwrap();
+        cfg.validate_contracts().unwrap();
+        assert_eq!(cfg.contract("shop.orders:attrs"), Some(ContractEnforce::Dlq));
+        assert_eq!(cfg.contract("shop.orders:attrs_b"), Some(ContractEnforce::Fail));
+        assert_eq!(cfg.contract("shop.orders:attr"), None);
+        assert_eq!(cfg.changes.retain, 10_000);
+        for bad in ["orders", ":attrs", "shop.orders:", ""] {
+            let mut c = cfg.clone();
+            c.contracts[0].key = bad.into();
+            assert!(c.validate_contracts().is_err(), "{bad}");
+        }
+        let mut c = cfg.clone();
+        c.contracts[1].key = "shop.orders:attrs".into();
+        assert!(c.validate_contracts().is_err(), "duplicate");
+        let mut c = cfg.clone();
+        c.changes.retain = 0;
+        assert!(c.validate_contracts().is_err());
+        assert!(serde_yaml::from_str::<ContractConfig>("{key: 'a:b', enforce: drop}").is_err());
     }
 }

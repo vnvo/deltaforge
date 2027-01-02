@@ -1605,10 +1605,31 @@ impl PipelineManager {
         // Build Arrow schema resolver if any sink is an S3/Parquet sink
         let arrow_schema_resolver = build_arrow_resolver(&spec, &schema_loader);
 
-        // Only encoders read it between promotions: a pipeline without an
-        // Avro, Protobuf or Parquet sink does not poll the store.
+        // Data contracts enforce promoted versions: only with schema sensing
+        // (which promotes them), each key `table:column`, once.
+        let sensing = &spec.spec.schema_sensing;
+        sensing
+            .validate_contracts()
+            .map_err(|e| anyhow::anyhow!(e))?;
+        if !sensing.contracts.is_empty() && !sensing.enabled {
+            anyhow::bail!(
+                "schema_sensing.contracts needs schema_sensing.enabled: true \
+                 (contracts enforce promoted versions)"
+            );
+        }
+        let contracts = crate::contracts::Contracts::new(
+            sensing,
+            Arc::clone(&promoted_cache)
+                as Arc<dyn deltaforge_core::doc_schema::DocumentSchemas>,
+        )
+        .map(Arc::new);
+
+        // Only encoders and contracts read it between promotions: a
+        // pipeline without an Avro, Protobuf or Parquet sink or a contract
+        // does not poll the store.
         let _promoted_refresh = (avro_source_schemas.is_some()
-            || arrow_schema_resolver.is_some())
+            || arrow_schema_resolver.is_some()
+            || contracts.is_some())
         .then(|| promoted_cache.spawn_refresh(cancel.clone()));
 
         // Build ClickHouse column resolver if any sink is a ClickHouse sink
@@ -1898,6 +1919,20 @@ impl PipelineManager {
 
         // Schema sensing
         let sensing_cfg = spec.spec.schema_sensing.clone();
+        let change_tracker = match sensing_cfg.enabled {
+            true => Some(Arc::new(crate::sensing_changes::ChangeTracker::new(
+                &pipeline_name,
+                &sensing_cfg.changes,
+                self.backend.clone(),
+                crate::sensing_changes::spawn_publisher(
+                    &pipeline_name,
+                    &sensing_cfg.changes,
+                    cancel.clone(),
+                )
+                .context("schema change publisher")?,
+            ))),
+            false => None,
+        };
         let sensor = sensing_cfg.enabled.then(|| {
             Arc::new(
                 SchemaSensorState::with_table_metrics(
@@ -1911,6 +1946,9 @@ impl PipelineManager {
                     pipeline_name.clone(),
                 ))
                 .with_promoted_cache(Arc::clone(&promoted_cache))
+                .with_changes(
+                    change_tracker.clone().expect("sensing is enabled"),
+                )
                 .with_delivered_version(delivered_version(
                     self.ckpt_store.clone(),
                     spec.spec.source.source_id().to_string(),
@@ -1929,6 +1967,7 @@ impl PipelineManager {
                     .map(|s| std::time::Duration::from_secs(s.into())),
             )
             .checkpoint_generation(checkpoint_generation.clone())
+            .contracts(contracts.clone())
             .process_fn(batch_processor);
         let cut_positions: Vec<Vec<u8>> = committed_progress
             .iter()
@@ -2181,7 +2220,8 @@ impl PipelineManager {
                         &sink_secrets,
                         es_resolver.clone(),
                     ),
-                ),
+                )
+                .with_contracts(contracts.clone()),
             );
             let batch_limit = spec
                 .spec
@@ -3963,6 +4003,14 @@ impl PipelineController for PipelineManager {
             .map_err(|e| {
                 PipelineAPIError::Failed(
                     e.context("failed to remove the promoted document schemas"),
+                )
+            })?;
+        crate::sensing_changes::ChangeLog::new(self.backend.clone(), name, 1)
+            .delete_all()
+            .await
+            .map_err(|e| {
+                PipelineAPIError::Failed(
+                    e.context("failed to remove the schema change records"),
                 )
             })?;
 
