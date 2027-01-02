@@ -736,6 +736,23 @@ async fn changed_compares_json_decimals_exactly() {
             "{path}: {b} -> {a}"
         );
     }
+    // SQL NULL or another type on one side: the JSON side is still read
+    // exactly.
+    let null = || one_col("j", CanonicalValue::Null);
+    let text =
+        |t: &str| one_col("j", CanonicalValue::Db(DbValue::Text(t.into())));
+    for (path, b, a, want) in [
+        ("j.n", null(), j(r#"{"n": 1, "other": 2}"#), true),
+        ("j.n", null(), j(r#"{"n": 1, "other": 1e400}"#), true),
+        ("j.n", j(r#"{"n": 1e400}"#), null(), true),
+        ("j.n", null(), j(r#"{"n": null, "other": 1e400}"#), false),
+        ("j", null(), j("null"), false),
+        ("j", j(r#"{"n": 1e400}"#), text("x"), true),
+        ("j.n", text("x"), j(r#"{"n": 1e400}"#), true),
+        ("j", text("x"), j(r#""x""#), false),
+    ] {
+        assert_eq!(changed_at(path, b, a).await, want, "{path}");
+    }
 }
 
 /// A MySQL MINIMAL before image does not send the column: an update that

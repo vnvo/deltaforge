@@ -338,18 +338,21 @@ fn eval_changed(event: &Event, path: &str) -> bool {
                 (None | Some(CanonicalValue::Unchanged), Some(_)) => {
                     return true;
                 }
-                // Two JSON columns compare at the path exactly: decimals
-                // that round to one double differ.
-                (
-                    Some(CanonicalValue::Db(DbValue::Json(x))),
-                    Some(CanonicalValue::Db(DbValue::Json(y))),
-                ) => {
+                // A JSON column on either side compares at the path
+                // exactly: decimals that round to one double differ, and
+                // a value the path view cannot load (`1e400`) is read. The
+                // other side is its JSON text (SQL NULL is `null`).
+                (Some(x), Some(y)) if is_json(x) || is_json(y) => {
+                    let (x, y) = (
+                        json_text(x, event.type_mapping),
+                        json_text(y, event.type_mapping),
+                    );
                     let rest: Vec<&str> = path.split('.').skip(1).collect();
-                    return match json_eq_at(x.as_str(), y.as_str(), &rest) {
+                    return match json_eq_at(&x, &y, &rest) {
                         Some(same) => !same,
                         // Unreadable text: only the same text is known to
                         // be unchanged.
-                        None => x.as_str() != y.as_str(),
+                        None => x != y,
                     };
                 }
                 _ => {}
@@ -364,6 +367,25 @@ fn eval_changed(event: &Event, path: &str) -> bool {
         }
         // Create (no before) or Delete (no after) — unconditionally pass.
         _ => true,
+    }
+}
+
+fn is_json(v: &CanonicalValue) -> bool {
+    matches!(v, CanonicalValue::Db(DbValue::Json(_)))
+}
+
+/// A value as JSON text: a JSON column's own text, any other value its
+/// path view (exact: integers as numbers, SQL NULL as `null`).
+fn json_text(
+    v: &CanonicalValue,
+    mapping: deltaforge_core::TypeMapping,
+) -> std::borrow::Cow<'_, str> {
+    match v {
+        CanonicalValue::Db(DbValue::Json(j)) => j.as_str().into(),
+        other => deltaforge_core::canonical::view::value_view(other, mapping)
+            .unwrap_or(Value::Null)
+            .to_string()
+            .into(),
     }
 }
 
