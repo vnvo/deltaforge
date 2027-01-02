@@ -51,9 +51,13 @@ pub fn key_value(v: RawBsonRef<'_>) -> Result<CanonicalValue, String> {
 }
 
 /// A string key's text: itself, or its JSON string text when it reads as
-/// JSON (so it never equals another type's Extended JSON text).
+/// JSON (so it never equals another type's Extended JSON text) or is the
+/// text a UUID key renders as downstream (lowercase, hyphenated: a Kafka
+/// key or Elasticsearch id of a UUID key is that text).
 fn string_key(s: &str) -> String {
-    if serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() {
+    let uuid_text =
+        uuid::Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s);
+    if uuid_text || serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() {
         serde_json::Value::String(s.to_string()).to_string()
     } else {
         s.to_string()
@@ -117,6 +121,8 @@ mod tests {
     use super::*;
     use deltaforge_core::canonical::{DbValue, IntWidth};
 
+    const UUID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
     /// Key values of different types, or a string that spells another
     /// type's Extended JSON, never share one key text; a plain string key
     /// stays itself.
@@ -140,11 +146,22 @@ mod tests {
             RawBson::String(r#""true""#.into()),
             RawBson::String("".into()),
             RawBson::String("abc".into()),
+            RawBson::Binary(mongodb::bson::Binary {
+                subtype: BinarySubtype::Uuid,
+                bytes: uuid::Uuid::parse_str(UUID).unwrap().as_bytes().to_vec(),
+            }),
+            RawBson::String(UUID.into()),
+            RawBson::String(format!("\"{UUID}\"")),
         ];
+        // The text each key has downstream: a UUID key renders as its
+        // lowercase hyphenated text (Kafka keys, Elasticsearch ids).
         let texts: Vec<String> = values
             .iter()
             .map(|v| match key_value(v.as_raw_bson_ref()).unwrap() {
                 CanonicalValue::Db(DbValue::Text(t)) => t,
+                CanonicalValue::Db(DbValue::Uuid(u)) => {
+                    deltaforge_core::canonical::render::uuid_text(&u)
+                }
                 other => panic!("{other:?}"),
             })
             .collect();
@@ -155,6 +172,12 @@ mod tests {
         assert_eq!(texts[5], "665f1c2b9a1d4e7f00a1b2c3");
         assert_eq!(texts[12], "");
         assert_eq!(texts[13], "abc");
+        assert_eq!(texts[14], UUID);
+        assert_eq!(texts[15], format!("\"{UUID}\""));
+        // Another spelling of a UUID is not the rendered text: it stays.
+        let upper = UUID.to_uppercase();
+        assert_eq!(string_key(&upper), upper);
+        assert_eq!(string_key(&UUID.replace('-', "")), UUID.replace('-', ""));
     }
 
     #[test]

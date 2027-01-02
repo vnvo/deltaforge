@@ -103,7 +103,8 @@ source did not send.
 Key columns are typed: a 32- or 64-bit integer as an integer, a UUID binary
 as uuid, any other value as its canonical Extended JSON text, and a string
 as text: itself, or its JSON string text (with quotes) when it reads as
-JSON. An ObjectId is `{"$oid":"<24 hex digits>"}`, the boolean `true` is
+JSON or is a lowercase hyphenated UUID (the text a UUID key has in a Kafka
+key or an Elasticsearch id). An ObjectId is `{"$oid":"<24 hex digits>"}`, the boolean `true` is
 `true`, and the strings `{"$oid":"..."}` and `true` are `"{\"$oid\":...}"`
 and `"true"`, so two different key values never have the same text. A
 string such as `user-1` stays `user-1`. A key that is not valid BSON stops
