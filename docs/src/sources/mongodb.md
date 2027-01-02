@@ -223,7 +223,7 @@ it; `mongos` merges the changes of all shards in cluster time order.
   key fields, then `_id`, as the server gives them in each change. Copied
   rows have the same key columns (the shard key is read from
   `config.collections`). A shard key field inside a sub-document is not
-  supported: the copy of such a collection stops. A change of a document's
+  supported: the copy of such a collection stops, and so does the stream at its first change (its key is never lost). A change of a document's
   shard key value arrives as an update whose before row has the old key and
   whose after row has the new key (or, when the document moves to another
   shard, as a delete of the old key and an insert of the new key).

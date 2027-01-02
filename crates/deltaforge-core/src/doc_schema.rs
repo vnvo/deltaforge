@@ -151,6 +151,8 @@ fn check(
     };
     match (&s.kind, v) {
         (_, Value::Null) if s.nullable => Ok(()),
+        // A `json` node holds any value but null when it is not nullable.
+        (DocKind::Json, Value::Null) => Err(misfit(path)),
         (DocKind::Json, _) => Ok(()),
         (DocKind::String, Value::String(_))
         | (DocKind::Boolean, Value::Bool(_)) => Ok(()),
@@ -325,7 +327,7 @@ fn exact_decimal(token: &str) -> bool {
 /// exponent) with the digits stripped of leading and trailing zeros, so
 /// equal values give equal triples (every zero is `(false, "", 0)`).
 /// `None` for text that is not a decimal literal.
-fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
+pub fn decimal_value(token: &str) -> Option<(bool, String, i64)> {
     let (negative, rest) = match token.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, token),
@@ -446,6 +448,35 @@ mod tests {
             s.check(&json!({"id": 1.5})).unwrap_err().expected,
             "integer"
         );
+    }
+
+    /// A `json` node holds any value, but null only when it is nullable,
+    /// at a field, an array item and the root.
+    #[test]
+    fn a_json_node_refuses_null_unless_nullable() {
+        let s: DocSchema = serde_json::from_value(json!({
+            "type": "object",
+            "fields": {
+                "j": {"type": "json", "required": true},
+                "n": {"type": "json", "nullable": true},
+                "a": {"type": "array", "items": {"type": "json"}}
+            }
+        }))
+        .unwrap();
+        for fine in [json!({"j": 1}), json!({"j": {}, "n": null, "a": [[]]})] {
+            assert!(s.check(&fine).is_ok(), "{fine}");
+        }
+        for (bad, path) in [
+            (json!({"j": null}), "$.j"),
+            (json!({"j": 1, "a": [1, null]}), "$.a[]"),
+        ] {
+            let m = s.check(&bad).unwrap_err();
+            assert_eq!((m.path.as_str(), m.expected.as_str()), (path, "json"));
+            assert_eq!(m.observed, "null");
+        }
+        let root = DocSchema::of(DocKind::Json);
+        assert!(root.check(&json!(null)).is_err());
+        assert!(root.check(&json!("x")).is_ok());
     }
 
     /// A `number` holds integers exactly up to 2^53 only: a larger one does
