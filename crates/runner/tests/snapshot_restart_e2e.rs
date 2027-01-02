@@ -420,7 +420,7 @@ async fn postgres_a_delivered_snapshot_is_not_copied_again() -> Result<()> {
 async fn start_mysql() -> (ContainerAsync<GenericImage>, u16) {
     let c = GenericImage::new("mysql", "8.4")
         .with_wait_for(WaitFor::message_on_stderr(
-            "ready for connections. Version: '8.4",
+            "port: 3306  MySQL Community Server",
         ))
         .with_env_var("MYSQL_ROOT_PASSWORD", "rootpw")
         .with_cmd(vec![
