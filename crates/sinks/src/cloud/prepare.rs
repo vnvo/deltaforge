@@ -168,9 +168,25 @@ impl Prepare {
                     }
                 }
             };
+            let routing_headers =
+                e.routing.as_ref().and_then(|r| r.headers.as_ref());
+            // The event id a processor chose (the outbox `event_id`
+            // column) is the message's `df-event-id`; the deduplication id
+            // stays the event's own.
+            let event_id = routing_headers
+                .and_then(|h| h.get("df-event-id"))
+                .cloned()
+                .unwrap_or_else(|| unique_id.clone());
+            // A raw payload (the outbox `raw_payload`) is JSON, whatever
+            // the sink's encoding.
+            let content_type = if raw(e) {
+                "application/json"
+            } else {
+                self.content_type
+            };
             let mut attributes = vec![
-                ("df-event-id".to_string(), unique_id.clone()),
-                ("content-type".to_string(), self.content_type.to_string()),
+                ("df-event-id".to_string(), event_id),
+                ("content-type".to_string(), content_type.to_string()),
             ];
             if let Some(k) = &r.key {
                 // Pub/Sub: the key as the ordering key (hashed when over the
@@ -186,10 +202,12 @@ impl Prepare {
                 attributes
                     .push(("df-encoding".to_string(), "base64".to_string()));
             }
-            if let Some(h) = e.routing.as_ref().and_then(|r| r.headers.as_ref())
-            {
-                let mut h: Vec<_> =
-                    h.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            if let Some(h) = routing_headers {
+                let mut h: Vec<_> = h
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "df-event-id")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 h.sort();
                 attributes.extend(h);
             }
@@ -217,7 +235,12 @@ impl Prepare {
                 .as_ref()
                 .and_then(|r| r.headers.as_ref())
                 .and_then(|h| {
-                    h.keys().find(|k| RESERVED.contains(&k.as_str())).cloned()
+                    h.keys()
+                        .find(|k| {
+                            k.as_str() != "df-event-id"
+                                && RESERVED.contains(&k.as_str())
+                        })
+                        .cloned()
                 });
             if let Some(name) = reserved {
                 failed.push((m.index, self.too_large(
@@ -954,15 +977,70 @@ mod tests {
             row(),
             with(&[("trace id", "x")]),
             with(&[("empty", "")]),
-            with(&[("df-event-id", "forged")]),
+            with(&[("content-type", "forged")]),
             with(&[("AWS.trace", "x")]),
             with(&[("ok.name-1_x", "fine")]),
+            with(&[("df-key", "forged")]),
         ];
         let (msgs, failed) = prep(false, None).prepare(&events).await.unwrap();
         let idx: Vec<usize> = failed.iter().map(|(i, _)| *i).collect();
-        assert_eq!(idx, [1, 2, 3, 4]);
+        assert_eq!(idx, [1, 2, 3, 4, 6]);
         assert!(failed.iter().all(|(_, e)| e.is_dlq_eligible()));
         assert_eq!(msgs.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 5]);
+    }
+
+    /// An outbox event (its `df-event-id` header, a raw JSON payload) is
+    /// delivered: the header is the message's one `df-event-id`, the
+    /// deduplication id stays the event's own, and the content type is
+    /// JSON also on an Avro sink.
+    #[tokio::test]
+    async fn an_outbox_event_id_and_raw_payload_are_delivered() {
+        let mut e = row();
+        e.routing = Some(deltaforge_core::EventRouting {
+            headers: Some(
+                [
+                    ("df-event-id".to_string(), "evt-1".to_string()),
+                    ("df-source-kind".to_string(), "outbox".to_string()),
+                ]
+                .into(),
+            ),
+            raw_payload: true,
+            ..Default::default()
+        });
+        let plain = prep(false, None);
+        let (json_msgs, failed) =
+            plain.prepare(std::slice::from_ref(&e)).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut avro = prep(false, None);
+        avro.content_type = "avro/binary";
+        let (avro_msgs, failed) =
+            avro.prepare(std::slice::from_ref(&e)).await.unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut plain_row = prep(false, None);
+        plain_row.content_type = "avro/binary";
+        let (row_msgs, _) = plain_row
+            .prepare(std::slice::from_ref(&row()))
+            .await
+            .unwrap();
+        for m in json_msgs.iter().chain(&avro_msgs) {
+            let ids: Vec<_> = m
+                .attributes
+                .iter()
+                .filter(|(k, _)| k == "df-event-id")
+                .collect();
+            assert_eq!(
+                ids,
+                [&("df-event-id".to_string(), "evt-1".to_string())]
+            );
+            let ct = m.attributes.iter().find(|(k, _)| k == "content-type");
+            assert_eq!(ct.map(|(_, v)| v.as_str()), Some("application/json"));
+            assert_eq!(m.dedup_id, dedup_id(&e.idempotency_key()));
+        }
+        let ct = row_msgs[0]
+            .attributes
+            .iter()
+            .find(|(k, _)| k == "content-type");
+        assert_eq!(ct.map(|(_, v)| v.as_str()), Some("avro/binary"));
     }
 
     #[tokio::test]

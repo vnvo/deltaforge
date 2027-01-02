@@ -36,6 +36,10 @@ pub struct HttpSink {
     url_template: CompiledTemplate,
     method: reqwest::Method,
     headers: reqwest::header::HeaderMap,
+    /// The headers of a raw payload (the outbox `raw_payload`: JSON): the
+    /// encoding's default content type is `application/json` there. A
+    /// configured content type is kept.
+    raw_headers: reqwest::header::HeaderMap,
     batch_mode: bool,
     envelope: Box<dyn Envelope>,
     /// Native-JSON rendering settings (`json_wide_integers`).
@@ -218,6 +222,20 @@ impl HttpSink {
             "http sink created"
         );
 
+        let configured_type = cfg
+            .headers
+            .keys()
+            .map(String::as_str)
+            .chain(creds.iter().map(|(k, _)| k))
+            .any(|k| k.eq_ignore_ascii_case("content-type"));
+        let mut raw_headers = headers.clone();
+        if !configured_type {
+            raw_headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/json"),
+            );
+        }
+
         Ok(Self {
             id: cfg.id.clone(),
             pipeline: pipeline.to_string(),
@@ -226,6 +244,7 @@ impl HttpSink {
             url_template,
             method,
             headers,
+            raw_headers,
             batch_mode: cfg.batch_mode,
             envelope: envelope_type.build(),
             json_opts: deltaforge_core::NativeOpts {
@@ -339,12 +358,18 @@ impl HttpSink {
         &self,
         url: &str,
         body: Vec<u8>,
+        raw: bool,
     ) -> Result<(), HttpRetryError> {
+        let headers = if raw {
+            &self.raw_headers
+        } else {
+            &self.headers
+        };
         let resp = self
             .client
             .current()
             .request(self.method.clone(), url)
-            .headers(self.headers.clone())
+            .headers(headers.clone())
             .body(body)
             .send()
             .await
@@ -440,6 +465,7 @@ impl Sink for HttpSink {
     async fn send(&self, event: &Event) -> SinkResult<()> {
         let url = self.resolve_url(event)?;
         let payload = self.encode_event(event, &url).await?;
+        let raw = event.routing.as_ref().is_some_and(|r| r.raw_payload);
 
         let policy = RetryPolicy::new(
             Duration::from_millis(100),
@@ -454,7 +480,7 @@ impl Sink for HttpSink {
                 let payload = payload.clone();
                 async move {
                     debug!(attempt, url = %url, "sending event via HTTP");
-                    self.do_send(&url, payload).await
+                    self.do_send(&url, payload, raw).await
                 }
             },
             |e| e.is_retryable(),
@@ -490,6 +516,7 @@ impl Sink for HttpSink {
         let mut serialized: Vec<(String, Vec<u8>)> =
             Vec::with_capacity(events.len());
         let mut dlq_failures: Vec<(usize, SinkError)> = Vec::new();
+        let mut raw_flags: Vec<bool> = Vec::with_capacity(events.len());
 
         // The Avro schemas the batch needs and the cache lacks, resolved
         // several at a time before the batch is encoded in order.
@@ -516,7 +543,12 @@ impl Sink for HttpSink {
             }
             .await;
             match prepared {
-                Ok(prepared) => serialized.push(prepared),
+                Ok(prepared) => {
+                    serialized.push(prepared);
+                    raw_flags.push(
+                        e.routing.as_ref().is_some_and(|r| r.raw_payload),
+                    );
+                }
                 Err(e) if e.is_dlq_eligible() => {
                     counter!(
                         "deltaforge_sink_routing_errors_total",
@@ -567,7 +599,7 @@ impl Sink for HttpSink {
                                 count = event_count,
                                 "sending batch via HTTP"
                             );
-                            self.do_send(&url, body).await
+                            self.do_send(&url, body, false).await
                         }
                     },
                     |e| e.is_retryable(),
@@ -604,7 +636,7 @@ impl Sink for HttpSink {
                 Some(3),
             );
 
-            for (url, payload) in &serialized {
+            for ((url, payload), &raw) in serialized.iter().zip(&raw_flags) {
                 let url = url.clone();
                 let payload = payload.clone();
                 let result = retry_async(
@@ -613,7 +645,7 @@ impl Sink for HttpSink {
                         let payload = payload.clone();
                         async move {
                             debug!(attempt, "sending event via HTTP");
-                            self.do_send(&url, payload).await
+                            self.do_send(&url, payload, raw).await
                         }
                     },
                     |e| e.is_retryable(),
@@ -897,6 +929,34 @@ mod tests {
             ),
             ("application/vnd.x+avro".into(), true)
         );
+    }
+
+    /// A raw payload (outbox `raw_payload`) is JSON: its content type is
+    /// `application/json` on an Avro or Protobuf sink, unless a content
+    /// type is configured.
+    #[test]
+    fn a_raw_payload_is_sent_as_json() {
+        let registry = |kind: &str| serde_json::json!({"type": kind, "schema_registry_url": "http://127.0.0.1:1"});
+        let ct = |m: &reqwest::header::HeaderMap| {
+            m[reqwest::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        for kind in ["avro", "protobuf"] {
+            let sink = sink_of(serde_json::json!({
+                "id": "h", "url": "http://127.0.0.1:1/o", "encoding": registry(kind)
+            }))
+            .unwrap();
+            assert_eq!(ct(&sink.raw_headers), "application/json");
+            assert_ne!(ct(&sink.headers), "application/json");
+        }
+        let sink = sink_of(serde_json::json!({
+            "id": "h", "url": "http://127.0.0.1:1/o", "encoding": registry("avro"),
+            "headers": {"Content-Type": "application/vnd.x+avro"}
+        }))
+        .unwrap();
+        assert_eq!(ct(&sink.raw_headers), "application/vnd.x+avro");
     }
 
     /// Batch mode sends one JSON array: a binary encoding is refused at

@@ -59,7 +59,7 @@ provider chain (environment, profile, web identity, ECS and EC2 roles).
 - **Body:** the encoded event. JSON as text; Avro and Protobuf (the schema
   registry wire format) as base64, with the attribute `df-encoding: base64`.
   The registry subject uses the queue name (the last part of the queue URL) as its topic name.
-- **Attributes:** `df-event-id`, `content-type`, `df-key`, `df-encoding` (base64 bodies), then the event's routing headers.
+- **Attributes:** `df-event-id`, `content-type`, `df-key`, `df-encoding` (base64 bodies), then the event's routing headers. A `df-event-id` routing header (the outbox `event_id`) is the `df-event-id` value; another of these names as a routing header fails the event (DLQ). A raw payload (outbox `raw_payload`) has `content-type: application/json`.
   SQS takes at most 10 attributes. A routing header must have a valid
   attribute name (`A-Z a-z 0-9 _ - .`, not `AWS.` or `Amazon.`), a value
   that is not empty, and a name the sink does not set itself.

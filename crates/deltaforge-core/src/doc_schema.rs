@@ -309,11 +309,13 @@ pub fn has_inexact_number(text: &str) -> bool {
 }
 
 /// Whether decimal literal `token` parses to a finite double of the same
-/// decimal value (the double's shortest form names the same number).
+/// decimal value: the text the serializer writes for that double (`zmij`,
+/// as serde_json and `json_out` write numbers) names the same number.
 fn exact_decimal(token: &str) -> bool {
     match token.parse::<f64>() {
         Ok(x) if x.is_finite() => {
-            decimal_value(token) == decimal_value(&format!("{x:e}"))
+            decimal_value(token)
+                == decimal_value(zmij::Buffer::new().format_finite(x))
         }
         _ => false,
     }

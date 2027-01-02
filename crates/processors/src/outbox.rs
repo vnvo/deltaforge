@@ -35,7 +35,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use deltaforge_core::canonical::Document;
-use deltaforge_core::canonical::view::row_view;
+use deltaforge_core::canonical::view::exact_row_view;
 use deltaforge_core::{
     BatchContext, CanonicalRow, CanonicalValue, Event, Op, Processor,
 };
@@ -143,9 +143,18 @@ impl OutboxProcessor {
         };
 
         let cols = &self.cfg.columns;
-        // Routing fields are read through the path view of the row (exact
-        // integers, JSON columns as documents).
-        let after = Value::Object(row_view(&row, event.type_mapping));
+        // Routing fields and the written documents come from the exact view
+        // of the row (exact integers, JSON columns as documents): a JSON
+        // number a document would round, or JSON the parser cannot load,
+        // fails the batch (never rounded).
+        let after = Value::Object(
+            exact_row_view(&row, event.type_mapping).map_err(|why| {
+                anyhow::anyhow!(
+                    "outbox: event from table '{}': {why}",
+                    event.source.table
+                )
+            })?,
+        );
 
         // All immutable borrows of `after` in this block
         let topic = self.resolve_topic(&after, cols);
@@ -237,10 +246,13 @@ impl OutboxProcessor {
         event.routing = Some(routing);
 
         event.after = Some(match payload {
-            Some(p) => payload_row(&cols.payload, p, event.type_mapping),
-            // No payload column: the remaining columns, as documents.
+            Some(p) => payload_row(&cols.payload, p, event.type_mapping)
+                .map_err(|why| anyhow::anyhow!("outbox payload: {why}"))?,
+            // No payload column: the remaining columns, as documents (the
+            // whole row passed the exact view above).
             None => CanonicalRow::new(
-                row_view(&row, event.type_mapping)
+                exact_row_view(&row, event.type_mapping)
+                    .map_err(|why| anyhow::anyhow!("outbox: {why}"))?
                     .into_iter()
                     .map(|(k, v)| {
                         (k, CanonicalValue::Document(Document::new(v)))
@@ -317,13 +329,15 @@ fn payload_row(
     name: &str,
     payload: CanonicalValue,
     mapping: deltaforge_core::TypeMapping,
-) -> CanonicalRow {
+) -> Result<CanonicalRow, String> {
     let json = match &payload {
         CanonicalValue::Bytes(_) => None,
         CanonicalValue::Document(d) => Some(d.value().clone()),
-        other => deltaforge_core::canonical::view::value_view(other, mapping),
+        other => {
+            deltaforge_core::canonical::view::exact_value_view(other, mapping)?
+        }
     };
-    match json {
+    Ok(match json {
         Some(Value::Object(fields)) => CanonicalRow::new(
             fields
                 .into_iter()
@@ -338,7 +352,7 @@ fn payload_row(
         .expect("one column"),
         None => CanonicalRow::new(vec![(name.to_string(), payload)])
             .expect("one column"),
-    }
+    })
 }
 
 #[async_trait]
@@ -508,6 +522,50 @@ mod tests {
             "Order"
         );
         assert!(ev.source.schema.is_none());
+    }
+
+    /// A JSON payload whose numbers a document would round (two distinct
+    /// values that would give one output), or that the parser cannot load
+    /// (1e400, 130 nested arrays), fails the batch: never rounded, never a
+    /// panic. An exact payload passes.
+    #[tokio::test]
+    async fn an_inexact_or_unloadable_json_payload_fails_the_batch() {
+        use deltaforge_core::canonical::{DbValue, JsonText};
+        let proc = OutboxProcessor::new(default_cfg(), String::new()).unwrap();
+        let with = |payload: &str| {
+            let mut row = fixture::row(json!({
+                "aggregate_type": "Order", "aggregate_id": "42",
+                "event_type": "OrderCreated"
+            }));
+            row.set(
+                "payload",
+                CanonicalValue::Db(DbValue::Json(
+                    JsonText::new(payload.to_string()).unwrap(),
+                )),
+            );
+            vec![outbox_row_event("outbox", row)]
+        };
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        for bad in [
+            r#"{"amount": 0.1000000000000000055511151231257827}"#,
+            r#"{"amount": 0.1000000000000000055511151231257828}"#,
+            r#"{"amount": 1e400}"#,
+            r#"{"amount": 1000000000000000.3}"#,
+            deep.as_str(),
+        ] {
+            let events = with(bad);
+            let ctx = BatchContext::from_batch(&events);
+            assert!(proc.process(events, &ctx).await.is_err(), "{bad}");
+        }
+        let events = with(r#"{"amount": 0.1, "n": 9007199254740993}"#);
+        let ctx = BatchContext::from_batch(&events);
+        let out = proc.process(events, &ctx).await.unwrap();
+        assert_eq!(
+            out[0].after.as_ref().unwrap().get("n"),
+            Some(&CanonicalValue::Document(Document::new(json!(
+                9007199254740993u64
+            ))))
+        );
     }
 
     #[tokio::test]
