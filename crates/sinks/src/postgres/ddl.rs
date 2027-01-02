@@ -58,14 +58,26 @@ pub(crate) fn is_resync_marker(comment: Option<&str>, marker: &str) -> bool {
     comment == Some(resync_marker(marker).as_str())
 }
 
-/// The comment of a resync key table of the sink with marker `marker`.
+/// The comment of a resync key table of the sink with ownership marker
+/// `marker`: its own prefix, so it is never an ownership marker of any
+/// sink (a sink named `a resync` does not own sink `a`'s key tables).
 pub(crate) fn resync_marker(marker: &str) -> String {
-    format!("{marker} resync")
+    let ids = marker.strip_prefix(MARKER_PREFIX).unwrap_or(marker);
+    format!("deltaforge-resync:{ids}")
+}
+
+const MARKER_PREFIX: &str = "deltaforge:";
+
+/// An id in a marker: `%` and `/` escaped, so a marker reads back as one
+/// `(pipeline, sink)` only (`p/q` + `s` is not `p` + `q/s`). An id
+/// without them is written as it is.
+fn marker_id(id: &str) -> String {
+    id.replace('%', "%25").replace('/', "%2F")
 }
 
 /// The ownership marker of `(pipeline, sink)`.
 pub(crate) fn marker(pipeline: &str, sink: &str) -> String {
-    format!("deltaforge:{pipeline}/{sink}")
+    format!("{MARKER_PREFIX}{}/{}", marker_id(pipeline), marker_id(sink))
 }
 
 /// `'text'` with quotes doubled (standard_conforming_strings is on by
@@ -571,6 +583,25 @@ pub(crate) const KEY_CONSTRAINT_SQL: &str = "\
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Markers are one-to-one with `(pipeline, sink)` and a resync key
+    /// table's marker is never an ownership marker.
+    #[test]
+    fn markers_never_collide() {
+        assert_eq!(marker("p", "a"), "deltaforge:p/a");
+        assert_ne!(marker("p/q", "s"), marker("p", "q/s"));
+        assert_ne!(marker("p", "a/b"), marker("p", "a%2Fb"));
+        assert_ne!(marker("p", "a resync"), resync_marker(&marker("p", "a")));
+        assert_eq!(resync_marker(&marker("p", "a")), "deltaforge-resync:p/a");
+        for (pl, sk) in
+            [("p", "a"), ("p", "a resync"), ("x/y", "z"), ("%", "/")]
+        {
+            let r = resync_marker(&marker(pl, sk));
+            assert!(!r.starts_with(MARKER_PREFIX), "{r}");
+            assert!(is_resync_marker(Some(&r), &marker(pl, sk)));
+            assert!(!is_resync_marker(Some(&marker(pl, sk)), &marker(pl, sk)));
+        }
+    }
 
     fn src(db: &str, schema: Option<&str>, table: &str) -> SourceInfo {
         SourceInfo {

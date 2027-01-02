@@ -114,7 +114,8 @@ claimed one.
 
 With `create_tables: true` the sink creates a missing table with the
 source columns and primary key, and marks it as its own (the table comment
-`deltaforge:<pipeline>/<sink>`). An existing table is taken when it carries
+`deltaforge:<pipeline>/<sink>`, with `%` and `/` in a name written as
+`%25` and `%2F`). An existing table is taken when it carries
 this sink's marker, or when it has no comment and no rows (then the marker
 is set). A table with another owner's marker, or with rows and no marker,
 is refused: set its comment to the marker to give it to the sink.
@@ -202,8 +203,10 @@ POST /pipelines/{name}/sources/{source}/snapshots
   see the whole table.
 - The sink records the key of every row the job and the stream write to
   the table during the job, in a key table next to it
-  (`<table>__df_resync`, the key columns only), in the same transaction as
-  the rows. A restart continues where the job stood.
+  (`<table>__df_resync`, the key columns only, comment
+  `deltaforge-resync:<pipeline>/<sink>`), in the same transaction as
+  the rows. A table of that name without this comment is never used or
+  dropped: the resync is refused. A restart continues where the job stood.
 - When every row was copied, in one transaction, the sink deletes the
   target rows whose key it did not record (rows only the target had) and
   drops the key table.
