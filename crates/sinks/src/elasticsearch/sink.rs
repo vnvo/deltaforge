@@ -393,12 +393,23 @@ impl Sink for ElasticsearchSink {
             }));
         }
 
+        // An item the cluster could not take now: the whole batch is sent
+        // again (external versions make a resend idempotent); nothing is
+        // dead-lettered and the checkpoint stays.
+        if let Some(ItemOutcome::Retry(msg)) =
+            outcomes.iter().find(|o| matches!(o, ItemOutcome::Retry(_)))
+        {
+            return Err(SinkError::Backpressure {
+                details: format!("elasticsearch bulk item: {msg}").into(),
+            });
+        }
+
         let mut applied: u64 = 0;
         for (pos, outcome) in outcomes.into_iter().enumerate() {
             match outcome {
                 ItemOutcome::Ok | ItemOutcome::Superseded => applied += 1,
                 // Refused above, before anything is dead-lettered.
-                ItemOutcome::Fenced => {}
+                ItemOutcome::Fenced | ItemOutcome::Retry(_) => {}
                 ItemOutcome::Failed(msg) => {
                     let orig =
                         action_event_idx.get(pos).copied().unwrap_or(pos);
@@ -1324,6 +1335,32 @@ mod tests {
         let res = sink.send_batch(&batch).await.unwrap();
         assert_eq!(res.dlq_failures.len(), 1, "only the 400 item fails");
         assert_eq!(res.dlq_failures[0].0, 2, "third event (index 2) failed");
+    }
+
+    /// A per-item 429 or 503 beside a 400 fails the whole batch as
+    /// retryable: nothing is dead-lettered (the checkpoint stays), and the
+    /// resend applies every item.
+    #[tokio::test]
+    async fn an_overloaded_item_retries_the_batch_and_dlqs_nothing() {
+        let es = MiniEs::new();
+        let sink = sink_with(es.clone());
+        let batch = vec![
+            ev(Op::Create, json!({"id": 1}), json!(null), 1),
+            ev(Op::Update, json!({"id": 2}), json!(null), 2),
+            ev(Op::Update, json!({"id": 3}), json!(null), 3),
+        ];
+        for status in [429, 503] {
+            *es.items.lock().unwrap() = Some(json!([
+                {"index": {"status": 400, "error": {"type": "mapper_parsing_exception", "reason": "bad"}}},
+                {"index": {"status": status, "error": {"type": "es_rejected_execution_exception", "reason": "queue full"}}},
+                {"index": {"status": 200}}
+            ]));
+            let e = sink.send_batch(&batch).await.unwrap_err();
+            assert!(matches!(e, SinkError::Backpressure { .. }), "{e:?}");
+        }
+        *es.items.lock().unwrap() = None;
+        let res = sink.send_batch(&batch).await.unwrap();
+        assert!(res.dlq_failures.is_empty());
     }
 
     #[tokio::test]

@@ -268,16 +268,23 @@ pub fn postgres_encoder_columns(
                     .strip_prefix('_')
                     .filter(|e| builtin_type_oid_of(e))
                     .map(str::to_string);
-                let numeric =
-                    matches!(type_name.as_str(), "numeric" | "_numeric")
-                        && typmod >= 4;
+                // The scale is 11-bit signed (negative since PostgreSQL 15).
+                let numeric = matches!(
+                    type_name.as_str(),
+                    "numeric" | "_numeric"
+                )
+                .then(|| {
+                    crate::postgres::postgres_event_schema::numeric_precision_scale(
+                        "numeric", typmod,
+                    )
+                })
+                .flatten();
                 PgEncoderColumn {
                     name,
                     is_array: element.is_some(),
                     element_type: element,
-                    precision: numeric
-                        .then(|| i64::from(((typmod - 4) >> 16) & 0xffff)),
-                    scale: numeric.then(|| i64::from((typmod - 4) & 0xffff)),
+                    precision: numeric.map(|(p, _)| i64::from(p)),
+                    scale: numeric.map(|(_, s)| i64::from(s)),
                     type_name,
                 }
             })

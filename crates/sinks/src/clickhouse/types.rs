@@ -54,10 +54,13 @@ pub fn map_column(c: &ColDesc) -> ChType {
         "float" | "double" | "real" => ChType::Float64,
         // ClickHouse decimals stop at precision 76: a wider one (PostgreSQL
         // numeric(100)) is its exact text.
-        "decimal" | "numeric" => match decimal_params(c) {
-            (p, _) if p > 76 => ChType::String,
-            (p, s) => ChType::Decimal { p, s },
-        },
+        "decimal" | "numeric" => {
+            let (p, s) = declared_decimal(c).unwrap_or((38, 0));
+            match decimal_shape(p, s) {
+                (p, _) if p > 76 => ChType::String,
+                (p, s) => ChType::Decimal { p, s },
+            }
+        }
         "date" | "datetime" | "timestamp" | "timestamptz" => {
             ChType::DateTime64_3
         }
@@ -66,31 +69,32 @@ pub fn map_column(c: &ColDesc) -> ChType {
     }
 }
 
-/// Resolve decimal precision/scale: prefer the numeric metadata, else parse it
-/// out of the full type string (e.g. `"decimal(10,2)"`). Some schema loaders
-/// leave `numeric_precision`/`numeric_scale` unset even for `DECIMAL` columns.
-fn decimal_params(c: &ColDesc) -> (u32, u32) {
+/// The declared `(precision, scale)` of a decimal column: the numeric
+/// metadata, else parsed from the full type string (e.g. `"decimal(10,2)"`;
+/// some schema loaders leave the metadata unset). `None` without a declared
+/// precision (PostgreSQL `numeric`). The scale may be negative or above the
+/// precision (PostgreSQL 15+).
+pub(crate) fn declared_decimal(c: &ColDesc) -> Option<(i64, i64)> {
     if let Some(p) = c.precision {
-        return (p as u32, c.scale.unwrap_or(0) as u32);
+        return Some((p, c.scale.unwrap_or(0)));
     }
-    if let Some((p, s)) = parse_decimal_str(&c.full_type) {
-        return (p, s);
-    }
-    (38, 0)
+    parse_decimal_str(&c.full_type)
 }
 
-/// Parse `(p, s)` from a type like `"decimal(10,2)"` / `"numeric(38)"`.
-/// Shared with the Elasticsearch sink's mapping generation.
-pub(crate) fn parse_decimal_str(full_type: &str) -> Option<(u32, u32)> {
+pub(crate) use deltaforge_core::encoding::arrow_types::decimal_shape;
+
+/// Parse `(p, s)` from a type like `"decimal(10,2)"` / `"numeric(38)"` /
+/// `"numeric(4,-2)"`. Shared with the Elasticsearch sink's mapping.
+pub(crate) fn parse_decimal_str(full_type: &str) -> Option<(i64, i64)> {
     let open = full_type.find('(')?;
     let close = full_type.find(')')?;
     let inner = full_type.get(open + 1..close)?;
     let mut parts = inner.split(',');
-    let p: u32 = parts.next()?.trim().parse().ok()?;
-    let s: u32 = parts
-        .next()
-        .and_then(|x| x.trim().parse().ok())
-        .unwrap_or(0);
+    let p: i64 = parts.next()?.trim().parse().ok()?;
+    let s: i64 = match parts.next() {
+        Some(x) => x.trim().parse().ok()?,
+        None => 0,
+    };
     Some((p, s))
 }
 
@@ -171,6 +175,28 @@ mod tests {
             map_column(&col("numeric", "numeric(77,2)")),
             ChType::String
         );
+    }
+
+    /// A PostgreSQL scale below zero or above the precision is a valid
+    /// ClickHouse decimal that holds every value (never `Decimal(2, 4)`
+    /// or `Decimal(4, 2046)`).
+    #[test]
+    fn a_negative_or_large_scale_is_a_valid_decimal() {
+        let meta = |p, s| ColDesc {
+            precision: Some(p),
+            scale: Some(s),
+            ..col("numeric", "numeric")
+        };
+        assert_eq!(map_column(&meta(4, -2)), ChType::Decimal { p: 6, s: 0 });
+        assert_eq!(map_column(&meta(2, 4)), ChType::Decimal { p: 4, s: 4 });
+        assert_eq!(map_column(&meta(4, 4)), ChType::Decimal { p: 4, s: 4 });
+        assert_eq!(map_column(&meta(75, -2)), ChType::String);
+        assert_eq!(map_column(&meta(1, 77)), ChType::String);
+        assert_eq!(
+            map_column(&col("numeric", "numeric(4,-2)")),
+            ChType::Decimal { p: 6, s: 0 }
+        );
+        assert_eq!(decimal_shape(i64::MAX, i64::MIN).0, u32::MAX);
     }
 
     #[test]
