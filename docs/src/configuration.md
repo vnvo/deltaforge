@@ -786,6 +786,11 @@ schema_sensing:
 | `promotion.mode` | string | `operator` | Who promotes a candidate schema: `operator` (API only) or `auto` (also the pipeline, once stable) |
 | `promotion.stable_events` | int | `10000` | `auto`: sensed events without a change before promotion |
 | `promotion.stable_secs` | int | `3600` | `auto`: seconds without a change before promotion |
+| `contracts` | list | `[]` | `{key: "<namespace.table>:<column>", enforce: dlq \| fail}`: enforce the key's promoted version (see [Data Contracts](schemasensing.md#data-contracts)) |
+| `changes.min_interval_secs` | int | `60` | At most one candidate change record per key per interval |
+| `changes.retain` | int | `10000` | Change records kept for the API |
+| `changes.url` | string | none | POST each change record (JSON), best effort |
+| `changes.kafka` | object | none | `{brokers, topic, client_conf}`: produce each change record, best effort |
 | `deep_inspect.enabled` | bool | `true` | Inspect nested JSON |
 | `deep_inspect.max_depth` | int | `10` | Max nesting depth |
 | `deep_inspect.max_sample_size` | int | `1000` | Max events for deep analysis |

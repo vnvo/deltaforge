@@ -356,6 +356,11 @@ pub fn verified_start_check(
         (ReasonCode::ProcessorFailed, Component::Coordinator) => {
             Some(PIPELINE_RECOVERED)
         }
+        // A broken data contract (an operator fixes the data, the promoted
+        // version or the contract, then restarts): the same rule.
+        (ReasonCode::DocumentContractViolated, Component::Coordinator) => {
+            Some(PIPELINE_RECOVERED)
+        }
         // A value the source could not decode (an operator fixes the data
         // or the schema, then restarts): the same rule.
         (

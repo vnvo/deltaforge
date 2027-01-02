@@ -32,7 +32,8 @@ pub use flatten_cfg::*;
 
 mod schema_sensing;
 pub use schema_sensing::{
-    ColumnFilter, DeepInspectConfig, PromotionConfig, PromotionMode,
+    ChangesConfig, ChangesKafkaConfig, ColumnFilter, ContractConfig,
+    ContractEnforce, DeepInspectConfig, PromotionConfig, PromotionMode,
     SamplingConfig, SchemaSensingConfig, SensingOutputConfig, TableFilter,
     TrackingConfig,
 };

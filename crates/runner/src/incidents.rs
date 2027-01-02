@@ -161,6 +161,11 @@ pub fn classify_coordinator_exit(
         );
     }
     for cause in error.chain() {
+        if let Some(cv) =
+            cause.downcast_ref::<crate::contracts::ContractViolationError>()
+        {
+            return bind_epoch(cv.draft(), epoch);
+        }
         if let Some(sd) = cause.downcast_ref::<SinkDeliveryError>() {
             return match sd.error.draft() {
                 Some(d) => bind_epoch(d.clone(), epoch),

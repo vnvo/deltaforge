@@ -112,6 +112,9 @@ pub struct CoordinatorReplayDelivery {
     exactly_once: Option<(Vec<String>, ReplaySinkFactory)>,
     /// The replay producers built so far, by job and sink.
     replay_sinks: Mutex<HashMap<(String, String), ArcDynSink>>,
+    /// The pipeline's data contracts: the same decision as live delivery
+    /// (the version for the event's commit version).
+    contracts: Option<Arc<crate::contracts::Contracts>>,
 }
 
 /// Builds the replay producer of job `.0` for exactly-once sink `.1`.
@@ -130,7 +133,17 @@ impl CoordinatorReplayDelivery {
             pipeline: pipeline.into(),
             exactly_once: None,
             replay_sinks: Mutex::new(HashMap::new()),
+            contracts: None,
         }
+    }
+
+    /// Apply the pipeline's data contracts to replayed events.
+    pub fn with_contracts(
+        mut self,
+        contracts: Option<Arc<crate::contracts::Contracts>>,
+    ) -> Self {
+        self.contracts = contracts;
+        self
     }
 
     /// Route replays into the exactly-once sinks `ids` through `factory`.
@@ -175,6 +188,27 @@ impl CoordinatorReplayDelivery {
         // does not take its end with it.
         let ending = crate::coordinator::ending_transactions(&events);
         let mut out = (self.process)(events).await?.events;
+        // Data contracts, as live delivery: a `dlq` misfit was written to
+        // the DLQ when it was live, so the replay leaves it out; a `fail`
+        // misfit fails the job.
+        if let Some(contracts) = &self.contracts {
+            let mut kept = Vec::with_capacity(out.len());
+            for e in out {
+                match contracts.check(&e) {
+                    None => kept.push(e),
+                    Some(v)
+                        if v.enforce
+                            == deltaforge_config::ContractEnforce::Dlq => {}
+                    Some(v) => {
+                        return Err(crate::contracts::ContractViolationError(
+                            v,
+                        )
+                        .into());
+                    }
+                }
+            }
+            out = kept;
+        }
         crate::coordinator::restore_tx_ends(&mut out, &ending);
         Ok(out)
     }
