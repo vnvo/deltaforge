@@ -188,15 +188,19 @@ fn row_entry(e: &Event) -> Result<Value, String> {
     Ok(Value::Object(m))
 }
 
-/// The key column's value of `e`: from the after image, else (a column the
-/// after image does not carry or left unchanged, as under a MySQL MINIMAL
-/// row image) from the before image.
+/// The key column's value of `e`: from the after image (its column, else
+/// its extension of that name, as a script processor adds one), else (a
+/// column the after image does not carry or left unchanged, as under a
+/// MySQL MINIMAL row image) from the before image the same way.
 fn key_value(e: &Event, column: &str) -> Result<Option<Value>, String> {
     for image in [e.after.as_ref(), e.before.as_ref()].into_iter().flatten() {
         if let Some(v) = image.get(column)
             && let Some(v) = exact_value_view(v, e.type_mapping)?
         {
             return Ok(Some(v));
+        }
+        if let Some(d) = image.extensions().get(column) {
+            return Ok(Some(d.value().clone()));
         }
     }
     Ok(None)
@@ -725,6 +729,30 @@ mod tests {
         );
     }
 
+    /// A key a script processor added as an extension of the after image
+    /// is the grouped event's key.
+    #[tokio::test]
+    async fn the_key_comes_from_an_extension() {
+        use deltaforge_core::canonical::Document;
+        let p = proc(cfg());
+        let mut e =
+            ev(Some("t1"), 1, "orders", Op::Create, json!({"total": 5}));
+        e.after
+            .as_mut()
+            .unwrap()
+            .set_extension("id", Document::new(json!(77)))
+            .unwrap();
+        let out = run(&p, tx("t1", vec![e])).await;
+        assert_eq!(
+            out.last()
+                .unwrap()
+                .routing
+                .as_ref()
+                .and_then(|r| r.key.as_deref()),
+            Some("77")
+        );
+    }
+
     /// A JSON column whose numbers a document would round, or that the
     /// parser cannot load (1e400, 130 nested arrays), fails the batch with
     /// the column named: never rounded, never a panic.
@@ -735,6 +763,7 @@ mod tests {
         let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
         for text in [
             "0.1000000000000000055511151231257827".to_string(),
+            "1000000000000000.3".to_string(),
             "1e400".to_string(),
             deep,
         ] {
