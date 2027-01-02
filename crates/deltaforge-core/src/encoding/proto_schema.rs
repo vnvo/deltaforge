@@ -290,8 +290,13 @@ pub(super) fn generate(
         .clone()
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| "deltaforge".to_string());
+    let given = prior.len();
     let prior: Vec<&ProtoFile> =
         prior.iter().filter(|f| f.package == package).collect();
+    // A subject several tables share (`topic_name`): the latest version may
+    // be another table's. Numbers then come from this table's own earlier
+    // versions, so ask for the history (never numbered afresh).
+    let other_table_latest = given > 0 && prior.is_empty();
     let mut g = Generator {
         prior,
         file: ProtoFile {
@@ -300,7 +305,7 @@ pub(super) fn generate(
         },
         named: HashMap::new(),
         names: BTreeSet::new(),
-        needs_history: false,
+        needs_history: other_table_latest,
     };
     let wire = g.record(root)?;
     Ok(Generated {
@@ -1565,6 +1570,44 @@ mod tests {
         )
         .file;
         assert_eq!(values(&v3), values(&v2), "a dropped symbol stays");
+    }
+
+    /// On a subject tables share, the latest version can be another
+    /// table's: the generator asks for the history, and with it keeps this
+    /// table's enum values and field numbers.
+    #[test]
+    fn another_tables_latest_version_asks_for_history() {
+        let orders = |symbols: serde_json::Value, extra: bool| {
+            let mut fields = vec![
+                serde_json::json!({"name": "st", "type": {"type": "enum", "name": "Status", "symbols": symbols}}),
+            ];
+            if extra {
+                fields.insert(
+                    0,
+                    serde_json::json!({"name": "note", "type": "string"}),
+                );
+            }
+            avro(serde_json::Value::Array(fields))
+        };
+        let v1 = g(&orders(serde_json::json!(["paid"]), false), &[]).file;
+        let users = ProtoFile {
+            package: "deltaforge.cdc.mysql.shop.users".into(),
+            ..Default::default()
+        };
+        let next = orders(serde_json::json!(["pending", "paid"]), true);
+        assert!(g(&next, std::slice::from_ref(&users)).needs_history);
+        let v2 = g(&next, &[users, v1.clone()]).file;
+        assert_eq!(
+            v2.enums[0].values,
+            [("Status_paid".into(), 0), ("Status_pending".into(), 1)]
+        );
+        assert_eq!(
+            numbers(&v2, "AfterValue"),
+            [("note".into(), 2), ("st".into(), 1)]
+        );
+        // A subject with no version, or this table's latest: no history.
+        assert!(!g(&next, &[]).needs_history);
+        assert!(!g(&next, std::slice::from_ref(&v1)).needs_history);
     }
 
     /// Array items seen only as null (an inferred `[]` or `[null, null]`)
