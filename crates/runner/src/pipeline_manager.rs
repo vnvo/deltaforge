@@ -363,50 +363,21 @@ fn delivered_version(
     })
 }
 
+/// A registry encoding's type options: `unsigned_bigint_mode`,
+/// `enum_mode`, `naive_timestamp_mode`, `schema_cache_bytes`.
+type TypeOptions =
+    (Option<String>, Option<String>, Option<String>, Option<u64>);
+
 fn build_avro_provider(
     spec: &PipelineSpec,
     schema_loader: &Option<ArcSchemaLoader>,
     documents: &Arc<crate::promoted_store::PromotedCache>,
-) -> Option<Arc<dyn SourceSchemaProvider>> {
-    use deltaforge_config::SinkCfg;
-
+) -> Option<sinks::SinkSchemas> {
     use deltaforge_core::encoding::avro_types::{
         EnumMode, NaiveTimestampMode, UnsignedBigintMode,
     };
 
-    // Find the first Avro-encoded sink and extract type conversion options.
-    // S3 sinks don't use EncodingCfg (they have their own format/compression)
-    // so they are skipped here.
-    let avro_cfg = spec.spec.sinks.iter().find_map(|s| {
-        let encoding = match s {
-            SinkCfg::Kafka(c) => &c.encoding,
-            SinkCfg::Redis(c) => &c.encoding,
-            SinkCfg::Nats(c) => &c.encoding,
-            SinkCfg::Http(c) => &c.encoding,
-            SinkCfg::Sqs(c) => &c.aws.encoding,
-            SinkCfg::Sns(c) => &c.aws.encoding,
-            SinkCfg::Kinesis(c) => &c.aws.encoding,
-            SinkCfg::Pubsub(c) => &c.encoding,
-            SinkCfg::S3(_) => return None,
-            SinkCfg::Elasticsearch(_) => return None,
-            // ClickHouse has its own RowBinary encoding, not EncodingCfg.
-            SinkCfg::ClickHouse(_) => return None,
-            // The PostgreSQL sink writes typed columns, not an encoding.
-            SinkCfg::Postgres(_) | SinkCfg::Mysql(_) => return None,
-        };
-        encoding.registry().map(|(c, _)| {
-            (
-                c.unsigned_bigint_mode.clone(),
-                c.enum_mode.clone(),
-                c.naive_timestamp_mode.clone(),
-                c.schema_cache_bytes,
-            )
-        })
-    });
-
-    let (ubm, em, ntm, cache_bytes) = avro_cfg?;
     let loader = schema_loader.as_ref()?;
-
     let connector = match &spec.spec.source {
         SourceCfg::Mysql(_) => "mysql",
         SourceCfg::Mariadb(_) => "mariadb",
@@ -414,31 +385,88 @@ fn build_avro_provider(
         SourceCfg::Mongodb(_) => "mongodb",
     };
 
-    let opts = TypeConversionOpts {
-        unsigned_bigint_mode: match ubm.as_deref() {
-            Some("long") => UnsignedBigintMode::Long,
-            _ => UnsignedBigintMode::String,
-        },
-        enum_mode: match em.as_deref() {
-            Some("enum") => EnumMode::Enum,
-            _ => EnumMode::String,
-        },
-        naive_timestamp_mode: match ntm.as_deref() {
-            Some("timestamp") => NaiveTimestampMode::Timestamp,
-            _ => NaiveTimestampMode::String,
-        },
-    };
+    // Each registry-encoded sink gets a provider with its own type options
+    // (never the first sink's for all); sinks with the same options share
+    // one. S3, Elasticsearch, ClickHouse and the database sinks have no
+    // registry encoding.
+    let mut shared: HashMap<TypeOptions, Arc<dyn SourceSchemaProvider>> =
+        HashMap::new();
+    let mut by_sink = HashMap::new();
+    for (id, options) in sink_type_options(spec) {
+        let provider = shared
+            .entry(options.clone())
+            .or_insert_with(|| {
+                let (ubm, em, ntm, cache_bytes) = options;
+                let opts = TypeConversionOpts {
+                    unsigned_bigint_mode: match ubm.as_deref() {
+                        Some("long") => UnsignedBigintMode::Long,
+                        _ => UnsignedBigintMode::String,
+                    },
+                    enum_mode: match em.as_deref() {
+                        Some("enum") => EnumMode::Enum,
+                        _ => EnumMode::String,
+                    },
+                    naive_timestamp_mode: match ntm.as_deref() {
+                        Some("timestamp") => NaiveTimestampMode::Timestamp,
+                        _ => NaiveTimestampMode::String,
+                    },
+                };
+                let schema_provider =
+                    Arc::new(SchemaLoaderAdapter::new(Arc::clone(loader)));
+                Arc::new(
+                    AvroSchemaProviderImpl::new(
+                        schema_provider,
+                        connector,
+                        opts,
+                    )
+                    .with_documents(Arc::clone(documents))
+                    .with_cache_bytes(Some(cache_bytes.unwrap_or_else(
+                        deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
+                    ))),
+                ) as Arc<dyn SourceSchemaProvider>
+            })
+            .clone();
+        by_sink.insert(id, provider);
+    }
+    (!by_sink.is_empty()).then(|| sinks::SinkSchemas::new(by_sink))
+}
 
-    let schema_provider =
-        Arc::new(SchemaLoaderAdapter::new(Arc::clone(loader)));
-
-    Some(Arc::new(
-        AvroSchemaProviderImpl::new(schema_provider, connector, opts)
-            .with_documents(Arc::clone(documents))
-            .with_cache_bytes(Some(cache_bytes.unwrap_or_else(
-            deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
-        ))),
-    ))
+/// Each registry-encoded sink's id and its own type options, in
+/// configuration order. S3, Elasticsearch, ClickHouse and the database
+/// sinks have no registry encoding.
+fn sink_type_options(spec: &PipelineSpec) -> Vec<(String, TypeOptions)> {
+    use deltaforge_config::SinkCfg;
+    spec.spec
+        .sinks
+        .iter()
+        .filter_map(|s| {
+            let (id, encoding) = match s {
+                SinkCfg::Kafka(c) => (&c.id, &c.encoding),
+                SinkCfg::Redis(c) => (&c.id, &c.encoding),
+                SinkCfg::Nats(c) => (&c.id, &c.encoding),
+                SinkCfg::Http(c) => (&c.id, &c.encoding),
+                SinkCfg::Sqs(c) => (&c.id, &c.aws.encoding),
+                SinkCfg::Sns(c) => (&c.id, &c.aws.encoding),
+                SinkCfg::Kinesis(c) => (&c.id, &c.aws.encoding),
+                SinkCfg::Pubsub(c) => (&c.id, &c.encoding),
+                SinkCfg::S3(_)
+                | SinkCfg::Elasticsearch(_)
+                | SinkCfg::ClickHouse(_)
+                | SinkCfg::Postgres(_)
+                | SinkCfg::Mysql(_) => return None,
+            };
+            let (c, _) = encoding.registry()?;
+            Some((
+                id.clone(),
+                (
+                    c.unsigned_bigint_mode.clone(),
+                    c.enum_mode.clone(),
+                    c.naive_timestamp_mode.clone(),
+                    c.schema_cache_bytes,
+                ),
+            ))
+        })
+        .collect()
 }
 
 /// Build an Arrow schema resolver if any sink is an S3/Parquet sink.
@@ -753,9 +781,7 @@ async fn build_exactly_once_sinks(
     spec: &PipelineSpec,
     cancel: &CancellationToken,
     pipeline: &str,
-    source_schemas: Option<
-        Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
-    >,
+    source_schemas: Option<sinks::SinkSchemas>,
     secrets: &sinks::ResolvedSinkSecrets,
     schema_loader: &Option<ArcSchemaLoader>,
 ) -> Result<(
@@ -840,7 +866,7 @@ async fn build_exactly_once_sinks(
             cfg,
             cancel.clone(),
             pipeline,
-            source_schemas.clone(),
+            source_schemas.as_ref().and_then(|s| s.for_sink(&cfg.id)),
             secrets.for_sink(&cfg.id),
             comparator,
             build_table_resolver(spec, schema_loader),
@@ -3268,9 +3294,7 @@ fn replay_sink_factory(
     spec: &PipelineSpec,
     cancel: &CancellationToken,
     pipeline: &str,
-    source_schemas: Option<
-        Arc<dyn deltaforge_core::encoding::avro::SourceSchemaProvider>,
-    >,
+    source_schemas: Option<sinks::SinkSchemas>,
     secrets: &Arc<sinks::ResolvedSinkSecrets>,
     table_resolver: Option<sinks::elasticsearch::EsSchemaResolver>,
 ) -> crate::replay_controller::ReplaySinkFactory {
@@ -3299,7 +3323,7 @@ fn replay_sink_factory(
                 cfg,
                 cancel.clone(),
                 &pipeline,
-                source_schemas.clone(),
+                source_schemas.as_ref().and_then(|s| s.for_sink(id)),
                 creds,
                 job,
             )?
@@ -4766,6 +4790,43 @@ spec:
         )
         .unwrap();
         assert_eq!(effective_batch(&spec).unwrap().oversized_tx, Some(Fail));
+    }
+
+    /// Each registry-encoded sink gets its own type options, in either
+    /// order (never the first registry sink's for all); a JSON sink none.
+    #[test]
+    fn each_sink_gets_its_own_encoding_options() {
+        let spec = |first: &str, second: &str| -> PipelineSpec {
+            serde_yaml::from_str(&format!(
+                r#"
+apiVersion: deltaforge/v1
+kind: Pipeline
+metadata: {{name: p, tenant: t}}
+spec:
+  source:
+    type: mysql
+    config: {{id: m, dsn: "mysql://u:p@h/", tables: ["d.t"]}}
+  processors: []
+  sinks:
+{first}
+{second}
+    - type: kafka
+      config: {{id: j, brokers: "b:9092", topic: j}}
+"#
+            ))
+            .unwrap()
+        };
+        let long = r#"    - type: kafka
+      config: {id: a, brokers: "b:9092", topic: a, encoding: {type: avro, schema_registry_url: "http://r", unsigned_bigint_mode: long}}"#;
+        let plain = r#"    - type: kafka
+      config: {id: b, brokers: "b:9092", topic: b, encoding: {type: protobuf, schema_registry_url: "http://r"}}"#;
+        for s in [spec(long, plain), spec(plain, long)] {
+            let by: HashMap<String, TypeOptions> =
+                sink_type_options(&s).into_iter().collect();
+            assert_eq!(by.len(), 2, "{by:?}");
+            assert_eq!(by["a"].0.as_deref(), Some("long"));
+            assert_eq!(by["b"].0, None);
+        }
     }
 
     struct RowsSink(bool);

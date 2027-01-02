@@ -633,6 +633,42 @@ fn registry_error(
 /// envelope schema is the type policy of both), subjects, caches and the
 /// registry client; a Protobuf schema is generated from the Avro one (see
 /// [`super::proto_schema`]).
+/// The envelope an encoder's events are wrapped in: the DDL-derived
+/// schema (Path A) takes its shape (the provider's schema is the native
+/// one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EnvelopeShape {
+    #[default]
+    Native,
+    /// `{"schema": null, "payload": <native>}`.
+    Debezium,
+    /// The CloudEvents attributes and `data` (the row images, `op`,
+    /// `type_mapping`, `unchanged_columns`).
+    CloudEvents,
+}
+
+impl From<&crate::envelope::EnvelopeType> for EnvelopeShape {
+    fn from(t: &crate::envelope::EnvelopeType) -> Self {
+        match t {
+            crate::envelope::EnvelopeType::Native => Self::Native,
+            crate::envelope::EnvelopeType::Debezium => Self::Debezium,
+            crate::envelope::EnvelopeType::CloudEvents { .. } => {
+                Self::CloudEvents
+            }
+        }
+    }
+}
+
+impl EnvelopeShape {
+    fn of(envelope: &EnvelopeData<'_>) -> Self {
+        match envelope {
+            EnvelopeData::Native(_) => Self::Native,
+            EnvelopeData::Debezium(_) => Self::Debezium,
+            EnvelopeData::CloudEvents(_) => Self::CloudEvents,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Format {
     #[default]
@@ -968,6 +1004,8 @@ pub struct AvroEncoder {
     registry: SchemaRegistryClient,
     /// What the encoder writes (Avro unless set by [`Self::with_format`]).
     format: Format,
+    /// The sink's envelope (set by [`Self::with_envelope`]).
+    envelope: EnvelopeShape,
     strategy: SubjectStrategy,
     auth: Option<(String, String)>,
     /// Optional DDL-derived schema provider (Path A).
@@ -1063,6 +1101,7 @@ impl AvroEncoder {
         Ok(Self {
             registry,
             format: Format::Avro,
+            envelope: EnvelopeShape::Native,
             strategy,
             auth,
             source_schemas,
@@ -1103,6 +1142,13 @@ impl AvroEncoder {
     /// Write `format` (Avro by default).
     pub fn with_format(mut self, format: Format) -> Self {
         self.format = format;
+        self
+    }
+
+    /// The envelope the sink wraps events in: DDL-derived schemas (Path A)
+    /// take its shape.
+    pub fn with_envelope(mut self, envelope: EnvelopeShape) -> Self {
+        self.envelope = envelope;
         self
     }
 
@@ -1259,10 +1305,29 @@ impl AvroEncoder {
     ) -> Result<serde_json::Value, EncodingError> {
         let mut json_value = serde_json::to_value(envelope.row_placeholders())
             .map_err(|e| EncodingError::Avro(e.to_string()))?;
+        let shape = EnvelopeShape::of(envelope);
+        if shape == EnvelopeShape::CloudEvents
+            && let Some(serde_json::Value::Object(o)) =
+                json_value.get_mut("data")
+        {
+            // Every field of the `data` record is present (a missing row
+            // image is null, no unchanged column an empty list).
+            for key in ["before", "after"] {
+                o.entry(key).or_insert(serde_json::Value::Null);
+            }
+            o.entry("unchanged_columns")
+                .or_insert(serde_json::Value::Array(Vec::new()));
+        }
         // The row images' extensions fill their stable sibling slots (null
-        // when a row has none); the rows' own records hold declared columns
-        // only.
-        if let serde_json::Value::Object(o) = &mut json_value {
+        // when a row has none) of the record that holds the row images
+        // (the envelope, Debezium's `payload`, CloudEvents' `data`); the
+        // rows' own records hold declared columns only.
+        let body = match shape {
+            EnvelopeShape::Native => Some(&mut json_value),
+            EnvelopeShape::Debezium => json_value.get_mut("payload"),
+            EnvelopeShape::CloudEvents => json_value.get_mut("data"),
+        };
+        if let Some(serde_json::Value::Object(o)) = body {
             for (key, row) in [
                 ("before_extensions", &event.before),
                 ("after_extensions", &event.after),
@@ -1311,16 +1376,46 @@ impl AvroEncoder {
         mut json_value: serde_json::Value,
         event: &crate::Event,
     ) -> Result<serde_json::Value, EncodingError> {
-        if let serde_json::Value::Object(o) = &mut json_value {
-            // An inferred schema carries extensions as row fields, and the
-            // position fields where the JSON rendering has them (flat in
-            // `source`).
-            o.remove("before_extensions");
-            o.remove("after_extensions");
-            if let Some(serde_json::Value::Object(source)) = o.get_mut("source")
-            {
-                source.remove("position");
+        // An inferred schema carries extensions as row fields, and the
+        // position fields where the JSON rendering has them (flat in
+        // `source`): the slots [`Self::envelope_value`] filled go, in the
+        // record that holds the row images.
+        // The CloudEvents `data` fields a DDL schema needs present: an
+        // inferred schema has them only when the envelope writes them (a
+        // present row image, a non-empty unchanged-column list).
+        if json_value.get("specversion").is_some()
+            && let Some(serde_json::Value::Object(d)) =
+                json_value.get_mut("data")
+        {
+            for key in ["before", "after"] {
+                if d.get(key).is_some_and(serde_json::Value::is_null) {
+                    d.remove(key);
+                }
             }
+            if d.get("unchanged_columns")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(Vec::is_empty)
+            {
+                d.remove("unchanged_columns");
+            }
+        }
+        for body in ["", "payload", "data"] {
+            let target = if body.is_empty() {
+                Some(&mut json_value)
+            } else {
+                json_value.get_mut(body)
+            };
+            if let Some(serde_json::Value::Object(o)) = target {
+                o.remove("before_extensions");
+                o.remove("after_extensions");
+                if let Some(serde_json::Value::Object(source)) =
+                    o.get_mut("source")
+                {
+                    source.remove("position");
+                }
+            }
+        }
+        if let serde_json::Value::Object(o) = &mut json_value {
             // The Avro schemas have no `transaction.split` (a DDL schema's
             // Transaction record has none either): an inferred schema must
             // not change when a transaction is delivered in pieces.
@@ -1477,6 +1572,18 @@ impl AvroEncoder {
                         }
                         None => (schema_json, schema),
                     };
+                // The sink's envelope: the native schema in its shape.
+                let (schema_json, schema) = match self.envelope {
+                    EnvelopeShape::Native => (schema_json, schema),
+                    shape => {
+                        let wrapped = super::avro_schema::shaped_envelope(
+                            &schema_json,
+                            shape,
+                        )?;
+                        let parsed = Arc::new(parse_schema(&wrapped)?);
+                        (wrapped, parsed)
+                    }
+                };
                 let (schema_json, hash) =
                     with_mapping_attr(&schema_json, mapping)?;
                 let record = schema.name().map_or_else(

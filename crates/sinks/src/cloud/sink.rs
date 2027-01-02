@@ -129,7 +129,10 @@ impl<B: Backend> CloudSink<B> {
                 source_schemas,
                 pipeline,
                 id,
-            )?,
+            )?
+            .map(|e| {
+                e.with_envelope((&opts.envelope.to_envelope_type()).into())
+            }),
             content_type: super::content_type(encoding),
             max_message_bytes: max_bytes,
             max_attributes: B::MAX_ATTRIBUTES,

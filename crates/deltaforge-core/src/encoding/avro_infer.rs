@@ -501,6 +501,13 @@ fn proto_items(file: &ProtoFile, ty: &str) -> Option<Items> {
             kinds,
         });
     }
+    // The empty wrapper of items only ever null.
+    if proto_message(file, ty)?.items.is_empty() {
+        return Some(Items {
+            nullable: true,
+            kinds: 0,
+        });
+    }
     let kinds = match wrapped(file, ty)? {
         Item::Field(v) if v.name == "value" && v.label == Label::Optional => {
             proto_kind(&v.ty)?

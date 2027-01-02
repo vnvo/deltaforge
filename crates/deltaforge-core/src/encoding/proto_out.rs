@@ -190,6 +190,12 @@ impl<'w> ProtoOut<'w> {
     }
 }
 
+/// The seconds a `google.protobuf.Timestamp` may hold: 0001-01-01T00:00:00Z
+/// to 9999-12-31T23:59:59Z. A value outside is refused (a conversion
+/// failure), never written as an invalid timestamp.
+const TIMESTAMP_SECONDS: std::ops::RangeInclusive<i64> =
+    -62_135_596_800..=253_402_300_799;
+
 /// Split a count of `unit`s per second since the epoch into seconds and
 /// non-negative nanoseconds.
 fn split(v: i64, per_second: i64, nanos_per_unit: i64) -> (i64, i32) {
@@ -321,21 +327,34 @@ impl<'w> Out for ProtoOut<'w> {
     }
 
     fn timestamp_millis(&mut self, v: i64) {
-        self.scalar("a timestamp", |o, n, s| {
-            s == Scalar::Timestamp && {
-                let (secs, nanos) = split(v, 1_000, 1_000_000);
-                o.timestamp(n, secs, nanos);
-                true
+        match v.checked_mul(1_000) {
+            Some(micros) => self.timestamp_micros(micros),
+            None => {
+                self.fail("a timestamp");
+                self.done();
             }
-        });
+        }
     }
 
+    /// A UTC instant: a `google.protobuf.Timestamp` in the years 0001 to
+    /// 9999 (outside, the value is refused, never written invalid), or its
+    /// ISO-8601 text (a PostgreSQL `timestamptz` field: any year).
     fn timestamp_micros(&mut self, v: i64) {
-        self.scalar("a timestamp", |o, n, s| {
-            s == Scalar::Timestamp && {
-                let (secs, nanos) = split(v, 1_000_000, 1_000);
-                o.timestamp(n, secs, nanos);
-                true
+        self.scalar("a timestamp in the years 0001 to 9999", |o, n, s| {
+            let (secs, nanos) = split(v, 1_000_000, 1_000);
+            match s {
+                Scalar::Timestamp if TIMESTAMP_SECONDS.contains(&secs) => {
+                    o.timestamp(n, secs, nanos);
+                    true
+                }
+                Scalar::String => match local_text(v) {
+                    Some(t) => {
+                        o.len_bytes(n, format!("{t}Z").as_bytes());
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
             }
         });
     }
@@ -398,9 +417,14 @@ impl<'w> Out for ProtoOut<'w> {
 
     fn enum_symbol(&mut self, index: u32, _: &str) {
         match self.target() {
-            Some((number, Wire::Enum)) => {
-                self.tag(number, VARINT);
-                self.varint(index as u64);
+            Some((number, Wire::Enum(values))) => {
+                match values.get(index as usize) {
+                    Some(&value) => {
+                        self.tag(number, VARINT);
+                        self.varint(u64::from(value));
+                    }
+                    None => self.fail("an enum symbol"),
+                }
             }
             _ => self.fail("an enum symbol"),
         }
@@ -530,6 +554,76 @@ impl<'w> Out for ProtoOut<'w> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One field `1` of `wire`, written by `write`.
+    fn one(
+        wire: Wire,
+        write: impl FnOnce(&mut ProtoOut<'_>),
+    ) -> Result<Vec<u8>, &'static str> {
+        let root = MessageWire {
+            fields: Box::new([(1, wire)]),
+        };
+        let mut o = ProtoOut::with_prefix(&[], &root);
+        o.record_begin(1);
+        o.field("f");
+        write(&mut o);
+        o.record_end();
+        o.finish()
+    }
+
+    /// A `google.protobuf.Timestamp` holds the years 0001 to 9999: a value
+    /// outside (a PostgreSQL timestamp) is refused, never written invalid.
+    #[test]
+    fn timestamps_outside_the_protobuf_range_are_refused() {
+        let ts = || Wire::Scalar(Scalar::Timestamp);
+        let first = -62_135_596_800_i64;
+        let last = 253_402_300_799_i64;
+        assert!(one(ts(), |o| o.timestamp_micros(first * 1_000_000)).is_ok());
+        assert!(
+            one(ts(), |o| o.timestamp_micros(last * 1_000_000 + 999_999))
+                .is_ok()
+        );
+        assert!(one(ts(), |o| o.timestamp_millis(last * 1_000 + 999)).is_ok());
+        for bad in [
+            (first - 1) * 1_000_000,
+            (last + 1) * 1_000_000,
+            i64::MIN,
+            i64::MAX,
+        ] {
+            assert!(one(ts(), |o| o.timestamp_micros(bad)).is_err(), "{bad}");
+        }
+        assert!(one(ts(), |o| o.timestamp_millis((last + 1) * 1_000)).is_err());
+        // A PostgreSQL `timestamptz` field (string): every year, exact.
+        let text = |v: i64| {
+            let b =
+                one(Wire::Scalar(Scalar::String), |o| o.timestamp_micros(v))
+                    .unwrap();
+            String::from_utf8(b[2..].to_vec()).unwrap()
+        };
+        assert_eq!(text(1_767_323_045_123_456), "2026-01-02T03:04:05.123456Z");
+        assert_eq!(
+            text(-210_866_803_200_000_000),
+            "-04713-11-24T00:00:00.000000Z"
+        );
+        assert_eq!(text(i64::MAX), "+294247-01-10T04:00:54.775807Z");
+    }
+
+    /// An enum symbol is written as its value number (not its index).
+    #[test]
+    fn an_enum_symbol_is_written_as_its_number() {
+        let bytes = one(Wire::Enum(vec![2, 0].into()), |o| {
+            o.enum_symbol(0, "pending")
+        })
+        .unwrap();
+        assert_eq!(bytes, [0x08, 0x02]);
+        let bytes =
+            one(Wire::Enum(vec![2, 0].into()), |o| o.enum_symbol(1, "paid"))
+                .unwrap();
+        assert_eq!(bytes, [0x08, 0x00]);
+        assert!(
+            one(Wire::Enum(vec![0].into()), |o| o.enum_symbol(1, "x")).is_err()
+        );
+    }
 
     /// Dates and naive date-times over PostgreSQL's whole range, as native
     /// JSON writes them (a year outside 0..=9999 with a sign and at least

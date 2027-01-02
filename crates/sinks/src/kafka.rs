@@ -901,6 +901,7 @@ impl KafkaSink {
                 )
                 .context("creating Avro encoder")?
                 .with_format(crate::registry_format(format))
+                .with_envelope((&envelope_type).into())
                 .with_schema_cache(
                     Some(schema_cache_bytes.unwrap_or_else(
                         deltaforge_core::encoding::avro_cache::default_schema_cache_bytes,
