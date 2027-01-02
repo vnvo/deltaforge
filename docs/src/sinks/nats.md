@@ -104,7 +104,7 @@ and the `--tls-ca-file` file.
 
 ## Deduplication
 
-DeltaForge sets the `Nats-Msg-Id` header on every published message using a deterministic idempotency key derived from the event's source, transaction, and row identity. JetStream uses this header for **server-side deduplication** within the stream's `duplicate_window`.
+DeltaForge sets the `Nats-Msg-Id` header on every published message using a deterministic idempotency key derived from the event's source, transaction, and row identity. JetStream uses this header for **server-side deduplication** within the stream's `duplicate_window`. A routing header cannot set `Nats-Msg-Id`, any other `Nats-` header (the server acts on them, for example `Nats-Rollup`) or `df-key` (names compared without case): that event fails on its own and goes to the DLQ.
 
 This means: if DeltaForge replays a batch after a crash, duplicate messages are automatically discarded by the server — no consumer-side dedup needed (within the dedup window).
 

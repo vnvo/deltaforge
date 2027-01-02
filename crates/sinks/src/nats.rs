@@ -334,8 +334,32 @@ impl NatsSink {
     /// JetStream server-side deduplication. On replay after crash recovery,
     /// the server rejects messages with duplicate `Nats-Msg-Id` within the
     /// stream's `duplicate_window` — providing effectively-once delivery.
-    fn build_nats_headers(&self, event: &Event) -> async_nats::HeaderMap {
+    /// A routing header may not set a header the sink sets (`df-key`) or
+    /// one the server acts on (any `Nats-` name: `Nats-Msg-Id` would merge
+    /// distinct events in deduplication, `Nats-Rollup` purges a stream):
+    /// that event fails on its own (DLQ-eligible).
+    fn build_nats_headers(
+        &self,
+        event: &Event,
+    ) -> SinkResult<async_nats::HeaderMap> {
         let mut headers = async_nats::HeaderMap::new();
+        if let Some(map) =
+            event.routing.as_ref().and_then(|r| r.headers.as_ref())
+        {
+            if let Some(name) = map.keys().find(|k| reserved_header(k)) {
+                return Err(SinkError::Serialization {
+                    details: format!(
+                        "nats sink {}: the routing header {name} has a name \
+                         the sink or the server sets",
+                        self.id
+                    )
+                    .into(),
+                });
+            }
+            for (k, v) in map {
+                headers.insert(k.as_str(), v.as_str());
+            }
+        }
 
         // Idempotency key for JetStream dedup.
         headers.insert("Nats-Msg-Id", event.idempotency_key().as_str());
@@ -343,14 +367,7 @@ impl NatsSink {
         if let Some(k) = self.resolve_key(event) {
             headers.insert("df-key", k.as_str());
         }
-        if let Some(map) =
-            event.routing.as_ref().and_then(|r| r.headers.as_ref())
-        {
-            for (k, v) in map {
-                headers.insert(k.as_str(), v.as_str());
-            }
-        }
-        headers
+        Ok(headers)
     }
 
     /// Serialize event using configured envelope.
@@ -655,7 +672,7 @@ impl Sink for NatsSink {
     async fn send(&self, event: &Event) -> SinkResult<()> {
         let subject = self.resolve_subject(event)?;
         let payload = self.encode_event(event, &subject).await?;
-        let headers = Some(self.build_nats_headers(event));
+        let headers = Some(self.build_nats_headers(event)?);
 
         // Retry loop for transient failures
         let policy = RetryPolicy::new(
@@ -741,7 +758,7 @@ impl Sink for NatsSink {
             let prepared = async {
                 let subject = self.resolve_subject(e)?;
                 let payload = self.encode_event(e, &subject).await?;
-                let headers = self.build_nats_headers(e);
+                let headers = self.build_nats_headers(e)?;
                 Ok::<_, SinkError>((subject, payload, headers))
             }
             .await;
@@ -1043,9 +1060,65 @@ fn outcome_to_sink_error(outcome: RetryOutcome<NatsRetryError>) -> SinkError {
 // Tests
 // =============================================================================
 
+/// A header name a routing header may not set: the sink's `df-key`, or a
+/// `Nats-` header the server acts on (names compared without case).
+fn reserved_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "df-key" || lower.starts_with("nats-")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A routing header cannot set `Nats-Msg-Id` (distinct events would
+    /// share one deduplication id), another `Nats-` header or `df-key`, in
+    /// any case: the event fails on its own (DLQ-eligible). Other headers
+    /// pass, and `Nats-Msg-Id` is the event's idempotency key.
+    #[test]
+    fn routing_headers_cannot_set_reserved_headers() {
+        let cfg: NatsSinkCfg = serde_json::from_value(serde_json::json!({
+            "id": "n", "url": "nats://127.0.0.1:1", "subject": "orders"
+        }))
+        .unwrap();
+        let sink = NatsSink::new(
+            &cfg,
+            CancellationToken::new(),
+            "p",
+            None,
+            &crate::ResolvedSinkCreds::default(),
+        )
+        .unwrap();
+        let with = |name: &str| {
+            let mut e = crate::test_registry::row_event();
+            e.routing = Some(deltaforge_core::EventRouting {
+                headers: Some(
+                    [(name.to_string(), "same".to_string())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..Default::default()
+            });
+            e
+        };
+        for name in [
+            "Nats-Msg-Id",
+            "nats-msg-id",
+            "Nats-Rollup",
+            "df-key",
+            "DF-KEY",
+        ] {
+            let err = sink.build_nats_headers(&with(name)).unwrap_err();
+            assert!(err.is_dlq_eligible(), "{name}: {err}");
+        }
+        let e = with("x-tenant");
+        let h = sink.build_nats_headers(&e).unwrap();
+        assert_eq!(h.get("x-tenant").map(|v| v.as_str()), Some("same"));
+        assert_eq!(
+            h.get("Nats-Msg-Id").map(|v| v.as_str().to_string()),
+            Some(e.idempotency_key())
+        );
+    }
 
     /// A `protobuf` sink encodes with the registry's Protobuf schema (an
     /// inferred one here) and needs complete rows.

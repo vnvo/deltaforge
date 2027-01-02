@@ -411,6 +411,12 @@ the transaction's last event and ends the transaction (`tx_end`):
 - Rows are in source order within each table, with their images as row
   events carry them. A column the source did not send is listed in the row's
   `unchanged_columns` and has no value.
+- The key (`key`) comes from the after image, or from the before image when
+  the after image does not carry the column (a MySQL `MINIMAL` row image).
+- A JSON column is a nested document. A JSON number that a 64-bit integer
+  or a double cannot hold exactly, or JSON the parser cannot load (a number
+  such as `1e400`, nesting deeper than 128 levels), fails the batch
+  (`processor_failed`): the value is never rounded.
 - Snapshot rows have no transaction and are never grouped.
 - The grouped event's `event_id` is derived from the transaction's first
   grouped row. A transaction that is delivered again after a restart gives
@@ -460,7 +466,14 @@ processors:
 | `default_topic` | string | — | Fallback when template resolution fails |
 | `columns` | object | *(defaults below)* | Field name mappings |
 | `additional_headers` | map | `{}` | Forward extra payload fields as routing headers. Key = header name, value = column name. |
-| `raw_payload` | bool | `false` | Deliver payload as-is, bypassing envelope wrapping |
+| `raw_payload` | bool | `false` | Deliver payload as-is, bypassing envelope wrapping. The payload is JSON: the HTTP, SQS, SNS and Pub/Sub sinks label it `application/json` also with an Avro or Protobuf encoding (HTTP: unless `headers` set a content type). |
+
+A JSON payload or column whose number a 64-bit integer or a double cannot
+hold exactly, or that the parser cannot load (`1e400`, nesting deeper than
+128 levels), fails the batch (`processor_failed`): the value is never
+rounded. On the SQS, SNS and Pub/Sub sinks, the `df-event-id` header (the
+`event_id` column) is the message's `df-event-id` attribute; the
+deduplication id stays the event's own.
 
 ### Column Defaults
 
