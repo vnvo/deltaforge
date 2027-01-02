@@ -38,6 +38,11 @@ pub struct PartitionKey {
     /// columns): a file never mixes versions (part of the writer identity,
     /// not of the path). Empty without promotions.
     pub documents: Documents,
+    /// The table schema version of the file's events (`schema_version`
+    /// fingerprint, registry `schema_sequence`): a Parquet file has one
+    /// schema, so a file never mixes versions (part of the writer
+    /// identity, not of the path). `None` for events without one.
+    pub table_version: Option<(String, Option<u64>)>,
     pub year: i32,
     pub month: u8,
     pub day: u8,
@@ -176,6 +181,10 @@ pub fn partition_for(event: &Event) -> PartitionKey {
         table: event.source.table.clone(),
         type_mapping: event.type_mapping,
         documents: Documents::default(),
+        table_version: event
+            .schema_version
+            .clone()
+            .map(|v| (v, event.schema_sequence)),
         year: dt.year(),
         month: dt.month() as u8,
         day: dt.day() as u8,
@@ -197,6 +206,7 @@ mod tests {
             table: longest.clone(),
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Documents::default(),
+            table_version: None,
             year: 2026,
             month: 1,
             day: 5,
@@ -276,6 +286,7 @@ mod tests {
                 table: "orders".into(),
                 type_mapping: TypeMapping::V2,
                 documents: crate::s3::router::Documents::default(),
+                table_version: None,
                 year: 2026,
                 month: 5,
                 day: 19
@@ -291,6 +302,7 @@ mod tests {
             table: "orders".into(),
             type_mapping: TypeMapping::V2,
             documents: crate::s3::router::Documents::default(),
+            table_version: None,
             year: 2026,
             month: 1,
             day: 5,

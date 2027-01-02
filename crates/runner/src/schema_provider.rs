@@ -662,8 +662,10 @@ pub fn build_arrow_schema_resolver(
     // version (58) as the sinks crate that consumes the returned closure.
     use ::arrow_schema::Schema as ArrowSchema;
     // Keyed by the relation's parts (database, namespace, table), never a
-    // joined string.
-    type RelationKey = (String, String, String);
+    // joined string, and the table schema version of the file's events: a
+    // file after an ADD COLUMN gets the new version's schema, never a stale
+    // one.
+    type RelationKey = (String, String, String, (String, Option<u64>));
     let cache: Arc<RwLock<HashMap<RelationKey, Arc<ArrowSchema>>>> =
         Arc::new(RwLock::new(HashMap::new()));
     let fallback_logged: Arc<RwLock<HashMap<String, ()>>> =
@@ -681,11 +683,16 @@ pub fn build_arrow_schema_resolver(
             format!("{}.{}", partition.namespace, partition.table)
         };
 
-        let relation_key = (
-            partition.database.clone(),
-            partition.namespace.clone(),
-            partition.table.clone(),
-        );
+        // Events without a schema version get the table's current schema,
+        // never cached (the next file reads it again).
+        let relation_key = partition.table_version.clone().map(|v| {
+            (
+                partition.database.clone(),
+                partition.namespace.clone(),
+                partition.table.clone(),
+                v,
+            )
+        });
         // The file's promoted document versions add their typed columns
         // to the table's schema.
         let typed = |base: Arc<ArrowSchema>| {
@@ -699,17 +706,35 @@ pub fn build_arrow_schema_resolver(
                 ),
             )
         };
-        if let Some(cached) = cache.read().get(&relation_key) {
-            return Ok(typed(cached.clone()));
+        if let Some(cached) = relation_key
+            .as_ref()
+            .and_then(|k| cache.read().get(k).cloned())
+        {
+            return Ok(typed(cached));
         }
 
         // The provider lookup is async; we block on the current runtime —
         // same pattern as `AvroSchemaProviderImpl`.
         let provider_clone = schema_provider.clone();
         let key_for_lookup = lookup_key.clone();
+        let version = partition.table_version.clone();
         let table_schema = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(provider_clone.get_table_schema(&key_for_lookup))
+            tokio::runtime::Handle::current().block_on(async {
+                match &version {
+                    Some((fingerprint, sequence)) => {
+                        provider_clone
+                            .get_table_schema_version(
+                                &key_for_lookup,
+                                fingerprint,
+                                *sequence,
+                            )
+                            .await
+                    }
+                    None => {
+                        provider_clone.get_table_schema(&key_for_lookup).await
+                    }
+                }
+            })
         });
 
         let schema = match table_schema {
@@ -722,6 +747,14 @@ pub fn build_arrow_schema_resolver(
                     ts.columns.iter().map(column_info_to_desc).collect();
                 build_envelope_arrow_schema_arc(arrow_connector, &cols, &opts)
                     .map_err(|e| anyhow::anyhow!("{lookup_key}: {e}"))?
+            }
+            // A version the events name but the registry does not hold:
+            // refused (the batch is retried), never another version's schema.
+            Ok(None) if version.is_some() => {
+                return Err(anyhow::anyhow!(
+                    "{lookup_key}: schema version {:?} is not registered",
+                    version
+                ));
             }
             Ok(None) => {
                 // Log the fallback once per table.
@@ -744,7 +777,13 @@ pub fn build_arrow_schema_resolver(
             }
         };
 
-        cache.write().insert(relation_key, schema.clone());
+        if let Some(key) = relation_key {
+            let mut c = cache.write();
+            if c.len() >= 4096 {
+                c.clear();
+            }
+            c.insert(key, schema.clone());
+        }
         Ok(typed(schema))
     })
 }
@@ -965,6 +1004,7 @@ mod tests {
             day: 22,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: sinks::s3::Documents(docs),
+            table_version: None,
         };
         for _ in 0..2 {
             let plain = resolver(&key(Vec::new())).unwrap();
@@ -975,6 +1015,104 @@ mod tests {
             assert!(typed.field_with_name("typed_before_j").is_ok());
             assert_eq!(typed.fields().len(), plain.fields().len() + 2);
         }
+    }
+
+    /// `shop.t` at version `v1` (`id`) and, after an ADD COLUMN, `v2`
+    /// (`id`, `note`); the current schema is `current`.
+    struct Versioned {
+        current: parking_lot::Mutex<&'static str>,
+    }
+
+    fn table_with(cols: &[&str]) -> TableSchemaInfo {
+        let recorded = serde_json::json!({
+            "columns": cols.iter().map(|c| serde_json::json!(
+                {"name": c, "data_type": "int", "column_type": "int", "nullable": true}
+            )).collect::<Vec<_>>(),
+            "primary_key": ["id"],
+        });
+        TableSchemaInfo {
+            database: "shop".into(),
+            table: "t".into(),
+            columns: extract_column_infos(&recorded),
+            primary_key: vec!["id".into()],
+        }
+    }
+
+    #[async_trait]
+    impl SchemaProvider for Versioned {
+        async fn get_table_schema(
+            &self,
+            _t: &str,
+        ) -> Result<Option<TableSchemaInfo>, SchemaLookupError> {
+            let v = *self.current.lock();
+            Ok(Some(match v {
+                "v1" => table_with(&["id"]),
+                _ => table_with(&["id", "note"]),
+            }))
+        }
+        async fn get_table_schema_version(
+            &self,
+            _t: &str,
+            fingerprint: &str,
+            _sequence: Option<u64>,
+        ) -> Result<Option<TableSchemaInfo>, SchemaLookupError> {
+            Ok(match fingerprint {
+                "v1" => Some(table_with(&["id"])),
+                "v2" => Some(table_with(&["id", "note"])),
+                _ => None,
+            })
+        }
+        async fn list_schemas(&self) -> Vec<TableSchemaInfo> {
+            Vec::new()
+        }
+    }
+
+    /// The Parquet schema follows the events' table schema version: after
+    /// an ADD COLUMN a file of the new version has the new column, a file
+    /// of the old version keeps the old schema (both cached by version);
+    /// an unregistered version is refused; events without a version read
+    /// the current schema each time (never cached).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_arrow_resolver_follows_the_table_version() {
+        let provider = Arc::new(Versioned {
+            current: parking_lot::Mutex::new("v1"),
+        });
+        let resolver = build_arrow_schema_resolver(
+            Arc::clone(&provider) as ArcSchemaProvider,
+            "mysql",
+            deltaforge_core::encoding::avro_types::TypeConversionOpts::default(
+            ),
+        );
+        let key = |v: Option<&str>| PartitionKey {
+            database: "shop".into(),
+            namespace: "shop".into(),
+            table: "t".into(),
+            year: 2026,
+            month: 1,
+            day: 2,
+            type_mapping: deltaforge_core::TypeMapping::V2,
+            documents: Default::default(),
+            table_version: v.map(|v| (v.to_string(), Some(1))),
+        };
+        let has_note = |v: Option<&str>| {
+            resolver(&key(v))
+                .unwrap()
+                .field_with_name("after_note")
+                .is_ok()
+        };
+        assert!(!has_note(Some("v1")));
+        assert!(!has_note(None));
+        *provider.current.lock() = "v2";
+        assert!(has_note(Some("v2")), "the new version's column");
+        assert!(!has_note(Some("v1")), "the old version keeps its schema");
+        assert!(
+            has_note(None),
+            "unversioned: the current schema, not cached"
+        );
+        assert!(
+            resolver(&key(Some("v9"))).is_err(),
+            "an unregistered version"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -998,6 +1136,7 @@ mod tests {
             day: 22,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            table_version: None,
         };
         let schema = resolver(&key).unwrap();
         for col in ["after_u", "after_a", "after_b", "after_j"] {
@@ -1100,6 +1239,7 @@ mod tests {
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            table_version: None,
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
@@ -1162,6 +1302,7 @@ mod tests {
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            table_version: None,
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
@@ -1250,6 +1391,7 @@ mod tests {
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            table_version: None,
         };
         // Unavailable: the writer fails (retried) instead of writing an
         // envelope-only file...
@@ -1489,6 +1631,15 @@ mod tests {
             {
                 Ok(self.schema.lock().take())
             }
+            async fn get_table_schema_version(
+                &self,
+                _table: &str,
+                _fingerprint: &str,
+                _sequence: Option<u64>,
+            ) -> Result<Option<TableSchemaInfo>, SchemaLookupError>
+            {
+                Ok(self.schema.lock().take())
+            }
             async fn list_schemas(&self) -> Vec<TableSchemaInfo> {
                 vec![]
             }
@@ -1530,6 +1681,8 @@ mod tests {
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            // Cached by table schema version (an unversioned lookup is not).
+            table_version: Some(("fp-1".into(), Some(1))),
         };
         let s1 = resolver(&key).unwrap();
         let s2 = resolver(&key).unwrap(); // would unwrap None from OneShotProvider without cache
@@ -1557,6 +1710,7 @@ mod tests {
             day: 19,
             type_mapping: deltaforge_core::TypeMapping::V2,
             documents: Default::default(),
+            table_version: None,
         };
         let schema = resolver(&key).unwrap();
         let names: Vec<&str> =
