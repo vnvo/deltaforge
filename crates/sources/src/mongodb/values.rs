@@ -13,14 +13,18 @@ fn ext_json(v: Bson, mode: JsonMode) -> serde_json::Value {
     }
 }
 
-/// A key column's value: strings as text, 32- and 64-bit integers as
-/// integers, a UUID binary as uuid; any other value (an ObjectId too) as its
-/// canonical Extended JSON text, so values of different types never share
-/// one key (`ObjectId("665f...")` is `{"$oid":"665f..."}`, the string
-/// `"665f..."` is `665f...`). A value that is not valid BSON is refused.
+/// A key column's value: 32- and 64-bit integers as integers, a UUID
+/// binary as uuid; any other value (an ObjectId too) as its canonical
+/// Extended JSON text, and a string as itself, or as its JSON string text
+/// when it reads as JSON. Extended JSON is never a JSON string, and a
+/// string that is not JSON is neither, so two different values never share
+/// one key text: `true` is `true`, the string `"true"` is `"true"` with
+/// its quotes; `ObjectId("665f...")` is `{"$oid":"665f..."}`, the string
+/// `{"$oid":"665f..."}` is that text quoted; the string `665f...` is
+/// `665f...`. A value that is not valid BSON is refused.
 pub fn key_value(v: RawBsonRef<'_>) -> Result<CanonicalValue, String> {
     let db = match v {
-        RawBsonRef::String(s) => DbValue::Text(s.to_string()),
+        RawBsonRef::String(s) => DbValue::Text(string_key(s)),
         RawBsonRef::Int32(i) => DbValue::Int {
             value: i64::from(i),
             width: IntWidth::W32,
@@ -44,6 +48,20 @@ pub fn key_value(v: RawBsonRef<'_>) -> Result<CanonicalValue, String> {
         }
     };
     Ok(CanonicalValue::Db(db))
+}
+
+/// A string key's text: itself, or its JSON string text when it reads as
+/// JSON (so it never equals another type's Extended JSON text) or is the
+/// text a UUID key renders as downstream (lowercase, hyphenated: a Kafka
+/// key or Elasticsearch id of a UUID key is that text).
+fn string_key(s: &str) -> String {
+    let uuid_text =
+        uuid::Uuid::try_parse(s).is_ok_and(|u| u.hyphenated().to_string() == s);
+    if uuid_text || serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() {
+        serde_json::Value::String(s.to_string()).to_string()
+    } else {
+        s.to_string()
+    }
 }
 
 /// The window and cursor key of a document's `_id`: its canonical Extended
@@ -102,6 +120,65 @@ pub fn key_columns(
 mod tests {
     use super::*;
     use deltaforge_core::canonical::{DbValue, IntWidth};
+
+    const UUID: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    /// Key values of different types, or a string that spells another
+    /// type's Extended JSON, never share one key text; a plain string key
+    /// stays itself.
+    #[test]
+    fn different_key_values_never_share_a_text() {
+        use mongodb::bson::RawBson;
+        let oid = ObjectId::parse_str("665f1c2b9a1d4e7f00a1b2c3").unwrap();
+        let oid_text = r#"{"$oid":"665f1c2b9a1d4e7f00a1b2c3"}"#;
+        let values = [
+            RawBson::Boolean(true),
+            RawBson::String("true".into()),
+            RawBson::String(" true".into()),
+            RawBson::ObjectId(oid),
+            RawBson::String(oid_text.into()),
+            RawBson::String("665f1c2b9a1d4e7f00a1b2c3".into()),
+            RawBson::Null,
+            RawBson::String("null".into()),
+            RawBson::Double(2.5),
+            RawBson::String(r#"{"$numberDouble":"2.5"}"#.into()),
+            RawBson::String("2.5".into()),
+            RawBson::String(r#""true""#.into()),
+            RawBson::String("".into()),
+            RawBson::String("abc".into()),
+            RawBson::Binary(mongodb::bson::Binary {
+                subtype: BinarySubtype::Uuid,
+                bytes: uuid::Uuid::parse_str(UUID).unwrap().as_bytes().to_vec(),
+            }),
+            RawBson::String(UUID.into()),
+            RawBson::String(format!("\"{UUID}\"")),
+        ];
+        // The text each key has downstream: a UUID key renders as its
+        // lowercase hyphenated text (Kafka keys, Elasticsearch ids).
+        let texts: Vec<String> = values
+            .iter()
+            .map(|v| match key_value(v.as_raw_bson_ref()).unwrap() {
+                CanonicalValue::Db(DbValue::Text(t)) => t,
+                CanonicalValue::Db(DbValue::Uuid(u)) => {
+                    deltaforge_core::canonical::render::uuid_text(&u)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let unique: std::collections::HashSet<_> = texts.iter().collect();
+        assert_eq!(unique.len(), texts.len(), "{texts:?}");
+        assert_eq!(texts[0], "true");
+        assert_eq!(texts[1], r#""true""#);
+        assert_eq!(texts[5], "665f1c2b9a1d4e7f00a1b2c3");
+        assert_eq!(texts[12], "");
+        assert_eq!(texts[13], "abc");
+        assert_eq!(texts[14], UUID);
+        assert_eq!(texts[15], format!("\"{UUID}\""));
+        // Another spelling of a UUID is not the rendered text: it stays.
+        let upper = UUID.to_uppercase();
+        assert_eq!(string_key(&upper), upper);
+        assert_eq!(string_key(&UUID.replace('-', "")), UUID.replace('-', ""));
+    }
 
     #[test]
     fn id_key_round_trips_every_id_type() {

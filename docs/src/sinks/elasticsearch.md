@@ -105,7 +105,9 @@ Elasticsearch dynamic mapping (decimals → `float`, dates → `text`). Set
 | --- | --- |
 | `bigint` / `bigint unsigned` | `long` / `unsigned_long` |
 | `int`, `smallint`, `tinyint` | `integer`, `short`, `byte` |
-| `decimal(p,s)` | `scaled_float` (`scaling_factor = 10^s`) |
+| `int unsigned`, `smallint unsigned`, `tinyint unsigned` | `long`, `integer`, `short` |
+| `decimal(p,s)` with at most 15 digits | `scaled_float` (`scaling_factor = 10^s`; a negative scale: 1) |
+| wider `decimal`, PostgreSQL `numeric` without precision | `keyword` (the exact text) |
 | `float` / `double` | `double` |
 | `boolean` | `boolean` |
 | `date` / `datetime` / `timestamp` | `date` (format accepts epoch millis + ISO/MySQL strings) |
@@ -125,7 +127,7 @@ real CDC payloads land correctly regardless of source path:
 - **`TIMESTAMP`** arrives as epoch **microseconds** and is converted to
   `epoch_millis`; string temporals (snapshot ISO-8601, binlog `DATETIME`) pass
   through and are parsed by the `date` field's format list.
-- **`DECIMAL`** arrives as a string and is stored exactly via `scaled_float`.
+- **`DECIMAL`** arrives as a string. It is stored exactly via `scaled_float` when it has at most 15 digits (Elasticsearch parses the value as a double), else as a `keyword`.
 
 ## Delivery guarantees
 
