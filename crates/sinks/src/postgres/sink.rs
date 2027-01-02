@@ -632,6 +632,38 @@ impl PostgresSink {
         Ok(())
     }
 
+    /// Whether the resync key table `keys` exists. A table of that name
+    /// without this sink's resync marker is another owner's: it is never
+    /// written, swept with or dropped (the resync is refused).
+    async fn owned_key_table(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        keys: &str,
+    ) -> SinkResult<bool> {
+        let row = tx
+            .query_one(
+                "SELECT to_regclass($1)::text, \
+                 obj_description(to_regclass($1), 'pg_class')",
+                &[&keys],
+            )
+            .await
+            .map_err(|e| db_error(&self.id, "find the resync key table", e))?;
+        let exists: Option<String> = row.get(0);
+        let comment: Option<String> = row.get(1);
+        if exists.is_none() {
+            return Ok(false);
+        }
+        if !ddl::is_resync_marker(comment.as_deref(), &self.marker) {
+            return Err(fatal(format!(
+                "postgres sink {}: table {keys} exists and is not this sink's \
+                 resync key table; its resync is refused (rename or drop that \
+                 table)",
+                self.id
+            )));
+        }
+        Ok(true)
+    }
+
     /// The key table of a resync of `def`'s target table, created on first
     /// use (the target's key columns and types, primary key, marker).
     async fn key_table(
@@ -643,12 +675,7 @@ impl PostgresSink {
         let (schema, name) = ddl::target_name(&self.cfg.table, source)
             .map_err(|e| fatal(format!("postgres sink {}: {e}", self.id)))?;
         let keys = ddl::resync_table(&schema, &name);
-        let exists: Option<String> = tx
-            .query_one("SELECT to_regclass($1)::text", &[&keys])
-            .await
-            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
-            .get(0);
-        if exists.is_none() {
+        if !self.owned_key_table(tx, &keys).await? {
             let cols: Vec<String> =
                 def.key.iter().map(|k| apply::quote_ident(k)).collect();
             tx.batch_execute(&format!(
@@ -657,7 +684,7 @@ impl PostgresSink {
                  COMMENT ON TABLE {keys} IS {marker}",
                 cols = cols.join(", "),
                 target = def.target,
-                marker = ddl::quote_literal(&format!("{} resync", self.marker)),
+                marker = ddl::quote_literal(&ddl::resync_marker(&self.marker)),
             ))
             .await
             .map_err(|e| db_error(&self.id, "create the resync key table", e))?;
@@ -711,11 +738,7 @@ impl PostgresSink {
             .query(ddl::EXISTING_SQL, &[&schema, &name])
             .await
             .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
-        let has_keys: Option<String> = tx
-            .query_one("SELECT to_regclass($1)::text", &[&keys])
-            .await
-            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
-            .get(0);
+        let has_keys = self.owned_key_table(tx, &keys).await?.then_some(());
         if job.cancelled || rows.is_empty() {
             if has_keys.is_some() {
                 tx.batch_execute(&format!("DROP TABLE {keys}"))

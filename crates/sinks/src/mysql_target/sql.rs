@@ -2,10 +2,12 @@
 //! values as parameters (`?`). The runs come from
 //! [`crate::postgres::apply::runs`] (the same order rules).
 
-use deltaforge_core::canonical::{CanonicalRow, CanonicalValue};
+use deltaforge_core::canonical::{
+    CanonicalRow, CanonicalValue, DbValue, Decimal,
+};
 use mysql_async::Value;
 
-use super::types::value;
+use super::types::{decimal_fits, value};
 use crate::postgres::apply::{
     Kind, Step, TableDef, ValueRefused, column_set, refused,
 };
@@ -39,8 +41,13 @@ fn val(
     row: &CanonicalRow,
     col: &str,
 ) -> Result<Value, ValueRefused> {
-    value(row.get(col).unwrap_or(&CanonicalValue::Null))
-        .map_err(|e| refused(def, col, e))
+    let v = row.get(col).unwrap_or(&CanonicalValue::Null);
+    if let CanonicalValue::Db(DbValue::Decimal(Decimal::Finite(text))) = v
+        && let Some((_, ty)) = def.columns.iter().find(|(n, _)| n == col)
+    {
+        decimal_fits(text, ty).map_err(|e| refused(def, col, e))?;
+    }
+    value(v).map_err(|e| refused(def, col, e))
 }
 
 /// The most parameters of one statement.
@@ -291,6 +298,44 @@ mod tests {
             row: Some(row),
             old: None,
         }
+    }
+
+    /// Two keys that differ only after the 30th fraction digit are not
+    /// written into DECIMAL(65,30) (MySQL would round them into one row):
+    /// the statement, the key insert and a delete's match are refused.
+    #[test]
+    fn keys_the_column_would_round_are_refused() {
+        let d = TableDef {
+            columns: vec![
+                ("id".into(), "DECIMAL(65,30)".into()),
+                ("email".into(), "LONGTEXT".into()),
+            ],
+            ..def()
+        };
+        let key = |tail: &str| {
+            CanonicalRow::new(vec![
+                (
+                    "id".into(),
+                    CanonicalValue::Db(DbValue::Decimal(Decimal::Finite(
+                        format!("0.{}{tail}", "0".repeat(30)),
+                    ))),
+                ),
+                ("email".into(), CanonicalValue::Null),
+            ])
+            .unwrap()
+        };
+        let (a, b) = (key("1"), key("2"));
+        assert!(
+            statements(&d, &[step(Kind::Upsert, &a)], Flavor::Mysql).is_err()
+        );
+        assert!(key_inserts(&d, "`k`", &[&a, &b]).is_err());
+        assert!(
+            statements(&d, &[step(Kind::Delete, &b)], Flavor::Mysql).is_err()
+        );
+        let fits = key("");
+        assert!(
+            statements(&d, &[step(Kind::Upsert, &fits)], Flavor::Mysql).is_ok()
+        );
     }
 
     #[test]

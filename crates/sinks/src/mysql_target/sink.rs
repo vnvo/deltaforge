@@ -697,11 +697,7 @@ impl MySqlSink {
                 .map_err(|e| fatal(format!("mysql sink {}: {e}", self.id)))?;
             let (kdb, kname) = ddl::resync_table(&db, &name);
             let keys = format!("{}.{}", quote_ident(&kdb), quote_ident(&kname));
-            let found: Vec<(String, String, i64)> =
-                conn.exec(ddl::COLUMNS_SQL, (&kdb, &kname)).await.map_err(
-                    |e| db_error(&self.id, "find the resync key table", e),
-                )?;
-            if found.is_empty() {
+            if !self.owned_key_table(conn, &kdb, &kname, &keys).await? {
                 conn.query_drop(ddl::create_key_table_sql(
                     def,
                     &keys,
@@ -712,6 +708,9 @@ impl MySqlSink {
                 .map_err(|e| {
                     db_error(&self.id, "create the resync key table", e)
                 })?;
+                // `IF NOT EXISTS`: a table made meanwhile by another owner
+                // is found here (never written).
+                self.owned_key_table(conn, &kdb, &kname, &keys).await?;
                 info!(sink = %self.id, table = %def.target, "resync started for the table");
             }
             out.extend(
@@ -720,6 +719,40 @@ impl MySqlSink {
             );
         }
         Ok(out)
+    }
+
+    /// Whether the resync key table `kdb`.`kname` (quoted: `keys`) exists.
+    /// A table of that name without this sink's resync marker is another
+    /// owner's: it is never written, swept with or dropped (the resync is
+    /// refused).
+    async fn owned_key_table(
+        &self,
+        conn: &mut Conn,
+        kdb: &str,
+        kname: &str,
+        keys: &str,
+    ) -> SinkResult<bool> {
+        let comment: Option<String> = conn
+            .exec_first(ddl::COMMENT_SQL, (kdb, kname))
+            .await
+            .map_err(|e| db_error(&self.id, "find the resync key table", e))?;
+        match comment {
+            None => Ok(false),
+            Some(c)
+                if crate::postgres::ddl::is_resync_marker(
+                    Some(&c),
+                    &self.marker,
+                ) =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(fatal(format!(
+                "mysql sink {}: table {keys} exists and is not this sink's \
+                 resync key table; its resync is refused (rename or drop that \
+                 table)",
+                self.id
+            ))),
+        }
     }
 
     /// At resync job `job`'s done mark, for its table `table`: unless the
@@ -766,14 +799,7 @@ impl MySqlSink {
             .exec(ddl::COLUMNS_SQL, (&db, &name))
             .await
             .map_err(|e| db_error(&self.id, "read the target catalog", e))?;
-        let has_keys = !conn
-            .exec::<(String, String, i64), _, _>(
-                ddl::COLUMNS_SQL,
-                (&kdb, &kname),
-            )
-            .await
-            .map_err(|e| db_error(&self.id, "find the resync key table", e))?
-            .is_empty();
+        let has_keys = self.owned_key_table(conn, &kdb, &kname, &keys).await?;
         if has_keys {
             resync.drops.push(format!("DROP TABLE IF EXISTS {keys}"));
         }
