@@ -3377,6 +3377,12 @@ fn progress_sink_ids(spec: &PipelineSpec) -> Vec<String> {
     ids.extend(spec.spec.sinks.iter().filter_map(|s| match s {
         deltaforge_config::SinkCfg::Mysql(c) => Some(c.id.clone()),
         deltaforge_config::SinkCfg::Postgres(c) => Some(c.id.clone()),
+        // A durable_v2 S3 sink: its HEAD is its position.
+        deltaforge_config::SinkCfg::S3(c)
+            if c.durability == deltaforge_config::S3Durability::DurableV2 =>
+        {
+            Some(c.id.clone())
+        }
         _ => None,
     }));
     ids
@@ -6429,6 +6435,22 @@ spec:
         let mut s = sample_spec("p");
         s.spec.sinks = sinks;
         s
+    }
+
+    /// A durable_v2 S3 sink writes its position (HEAD) with every batch:
+    /// after a failed or cancelled replay it stays out of live delivery, as
+    /// the other progress-writing sinks; a rolling S3 sink is not one.
+    #[test]
+    fn durable_s3_is_a_progress_sink() {
+        let mut rolling = durable_s3_cfg("s3-rolling", "/tmp/df-none");
+        rolling.durability = S3Durability::LegacyRolling;
+        let spec = spec_with_sinks(vec![
+            SinkCfg::S3(durable_s3_cfg("s3", "/tmp/df-none")),
+            SinkCfg::S3(rolling),
+        ]);
+        let ids = progress_sink_ids(&spec);
+        assert!(ids.contains(&"s3".to_string()), "{ids:?}");
+        assert!(!ids.contains(&"s3-rolling".to_string()), "{ids:?}");
     }
 
     /// Public build_sinks* must fail closed on a durable_v2 config - never

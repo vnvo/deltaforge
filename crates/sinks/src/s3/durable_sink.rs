@@ -270,6 +270,12 @@ impl DurableS3Sink {
 
 #[async_trait]
 impl Sink for DurableS3Sink {
+    /// Every batch publishes a manifest entry and moves HEAD, which a
+    /// restart resumes from: a later batch would move it past a failed one.
+    fn writes_progress(&self) -> bool {
+        true
+    }
+
     /// Parquet has a value for every column in every row.
     fn requires_complete_rows(&self) -> bool {
         matches!(self.inner.format, DurableFormat::Parquet)
@@ -345,11 +351,15 @@ impl Sink for DurableS3Sink {
             // several versions is still acknowledged (or not) as one.
             // And by promoted document versions (Parquet): an object holds
             // one set, so its schema has their typed columns.
+            // And by table schema version (Parquet): one object has one
+            // schema.
+            #[allow(clippy::type_complexity)]
             let mut groups: BTreeMap<
                 (
                     String,
                     deltaforge_core::TypeMapping,
                     super::router::Documents,
+                    Option<(String, Option<u64>)>,
                 ),
                 Vec<&Event>,
             > = BTreeMap::new();
@@ -364,13 +374,20 @@ impl Sink for DurableS3Sink {
                             .canonical(),
                         e.type_mapping,
                         super::router::Documents::of(e, documents),
+                        match self.inner.format {
+                            DurableFormat::Parquet => e
+                                .schema_version
+                                .clone()
+                                .map(|v| (v, e.schema_sequence)),
+                            DurableFormat::Jsonl => None,
+                        },
                     ))
                     .or_default()
                     .push(e);
             }
 
             let mut objects = Vec::with_capacity(groups.len());
-            for ((table, _, docs), group) in &groups {
+            for ((table, _, docs, _), group) in &groups {
                 let first = group[0];
                 objects.push(self.encode_table(table, first, docs, group)?);
             }
@@ -684,6 +701,22 @@ mod tests {
             comparator: Arc::new(NumCmp),
         })
         .await
+    }
+
+    /// The durable sink writes its position (HEAD) with every batch, also
+    /// behind a filter: the coordinator parks it after a failed batch.
+    #[tokio::test]
+    async fn the_durable_sink_writes_its_progress() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let sink: crate::ArcDynSink =
+            Arc::new(sink_over(store, "s").await.unwrap());
+        assert!(sink.writes_progress());
+        let filtered = crate::FilteredSink::wrap(
+            sink,
+            deltaforge_config::SinkFilter::default(),
+        );
+        assert!(filtered.writes_progress());
     }
 
     /// A prefix that leaves no room for a bounded object key is refused at

@@ -1130,6 +1130,7 @@ mod tests {
                 table: "orders".into(),
                 type_mapping: deltaforge_core::TypeMapping::V2,
                 documents: crate::s3::router::Documents::default(),
+                table_version: None,
                 year: 2026,
                 month: 10,
                 day: 7,
