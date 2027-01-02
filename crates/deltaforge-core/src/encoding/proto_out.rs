@@ -327,21 +327,34 @@ impl<'w> Out for ProtoOut<'w> {
     }
 
     fn timestamp_millis(&mut self, v: i64) {
-        self.scalar("a timestamp in the years 0001 to 9999", |o, n, s| {
-            let (secs, nanos) = split(v, 1_000, 1_000_000);
-            s == Scalar::Timestamp && TIMESTAMP_SECONDS.contains(&secs) && {
-                o.timestamp(n, secs, nanos);
-                true
+        match v.checked_mul(1_000) {
+            Some(micros) => self.timestamp_micros(micros),
+            None => {
+                self.fail("a timestamp");
+                self.done();
             }
-        });
+        }
     }
 
+    /// A UTC instant: a `google.protobuf.Timestamp` in the years 0001 to
+    /// 9999 (outside, the value is refused, never written invalid), or its
+    /// ISO-8601 text (a PostgreSQL `timestamptz` field: any year).
     fn timestamp_micros(&mut self, v: i64) {
         self.scalar("a timestamp in the years 0001 to 9999", |o, n, s| {
             let (secs, nanos) = split(v, 1_000_000, 1_000);
-            s == Scalar::Timestamp && TIMESTAMP_SECONDS.contains(&secs) && {
-                o.timestamp(n, secs, nanos);
-                true
+            match s {
+                Scalar::Timestamp if TIMESTAMP_SECONDS.contains(&secs) => {
+                    o.timestamp(n, secs, nanos);
+                    true
+                }
+                Scalar::String => match local_text(v) {
+                    Some(t) => {
+                        o.len_bytes(n, format!("{t}Z").as_bytes());
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
             }
         });
     }
@@ -580,6 +593,19 @@ mod tests {
             assert!(one(ts(), |o| o.timestamp_micros(bad)).is_err(), "{bad}");
         }
         assert!(one(ts(), |o| o.timestamp_millis((last + 1) * 1_000)).is_err());
+        // A PostgreSQL `timestamptz` field (string): every year, exact.
+        let text = |v: i64| {
+            let b =
+                one(Wire::Scalar(Scalar::String), |o| o.timestamp_micros(v))
+                    .unwrap();
+            String::from_utf8(b[2..].to_vec()).unwrap()
+        };
+        assert_eq!(text(1_767_323_045_123_456), "2026-01-02T03:04:05.123456Z");
+        assert_eq!(
+            text(-210_866_803_200_000_000),
+            "-04713-11-24T00:00:00.000000Z"
+        );
+        assert_eq!(text(i64::MAX), "+294247-01-10T04:00:54.775807Z");
     }
 
     /// An enum symbol is written as its value number (not its index).

@@ -607,6 +607,14 @@ impl Generator<'_> {
             | AvroSchema::TimeMicros
             | AvroSchema::LocalTimestampMillis
             | AvroSchema::LocalTimestampMicros => scalar(Scalar::String),
+            // A PostgreSQL `timestamptz` holds the years 4713 BC to 294276
+            // AD, beyond a `google.protobuf.Timestamp` (0001 to 9999): its
+            // exact ISO-8601 instant text, as dates and local timestamps.
+            AvroSchema::TimestampMillis | AvroSchema::TimestampMicros
+                if source.is_some_and(is_pg_timestamptz) =>
+            {
+                scalar(Scalar::String)
+            }
             AvroSchema::TimestampMillis | AvroSchema::TimestampMicros => {
                 self.file.imports.insert(TIMESTAMP_IMPORT.to_string());
                 scalar(Scalar::Timestamp)
@@ -998,6 +1006,11 @@ fn next_number(n: u32) -> Result<u32, EncodingError> {
 }
 
 /// MySQL `BIGINT UNSIGNED` (`bigint unsigned`, `bigint(20) unsigned`).
+/// Whether a column's source type is a PostgreSQL `timestamptz`.
+fn is_pg_timestamptz(source: &str) -> bool {
+    source.starts_with("timestamptz") || source.contains("with time zone")
+}
+
 fn is_unsigned_bigint(source: &str) -> bool {
     source.starts_with("bigint") && source.contains("unsigned")
 }

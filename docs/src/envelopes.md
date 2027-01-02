@@ -349,7 +349,8 @@ DeltaForge makes the Protobuf schema (proto3) from the same envelope schema that
 | `string` | `string` |
 | `string` of a MySQL or MariaDB `BIGINT UNSIGNED` column (`unsigned_bigint_mode: string`) | `uint64` (exact) |
 | `bytes`, `fixed` | `bytes` |
-| `timestamp-millis`, `timestamp-micros` (UTC instants: MySQL `TIMESTAMP`, PostgreSQL `timestamptz`) | `google.protobuf.Timestamp` (years 0001 to 9999; a value outside fails the event, `sink_conversion_failed`) |
+| `timestamp-millis`, `timestamp-micros` (UTC instants: MySQL `TIMESTAMP`) | `google.protobuf.Timestamp` (years 0001 to 9999; a value outside fails the event, `sink_conversion_failed`) |
+| PostgreSQL `timestamptz` (4713 BC to 294276 AD) | `string`: the ISO-8601 UTC instant (`2026-01-02T03:04:05.123456Z`; a year outside 0000 to 9999 with a sign and at least five digits) |
 | `date`, `time-*`, `local-timestamp-*`, `uuid` | `string` (ISO-8601; a UUID in its hyphenated form) |
 | `enum` (`enum_mode: enum`) | `enum` (values `<Enum>_<symbol>`) |
 | record | message |
